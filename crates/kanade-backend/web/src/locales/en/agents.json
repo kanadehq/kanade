@@ -115,6 +115,7 @@
     "menu": "actions",
     "menuAria": "Open actions menu for {{pcId}}",
     "facts": "facts",
+    "openRun": "Open Run",
     "runJob": "run job",
     "viewActivity": "view activity",
     "viewEvents": "view events",
