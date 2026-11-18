@@ -38,7 +38,7 @@ The columns are yours to choose — the shot above hides the ones this fleet
 does not need, which is what the columns picker is for.
 
 Each row's actions menu has two separate execution destinations, subject to
-page access: **Open Run** (Japanese: **実行画面を開く**) opens the ad-hoc Run
+page access: **open Run screen** (Japanese: **実行画面を開く**) opens the ad-hoc Run
 screen at `/run?pc=<encoded pc_id>` with that agent selected; **run job**
 (**ジョブを実行**) opens the registered-job Command screen at `/exec?pc=…`.
 Opening either screen sends no command. You can change the target before

@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/experimental-ct-react';
 import type { Page } from 'playwright/test';
 
-import { AgentsRunHarness } from './Agents.run.ct.harness';
+import { AgentsTableHarness } from './Agents.table.harness';
 
 const PC = 'Pc-Mixed+&/#?日本';
 const OTHER_PC = 'Pc-Other';
@@ -34,13 +34,13 @@ async function mockApi(page: Page, {
 }
 
 for (const { name, width, lang, openRun, runJob, actions, submit } of [
-  { name: 'desktop English', width: 1440, lang: 'en', openRun: 'Open Run', runJob: 'run job', actions: `Open actions menu for ${PC}`, submit: 'POST /api/run' },
+  { name: 'desktop English', width: 1440, lang: 'en', openRun: 'open Run screen', runJob: 'run job', actions: `Open actions menu for ${PC}`, submit: 'POST /api/run' },
   { name: 'mobile Japanese', width: 390, lang: 'ja', openRun: '実行画面を開く', runJob: 'ジョブを実行', actions: `${PC} の操作メニューを開く`, submit: 'POST /api/run' },
 ]) {
   test(`${name}: row menu opens Run with the exact agent, without execution`, async ({ mount, page }, testInfo) => {
     await page.setViewportSize({ width, height: 900 });
     const writes = await mockApi(page, { lang });
-    const c = await mount(<AgentsRunHarness />);
+    const c = await mount(<AgentsTableHarness />);
     await c.getByRole('button', { name: actions, exact: true }).click();
     await expect(page.getByRole('menuitem', { name: runJob, exact: true })).toHaveAttribute('href', `/exec?pc=${encodeURIComponent(PC)}`);
     await page.screenshot({ path: testInfo.outputPath('agent-menu.png'), fullPage: true });
@@ -61,7 +61,7 @@ for (const { name, width, lang, openRun, runJob, actions, submit } of [
 
 test('registered-job entry still opens Command with the selected agent', async ({ mount, page }) => {
   const writes = await mockApi(page);
-  const c = await mount(<AgentsRunHarness />);
+  const c = await mount(<AgentsTableHarness />);
   await c.getByRole('button', { name: `Open actions menu for ${PC}`, exact: true }).click();
   await page.getByRole('menuitem', { name: 'run job', exact: true }).click();
   await expect(c.getByTestId('location')).toHaveText(`/exec?pc=${encodeURIComponent(PC)}`);
@@ -72,21 +72,21 @@ test('registered-job entry still opens Command with the selected agent', async (
 for (const features of [['agents', 'run'], ['agents', 'exec']]) {
   test(`menu respects independent page access: ${features.join(', ')}`, async ({ mount, page }) => {
     await mockApi(page, { features });
-    const c = await mount(<AgentsRunHarness />);
+    const c = await mount(<AgentsTableHarness />);
     // The operator-only import action proves that identity has resolved.
     await expect(c.getByRole('button', { name: 'Import CSV', exact: true })).toBeVisible();
     await c.getByRole('button', { name: `Open actions menu for ${PC}`, exact: true }).click();
-    await expect(page.getByRole('menuitem', { name: 'Open Run', exact: true })).toHaveCount(features.includes('run') ? 1 : 0);
+    await expect(page.getByRole('menuitem', { name: 'open Run screen', exact: true })).toHaveCount(features.includes('run') ? 1 : 0);
     await expect(page.getByRole('menuitem', { name: 'run job', exact: true })).toHaveCount(features.includes('exec') ? 1 : 0);
   });
 }
 
 test('viewer can open Run but cannot execute even with a target and script', async ({ mount, page }) => {
   const writes = await mockApi(page, { role: 'viewer', features: ['agents', 'run'] });
-  const c = await mount(<AgentsRunHarness />);
+  const c = await mount(<AgentsTableHarness />);
   await c.getByRole('button', { name: `Open actions menu for ${PC}`, exact: true }).click();
   await expect(page.getByRole('menuitem', { name: 'run job', exact: true })).toHaveCount(0);
-  await page.getByRole('menuitem', { name: 'Open Run', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'open Run screen', exact: true }).click();
   await expect(c.getByRole('combobox').first()).toHaveValue(PC);
   await c.getByRole('textbox').last().fill('echo test');
   await expect(c.getByRole('button', { name: 'POST /api/run', exact: true })).toBeDisabled();
@@ -95,7 +95,7 @@ test('viewer can open Run but cannot execute even with a target and script', asy
 
 test('Run without a target starts empty and cannot execute', async ({ mount, page }) => {
   const writes = await mockApi(page);
-  const c = await mount(<AgentsRunHarness initial="/run" />);
+  const c = await mount(<AgentsTableHarness initial="/run" />);
   await expect(c.getByRole('combobox').first()).toHaveValue('');
   await c.getByRole('textbox').last().fill('echo test');
   await expect(c.getByRole('button', { name: 'POST /api/run', exact: true })).toBeDisabled();
