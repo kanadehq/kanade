@@ -192,7 +192,11 @@ mod tests {
         let mut missing = good.clone();
         missing.metadata.clear();
         let mut digest = good.clone();
-        digest.digest = Some(ArtifactIntegrity::of(b"changed").sha256.to_object_store_digest());
+        digest.digest = Some(
+            ArtifactIntegrity::of(b"changed")
+                .sha256
+                .to_object_store_digest(),
+        );
         let mut size = good.clone();
         size.size += 1;
         other.identity =
@@ -246,7 +250,7 @@ mod tests {
         let (info, p) = object();
         let mut plan = PlanArtifact {
             identity: p.identity,
-            manifest_sha256: p.integrity.sha256.clone(),
+            manifest_sha256: p.integrity.sha256,
             integrity: p.integrity,
         };
         let matching = plan.clone();
@@ -277,6 +281,9 @@ mod tests {
                 ReferenceProblem::Inconsistent("inconsistent"),
             ]
         );
-        assert_eq!(result.retained_nuids, BTreeSet::from(["broken", "committed"]));
+        assert_eq!(
+            result.retained_nuids,
+            BTreeSet::from(["broken", "committed"])
+        );
     }
 }
