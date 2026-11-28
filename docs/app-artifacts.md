@@ -133,9 +133,12 @@ No signed publisher metadata or additional metadata update interface is accepted
 
 ## Passive inventory (stage 1c)
 
-Every five minutes the existing app-package metadata watcher reports an
-observation in backend logs. It reuses the metadata-only replay and live events,
-without scanning chunk subjects, changing HTTP responses or migrating SQLite.
+Every five minutes the existing app-package metadata watcher schedules an
+observation in backend logs from a snapshot of the metadata-only replay and live
+events, without scanning chunk subjects, changing HTTP responses or migrating
+SQLite. Observations run separately from projection, with at most one in flight
+and a 30-second asynchronous timeout; skipped or timed-out observations are
+not evidence of completeness.
 The report distinguishes consistent committed metadata, inconsistent records,
 legacy names, staging names and unknown names; it reports duplicate declared
 identities, shared nuids and stored plan reference problems separately as
