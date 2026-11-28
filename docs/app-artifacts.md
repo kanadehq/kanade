@@ -138,7 +138,8 @@ observation in backend logs. It reuses the metadata-only replay and live events,
 without scanning chunk subjects, changing HTTP responses or migrating SQLite.
 The report distinguishes consistent committed metadata, inconsistent records,
 legacy names, staging names and unknown names; it reports duplicate declared
-identities, shared nuids and missing or conflicting stored plan references.
+identities, shared nuids and stored plan reference problems separately as
+`Missing`, `IntegrityMismatch` or `Inconsistent`.
 Expired and revoked plans are included. The signed manifest digest cannot be
 checked by this integrity-only store.
 

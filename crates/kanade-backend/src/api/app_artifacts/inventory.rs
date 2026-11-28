@@ -41,6 +41,13 @@ fn kind(info: &ObjectInfo) -> Kind {
     Kind::Unknown
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReferenceProblem<'a> {
+    Missing(&'a str),
+    IntegrityMismatch(&'a str),
+    Inconsistent(&'a str),
+}
+
 #[derive(Debug, Default)]
 struct Inventory<'a> {
     committed: usize,
@@ -52,8 +59,7 @@ struct Inventory<'a> {
     shared_nuids: Vec<&'a str>,
     // Every observed chunk reference is retained, even if its metadata is invalid.
     retained_nuids: BTreeSet<&'a str>,
-    missing_plans: Vec<&'a str>,
-    conflicting_plans: Vec<&'a str>,
+    reference_problems: Vec<ReferenceProblem<'a>>,
 }
 
 fn classify<'a>(
@@ -63,6 +69,7 @@ fn classify<'a>(
     let mut result = Inventory::default();
     let mut declarations = BTreeSet::new();
     let mut committed = BTreeMap::new();
+    let mut inconsistent = BTreeSet::new();
     for info in objects {
         if info.deleted {
             continue;
@@ -84,23 +91,26 @@ fn classify<'a>(
                 result.committed += 1;
                 committed.insert(info.name.as_str(), record(info).expect("classified record"));
             }
-            Kind::Inconsistent => result.inconsistent.push(&info.name),
+            Kind::Inconsistent => {
+                inconsistent.insert(info.name.as_str());
+                result.inconsistent.push(&info.name);
+            }
             Kind::Legacy => result.legacy += 1,
             Kind::Staging => result.staging += 1,
             Kind::Unknown => result.unknown.push(&info.name),
         }
     }
     for (id, artifact) in plans {
-        match artifact
-            .identity
-            .app_package_key()
-            .ok()
-            .and_then(|key| committed.get(key.as_str()))
-        {
-            None => result.missing_plans.push(id),
-            Some(p) if p.integrity != artifact.integrity => result.conflicting_plans.push(id),
-            Some(_) => {}
-        }
+        let problem = match artifact.identity.app_package_key() {
+            Ok(key) if inconsistent.contains(key.as_str()) => ReferenceProblem::Inconsistent(id),
+            Ok(key) => match committed.get(key.as_str()) {
+                Some(p) if p.integrity == artifact.integrity => continue,
+                Some(_) => ReferenceProblem::IntegrityMismatch(id),
+                None => ReferenceProblem::Missing(id),
+            },
+            Err(_) => ReferenceProblem::Missing(id),
+        };
+        result.reference_problems.push(problem);
     }
     result
 }
@@ -177,6 +187,39 @@ mod tests {
     }
 
     #[test]
+    fn individual_metadata_conflicts_are_retained() {
+        let (good, mut other) = object();
+        let mut missing = good.clone();
+        missing.metadata.clear();
+        let mut digest = good.clone();
+        digest.digest = Some(ArtifactIntegrity::of(b"changed").sha256.to_object_store_digest());
+        let mut size = good.clone();
+        size.size += 1;
+        other.identity =
+            ArtifactIdentity::from_app_package_key("cli/1.2.4/linux-x86_64-musl.tar_gz").unwrap();
+        let mut identity = good.clone();
+        identity
+            .metadata
+            .insert(RECORD.into(), serde_json::to_string(&other).unwrap());
+        for (case, bad) in [
+            ("missing record", missing),
+            ("digest mismatch", digest),
+            ("size mismatch", size),
+            ("different identity", identity),
+        ] {
+            let result = classify([&bad], []);
+            assert_eq!(result.committed, 0, "{case}");
+            assert_eq!(result.inconsistent, [&bad.name], "{case}");
+            assert_eq!(
+                result.retained_nuids,
+                BTreeSet::from([bad.nuid.as_str()]),
+                "{case}"
+            );
+        }
+        assert_eq!(kind(&good), Kind::Committed);
+    }
+
+    #[test]
     fn interrupted_storage_and_legacy_are_not_promoted_or_reclaimed() {
         let (info, _) = object();
         let mut stage = info.clone();
@@ -188,12 +231,13 @@ mod tests {
         let mut legacy = orphan.clone();
         legacy.name = "cli/1.2.3".into();
         legacy.digest = None;
+        legacy.nuid = "legacy".into();
         let result = classify([&info, &stage, &orphan, &legacy], []);
         assert_eq!((result.committed, result.staging, result.legacy), (1, 2, 1));
-        assert!(result.shared_nuids.contains(&"committed"));
+        assert_eq!(result.shared_nuids, ["committed"]);
         assert_eq!(
             result.retained_nuids,
-            BTreeSet::from(["committed", "uncertain"])
+            BTreeSet::from(["committed", "legacy", "uncertain"])
         );
     }
 
@@ -210,16 +254,29 @@ mod tests {
         let mut missing = plan.clone();
         missing.identity =
             ArtifactIdentity::from_app_package_key("cli/1.2.4/linux-x86_64-musl.tar_gz").unwrap();
+        let mut broken = info.clone();
+        broken.name = "cli/1.2.5/linux-x86_64-musl.tar_gz".into();
+        broken.nuid = "broken".into();
+        broken.metadata.clear();
+        let mut inconsistent = matching.clone();
+        inconsistent.identity = ArtifactIdentity::from_app_package_key(&broken.name).unwrap();
         let result = classify(
-            [&info],
+            [&info, &broken],
             [
                 ("expired", &matching),
                 ("conflict", &plan),
                 ("missing", &missing),
+                ("inconsistent", &inconsistent),
             ],
         );
-        assert_eq!(result.conflicting_plans, ["conflict"]);
-        assert_eq!(result.missing_plans, ["missing"]);
-        assert!(result.retained_nuids.contains("committed"));
+        assert_eq!(
+            result.reference_problems,
+            [
+                ReferenceProblem::IntegrityMismatch("conflict"),
+                ReferenceProblem::Missing("missing"),
+                ReferenceProblem::Inconsistent("inconsistent"),
+            ]
+        );
+        assert_eq!(result.retained_nuids, BTreeSet::from(["broken", "committed"]));
     }
 }
