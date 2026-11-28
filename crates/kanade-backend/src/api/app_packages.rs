@@ -283,7 +283,7 @@ pub async fn publish(
 }
 
 // Only the existing two-segment namespace belongs in the legacy index.
-fn legacy_pair(key: &str) -> Option<(String, String)> {
+pub(crate) fn legacy_pair(key: &str) -> Option<(String, String)> {
     let (name, version) = key.split_once('/')?;
     validate_segment("name", name).ok()?;
     validate_segment("version", version).ok()?;

@@ -130,3 +130,26 @@ and publication integration are absent. Consequently **all** new-namespace
 mutation/deletion is disabled, including replacement of an existing identity.
 This is conservative retention, not implemented referenced-plan GC protection.
 No signed publisher metadata or additional metadata update interface is accepted.
+
+## Passive inventory (stage 1c)
+
+Every five minutes the existing app-package metadata watcher reports an
+observation in backend logs. It reuses the metadata-only replay and live events,
+without scanning chunk subjects, changing HTTP responses or migrating SQLite.
+The report distinguishes consistent committed metadata, inconsistent records,
+legacy names, staging names and unknown names; it reports duplicate declared
+identities, shared nuids and missing or conflicting stored plan references.
+Expired and revoked plans are included. The signed manifest digest cannot be
+checked by this integrity-only store.
+
+The observation may be partial or stale during replay, watch errors, concurrent
+writes or manual stream purges. Metadata consistency is not byte verification;
+the existing download verifier remains responsible for verifying actual bytes.
+Chunks without metadata are not observable. All observed references, including
+unreferenced committed records, staging and inconsistent records, remain retained.
+No deletion eligibility, garbage collection, legacy promotion or new mutation
+path is introduced. Existing legacy behavior and publication constraints remain.
+
+Issue #1722 remains open: CI producer and CLI consumer migration, verified legacy
+Windows alias snapshots, signed publication, reference-aware garbage collection,
+retirement of legacy writes and full acceptance testing remain outside this slice.

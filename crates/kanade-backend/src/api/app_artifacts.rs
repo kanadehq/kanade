@@ -29,6 +29,8 @@ use crate::audit::{self, Caller};
 type Error = (StatusCode, String);
 const RECORD: &str = "kanade.artifact.v1";
 const ENABLE: &str = "KANADE_APP_ARTIFACT_PUBLICATION";
+mod inventory;
+pub(crate) use inventory::observe;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +48,7 @@ fn invalid(e: impl std::fmt::Display) -> Error {
 fn subject(key: &str) -> String {
     format!("$O.{OBJECT_APP_PACKAGES}.M.{}", URL_SAFE.encode(key))
 }
-fn record(info: &ObjectInfo) -> Result<Publication, Error> {
+pub(crate) fn record(info: &ObjectInfo) -> Result<Publication, Error> {
     let publication: Publication = serde_json::from_str(
         info.metadata
             .get(RECORD)
