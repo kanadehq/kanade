@@ -3334,9 +3334,9 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
 
 - [ ] **Task 1: 成果物 Identity & Object Store 拡張 (Shared / Backend / CLI)**
   - [x] Stage 1a: 検証付き共有 `ArtifactIdentity` / integrity、明示 target 許可表、canonical app key の純粋な生成・解析、未認証 legacy Windows 候補検査（deploy / endpoint / storage には未接続）
-  - `OBJECT_APP_PACKAGES` の新キー体系 (`<role>/<version>/<os>-<arch>-<distro_abi>.<format>`) 対応
-  - レガシー Windows bare key の PE 検証付き安全な移行ロジック実装
-  - 新 identity API の不変性、旧 API 上書き動作の並存、CI producer 移行と alias snapshot の実装
+  - [x] Stage 1b (#1638): canonical key の別 identity API、不変 metadata の条件付き確定、同一 publication の冪等性、SHA-256 / size 検証、旧 API 上書き動作の並存、明示 identity CLI publish。
+  - [x] Stage 1c: 既存 metadata watcher の受動的な棚卸し（確定済み metadata、不整合、legacy、staging、未知 key、重複 identity、共有 nuid、plan 参照の欠落・不一致）。全観測対象を保持し、実 bytes の検証済み状態や削除可能性は主張しない。
+  - 残り (#1722): CI producer / CLI consumer 移行、PE / provenance 検証済み Windows alias snapshot、署名付き publication、参照追跡付き GC、旧 write API 撤去、§2.13.8.3 の全経路受入。Task 1 全体は未完了。
 - [ ] **Task 2: 署名付きマニフェスト生成と Publisher 検証 (Shared / CLI / Agent)**
   - [x] Stage 2a: `package.manifest.json` のスキーマ定義、決定的署名 bytes、`kanade app sign-artifact` / `verify-artifact` / `publisher-trust` のオフライン実装（§2.13.4.3。managed trust・Agent 検証・署名付き publication 統合は未実装）
   - [x] Stage 2b: 管理者 pin の trust root、署名付き trust state（active/revoked/rotation/freshness/anti-rollback）、原子的永続化、Agent 側 admission 検証（§2.13.4.3）。管理配送の統合、typed handler 接続、署名付き publication は未実装

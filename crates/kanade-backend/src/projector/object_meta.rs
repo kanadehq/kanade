@@ -81,11 +81,52 @@ pub async fn run(pool: SqlitePool, jetstream: jetstream::Context, bucket: &'stat
             }
         };
         info!(bucket, "object_meta projector (re)attached");
-        while let Some(item) = watcher.next().await {
+        let mut observed = std::collections::BTreeMap::new();
+        let mut inventory_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(300),
+            Duration::from_secs(300),
+        );
+        inventory_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut inventory = tokio::task::JoinSet::new();
+        loop {
+            let item = tokio::select! {
+                item = watcher.next() => match item {
+                    Some(item) => item,
+                    None => break,
+                },
+                _ = inventory_tick.tick(), if bucket == OBJECT_APP_PACKAGES => {
+                    if inventory.is_empty() {
+                        let snapshot = observed.clone();
+                        let pool = pool.clone();
+                        inventory.spawn(async move {
+                            if tokio::time::timeout(
+                                Duration::from_secs(30),
+                                crate::api::app_artifacts::observe(&pool, &snapshot),
+                            ).await.is_err() {
+                                warn!("artifact inventory: observation timed out; retain all");
+                            }
+                        });
+                    }
+                    continue;
+                }
+                result = inventory.join_next(), if !inventory.is_empty() => {
+                    if let Some(Err(e)) = result {
+                        warn!(error = %e, "artifact inventory: observation failed");
+                    }
+                    continue;
+                }
+            };
             match item {
                 Ok(meta) => {
                     if let Err(e) = apply(&pool, bucket, &meta).await {
                         warn!(error = %e, bucket, key = %meta.name, "object_meta: apply failed");
+                    }
+                    if bucket == OBJECT_APP_PACKAGES {
+                        if meta.deleted {
+                            observed.remove(&meta.name);
+                        } else {
+                            observed.insert(meta.name.clone(), meta);
+                        }
                     }
                 }
                 Err(e) => {
