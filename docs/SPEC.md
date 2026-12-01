@@ -2876,6 +2876,7 @@ admission も fail closed とする。手動 ACL 設定や管理操作の直列�
 
 - Stage 1a は `ArtifactIntegrity { sha256, size_bytes }` と検証付き `ArtifactSha256` を実装。JSON の SHA-256 は64文字 lowercase hex、Object Store digest は `SHA-256=` + 32 bytes の padded URL-safe base64 と明示変換する。既存 CLI の read-back digest 整形のみ共通化する。署名付き manifest の **オフライン契約は Stage 2a 実装済み**（下記）。publisher registry・管理された信頼配布は未実装。
 - 使用例・鍵管理の責任・正規形・終了コード・検証記録は [署名 manifest 運用](package-manifest.md) を参照。
+- #1723 のオフライン受入範囲と未保証項目は [fixture 対応表](package-manifest.md) を参照。静的署名検証と時刻依存の publisher 認可は別境界。
 - **Stage 2a 実装済み（オフライン署名契約のみ）**: `kanade_shared::package_manifest` と `kanade app sign-artifact` / `verify-artifact` / `publisher-trust`。
   - **スキーマ v1**: 上例に加え `publisher.algorithm`（`"ed25519"` のみ）を必須とする。`manifest_version` は `"1.0"` のみ受理し、それ以外は専用エラー。`identity` は既存 `ArtifactIdentity` をそのまま検証し、`sha256` / `size_bytes`（0 不可）は `ArtifactIntegrity` と同一表現。全 field 必須、未知・重複 field、欠落、末尾データを拒否する。`min_os_version` は **非 null の必須文字列**（1–4 個のドット区切り十進数、各 1–9 桁。空文字不可）。`package_id` は `[a-z0-9._-]` 128 byte 以下、`required_agent_capabilities` は `[a-z0-9_]` 64 byte 以下・最大 32 件・厳密昇順（ソート済み・重複なし）。
   - **署名 bytes**: `kanade/package-manifest/ed25519/v1\0` に続けて、`publisher.signature` を除いた manifest の固定 field 順 compact UTF-8 JSON（`publisher.algorithm` と `publisher.key_id` を含む）。ファイル形式は同じ compact JSON + 末尾 `\n` 1 つ（省略可）で、空白・順序・escape の別表記は署名が有効でも `NonCanonical` として拒否する。表現を変えるには `manifest_version` の更新が必要。署名は標準 padded base64 の 64 byte で、非正規 encoding・長さ違いを拒否し、検証は `verify_strict`。
@@ -3309,6 +3310,7 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
    - backend/client/cli について旧 Agent が稼働するフリートの `plan` が Fail-closed で全体拒否され、`--skip-unsupported` 指定時のみ除外記録付きで許可されること。
 3. **署名・アーキテクチャ不一致の拒否**:
    - 改ざんされたバイナリ、署名不一致、またはターゲット OS/arch と異なる成果物を含む計画が、Agent の事前検証で確実に拒否されること。
+   - ローカルの署名・完全性・互換性 fixture は [検証範囲](package-manifest.md) を参照。Agent の事前検証を通る E2E 受入の代替ではない。
 4. **耐障害性と競合制御**:
    - ロックファイル競合時に有界時間待機し、デッドロックせず安全に延期終了すること。macOS 14+ の Client / CLI では `/run` 不在でも `/var/run/kanade` の安全な作成・再起動後再作成・owner/mode 検査と同時 job の排他が成立し、OS 標準 `/var` リンクを検証して許容し、Kanade 管理配下の不正 symlink と競合差替えを拒否すること。
    - ネットワーク切断や Backend 一時停止中も Agent が処理を継続し、復旧後に Outbox から正常に結果が再投影されること。
@@ -3340,6 +3342,7 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
 - [ ] **Task 2: 署名付きマニフェスト生成と Publisher 検証 (Shared / CLI / Agent)**
   - [x] Stage 2a: `package.manifest.json` のスキーマ定義、決定的署名 bytes、`kanade app sign-artifact` / `verify-artifact` / `publisher-trust` のオフライン実装（§2.13.4.3。managed trust・Agent 検証・署名付き publication 統合は未実装）
   - [x] Stage 2b: 管理者 pin の trust root、署名付き trust state（active/revoked/rotation/freshness/anti-rollback）、原子的永続化、Agent 側 admission 検証（§2.13.4.3）。管理配送の統合、typed handler 接続、署名付き publication は未実装
+  - 残り (#1723): Windows の trust 永続化、管理配送、Agent 実行への統合、署名付き publication、deployment admission と実機受入。ローカル fixture の合格のみで Task 2 を完了扱いしない。
 - [ ] **Task 3: Command Wire Protocol 拡張 & Typed Native Operations 定義 (Shared)**
   - [x] Stage 3: typed job / command の schema・検証・変換、Manifest.execute 互換 union、v2 envelope 内の署名・旧 Agent 拒否、全 manifest 読込・CLI・backend・Agent の入口での typed 明示拒否（§2.13.6.2。配送・実行は無効のまま。plan 承認・capability・handler・trust 配送は Task 4 以降）
   - `Command` struct への `command_kind` および `TypedOperation` フィールド追加
