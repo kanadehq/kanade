@@ -1403,6 +1403,15 @@ mod tests {
             TrustError::PublisherOutsideWindow
         );
         assert_eq!(
+            state.authorize(&id, T0 + 30 * DAY).unwrap_err(),
+            TrustError::Expired
+        );
+        let unknown = PublisherSigningKey::from_seed([4; 32]);
+        assert_eq!(
+            state.authorize(&kid(&unknown), T0).unwrap_err(),
+            TrustError::UnknownPublisher
+        );
+        assert_eq!(
             state.authorize(&kid(&revoked), T0).unwrap_err(),
             TrustError::PublisherRevoked
         );
@@ -1427,7 +1436,13 @@ mod tests {
         let c = claims(1, T0, vec![], &[]);
         let good = String::from_utf8(sign_trust_state(&c, &signer)).unwrap();
         let wire: WireState = serde_json::from_str(&good).unwrap();
-        for bad in ["not base64!".to_owned(), STANDARD.encode([0u8; 63])] {
+        for bad in [
+            String::new(),
+            "not base64!".to_owned(),
+            wire.signature.trim_end_matches('=').to_owned(),
+            STANDARD.encode([0u8; 63]),
+            STANDARD.encode([0u8; 65]),
+        ] {
             let bytes = good.replace(&wire.signature, &bad);
             assert!(matches!(
                 verify_trust_state(bytes.as_bytes(), &root),
@@ -1437,6 +1452,14 @@ mod tests {
         let bytes = canonical_bytes(&c, &kid(&signer), &[0; 64]);
         assert_eq!(
             verify_trust_state(&bytes, &root).unwrap_err(),
+            TrustError::SignatureInvalid
+        );
+        let other = claims(2, T0, vec![], &[]);
+        let other_wire: WireState =
+            serde_json::from_slice(&sign_trust_state(&other, &signer)).unwrap();
+        let bytes = good.replace(&wire.signature, &other_wire.signature);
+        assert_eq!(
+            verify_trust_state(bytes.as_bytes(), &root).unwrap_err(),
             TrustError::SignatureInvalid
         );
     }

@@ -224,6 +224,18 @@ fn streamed_artifact_tampering_and_empty_files_are_rejected() {
         assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
         bytes[offset] ^= 1;
     }
+    bytes.push(0);
+    std::fs::write(f.p("pkg.tar.gz"), &bytes).unwrap();
+    let o = verify();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("artifact size differs"));
+    assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
+    bytes.truncate(bytes.len() - 2);
+    std::fs::write(f.p("pkg.tar.gz"), &bytes).unwrap();
+    let o = verify();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("artifact size differs"));
+    assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
     std::fs::write(f.p("pkg.tar.gz"), []).unwrap();
     let o = verify();
     assert_eq!(o.status.code(), Some(1));
