@@ -108,7 +108,10 @@ impl NatsServer {
     pub async fn start() -> Result<Self> {
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 1..=PORT_ALLOC_ATTEMPTS {
-            let port = portpicker::pick_unused_port()
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .ok()
                 .ok_or_else(|| anyhow!("no free TCP port available"))?;
             match Self::start_on_port(port).await {
                 Ok(s) => return Ok(s),
@@ -141,6 +144,7 @@ impl NatsServer {
         cmd.arg("-c")
             .arg(&config_path)
             .arg("-js")
+            .args(["-a", "127.0.0.1"])
             .arg("-p")
             .arg(port.to_string())
             .arg("-sd")

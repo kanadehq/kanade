@@ -157,9 +157,15 @@ async fn spawn_server(
     let mut failures = Vec::new();
     for attempt in 1..=STARTUP_ATTEMPTS {
         let (port, http_port) = fixed_ports.unwrap_or_else(|| {
-            let port = portpicker::pick_unused_port().expect("pick port");
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .expect("pick port");
             let http_port = loop {
-                let candidate = portpicker::pick_unused_port().expect("pick http port");
+                let candidate = std::net::TcpListener::bind("127.0.0.1:0")
+                    .and_then(|listener| listener.local_addr())
+                    .map(|addr| addr.port())
+                    .expect("pick http port");
                 if candidate != port {
                     break candidate;
                 }

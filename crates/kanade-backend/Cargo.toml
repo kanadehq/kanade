@@ -96,7 +96,6 @@ kanade-shared = { workspace = true, features = ["test-util"] }
 webauthn-authenticator-rs = { workspace = true }
 # The #1270 live test spawns a throwaway token-auth `nats-server` on a
 # random port, like kanade-shared's kv_cas_live harness.
-portpicker = "0.1.1"
 tempfile = "3.27.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]

@@ -1582,7 +1582,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let conf = root.join("nats.conf");
-        std::fs::write(&conf, format!("host: 127.0.0.1\nport: -1\nhttp_port: -1\nports_file_dir: \"{}\"\njetstream {{ store_dir: \"{}\", max_file_store: 1TB }}\n", root.display(), root.join("store").display())).unwrap();
+        std::fs::write(&conf, format!("host: 127.0.0.1\nport: -1\nhttp: 127.0.0.1:-1\nports_file_dir: \"{}\"\njetstream {{ store_dir: \"{}\", max_file_store: 1TB }}\n", root.display(), root.join("store").display())).unwrap();
         let mut server = tokio::process::Command::new("nats-server")
             .arg("-c")
             .arg(&conf)

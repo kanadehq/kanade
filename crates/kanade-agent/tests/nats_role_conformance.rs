@@ -785,7 +785,7 @@ impl Broker {
         // the bootstrap's streams reserve more than a small disk offers, which
         // fails the bootstrap for a reason unrelated to what is under test.
         let conf = format!(
-            "host: 127.0.0.1\nport: {}\nhttp_port: {}\nports_file_dir: \"{}\"\njetstream {{ store_dir: \"{}\", max_file_store: 1TB }}\n{}\n",
+            "host: 127.0.0.1\nport: {}\nhttp: 127.0.0.1:{}\nports_file_dir: \"{}\"\njetstream {{ store_dir: \"{}\", max_file_store: 1TB }}\n{}\n",
             if self.port == 0 {
                 -1
             } else {
@@ -1253,7 +1253,10 @@ impl Fleet {
             agent: None,
             backend_dir: TempDir::new().expect("backend dir"),
             agent_dir: TempDir::new().expect("agent dir"),
-            http_port: portpicker::pick_unused_port().expect("http port"),
+            http_port: std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .expect("http port"),
             pc_id: format!("conf-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
             agent_spawned: None,
             _active: active,

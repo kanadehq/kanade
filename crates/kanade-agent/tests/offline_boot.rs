@@ -100,7 +100,10 @@ async fn catches_up_when_broker_starts_later() {
 
     // Pick the port we'll later bind nats-server to so the agent
     // can be told the URL up front.
-    let port = portpicker::pick_unused_port().expect("pick port");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .expect("pick port");
     let url = format!("nats://127.0.0.1:{port}");
 
     let agent = AgentHandle::spawn(&url).await.expect("spawn agent");

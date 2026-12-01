@@ -117,7 +117,10 @@ impl Broker {
         let mut b = Self {
             child: None,
             dir: tempfile::TempDir::new().expect("tempdir"),
-            port: portpicker::pick_unused_port().expect("broker port"),
+            port: std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .expect("broker port"),
         };
         b.up(mode).await;
         b
@@ -196,7 +199,10 @@ struct Proxy {
 
 impl Proxy {
     async fn start(upstream: u16) -> Self {
-        let port = portpicker::pick_unused_port().expect("proxy port");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .expect("proxy port");
         let mut p = Self {
             port,
             state: Arc::new(ProxyState {

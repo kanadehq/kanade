@@ -556,10 +556,13 @@ pub(in crate::api) mod tests {
     }
 
     pub(in crate::api) async fn app() -> App {
-        let port = portpicker::pick_unused_port().expect("pick port");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .expect("pick port");
         let storage = tempfile::TempDir::new().expect("storage tempdir");
         let server = tokio::process::Command::new("nats-server")
-            .args(["-js", "-p", &port.to_string(), "-sd"])
+            .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string(), "-sd"])
             .arg(storage.path())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -839,7 +839,10 @@ mod live {
 
     async fn broker() -> Option<(tokio::process::Child, tempfile::TempDir, u16)> {
         let dir = tempfile::TempDir::new().ok()?;
-        let port = portpicker::pick_unused_port()?;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .ok()?;
         let child = tokio::process::Command::new("nats-server")
             .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string(), "-sd"])
             .arg(dir.path())

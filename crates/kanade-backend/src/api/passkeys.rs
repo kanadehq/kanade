@@ -690,7 +690,10 @@ mod tests {
     async fn passkey_settings_live_persistence_generations_and_ceremonies() {
         use kanade_shared::kv::{BUCKET_SERVER_SETTINGS, KEY_SERVER_SETTINGS};
         use serde_json::json;
-        let port = portpicker::pick_unused_port().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .unwrap();
         let storage = tempfile::TempDir::new().unwrap();
         let mut broker = tokio::process::Command::new("nats-server")
             .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string(), "-sd"])
