@@ -11,8 +11,21 @@ bundle_dir='target/aarch64-apple-darwin/release/bundle/macos'
 app="$bundle_dir/Kanade Client.app"
 mkdir -p "$bundle_dir"
 stage_dir="$(mktemp -d "$bundle_dir/.Kanade-Client-stage.XXXXXX")"
-cleanup() { rm -rf "$stage_dir"; }
-trap cleanup EXIT HUP INT TERM
+backup="$stage_dir/previous.app"
+cleanup() {
+    trap '' HUP INT TERM
+    if [ -e "$backup" ] && [ ! -e "$app" ]; then
+        if ! mv "$backup" "$app"; then
+            printf 'Could not restore previous app; retained at %s\n' "$backup" >&2
+            return 1
+        fi
+    fi
+    rm -rf "$stage_dir"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 staged_app="$stage_dir/Kanade Client.app"
 python3 -I - "$staged_app" <<'PY'
 import json, os, pathlib, plistlib, shutil, sys, tomllib
@@ -51,13 +64,7 @@ PY
 /usr/bin/codesign --force --sign - "$staged_app"
 python3 -I scripts/ci/validate-client-macos.py "$staged_app"
 if [ -e "$app" ]; then
-    backup="$stage_dir/previous.app"
     mv "$app" "$backup"
-    if ! mv "$staged_app" "$app"; then
-        mv "$backup" "$app" || true
-        exit 1
-    fi
-else
-    mv "$staged_app" "$app"
 fi
+mv "$staged_app" "$app"
 printf '%s\n' "$app"

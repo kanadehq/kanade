@@ -23,7 +23,9 @@ mode (`-I`) with explicit UTF-8 I/O, checks `Cargo.toml`, `tauri.conf.json` and
 `tauri.macos.conf.json` together, stages the bundle into a temporary directory with
 normalized permissions (`0755`/`0644`) and cleared extended attributes, ad-hoc signs
 and validates it, and replaces `target/aarch64-apple-darwin/release/bundle/macos/Kanade Client.app`
-only after validation succeeds. It needs neither a Tauri CLI nor a Vite server. Do not use
+only after validation succeeds. If replacement fails, cleanup restores the
+previous bundle or retains its backup in the staging directory if restoration
+fails. It needs neither a Tauri CLI nor a Vite server. Do not use
 `--no-default-features` for a production bundle. The repository-owned workflow
 `client-macos.yml` uses the same script and runs Client KLP/policy/storage tests;
 Windows checks compile and exercise native capability and shared policy regressions. The existing template CI is intact.
@@ -65,9 +67,11 @@ python3 -I scripts/ci/test_client_macos_pkg.py
 Output: `target/client-macos-pkg/client/<version>/macos-aarch64-darwin14.pkg`
 (the shared `ArtifactIdentity` key `client/<version>/macos-aarch64-darwin14.pkg`)
 plus `target/client-macos-pkg/build-record.json`. Packaging and full validation run
-inside a temporary directory before atomically committing the `.pkg` and
-`build-record.json`, so failed builds do not delete or corrupt previously valid
-outputs.
+inside a temporary directory before publishing the `.pkg` and `build-record.json`.
+If record replacement fails, the previous package is restored (or its backup
+retained if restoration fails). The two file replacements are not a single
+atomic operation; do not run concurrent builds or consume outputs during
+publication. Abrupt process termination may require manual recovery.
 
 `build-record.json` is a local build note, not a signed package manifest. It records
 the `.pkg` `sha256` and `size`, canonical `payload_sha256` (matching Rust

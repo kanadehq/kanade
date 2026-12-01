@@ -674,7 +674,7 @@ class ArchiveParsing(unittest.TestCase):
             self.assertEqual(existing_pkg.read_bytes(), b"previous-valid-pkg")
             self.assertEqual(existing_record.read_text(encoding="utf-8"), '{"previous": true}\n')
 
-            # Success atomically commits both pkg and build-record with reused provenance flag.
+            # A failed record replacement rolls back the published package.
             fake_details = {
                 "generator_version": "InstallCmds-test",
                 "payload_sha256": "a" * 64,
@@ -682,6 +682,25 @@ class ArchiveParsing(unittest.TestCase):
                 "executable_min_os": "14.0",
                 "semantic_metadata_sha256": "c" * 64,
             }
+            real_replace = m.os.replace
+
+            def fail_record(src, dest):
+                if dest == existing_record:
+                    raise PermissionError("record replacement blocked")
+                real_replace(src, dest)
+
+            with (
+                patch.object(m, "validate_app"),
+                patch.object(m, "check_app_modes"),
+                patch.object(m, "run", side_effect=fake_run),
+                patch.object(m, "_validate_pkg_details", return_value=(VERSION, fake_details)),
+                patch.object(m.os, "replace", side_effect=fail_record),
+                self.assertRaisesRegex(PermissionError, "record replacement blocked"),
+            ):
+                m.build(app, out, production=False, app_source="reused")
+            self.assertEqual(existing_pkg.read_bytes(), b"previous-valid-pkg")
+            self.assertEqual(existing_record.read_text(encoding="utf-8"), '{"previous": true}\n')
+
             with (
                 patch.object(m, "validate_app"),
                 patch.object(m, "check_app_modes"),

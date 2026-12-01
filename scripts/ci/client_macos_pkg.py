@@ -673,8 +673,44 @@ def collect_tool_versions(generator_version=None):
     }
 
 
+def publish_artifacts(staged_pkg, pkg, staged_record, record_path):
+    """Replace the pair, rolling back the package if record publication fails."""
+    backup_dir = None
+    backup = None
+    if pkg.exists():
+        backup_dir = pathlib.Path(tempfile.mkdtemp(prefix=".kanade-pkg-backup-", dir=pkg.parent))
+        backup = backup_dir / pkg.name
+        try:
+            os.link(pkg, backup)
+        except BaseException:
+            backup_dir.rmdir()
+            raise
+    try:
+        os.replace(staged_pkg, pkg)
+    except BaseException:
+        if backup_dir is not None:
+            shutil.rmtree(backup_dir)
+        raise
+    try:
+        os.replace(staged_record, record_path)
+    except BaseException:
+        try:
+            if backup is None:
+                pkg.unlink()
+            else:
+                os.replace(backup, pkg)
+        except OSError as err:
+            raise PkgError(f"package rollback failed; previous package backup: {backup}") from err
+        raise
+    finally:
+        if backup_dir is not None and not backup.exists():
+            backup_dir.rmdir()
+    if backup_dir is not None:
+        shutil.rmtree(backup_dir)
+
+
 def build(app, out_dir, *, production=True, app_source="external"):
-    """Validate, stage, pkgbuild + productbuild in a temp dir, validate, then atomically commit."""
+    """Validate, stage, package, validate, then publish with rollback."""
     require(app_source in VALID_APP_SOURCES, f"invalid app_source {app_source!r}")
     app = pathlib.Path(app)
     out_dir = pathlib.Path(out_dir)
@@ -766,9 +802,7 @@ def build(app, out_dir, *, production=True, app_source="external"):
         )
         staged_record = tmp / "build-record.json"
         staged_record.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-        # Commit staged artifacts only after full validation succeeds.
-        os.replace(staged_pkg, pkg)
-        os.replace(staged_record, out_dir / "build-record.json")
+        publish_artifacts(staged_pkg, pkg, staged_record, out_dir / "build-record.json")
     return pkg, record
 
 
