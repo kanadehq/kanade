@@ -6,8 +6,8 @@
 //! deliberately minimal:
 //!
 //! - [`NatsServer`] is a `tokio::process::Child` wrapper that picks
-//!   a free port via `portpicker`, spawns `nats-server -js -p <port>
-//!   -sd <tempdir>`, and probes a TCP connect until the broker is
+//!   a free loopback TCP port, spawns `nats-server -js -a 127.0.0.1
+//!   -p <port> -sd <tempdir>`, and probes a TCP connect until the broker is
 //!   ready. `Drop` kills the child — `std::process::Child::drop`
 //!   does NOT kill on either platform, so the explicit kill is what
 //!   keeps the test from leaving zombies.
@@ -58,9 +58,8 @@ const NATS_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Per-test broker storage lives in a tempdir; this is the maximum
 /// number of port allocation attempts before the harness gives up.
-/// portpicker hands out a port without binding it, so a TOCTOU
-/// race is theoretically possible — three attempts is plenty in
-/// practice.
+/// The port probe releases its listener before the broker binds,
+/// so another process may claim the port in the meantime.
 const PORT_ALLOC_ATTEMPTS: u32 = 3;
 
 /// Returns `true` if `nats-server` is on PATH. Tests in this crate
