@@ -1378,6 +1378,93 @@ mod tests {
     }
 
     #[test]
+    fn verified_state_authorization_boundaries_without_storage() {
+        let signer = PublisherSigningKey::from_seed([1; 32]);
+        let root = TrustRoot::from_signing_key(&signer);
+        let active = PublisherSigningKey::from_seed([2; 32]);
+        let revoked = PublisherSigningKey::from_seed([3; 32]);
+        let c = claims(1, T0, vec![entry(&active, T0 - DAY, T0 + DAY)], &[&revoked]);
+        let state = verify_trust_state(&sign_trust_state(&c, &signer), &root).unwrap();
+        let id = kid(&active);
+        assert!(matches!(
+            state.authorize(&id, T0 - CLOCK_TOLERANCE_SECS - 1),
+            Err(TrustError::NotYetValid(_))
+        ));
+        assert_eq!(
+            state
+                .authorize(&id, T0 - CLOCK_TOLERANCE_SECS)
+                .unwrap()
+                .key(),
+            &active.trusted_key()
+        );
+        state.authorize(&id, T0 + DAY - 1).unwrap();
+        assert_eq!(
+            state.authorize(&id, T0 + DAY).unwrap_err(),
+            TrustError::PublisherOutsideWindow
+        );
+        assert_eq!(
+            state.authorize(&id, T0 + 30 * DAY).unwrap_err(),
+            TrustError::Expired
+        );
+        let unknown = PublisherSigningKey::from_seed([4; 32]);
+        assert_eq!(
+            state.authorize(&kid(&unknown), T0).unwrap_err(),
+            TrustError::UnknownPublisher
+        );
+        assert_eq!(
+            state.authorize(&kid(&revoked), T0).unwrap_err(),
+            TrustError::PublisherRevoked
+        );
+        let c = claims(2, T0, vec![entry(&active, T0 + DAY, T0 + 31 * DAY)], &[]);
+        let state = verify_trust_state(&sign_trust_state(&c, &signer), &root).unwrap();
+        assert_eq!(
+            state.authorize(&id, T0 + DAY - 1).unwrap_err(),
+            TrustError::PublisherOutsideWindow
+        );
+        state.authorize(&id, T0 + DAY).unwrap();
+        state.authorize(&id, T0 + 30 * DAY - 1).unwrap();
+        assert_eq!(
+            state.authorize(&id, T0 + 30 * DAY).unwrap_err(),
+            TrustError::Expired
+        );
+    }
+
+    #[test]
+    fn malformed_and_invalid_state_signatures_without_storage() {
+        let signer = PublisherSigningKey::from_seed([1; 32]);
+        let root = TrustRoot::from_signing_key(&signer);
+        let c = claims(1, T0, vec![], &[]);
+        let good = String::from_utf8(sign_trust_state(&c, &signer)).unwrap();
+        let wire: WireState = serde_json::from_str(&good).unwrap();
+        for bad in [
+            String::new(),
+            "not base64!".to_owned(),
+            wire.signature.trim_end_matches('=').to_owned(),
+            STANDARD.encode([0u8; 63]),
+            STANDARD.encode([0u8; 65]),
+        ] {
+            let bytes = good.replace(&wire.signature, &bad);
+            assert!(matches!(
+                verify_trust_state(bytes.as_bytes(), &root),
+                Err(TrustError::Invalid(_))
+            ));
+        }
+        let bytes = canonical_bytes(&c, &kid(&signer), &[0; 64]);
+        assert_eq!(
+            verify_trust_state(&bytes, &root).unwrap_err(),
+            TrustError::SignatureInvalid
+        );
+        let other = claims(2, T0, vec![], &[]);
+        let other_wire: WireState =
+            serde_json::from_slice(&sign_trust_state(&other, &signer)).unwrap();
+        let bytes = good.replace(&wire.signature, &other_wire.signature);
+        assert_eq!(
+            verify_trust_state(bytes.as_bytes(), &root).unwrap_err(),
+            TrustError::SignatureInvalid
+        );
+    }
+
+    #[test]
     fn unsupported_storage_refuses_provision_reads_updates_and_locks() {
         let env = Env::new();
         let store = env.store();

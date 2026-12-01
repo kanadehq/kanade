@@ -36,7 +36,8 @@ identity は既存 `ArtifactIdentity` の全 6 field と正規 SemVer・対応 p
 `[a-z0-9._-]` の 1–128 byte。`min_os_version` は非 null の必須文字列で、
 1–4 個のドット区切り十進数（各 1–9 桁）。capability は各 1–64 byte の
 `[a-z0-9_]`、最大 32 件、重複のない厳密昇順（CLI がソート）。空配列は可能。
-OS ごとの互換性判定、package ID と capability の registry は未実装。
+OS ごとの最低版の意味と package ID / capability の registry は未確定。
+Stage 2b には platform と数値 OS 下限、capability の比較ロジックがある。
 
 ## 鍵管理と独立した信頼入力
 
@@ -209,6 +210,34 @@ sequence を上げた state を再署名・適用。⑤ rotation／失効は上�
   確定済み unsigned record の書換えでは代用できない。既存 unsigned record の移行と
   鍵 rotation 時の再署名の不変性、OS ごとの最低版の意味、package ID／capability
   registry、初回鍵の生成・保管方法は明示的な判断が必要。
+
+## SPEC §2.13 のオフライン受入範囲（#1723）
+
+Stage 2a (#1640) の静的署名・完全性検証と Stage 2b (#1642) の時刻依存の
+publisher 認可は別の境界である。§2.13.4.3、§2.13.8.3、§2.13.8.4 Task 2
+に対し、現在の実装とローカル fixture の対応は以下のとおり。
+OS 欄はテストの実行対象であり、全 OS で実行済みという意味ではない。
+
+| 検証対象 | テスト（モジュール） | OS |
+| --- | --- | --- |
+| 署名の決定性、独立した鍵、署名対象 field、別 identity | `signing_is_deterministic_and_bytes_are_pinned`, `wrong_key_is_rejected`, `every_signed_field_is_covered_by_the_signature`, `cross_role_version_platform_substitution_is_rejected` (`package_manifest`) | 全 OS |
+| 不正 JSON、未知 version / algorithm、署名 encoding と暗号的な不一致 | `malformed_truncated_duplicate_and_trailing_input_is_rejected`, `unsupported_version_and_algorithm_are_distinct_errors`, `invalid_signature_encoding_is_rejected` (`package_manifest`) | 全 OS |
+| 実ファイルの digest / size、複数 chunk の先頭・境界・末尾の改変、空ファイル | `verification_failures_exit_nonzero_with_no_success_banner`, `streamed_artifact_tampering_and_empty_files_are_rejected` (`app_manifest_cli`) | 全 OS |
+| 互換性 field の構文、同じ OS での arch 不一致、4 要素の最低版比較 | `compatibility_fields_are_validated` (`package_manifest`), `compatibility_arch_and_four_component_version_boundaries` (`package_admission`) | 全 OS |
+| OS 不一致、必要 capability の欠落 | `compatibility_policy_is_enforced` (`package_admission`) | Unix |
+| state 期限、発行時刻の許容境界、鍵の有効期間、失効 | `verified_state_authorization_boundaries_without_storage` (`publisher_trust`) | 全 OS |
+| state の不正署名 encoding と正規 encoding の無効署名 | `malformed_and_invalid_state_signatures_without_storage` (`publisher_trust`) | 全 OS |
+| 永続化、rotation、rollback、時刻障害 | `rotation_overlap_then_permanent_revocation`, `replay_downgrade_and_same_sequence_conflict`, `clock_going_backwards_or_jumping_blocks_admission`, `restart_reloads_state_and_keeps_revocation` (`publisher_trust`) | Unix |
+
+追加 fixture は固定 seed・時刻・payload を使用し、外部サービスを必要としない。
+`verify-artifact` 自体は現在の publisher 認可や host 互換性を確認しない。
+信頼状態の署名検証成功と、その時点での認可成功も同義ではない。
+Windows の信頼永続化、管理配送、Agent 実行、署名付き publication、
+deployment admission への統合、remote dispatch、production rollout はこの受入の
+対象外。管理者による保存状態全体の巻戻しも保証しない。Task 2 と #1723 は未完了。
+
+Windows での focused 検証では共有ライブラリ 26 件、`app_manifest_cli` 7 件が
+成功した。Unix 専用 fixture は今回実行していない。
 
 ## 検証記録（Stage 2b）
 

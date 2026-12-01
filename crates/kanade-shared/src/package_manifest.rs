@@ -952,8 +952,10 @@ mod tests {
             if bad == sig {
                 continue;
             }
-            let b = edit(|v| v["publisher"]["signature"] = bad.clone().into());
-            assert!(verify(&b).is_err(), "accepted signature {bad:?}");
+            assert!(matches!(
+                verify(&swap(&sig, &bad)).unwrap_err(),
+                ManifestError::Invalid(_)
+            ));
         }
         // All-zero 64 bytes: well-formed encoding, wrong signature.
         assert_eq!(

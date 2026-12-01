@@ -577,4 +577,36 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn compatibility_arch_and_four_component_version_boundaries() {
+        let claims = ManifestClaims::new(
+            identity("1.2.3"),
+            "com.kanade.cli".into(),
+            "14.2.3.4".into(),
+            vec!["a_cap".into()],
+            ArtifactIntegrity::of(BYTES),
+        )
+        .unwrap();
+        let wrong_arch = CompatibilityPolicy::new(
+            TargetOs::Macos,
+            TargetArch::X86_64,
+            "14.2.3.4".into(),
+            vec!["a_cap".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            wrong_arch.check(&claims),
+            Err(AdmissionError::PlatformMismatch)
+        );
+        for version in ["14.2.3", "14.2.3.3"] {
+            assert_eq!(
+                policy(version, &["a_cap"]).check(&claims),
+                Err(AdmissionError::OsVersionTooLow)
+            );
+        }
+        for version in ["14.2.3.4", "14.2.3.5", "14.2.4"] {
+            policy(version, &["a_cap"]).check(&claims).unwrap();
+        }
+    }
 }

@@ -205,6 +205,49 @@ fn verification_failures_exit_nonzero_with_no_success_banner() {
 }
 
 #[test]
+fn streamed_artifact_tampering_and_empty_files_are_rejected() {
+    let f = Fixture::new();
+    let secret = base64::engine::general_purpose::STANDARD.encode([42u8; 32]);
+    f.trust("trust.json", &secret);
+    let mut bytes = vec![0x5a; 2 * 128 * 1024 + 17];
+    std::fs::write(f.p("pkg.tar.gz"), &bytes).unwrap();
+    let signed = f.sign(&secret, "m.json");
+    assert!(signed.status.success(), "{}", text(&signed.stderr));
+    let verify = || f.verify("trust.json", "identity.json", "m.json", "pkg.tar.gz");
+    assert!(verify().status.success());
+    for offset in [0, 128 * 1024, bytes.len() - 1] {
+        bytes[offset] ^= 1;
+        std::fs::write(f.p("pkg.tar.gz"), &bytes).unwrap();
+        let o = verify();
+        assert_eq!(o.status.code(), Some(1), "offset {offset}");
+        assert!(text(&o.stderr).contains("artifact SHA-256 differs"));
+        assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
+        bytes[offset] ^= 1;
+    }
+    bytes.push(0);
+    std::fs::write(f.p("pkg.tar.gz"), &bytes).unwrap();
+    let o = verify();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("artifact size differs"));
+    assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
+    bytes.truncate(bytes.len() - 2);
+    std::fs::write(f.p("pkg.tar.gz"), &bytes).unwrap();
+    let o = verify();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("artifact size differs"));
+    assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
+    std::fs::write(f.p("pkg.tar.gz"), []).unwrap();
+    let o = verify();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("artifact file is empty"));
+    assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
+    let o = f.sign(&secret, "empty.json");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("artifact file is empty"));
+    assert!(!Path::new(&f.p("empty.json")).exists());
+}
+
+#[test]
 fn a_trust_record_embedded_in_the_manifest_is_never_used_and_bad_keys_are_rejected() {
     let f = Fixture::new();
     // Not a trust record at all: a manifest passed as --trusted-key.
