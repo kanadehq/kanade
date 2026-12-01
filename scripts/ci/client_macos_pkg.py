@@ -161,15 +161,16 @@ def _one_child(node, tag, label):
     return children[0]
 
 
-def _exact_attrs(node, expected, label):
-    require(
-        dict(node.attrib) == expected,
-        f"{label}: <{node.tag}> attributes {dict(node.attrib)!r} != {expected!r}",
+def shape(node, depth=0):
+    """Normalize formatting and sibling order, but retain all meaningful XML content."""
+    require(depth <= 4, "metadata XML nesting exceeds expected structure")
+    return (
+        node.tag,
+        tuple(sorted(node.attrib.items())),
+        node.text if (node.text or "").strip() else "",
+        node.tail if (node.tail or "").strip() else "",
+        tuple(sorted(shape(child, depth + 1) for child in node)),
     )
-
-
-def _require_leaf(node, label):
-    require(len(node) == 0, f"{label}: unexpected child elements under <{node.tag}>")
 
 
 # --- POSIX cksum (matches crates/kanade-agent/src/native_install/client_pkg/structure.rs) ---
@@ -672,40 +673,6 @@ def collect_tool_versions(generator_version=None):
     }
 
 
-def _atomic_write_bytes(dest, data):
-    dest = pathlib.Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=dest.parent)
-    tmp_path = pathlib.Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, dest)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
-
-
-def _atomic_copy_file(src, dest):
-    dest = pathlib.Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=dest.parent)
-    tmp_path = pathlib.Path(tmp_name)
-    try:
-        with open(src, "rb") as reader, os.fdopen(fd, "wb") as writer:
-            shutil.copyfileobj(reader, writer, 1 << 20)
-            writer.flush()
-            os.fsync(writer.fileno())
-        os.replace(tmp_path, dest)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
-
-
 def build(app, out_dir, *, production=True, app_source="external"):
     """Validate, stage, pkgbuild + productbuild in a temp dir, validate, then atomically commit."""
     require(app_source in VALID_APP_SOURCES, f"invalid app_source {app_source!r}")
@@ -717,7 +684,8 @@ def build(app, out_dir, *, production=True, app_source="external"):
         validate_production_app(app)
     key = artifact_key(version)
     pkg = out_dir / key
-    with tempfile.TemporaryDirectory(prefix="kanade-pkg-") as tmp:
+    pkg.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="kanade-pkg-", dir=out_dir) as tmp:
         tmp = pathlib.Path(tmp)
         payload = tmp / "payload"
         payload.mkdir(mode=0o755)
@@ -770,7 +738,7 @@ def build(app, out_dir, *, production=True, app_source="external"):
             source_commit=source_commit,
             source_dirty=source_dirty,
             app_source=app_source,
-            app_provenance_guaranteed=(app_source == "built" and source_dirty is False),
+            app_provenance_guaranteed=False,
             tool_versions=collect_tool_versions(details.get("generator_version")),
             reproducibility=dict(
                 scope="same_app_payload_and_semantic_metadata",
@@ -792,14 +760,15 @@ def build(app, out_dir, *, production=True, app_source="external"):
                 "Build record only; not a signed package manifest. "
                 "Reproducible payload and semantic metadata from the same .app input; "
                 ".pkg bytes and same-commit .app rebuilds are not guaranteed byte-identical. "
-                "Reused apps (SKIP_APP_BUILD=1) do not guarantee provenance from source_commit."
+                "source_commit describes the packaging checkout, not verified app provenance."
             ),
             built_at=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         )
-        record_bytes = (json.dumps(record, indent=2) + "\n").encode("utf-8")
+        staged_record = tmp / "build-record.json"
+        staged_record.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
         # Commit staged artifacts only after full validation succeeds.
-        _atomic_copy_file(staged_pkg, pkg)
-        _atomic_write_bytes(out_dir / "build-record.json", record_bytes)
+        os.replace(staged_pkg, pkg)
+        os.replace(staged_record, out_dir / "build-record.json")
     return pkg, record
 
 
@@ -1136,134 +1105,41 @@ def mode_str(mode):
     return oct(mode)
 
 
-def _check_distribution_common(root, version, label):
-    require(root.tag == "installer-gui-script", f"{label}: root tag")
-    _exact_attrs(root, {"minSpecVersion": "2"}, label)
-    title = _one_child(root, "title", label)
-    _exact_attrs(title, {}, label)
-    _require_leaf(title, label)
-    require(title.text == PRODUCT_NAME, f"{label}: title")
-
-    options = _one_child(root, "options", label)
-    _exact_attrs(
-        options,
-        {"customize": "never", "require-scripts": "false", "hostArchitectures": "arm64"},
-        label,
-    )
-    _require_leaf(options, label)
-
-    allowed_os = _one_child(root, "allowed-os-versions", label)
-    _exact_attrs(allowed_os, {}, label)
-    require(len(allowed_os) == 1, f"{label}: allowed-os-versions child count")
-    os_ver = _one_child(allowed_os, "os-version", label)
-    _exact_attrs(os_ver, {"min": MIN_OS}, label)
-    _require_leaf(os_ver, label)
-
-    domains = _one_child(root, "domains", label)
-    _exact_attrs(
-        domains,
-        {
-            "enable_anywhere": "false",
-            "enable_currentUserHome": "false",
-            "enable_localSystem": "true",
-        },
-        label,
-    )
-    _require_leaf(domains, label)
-
-    product = _one_child(root, "product", label)
-    _exact_attrs(product, {"id": PRODUCT_ID, "version": version}, label)
-    _require_leaf(product, label)
-
-    outline = _one_child(root, "choices-outline", label)
-    _exact_attrs(outline, {}, label)
-    require(len(outline) == 1, f"{label}: choices-outline child count")
-    line = _one_child(outline, "line", label)
-    _exact_attrs(line, {"choice": "default"}, label)
-    _require_leaf(line, label)
-
-    choice = _one_child(root, "choice", label)
-    _exact_attrs(choice, {"id": "default", "title": PRODUCT_NAME}, label)
-    require(len(choice) == 1, f"{label}: choice child count")
-    choice_ref = _one_child(choice, "pkg-ref", label)
-    _exact_attrs(choice_ref, {"id": COMPONENT_ID}, label)
-    _require_leaf(choice_ref, label)
-    require(not (choice_ref.text or "").strip(), f"{label}: choice pkg-ref text")
-
-
 def check_distribution_template(source, version):
     """Validate the input Distribution template passed to productbuild."""
     root = parse_xml_bytes(_read_bytes_or_path(source), "Distribution template")
-    _check_distribution_common(root, version, "Distribution template")
-    require(len(root) == 8, f"Distribution template: expected 8 children, found {len(root)}")
-    refs = [child for child in root if child.tag == "pkg-ref"]
-    require(len(refs) == 1, "Distribution template: expected 1 root pkg-ref")
-    ref = refs[0]
+    ref = _one_child(root, "pkg-ref", "Distribution template")
     kb = parse_uint(ref.get("installKBytes"), "Distribution template installKBytes")
     require(kb <= MAX_PAYLOAD_BYTES // 1024, "Distribution template installKBytes out of bounds")
-    _exact_attrs(
-        ref,
-        {"id": COMPONENT_ID, "version": version, "installKBytes": str(kb)},
-        "Distribution template",
-    )
-    _require_leaf(ref, "Distribution template")
-    require(ref.text == COMPONENT_FILE, "Distribution template component reference")
+    want = ET.fromstring(distribution_xml(version, kb))
+    require(shape(root) == shape(want), "Distribution template: unexpected XML structure")
     return COMPONENT_FILE
 
 
 def check_distribution(source, version):
     """Strict allowlist validator for productbuild-generated Distribution XML (matches structure.rs)."""
     root = parse_xml_bytes(_read_bytes_or_path(source), "Distribution")
-    _check_distribution_common(root, version, "Distribution")
-    require(len(root) == 9, f"Distribution: expected 9 children, found {len(root)}")
-    refs = [child for child in root if child.tag == "pkg-ref"]
-    require(len(refs) == 2, f"Distribution: expected 2 root pkg-ref elements, found {len(refs)}")
-    meta_refs = [ref for ref in refs if len(ref) > 0]
-    locator_refs = [ref for ref in refs if len(ref) == 0]
-    require(len(meta_refs) == 1 and len(locator_refs) == 1, "Distribution: ambiguous pkg-ref structure")
-
-    locator = locator_refs[0]
-    kb = parse_uint(locator.get("installKBytes"), "Distribution installKBytes")
+    locators = [ref for ref in root.findall("pkg-ref") if len(ref) == 0]
+    require(len(locators) == 1, "Distribution: ambiguous component locator")
+    kb = parse_uint(locators[0].get("installKBytes"), "Distribution installKBytes")
     require(kb <= MAX_PAYLOAD_BYTES // 1024, "Distribution installKBytes out of bounds")
-    _exact_attrs(
-        locator,
-        {
-            "id": COMPONENT_ID,
-            "version": version,
-            "installKBytes": str(kb),
-            "updateKBytes": "0",
-        },
-        "Distribution",
+    want = ET.fromstring(distribution_xml(version, kb))
+    locator = want.find("pkg-ref")
+    locator.set("updateKBytes", "0")
+    locator.text = f"#{COMPONENT_FILE}"
+    ref = ET.SubElement(want, "pkg-ref", id=COMPONENT_ID)
+    ET.SubElement(
+        ET.SubElement(ref, "bundle-version"), "bundle",
+        id=BUNDLE_ID, path=APP_NAME, CFBundleVersion=version, CFBundleShortVersionString=version,
     )
-    require(locator.text == f"#{COMPONENT_FILE}", "Distribution local component reference")
-
-    meta_ref = meta_refs[0]
-    _exact_attrs(meta_ref, {"id": COMPONENT_ID}, "Distribution")
-    require(not (meta_ref.text or "").strip(), "Distribution metadata pkg-ref must not name another package")
-    require(len(meta_ref) == 1, "Distribution metadata pkg-ref child count")
-    bv = _one_child(meta_ref, "bundle-version", "Distribution")
-    _exact_attrs(bv, {}, "Distribution")
-    require(len(bv) == 1, "Distribution bundle-version child count")
-    bundle = _one_child(bv, "bundle", "Distribution")
-    _exact_attrs(
-        bundle,
-        {
-            "id": BUNDLE_ID,
-            "path": APP_NAME,
-            "CFBundleVersion": version,
-            "CFBundleShortVersionString": version,
-        },
-        "Distribution",
-    )
-    _require_leaf(bundle, "Distribution")
+    require(shape(root) == shape(want), "Distribution: unexpected generated XML structure")
     return COMPONENT_FILE
 
 
 def check_package_info(source, version, expected=None):
     """Strict allowlist validator for pkgbuild-generated PackageInfo XML (matches structure.rs)."""
     root = parse_xml_bytes(_read_bytes_or_path(source), "PackageInfo")
-    require(root.tag == "pkg-info", "PackageInfo root")
-    required_root_attrs = {
+    attrs = {
         "identifier": COMPONENT_ID,
         "version": version,
         "install-location": INSTALL_LOCATION,
@@ -1272,61 +1148,28 @@ def check_package_info(source, version, expected=None):
         "format-version": "2",
         "overwrite-permissions": "true",
     }
-    allowed_root_attrs = set(required_root_attrs) | {"generator-version", "postinstall-action"}
-    for key, val in required_root_attrs.items():
-        require(root.get(key) == val, f"PackageInfo {key}={root.get(key)!r}, expected {val!r}")
-    for key in root.attrib:
-        require(key in allowed_root_attrs, f"PackageInfo unexpected attribute: {key!r}")
-    require(root.get("postinstall-action") in (None, "none"), "PackageInfo postinstall-action must be none")
-
-    expected_children = {
-        "payload",
-        "bundle",
-        "bundle-version",
-        "upgrade-bundle",
-        "update-bundle",
-        "atomic-update-bundle",
-        "strict-identifier",
-        "relocate",
-    }
-    require(len(root) == 8, f"PackageInfo child count {len(root)}, expected 8")
-    require({child.tag for child in root} == expected_children, "PackageInfo unexpected/missing child elements")
-
-    bundle = _one_child(root, "bundle", "PackageInfo")
-    _require_leaf(bundle, "PackageInfo")
-    require(len(bundle.attrib) == 4, "PackageInfo bundle attributes")
-    require(
-        bundle.get("id") == BUNDLE_ID
-        and bundle.get("path") in (f"./{APP_NAME}", APP_NAME)
-        and bundle.get("CFBundleVersion") == version
-        and bundle.get("CFBundleShortVersionString") == version,
-        f"PackageInfo bundle record {bundle.attrib}",
-    )
-
-    for tag in (
-        "bundle-version",
-        "upgrade-bundle",
-        "update-bundle",
-        "atomic-update-bundle",
-        "strict-identifier",
-        "relocate",
-    ):
-        node = _one_child(root, tag, "PackageInfo")
-        _exact_attrs(node, {}, "PackageInfo")
-        children = list(node)
-        if tag in ("upgrade-bundle", "strict-identifier"):
-            require(len(children) == 1 and children[0].tag == "bundle", f"PackageInfo {tag} bundle selection")
-            _exact_attrs(children[0], {"id": BUNDLE_ID}, "PackageInfo")
-            _require_leaf(children[0], "PackageInfo")
-        else:
-            require(len(children) == 0, f"PackageInfo {tag} must be empty")
-
+    if "generator-version" in root.attrib:
+        attrs["generator-version"] = root.get("generator-version")
+    if "postinstall-action" in root.attrib:
+        attrs["postinstall-action"] = "none"
+    want = ET.Element("pkg-info", attrs)
     payload = _one_child(root, "payload", "PackageInfo")
-    _require_leaf(payload, "PackageInfo")
-    require(set(payload.attrib) == {"numberOfFiles", "installKBytes"}, "PackageInfo payload attributes")
     num_files = parse_uint(payload.get("numberOfFiles"), "PackageInfo numberOfFiles")
     install_kb = parse_uint(payload.get("installKBytes"), "PackageInfo installKBytes")
     require(num_files <= MAX_FILES and install_kb * 1024 <= MAX_PAYLOAD_BYTES, "PackageInfo payload size/count out of bounds")
+    ET.SubElement(want, "payload", numberOfFiles=payload.get("numberOfFiles"), installKBytes=payload.get("installKBytes"))
+    bundle = _one_child(root, "bundle", "PackageInfo")
+    path = bundle.get("path")
+    require(path in (f"./{APP_NAME}", APP_NAME), f"PackageInfo bundle path: {path!r}")
+    ET.SubElement(want, "bundle", path=path, id=BUNDLE_ID, CFBundleVersion=version, CFBundleShortVersionString=version)
+    for tag in (
+        "bundle-version", "upgrade-bundle", "update-bundle",
+        "atomic-update-bundle", "strict-identifier", "relocate",
+    ):
+        child = ET.SubElement(want, tag)
+        if tag in ("upgrade-bundle", "strict-identifier"):
+            ET.SubElement(child, "bundle", id=BUNDLE_ID)
+    require(shape(root) == shape(want), "PackageInfo: unexpected generated XML structure")
     return root.get("generator-version")
 
 

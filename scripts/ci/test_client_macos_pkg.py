@@ -246,6 +246,13 @@ class Pure(unittest.TestCase):
             m.parse_bom("./a\tb\t100644\troot\twheel")
         with self.assertRaises(m.PkgError):
             m.parse_bom("./a\tnotoctal\troot\twheel")
+    @unittest.skipUnless(shutil.which("cksum"), "requires POSIX cksum")
+    def test_posix_cksum_matches_system_command(self):
+        for data in (b"", b"icns", bytes(range(256)) * 257):
+            result = subprocess.run(["cksum"], input=data, capture_output=True, check=True)
+            crc, size = map(int, result.stdout.split())
+            self.assertEqual((m.posix_cksum(data), len(data)), (crc, size))
+
 
     def test_posix_cksum_and_bom_payload_validation(self):
         self.assertEqual(m.posix_cksum(b"icns"), 4266274611)
@@ -314,6 +321,13 @@ class Pure(unittest.TestCase):
             with self.assertRaises(m.PkgError, msg=new):
                 m.check_distribution(mutated.encode("utf-8"), "0.97.0")
 
+        root = ET.fromstring(dist_fixture)
+        root[:] = reversed(root[:])
+        m.check_distribution(ET.tostring(root), "0.97.0")
+        root.find("options").tail = "unexpected content"
+        with self.assertRaises(m.PkgError):
+            m.check_distribution(ET.tostring(root), "0.97.0")
+
     def test_package_info_fixture_strict_allowlist(self):
         pkg_info = (FIXTURES / "PackageInfo.xml").read_text(encoding="utf-8")
         gen = m.check_package_info(pkg_info.encode("utf-8"), "0.97.0")
@@ -343,6 +357,13 @@ class Pure(unittest.TestCase):
             self.assertNotEqual(mutated, pkg_info, msg=old)
             with self.assertRaises(m.PkgError, msg=new):
                 m.check_package_info(mutated.encode("utf-8"), "0.97.0")
+
+        root = ET.fromstring(pkg_info)
+        root[:] = reversed(root[:])
+        m.check_package_info(ET.tostring(root), "0.97.0")
+        root.find("payload").text = "unexpected content"
+        with self.assertRaises(m.PkgError):
+            m.check_package_info(ET.tostring(root), "0.97.0")
 
     def test_macho_header_and_load_command_contract(self):
         self.assertEqual(m.check_arm64_macho_bytes(make_macho(minos=(14, 0, 0))), 14 << 16)
@@ -677,6 +698,16 @@ class ArchiveParsing(unittest.TestCase):
             self.assertEqual(record["tool_versions"]["pkg_generator"], "InstallCmds-test")
             self.assertFalse(record["reproducibility"]["pkg_bytes_reproducible"])
             self.assertFalse(record["reproducibility"]["app_rebuild_reproducible"])
+
+            with (
+                patch.object(m, "validate_app"),
+                patch.object(m, "check_app_modes"),
+                patch.object(m, "run", side_effect=fake_run),
+                patch.object(m, "_validate_pkg_details", return_value=(VERSION, fake_details)),
+                patch.object(m, "git_dirty", return_value=False),
+            ):
+                _, built_record = m.build(app, out, production=False, app_source="built")
+            self.assertFalse(built_record["app_provenance_guaranteed"])
 
     def test_analyzed_components_must_be_exactly_one_expected_bundle(self):
         for bad in ([], {}, [{"RootRelativeBundlePath": "Other.app"}],

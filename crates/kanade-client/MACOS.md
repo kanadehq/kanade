@@ -76,9 +76,9 @@ the `.pkg` `sha256` and `size`, canonical `payload_sha256` (matching Rust
 `source_dirty`, `app_source` (`built` / `reused` / `external`),
 `app_provenance_guaranteed`, `tool_versions`, `reproducibility` scope flags, and
 signing status (`installer_signature="none"`, `notarized=false`,
-`gatekeeper_trusted=false`, `signed_manifest=false`). When `SKIP_APP_BUILD=1` is
-used, `app_source` is recorded as `reused` and `app_provenance_guaranteed` is
-`false` because the reused `.app` is not guaranteed to match `source_commit`.
+`gatekeeper_trusted=false`, `signed_manifest=false`). `source_commit` and
+`source_dirty` describe the packaging checkout, not the app's verified source.
+`app_provenance_guaranteed` is always `false`, including for `built` apps.
 
 Only plain numeric `x.y.z` versions are accepted; workspace (`Cargo.toml`),
 `tauri.conf.json`, `tauri.macos.conf.json`, `Info.plist`, package and component
