@@ -16,10 +16,16 @@ Bun and Python 3.11+:
 sh scripts/build-client-macos.sh
 ```
 
-The script builds the SPA with the frozen lockfile, then builds the default
-`custom-protocol` production binary with `MACOSX_DEPLOYMENT_TARGET=14.0`, assembles
-`target/aarch64-apple-darwin/release/bundle/macos/Kanade Client.app`, and ad-hoc
-signs and validates it. It needs neither a Tauri CLI nor a Vite server. Do not use
+The script clears `TAURI_CONFIG`, `KANADE_CLIENT_DEMO` and `KANADE_CLIENT_DEMO_PORT`,
+builds the SPA with the frozen lockfile, then builds the default `custom-protocol`
+production binary with `MACOSX_DEPLOYMENT_TARGET=14.0`. It runs Python in isolated
+mode (`-I`) with explicit UTF-8 I/O, checks `Cargo.toml`, `tauri.conf.json` and
+`tauri.macos.conf.json` together, stages the bundle into a temporary directory with
+normalized permissions (`0755`/`0644`) and cleared extended attributes, ad-hoc signs
+and validates it, and replaces `target/aarch64-apple-darwin/release/bundle/macos/Kanade Client.app`
+only after validation succeeds. If replacement fails, cleanup restores the
+previous bundle or retains its backup in the staging directory if restoration
+fails. It needs neither a Tauri CLI nor a Vite server. Do not use
 `--no-default-features` for a production bundle. The repository-owned workflow
 `client-macos.yml` uses the same script and runs Client KLP/policy/storage tests;
 Windows checks compile and exercise native capability and shared policy regressions. The existing template CI is intact.
@@ -38,40 +44,104 @@ Never disable Gatekeeper globally. Developer ID and notarization remain deferred
 
 ## Build the test .pkg (packaging slice, no activation)
 
+Requires Python 3.11+ (`tomllib`). Pure parser and fixture regressions run on any
+OS; building or natively validating a real `.pkg` requires an Apple Silicon Mac
+with Xcode command-line tools (`pkgbuild`, `productbuild`, `pkgutil`, `lsbom`,
+`codesign`, `lipo`, `otool`, `xattr`).
+
 ```sh
-sh scripts/build-client-macos-pkg.sh            # builds the app first
-SKIP_APP_BUILD=1 sh scripts/build-client-macos-pkg.sh   # reuse an existing app
-python3 -I scripts/ci/test_client_macos_pkg.py  # validator regressions
+# Build the app first, then package and validate (app_source="built"):
+sh scripts/build-client-macos-pkg.sh
+
+# Reuse an existing app bundle (app_source="reused"; source provenance unverified):
+SKIP_APP_BUILD=1 sh scripts/build-client-macos-pkg.sh
+
+# Standalone validation of an existing .pkg (optionally add --app <path> to compare bytes):
+python3 -I scripts/ci/client_macos_pkg.py validate \
+  --pkg target/client-macos-pkg/client/<version>/macos-aarch64-darwin14.pkg
+
+# Pure parser/fixture regressions (and native synthetic-app pkg tests on Apple Silicon macOS):
+python3 -I scripts/ci/test_client_macos_pkg.py
 ```
 
 Output: `target/client-macos-pkg/client/<version>/macos-aarch64-darwin14.pkg`
 (the shared `ArtifactIdentity` key `client/<version>/macos-aarch64-darwin14.pkg`)
-plus `target/client-macos-pkg/build-record.json` (SHA-256, size, source commit,
-identity). The record is a build note, not a signed package manifest. Only plain
-numeric `x.y.z` versions are accepted; workspace, Tauri, `Info.plist`, package
-and component versions must agree. Identifiers are fixed: bundle
+plus `target/client-macos-pkg/build-record.json`. Packaging and full validation run
+inside a temporary directory before publishing the `.pkg` and `build-record.json`.
+If record replacement fails, the previous package is restored (or its backup
+retained if restoration fails). The two file replacements are not a single
+atomic operation; do not run concurrent builds or consume outputs during
+publication. Abrupt process termination may require manual recovery.
+
+`build-record.json` is a local build note, not a signed package manifest. It records
+the `.pkg` `sha256` and `size`, canonical `payload_sha256` (matching Rust
+`client_pkg::transaction::tree_digest`), `executable_sha256`,
+`semantic_metadata_sha256`, `minimum_os`, `executable_min_os`, `source_commit`,
+`source_dirty`, `app_source` (`built` / `reused` / `external`),
+`app_provenance_guaranteed`, `tool_versions`, `reproducibility` scope flags, and
+signing status (`installer_signature="none"`, `notarized=false`,
+`gatekeeper_trusted=false`, `signed_manifest=false`). `source_commit` and
+`source_dirty` describe the packaging checkout, not the app's verified source.
+`app_provenance_guaranteed` is always `false`, including for `built` apps.
+
+Only plain numeric `x.y.z` versions are accepted; workspace (`Cargo.toml`),
+`tauri.conf.json`, `tauri.macos.conf.json`, `Info.plist`, package and component
+versions and config invariants (`productName`, `minimumSystemVersion="14.0"`,
+`signingIdentity="-"`) must agree. Identifiers are fixed: bundle
 `com.yukimemi.kanade-client`, component `com.yukimemi.kanade-client.pkg`, product
 `com.yukimemi.kanade-client.product`.
 
 The package is a `productbuild` distribution around a `pkgbuild` component. It is
 **payload-only**: exactly `/Applications/Kanade Client.app`, owned `root:wheel`
-(directories and the executable 0755, other files 0644), non-relocatable, with no
+(directories and the executable `0755`, other files `0644`), non-relocatable, with no
 scripts, LaunchAgent, session helper or resources. The distribution requires
-arm64 and macOS 14.0+, local-system domain only. Payload content is reproducible;
-the `.pkg` bytes are not (timestamps). Before packaging, the app is validated
-(identity, versions, every Mach-O's arch/deployment target/dependencies, resources,
-ad-hoc signature, embedded SPA) and again after the payload is restored. Package
-validation parses the bounded XAR TOC (paths, types, links, sizes and data ranges)
-and odc cpio (paths, root ownership, modes, links, sizes and directory parents)
-before restoring payload files. A manual restore is compared with the input app;
-`pkgutil --expand-full` then independently restores xattrs for the existing bundle
-and attribute checks. BOM, `PackageInfo` and `Distribution` checks remain required.
-Before building, `pkgbuild --analyze` must discover exactly the expected one app;
-its component plist is retained with the explicit replacement/relocation policy.
-Rejected: extra members, scripts, symlinks, hard links, `..`/absolute paths,
-duplicates, wrong owner/mode, tampered or unsigned bundles. AppleDouble `._*`
-carriers (build hosts may stamp `com.apple.provenance`) are tolerated only for that
-one xattr and never appear in the restored tree.
+arm64 and macOS 14.0+, local-system domain only.
+
+### Reproducibility boundary
+
+* **Guaranteed (same `.app` input):** Repeated packaging from the same `.app`
+  input produces identical payload tree layout, file contents, normalized
+  permissions (`0755`/`0644`), `root:wheel` ownership, and semantic installer
+  metadata (`payload_sha256` and `semantic_metadata_sha256`).
+* **Not guaranteed:** Byte-identical `.pkg` archives (archive timestamps,
+  compression streams, `generator-version`, and build-host `com.apple.provenance`
+  bytes can differ) and byte-identical `.app` rebuilds from the same Git commit.
+
+### Validation contract
+
+The Python validator matches the Rust structural contract in
+`crates/kanade-agent/src/native_install/client_pkg/structure.rs` and
+`crates/kanade-agent/src/native_install/macho.rs` and cross-checks the shared
+metadata fixtures under `crates/kanade-agent/src/native_install/client_pkg/fixtures/`:
+
+* **App and Mach-O:** Pure-Python header/load-command inspection enforces thin
+  64-bit little-endian arm64 `MH_EXECUTE` with macOS `LC_BUILD_VERSION` `<= 14.0`
+  (rejecting fat, 32-bit, non-arm64, dylib and legacy `LC_VERSION_MIN_MACOSX`-only
+  images), alongside native `lipo`/`otool` dependency checks, production SPA /
+  WebKit checks and strict ad-hoc `codesign` verification.
+* **`Info.plist`:** UTF-8 XML plist required (binary plists and duplicate keys
+  rejected) with exact required identity/version/minimum-OS string keys and no
+  `CFBundleURLTypes`. Unrelated keys (including future lifecycle keys) are not
+  blanket-rejected.
+* **Archive and metadata:** Bounded XAR TOC parsing rejects overlapping byte
+  ranges, `<signature>`, `<link>`, `<type>` attributes, extra members and unsafe
+  paths before writing anything. Bounded gzip and odc cpio parsing validate paths,
+  `root:wheel` ownership, modes, links, sizes, directory parents, Mach-O and
+  `Info.plist` contents before restoration. Generated `Distribution` and
+  `PackageInfo` are validated against strict element/attribute allowlists (distinct
+  from the `Distribution` input template). `lsbom -p fmsUGc` verifies BOM paths,
+  `root:wheel` ownership, modes, regular-file sizes and POSIX `cksum` values
+  against the parsed cpio payload. Restored trees from both manual restoration and
+  `pkgutil --expand-full` are checked for normalized modes, allowed xattrs,
+  signatures and byte parity (with each other and, when `--app` is given, with
+  the input app).
+* **AppleDouble carriers:** `._*` carriers (build hosts may stamp
+  `com.apple.provenance`) are accepted only in the observed 163-byte provenance
+  carrier shape paired with an existing target (and matching BOM mode with zero
+  BOM size/cksum), and never appear in the restored bundle.
+* **Component policy:** `pkgbuild --analyze` must discover exactly the expected
+  one app; its component plist is retained with the explicit replacement and
+  non-relocation policy.
 
 ### Signing boundary
 
@@ -101,13 +171,24 @@ needs upstream (kata-managed) release-workflow work; this repo only uploads a
 
 ### Not done (acceptance prerequisites)
 
-* **Automatic startup is not implemented**: there is no LaunchAgent, session
+* **Same-commit `.app` rebuild reproducibility:** Not verified or claimed; only
+  payload and semantic metadata reproducibility from the same `.app` input is
+  covered here.
+* **Automatic startup is not implemented:** There is no LaunchAgent, session
   helper or opt-out store, so this package does not enable login start and must
   not be described as doing so. Later integration owns the Aqua `--tray`
   LaunchAgent, session helper and opt-out (SPEC 2.11.7.4).
-* Not run in this change: real `installer` receipt generation, install on a clean
-  macOS 14 VM, Gatekeeper behavior, GUI session, KLP against an installed agent,
-  update/uninstall, session/opt-out. CI checks package structure only.
+* **Clean macOS 14 acceptance not run:** Real `installer` execution and receipt
+  generation on a clean macOS 14 hardware/VM host, Gatekeeper behavior, GUI
+  session, KLP against an installed agent, update/uninstall and session/opt-out
+  remain pending. CI and `test_client_macos_pkg.py` check package structure only;
+  native skips on non-macOS hosts are unverified.
+* **Signed distribution and release publication:** Developer ID Application and
+  Installer signing, notarization, and release asset publication (requiring
+  upstream kata-managed workflow updates) remain deferred.
+* **Linux Client packaging parity:** Ubuntu 24.04 x86_64 GUI and `.deb` packaging
+  remain separate prerequisites (SPEC Task 8a / 8b). Issue #1729 remains open
+  until full packaging and release parity is verified.
 
 ## Runtime boundaries
 

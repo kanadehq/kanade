@@ -168,9 +168,15 @@ doctor はコマンドの発見・合成の検証であり、gate/e2e の成功�
 
 - Apple Silicon macOS の `client-macos.yml` は
   `sh scripts/build-client-macos.sh` による production release bundle、
-  ad-hoc codesign、macOS 14 最低版の検査と
+  ad-hoc codesign、macOS 14 最低版の検査、
+  `python3 -I scripts/ci/test_client_macos_pkg.py` による `.pkg` 構造検証・再現性回帰、
+  `SKIP_APP_BUILD=1 sh scripts/build-client-macos-pkg.sh` による未署名 payload-only `.pkg` 生成、および
   `cargo test --locked -p kanade-client --all-targets` を実行する。
-  通常の debug Rust gate だけで bundle 検証の成功とは扱わない。
+  `python3 -I scripts/ci/test_client_macos_pkg.py` の純 Python パーサ・fixture 試験は
+  Python 3.11+ があれば Windows を含む非 macOS ホストでも実行できるが、
+  ネイティブ試験（`pkgbuild` / `productbuild` / `codesign` / `lsbom` / `pkgutil` と
+  同一 `.app` からの 2 回生成再現性）はスキップされ、スキップは未検証として扱う。
+  通常の debug Rust gate や純 Python 試験だけで macOS bundle / `.pkg` のネイティブ検証完了とは扱わない。
 - Linux の `web.yml` は Chromium と OS 依存ライブラリを入れて
   Playwright component screenshot テストを実行する。macOS の実行結果は
   Linux の screenshot baseline を保証しない。
