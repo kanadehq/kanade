@@ -968,11 +968,15 @@ mod typed_gate_e2e {
 
         // A registered, approved, still-valid plan for two case-distinct agents.
         plans::seed_agents(&pool).await;
+        let catalog = plans::catalog();
         let req = plans::create_request(plans::request("plan-1", &["PC-a", "pc-A"], now));
-        let view = create_plan(&pool, "alice", &req, now).await.unwrap();
+        let view = create_plan(&pool, &catalog, "alice", &req, now)
+            .await
+            .unwrap();
         let digest = ArtifactSha256::try_from(view.plan_digest).unwrap();
         approve_plan(
             &pool,
+            &catalog,
             "plan-1",
             "bob",
             &ApprovePlan {

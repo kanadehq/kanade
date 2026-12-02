@@ -69,6 +69,7 @@ serde_json = { workspace = true }
 # emailed URL carries the raw token (so a DB read can't mint a live link).
 sha2       = { workspace = true }
 sqlx       = { workspace = true }
+thiserror  = { workspace = true }
 tokio      = { workspace = true }
 totp-rs    = { workspace = true }
 # WebAuthn / passkey support
