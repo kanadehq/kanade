@@ -166,14 +166,6 @@ async fn admit_within_validity(
 
 #[cfg(test)]
 impl ArtifactCatalog {
-    pub fn empty() -> Self {
-        Self::Fixed(std::sync::Arc::new(FixedCatalog {
-            objects: std::sync::RwLock::new(std::collections::BTreeMap::new()),
-            lookups: std::sync::atomic::AtomicUsize::new(0),
-            on_lookup: std::sync::RwLock::new(None),
-        }))
-    }
-
     pub fn fixed(
         infos: impl IntoIterator<Item = async_nats::jetstream::object_store::ObjectInfo>,
     ) -> Self {
@@ -248,16 +240,6 @@ impl ArtifactCatalog {
             .write()
             .expect("fixed artifact catalog hook lock") =
             Some(std::sync::Arc::new(move |key| Box::pin(hook(key))));
-    }
-
-    pub fn clear_on_lookup(&self) {
-        let Self::Fixed(fixed) = self else {
-            panic!("cannot clear hook on non-fixed catalog");
-        };
-        *fixed
-            .on_lookup
-            .write()
-            .expect("fixed artifact catalog hook lock") = None;
     }
 }
 
