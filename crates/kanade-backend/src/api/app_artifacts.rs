@@ -16,6 +16,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE};
 use futures::TryStreamExt;
 use kanade_shared::{
     artifact::{ArtifactIdentity, ArtifactIntegrity, ArtifactSha256},
+    deploy_plan::PlanArtifact,
     kv::OBJECT_APP_PACKAGES,
 };
 use serde::{Deserialize, Serialize};
@@ -48,7 +49,13 @@ fn invalid(e: impl std::fmt::Display) -> Error {
 fn subject(key: &str) -> String {
     format!("$O.{OBJECT_APP_PACKAGES}.M.{}", URL_SAFE.encode(key))
 }
-pub(crate) fn record(info: &ObjectInfo) -> Result<Publication, Error> {
+/// Validate that an Object Store metadata entry is a committed, self-consistent
+/// immutable app artifact publication (non-empty `nuid`, not deleted, not a
+/// link, canonical key, matching bucket/size/digest, valid `RECORD` JSON).
+///
+/// Shared by publication lookup/commit, passive inventory classification, and
+/// deployment plan admission so the committed predicate cannot drift.
+pub(crate) fn committed_publication(info: &ObjectInfo) -> Result<Publication, Error> {
     let publication: Publication = serde_json::from_str(
         info.metadata
             .get(RECORD)
@@ -56,6 +63,7 @@ pub(crate) fn record(info: &ObjectInfo) -> Result<Publication, Error> {
     )
     .map_err(internal)?;
     if info.deleted
+        || info.nuid.is_empty()
         || info.bucket != OBJECT_APP_PACKAGES
         || publication.identity.app_package_key().map_err(internal)? != info.name
         || info.size as u64 != publication.integrity.size_bytes
@@ -72,6 +80,70 @@ pub(crate) fn record(info: &ObjectInfo) -> Result<Publication, Error> {
         return Err(internal("artifact metadata integrity mismatch"));
     }
     Ok(publication)
+}
+
+/// Why a deployment plan's referenced artifact could not be admitted against
+/// a committed publication in `OBJECT_APP_PACKAGES`.
+///
+/// This checks publication presence, metadata consistency, `identity`, and
+/// `integrity` (`sha256` and `size_bytes`) only. `manifest_sha256` is not
+/// checked here because signed publication is not yet implemented (#1722/#1723).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum PlanArtifactAdmissionError {
+    #[error("referenced artifact is not published in the artifact store")]
+    Missing,
+    #[error("referenced artifact publication metadata is inconsistent")]
+    Inconsistent,
+    #[error("referenced artifact identity does not match the committed publication")]
+    IdentityMismatch,
+    #[error(
+        "referenced artifact integrity (sha256 or size) does not match the committed publication"
+    )]
+    IntegrityMismatch,
+}
+
+/// Pure admission check binding a [`PlanArtifact`] to an observed
+/// [`ObjectInfo`] from `OBJECT_APP_PACKAGES`.
+///
+/// Verifies committed publication presence, metadata consistency, `identity`,
+/// and `integrity` (`sha256` and `size_bytes`). Does not check
+/// `manifest_sha256` (signed publication is not implemented yet) and grants no
+/// execution or delivery authority.
+pub(crate) fn admit_plan_artifact(
+    expected: &PlanArtifact,
+    observed: Option<&ObjectInfo>,
+) -> Result<Publication, PlanArtifactAdmissionError> {
+    let expected_key = expected
+        .identity
+        .app_package_key()
+        .map_err(|_| PlanArtifactAdmissionError::IdentityMismatch)?;
+    let info = observed.ok_or(PlanArtifactAdmissionError::Missing)?;
+    let publication =
+        committed_publication(info).map_err(|_| PlanArtifactAdmissionError::Inconsistent)?;
+    if publication.identity != expected.identity || info.name != expected_key {
+        return Err(PlanArtifactAdmissionError::IdentityMismatch);
+    }
+    if publication.integrity != expected.integrity {
+        return Err(PlanArtifactAdmissionError::IntegrityMismatch);
+    }
+    Ok(publication)
+}
+
+/// Read raw [`ObjectInfo`] for `key` from `OBJECT_APP_PACKAGES`.
+/// `NotFound` maps to `Ok(None)`; any other store/broker failure fails closed
+/// with `503 Service Unavailable`.
+pub(crate) async fn read_object_info(js: &Context, key: &str) -> Result<Option<ObjectInfo>, Error> {
+    let store = js
+        .get_object_store(OBJECT_APP_PACKAGES)
+        .await
+        .map_err(internal)?;
+    match store.info(key).await {
+        Ok(info) => Ok(Some(info)),
+        Err(e) if e.kind() == async_nats::jetstream::object_store::InfoErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(e) => Err(internal(e)),
+    }
 }
 async fn verify(
     reader: &mut (impl AsyncRead + Unpin),
@@ -249,7 +321,7 @@ impl Backing for NatsBacking<'_> {
 }
 
 fn matching(info: &ObjectInfo, publication: &Publication) -> Result<Publication, Error> {
-    let accepted = record(info)?;
+    let accepted = committed_publication(info)?;
     if accepted != *publication {
         return Err((
             StatusCode::CONFLICT,
@@ -293,7 +365,7 @@ async fn commit_backed(
         // 照会失敗や継続的不明では、遅れて確定する可能性があるため bytes を残す。
         if let Some(existing) = backing.read_info(&info.name).await? {
             // 不正なレコードは参照を信用できないため回収しない。
-            record(&existing)?;
+            committed_publication(&existing)?;
             if existing.nuid == info.nuid {
                 backing.forget(stage).await;
             } else {
@@ -448,7 +520,7 @@ async fn lookup(state: &AppState, key: &str) -> Result<(ObjectStore, Publication
             internal(e)
         }
     })?;
-    let publication = record(&info)?;
+    let publication = committed_publication(&info)?;
     Ok((store, publication))
 }
 pub async fn metadata(
@@ -470,7 +542,7 @@ pub async fn download(
         .await
         .map_err(|e| internal(e.1))?;
     let object = store.get(&key).await.map_err(internal)?;
-    if record(object.info())? != publication {
+    if committed_publication(object.info())? != publication {
         return Err(internal("artifact metadata changed"));
     }
     Ok((
@@ -640,7 +712,10 @@ mod tests {
         );
         let state = backing.0.lock().unwrap();
         assert_eq!(state.creates, 1);
-        assert_eq!(record(state.committed.as_ref().unwrap()).unwrap(), p);
+        assert_eq!(
+            committed_publication(state.committed.as_ref().unwrap()).unwrap(),
+            p
+        );
         assert!(!state.stage_metadata);
         assert!(state.chunks);
     }
@@ -878,7 +953,7 @@ mod tests {
                 .unwrap();
             let key = p.identity.app_package_key().unwrap();
             let mut object = store.get(&key).await.unwrap();
-            assert_eq!(record(object.info()).unwrap(), p);
+            assert_eq!(committed_publication(object.info()).unwrap(), p);
             verify(&mut object, &p.integrity).await.unwrap();
             crate::projector::object_meta::apply(&app.pool, OBJECT_APP_PACKAGES, object.info())
                 .await
@@ -887,7 +962,7 @@ mod tests {
         let mut list = store.list().await.unwrap();
         let mut count = 0;
         while let Some(info) = list.next().await {
-            record(&info.unwrap()).unwrap();
+            committed_publication(&info.unwrap()).unwrap();
             count += 1;
         }
         assert_eq!(count, 5);
@@ -976,7 +1051,7 @@ mod tests {
                 ..info.clone()
             },
         ] {
-            assert!(record(&malformed).is_err());
+            assert!(committed_publication(&malformed).is_err());
         }
         let mut stream = app
             .js
@@ -1008,7 +1083,10 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         // Metadata alone still exists, but never yields a successful download.
-        assert_eq!(record(&store.info(&key).await.unwrap()).unwrap(), p);
+        assert_eq!(
+            committed_publication(&store.info(&key).await.unwrap()).unwrap(),
+            p
+        );
         let _ = stream.info().await.unwrap();
     }
 

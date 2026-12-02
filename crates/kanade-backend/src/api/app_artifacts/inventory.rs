@@ -5,7 +5,7 @@ use async_nats::jetstream::object_store::ObjectInfo;
 use kanade_shared::deploy_plan::PlanArtifact;
 use sqlx::SqlitePool;
 
-use super::{Publication, RECORD, record};
+use super::{Publication, RECORD, committed_publication};
 use crate::api::{app_packages::legacy_pair, deploy_plans::load_record};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -21,7 +21,7 @@ fn kind(info: &ObjectInfo) -> Kind {
     if info.metadata.contains_key(RECORD)
         || kanade_shared::artifact::ArtifactIdentity::from_app_package_key(&info.name).is_ok()
     {
-        return if record(info).is_ok() && !info.nuid.is_empty() {
+        return if committed_publication(info).is_ok() {
             Kind::Committed
         } else {
             Kind::Inconsistent
@@ -89,7 +89,10 @@ fn classify<'a>(
         match kind(info) {
             Kind::Committed => {
                 result.committed += 1;
-                committed.insert(info.name.as_str(), record(info).expect("classified record"));
+                committed.insert(
+                    info.name.as_str(),
+                    committed_publication(info).expect("classified record"),
+                );
             }
             Kind::Inconsistent => {
                 inconsistent.insert(info.name.as_str());

@@ -222,10 +222,13 @@ impl PlanContent {
         if self.expires_at <= self.not_before {
             return Err("expires_at must be after not_before".into());
         }
-        if self.expires_at - self.not_before > MAX_PLAN_VALIDITY_SECS {
-            return Err(format!(
-                "a plan may be valid for at most {MAX_PLAN_VALIDITY_SECS}s"
-            ));
+        match self.expires_at.checked_sub(self.not_before) {
+            Some(span) if span <= MAX_PLAN_VALIDITY_SECS => {}
+            _ => {
+                return Err(format!(
+                    "a plan may be valid for at most {MAX_PLAN_VALIDITY_SECS}s"
+                ));
+            }
         }
         Ok(())
     }

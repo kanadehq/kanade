@@ -227,11 +227,13 @@ mod tests {
     /// Approved plan "plan-1" for PC-a and pc-A; returns the job that names it.
     async fn approved(pool: &sqlx::SqlitePool) -> Manifest {
         let n = now();
+        let catalog = catalog();
         let req = create_request(request("plan-1", &["PC-a", "pc-A"], n));
-        let view = create_plan(pool, "alice", &req, n).await.unwrap();
+        let view = create_plan(pool, &catalog, "alice", &req, n).await.unwrap();
         let digest = ArtifactSha256::try_from(view.plan_digest.clone()).unwrap();
         approve_plan(
             pool,
+            &catalog,
             "plan-1",
             "bob",
             &ApprovePlan {
@@ -613,8 +615,11 @@ mod tests {
         let n = now();
         // Pending (never approved).
         let pool = pool().await;
+        let catalog = catalog();
         let req = create_request(request("plan-1", &["PC-a", "pc-A"], n));
-        let view = create_plan(&pool, "alice", &req, n).await.unwrap();
+        let view = create_plan(&pool, &catalog, "alice", &req, n)
+            .await
+            .unwrap();
         let digest = ArtifactSha256::try_from(view.plan_digest).unwrap();
         let job = manifest_of(&job_json(Some(("plan-1", &digest))));
         all_report(&pool, supporting()).await;
@@ -628,6 +633,7 @@ mod tests {
         // Approved, then replayed (ledger rows exist).
         approve_plan(
             &pool,
+            &catalog,
             "plan-1",
             "bob",
             &ApprovePlan {
