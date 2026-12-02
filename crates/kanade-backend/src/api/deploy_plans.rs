@@ -1347,45 +1347,82 @@ mod tests {
         assert_eq!(catalog.lookup_count(), 0);
     }
 
+    #[test]
+    fn artifact_admission_rejects_different_identity_with_matching_integrity() {
+        use crate::api::app_artifacts::{PlanArtifactAdmissionError, admit_plan_artifact};
+
+        let expected = artifact();
+        let mut other = expected.clone();
+        other.identity = serde_json::from_value(json!({
+            "role": "backend", "version": "0.80.1", "os": "linux",
+            "arch": "aarch64", "distro_abi": "musl", "format": "tar_gz"
+        }))
+        .unwrap();
+        let info = committed_info(&other, "other-version");
+        // The catalog indexes by identity-derived key, so exercise admission
+        // directly rather than turning a different identity into a missing lookup.
+        assert!(admit_plan_artifact(&other, Some(&info)).is_ok());
+        assert_eq!(
+            admit_plan_artifact(&expected, Some(&info)).unwrap_err(),
+            PlanArtifactAdmissionError::IdentityMismatch
+        );
+    }
+
     #[tokio::test]
     async fn artifact_lookup_cannot_extend_approval_validity() {
         use std::sync::{
             Arc,
             atomic::{AtomicI64, Ordering},
         };
-        let db = pool().await;
-        let catalog = catalog();
-        let req = create_request(request("plan-1", &["PC-a"], NOW));
-        create_plan(&db, &catalog, "alice", &req, NOW)
-            .await
-            .unwrap();
-        let now = Arc::new(AtomicI64::new(NOW));
-        let clock = now.clone();
-        let expiry = req.expires_at;
-        catalog.set_on_lookup(move |_| {
-            let clock = clock.clone();
-            async move {
-                clock.store(expiry, Ordering::SeqCst);
+        for (case, unavailable, seconds_before_expiry) in [
+            ("successful lookup at expiry", false, 0),
+            ("failed lookup at expiry", true, 0),
+            ("successful lookup before expiry", false, 1),
+        ] {
+            let db = pool().await;
+            let catalog = catalog();
+            let req = create_request(request("plan-1", &["PC-a"], NOW));
+            create_plan(&db, &catalog, "alice", &req, NOW)
+                .await
+                .unwrap();
+            let now = Arc::new(AtomicI64::new(NOW));
+            let clock = now.clone();
+            let lookup_time = req.expires_at - seconds_before_expiry;
+            catalog.set_on_lookup(move |_| {
+                let clock = clock.clone();
+                async move {
+                    clock.store(lookup_time, Ordering::SeqCst);
+                }
+            });
+            if unavailable {
+                catalog.fail(
+                    artifact().identity.app_package_key().unwrap(),
+                    "unavailable",
+                );
             }
-        });
-        catalog.fail(
-            artifact().identity.app_package_key().unwrap(),
-            "unavailable",
-        );
-        let approval = ApprovePlan {
-            plan_digest: req.plan_digest,
-            revision: 0,
-        };
-        let error = approve_plan_with_clock(&db, &catalog, "plan-1", "bob", &approval, || {
-            now.load(Ordering::SeqCst)
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(error.0, StatusCode::GONE);
-        assert_eq!(
-            load_record(&db, "plan-1").await.unwrap().state,
-            PlanState::Pending
-        );
+            catalog.reset_lookups();
+            let approval = ApprovePlan {
+                plan_digest: req.plan_digest,
+                revision: 0,
+            };
+            let result = approve_plan_with_clock(&db, &catalog, "plan-1", "bob", &approval, || {
+                now.load(Ordering::SeqCst)
+            })
+            .await;
+            assert_eq!(catalog.lookup_count(), 1, "{case}");
+            let (record, row) = load_full(&db, "plan-1").await.unwrap();
+            if seconds_before_expiry == 0 {
+                assert_eq!(result.unwrap_err().0, StatusCode::GONE, "{case}");
+                assert_eq!(record.state, PlanState::Pending, "{case}");
+                assert_eq!(row.revision, 0, "{case}");
+                assert_eq!(row.approved_at, None, "{case}");
+            } else {
+                assert_eq!(result.unwrap().approved_at, Some(lookup_time), "{case}");
+                assert_eq!(record.state, PlanState::Approved, "{case}");
+                assert_eq!(row.revision, 1, "{case}");
+                assert_eq!(row.approved_at, Some(lookup_time), "{case}");
+            }
+        }
     }
     use sqlx::sqlite::SqlitePoolOptions;
 
