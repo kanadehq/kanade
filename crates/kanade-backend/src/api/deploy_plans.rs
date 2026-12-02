@@ -67,7 +67,7 @@ type LookupHook = std::sync::Arc<
 >;
 
 #[cfg(test)]
-struct FixedCatalog {
+pub struct FixedCatalog {
     objects: std::sync::RwLock<
         std::collections::BTreeMap<
             String,
@@ -83,14 +83,14 @@ struct FixedCatalog {
 /// SQLite alone without a live NATS broker.
 #[derive(Clone)]
 pub enum ArtifactCatalog {
-    Store(async_nats::jetstream::Context),
+    Store(Box<async_nats::jetstream::Context>),
     #[cfg(test)]
     Fixed(std::sync::Arc<FixedCatalog>),
 }
 
 impl FromRef<AppState> for ArtifactCatalog {
     fn from_ref(state: &AppState) -> Self {
-        Self::Store(state.jetstream.clone())
+        Self::Store(Box::new(state.jetstream.clone()))
     }
 }
 
@@ -714,6 +714,7 @@ pub async fn create_plan_with_clock(
 }
 
 /// Register a pending plan. Returns the stored view.
+#[cfg(test)]
 pub async fn create_plan(
     pool: &SqlitePool,
     catalog: &ArtifactCatalog,
@@ -796,6 +797,7 @@ pub async fn approve_plan_with_clock(
 
 /// Approve a pending plan: one conditional UPDATE keyed on state, digest,
 /// revision and validity. On a lost race the row is re-read to say why.
+#[cfg(test)]
 pub async fn approve_plan(
     pool: &SqlitePool,
     catalog: &ArtifactCatalog,
