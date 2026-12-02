@@ -129,11 +129,7 @@ impl ArtifactCatalog {
         }
     }
 
-    async fn admit(
-        &self,
-        artifact: &PlanArtifact,
-        reject_status: StatusCode,
-    ) -> Result<(), Error> {
+    async fn admit(&self, artifact: &PlanArtifact, reject_status: StatusCode) -> Result<(), Error> {
         let key = artifact.identity.app_package_key().map_err(|e| {
             err(
                 reject_status,
@@ -436,9 +432,17 @@ pub async fn load_record(pool: &SqlitePool, plan_id: &str) -> Result<PlanRecord,
 }
 
 async fn load_full(pool: &SqlitePool, plan_id: &str) -> Result<(PlanRecord, Row_), LoadError> {
+    let mut conn = pool.acquire().await.map_err(|_| LoadError::Storage)?;
+    load_full_on(&mut conn, plan_id).await
+}
+
+async fn load_full_on(
+    conn: &mut sqlx::SqliteConnection,
+    plan_id: &str,
+) -> Result<(PlanRecord, Row_), LoadError> {
     let row = sqlx::query("SELECT * FROM deploy_plans WHERE plan_id = ?")
         .bind(plan_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|_| LoadError::Storage)?
         .ok_or(LoadError::Missing)?;
@@ -476,7 +480,7 @@ async fn load_full(pool: &SqlitePool, plan_id: &str) -> Result<(PlanRecord, Row_
     let applied: Vec<String> =
         sqlx::query_scalar("SELECT pc_id FROM deploy_plan_applications WHERE plan_id = ?")
             .bind(plan_id)
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .await
             .map_err(|_| LoadError::Storage)?;
     let record = PlanRecord {
@@ -644,19 +648,20 @@ pub async fn create_plan_with_clock(
     let pre_now = clock();
     let (content, job) = content_from_request(req, pre_now)?;
     check_targets_registered(pool, &content.targets).await?;
-    let existing: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM deploy_plans WHERE plan_id = ?")
-            .bind(&content.plan_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(db_error)?;
+    let existing: Option<i64> = sqlx::query_scalar("SELECT 1 FROM deploy_plans WHERE plan_id = ?")
+        .bind(&content.plan_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_error)?;
     if existing.is_some() {
         return Err(err(
             StatusCode::CONFLICT,
             "a deploy plan with this id already exists (plans are immutable; use a new id)",
         ));
     }
-    let remaining_secs = content.expires_at.saturating_sub(pre_now);
+    let lookup_now = clock();
+    validate_create_validity(content.expires_at, lookup_now)?;
+    let remaining_secs = content.expires_at.saturating_sub(lookup_now);
     let admit_result = admit_within_validity(
         catalog,
         &content.artifact,
@@ -752,8 +757,9 @@ pub async fn approve_plan_with_clock(
     // regardless of whether admission succeeded or failed, so artifact errors
     // never mask revocation/approval/expiry and lookup latency never extends
     // approval past expiry.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    let (latest_record, latest_row) = load_full_on(&mut tx, plan_id).await.map_err(load_error)?;
     let post_now = clock();
-    let (latest_record, latest_row) = load_full(pool, plan_id).await.map_err(load_error)?;
     if let Some(refusal) =
         approval_refusal(&latest_record, &latest_row, &digest, req.revision, post_now)
     {
@@ -772,9 +778,10 @@ pub async fn approve_plan_with_clock(
     .bind(&digest)
     .bind(req.revision)
     .bind(post_now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
     if res.rows_affected() == 1 {
         let (record, row) = load_full(pool, plan_id).await.map_err(load_error)?;
         return Ok(view_of(record, row, post_now));
@@ -782,7 +789,7 @@ pub async fn approve_plan_with_clock(
     // Explain the refusal from the current row (never from the request).
     let (record, row) = load_full(pool, plan_id).await.map_err(load_error)?;
     Err(
-        approval_refusal(&record, &row, &digest, req.revision, post_now)
+        approval_refusal(&record, &row, &digest, req.revision, clock())
             .unwrap_or_else(|| err(StatusCode::CONFLICT, "the plan could not be approved")),
     )
 }
@@ -1263,6 +1270,139 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn artifact_admission_rejects_missing_mismatched_and_unavailable_publications() {
+        let db = pool().await;
+        let catalog = catalog();
+        let req = create_request(request("plan-1", &["PC-a"], NOW));
+        let approval = ApprovePlan {
+            plan_digest: req.plan_digest,
+            revision: 0,
+        };
+        create_plan(&db, &catalog, "alice", &req, NOW)
+            .await
+            .unwrap();
+        let other = create_request(request("plan-2", &["PC-a"], NOW));
+        let info = committed_info(&artifact(), "committed-backend");
+        let key = info.name.clone();
+        for case in 0..5 {
+            catalog.remove(&key);
+            match case {
+                0 => {}
+                1 => {
+                    let mut broken = info.clone();
+                    broken.size += 1;
+                    catalog.insert(broken);
+                }
+                2 => {
+                    let mut wrong = artifact();
+                    wrong.integrity.sha256 = ArtifactSha256::of(b"wrong");
+                    catalog.insert(committed_info(&wrong, "wrong-digest"));
+                }
+                3 => {
+                    let mut wrong = artifact();
+                    wrong.integrity.size_bytes += 1;
+                    catalog.insert(committed_info(&wrong, "wrong-size"));
+                }
+                _ => catalog.fail(&key, "unavailable"),
+            }
+            let (create_status, approve_status) = if case == 4 {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )
+            } else {
+                (StatusCode::UNPROCESSABLE_ENTITY, StatusCode::CONFLICT)
+            };
+            assert_eq!(
+                create_plan(&db, &catalog, "alice", &other, NOW)
+                    .await
+                    .unwrap_err()
+                    .0,
+                create_status
+            );
+            assert_eq!(
+                approve_plan(&db, &catalog, "plan-1", "bob", &approval, NOW)
+                    .await
+                    .unwrap_err()
+                    .0,
+                approve_status
+            );
+            assert_eq!(
+                load_record(&db, "plan-1").await.unwrap().state,
+                PlanState::Pending
+            );
+            assert_eq!(
+                load_record(&db, "plan-2").await.unwrap_err(),
+                LoadError::Missing
+            );
+        }
+        catalog.reset_lookups();
+        assert_eq!(
+            approve_plan(&db, &catalog, "plan-1", "bob", &approval, req.expires_at)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::GONE
+        );
+        assert_eq!(catalog.lookup_count(), 0);
+        catalog.insert(info);
+        approve_plan(&db, &catalog, "plan-1", "bob", &approval, NOW)
+            .await
+            .unwrap();
+        catalog.fail(&key, "unavailable");
+        catalog.reset_lookups();
+        assert_eq!(
+            approve_plan(&db, &catalog, "plan-1", "bob", &approval, NOW)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(catalog.lookup_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn artifact_lookup_cannot_extend_approval_validity() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicI64, Ordering},
+        };
+        let db = pool().await;
+        let catalog = catalog();
+        let req = create_request(request("plan-1", &["PC-a"], NOW));
+        create_plan(&db, &catalog, "alice", &req, NOW)
+            .await
+            .unwrap();
+        let now = Arc::new(AtomicI64::new(NOW));
+        let clock = now.clone();
+        let expiry = req.expires_at;
+        catalog.set_on_lookup(move |_| {
+            let clock = clock.clone();
+            async move {
+                clock.store(expiry, Ordering::SeqCst);
+            }
+        });
+        catalog.fail(
+            artifact().identity.app_package_key().unwrap(),
+            "unavailable",
+        );
+        let approval = ApprovePlan {
+            plan_digest: req.plan_digest,
+            revision: 0,
+        };
+        let error = approve_plan_with_clock(&db, &catalog, "plan-1", "bob", &approval, || {
+            now.load(Ordering::SeqCst)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::GONE);
+        assert_eq!(
+            load_record(&db, "plan-1").await.unwrap().state,
+            PlanState::Pending
+        );
+    }
     use sqlx::sqlite::SqlitePoolOptions;
 
     async fn create_ok(router: &Router, id: &str) -> serde_json::Value {

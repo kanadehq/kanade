@@ -3349,6 +3349,7 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
   - Manifest.execute の互換 union・CLI/API/read validation・typed source resolver 分岐・Command 変換を実装（Task 4 の gate 接続前に定義）。既存署名 v2 envelope 必須化と ledger/outbox 接続、旧 Agent の v2 拒否を検証
 - [ ] **Task 4: Backend 実行ゲート & Capability Preflight 実装 (Backend)**
   - [x] Stage 4: Heartbeat.deploy_capabilities（構造化 Option）と projection/API、None / 空 / 古い / 未知の拒否、既存 command_protocols / command_keys 照合、Agent self-update の適用除外、plan の登録・永続化・承認・失効 API、通常 exec / scheduler / KLP / local の共有 gate・plan digest 検証と typed 配信遮断（§2.13.6.2。承認済みでも handler 障壁で配送は常に無効。native handler・CLI・trust 配送・署名付き publication 統合は未実装）
+  - [x] plan artifact admission: 登録時と承認時に `OBJECT_APP_PACKAGES` の committed publication を照合し、canonical identity・SHA-256・size が plan と一致することを要求する。publication 不在・不整合・不一致は登録時 422 / 承認時 409、ストア照会障害は 503。期限は照会直前と照会後に確認し、承認は SQLite 書込ロック取得後にも再確認する。失効済み・承認済み・digest/revision 不一致は既存の 409、期限切れ pending は 410 を優先し、ストア障害で隠さない。登録時の期限違反は 400。これは publication metadata の照合であり、署名 trust や実行時 bytes 検証の代用ではない。配送・実行は引き続き無効。
   - 残り: Task 5 の native handler が実機検証されるまで feature 無効のまま維持する
 - [ ] **Task 5: Agent プラットフォーム別 Typed Handler 実装 (Agent)**
   - Windows: SCM 制御、原子的バイナリスワップ、レジストリ保持
