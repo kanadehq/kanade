@@ -2197,7 +2197,7 @@ mod tests {
         let ports_dir = serde_json::to_string(&dir.path().to_string_lossy()).unwrap();
         let config = |port: i32, monitor: i32| {
             format!(
-                "host: 127.0.0.1\nport: {port}\nhttp_port: {monitor}\nports_file_dir: {ports_dir}\n{extra}\n"
+                "host: 127.0.0.1\nport: {port}\nhttp: 127.0.0.1:{monitor}\nports_file_dir: {ports_dir}\n{extra}\n"
             )
         };
         // Let the broker bind both sockets; picking and releasing ports before
@@ -2393,8 +2393,11 @@ mod tests {
     #[ignore = "requires disposable nats-server and loopback sockets"]
     async fn live_connz_websocket_token_override_is_not_an_open_broker() {
         tokio::time::timeout(Duration::from_secs(15), async {
-            let ws_port = portpicker::pick_unused_port().unwrap();
-            let config = format!("websocket {{ port: {ws_port}, no_tls: true, authorization {{ token: ws-test-token }} }}");
+            let ws_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .unwrap();
+            let config = format!("websocket {{ host: 127.0.0.1, port: {ws_port}, no_tls: true, authorization {{ token: ws-test-token }} }}");
             let (mut server, _dir, _port, base) = disposable_broker(&config).await;
             let authenticated = async_nats::ConnectOptions::new().token("ws-test-token".into())
                 .connect(format!("ws://127.0.0.1:{ws_port}")).await.unwrap();
@@ -2521,7 +2524,10 @@ mod tests {
     async fn live_identity_producer_wss_named_spoof_cookie_and_anonymous() {
         tokio::time::timeout(Duration::from_secs(60), async {
             for case in ["user", "spoof", "cookie", "no_auth_user", "token", "anonymous"] {
-                let ws_port = portpicker::pick_unused_port().unwrap();
+                let ws_port = std::net::TcpListener::bind("127.0.0.1:0")
+                    .and_then(|listener| listener.local_addr())
+                    .map(|addr| addr.port())
+                    .unwrap();
                 let users = if matches!(case, "token" | "anonymous") { "" } else {
                     "authorization { users: [{user: agent, password: fixture-password}, {user: backend, password: other-password}] }"
                 };
@@ -2531,7 +2537,7 @@ mod tests {
                     "token" => "authorization { token: fixture-token }",
                     _ => "",
                 };
-                let config = format!("{users}\nwebsocket {{ port: {ws_port}, no_tls: true, {ws_auth} }}");
+                let config = format!("{users}\nwebsocket {{ host: 127.0.0.1, port: {ws_port}, no_tls: true, {ws_auth} }}");
                 let (mut server, dir, port, base) = disposable_broker(&config).await;
                 let cookie = (case == "cookie").then_some("fixture_user=agent; fixture_pass=fixture-password");
                 let (mut proxy, cert, url) = wss_proxy(ws_port, dir.path(), cookie).await;
@@ -2577,8 +2583,11 @@ mod tests {
     #[ignore = "requires the reproducibly built identity producer, Python and OpenSSL"]
     async fn live_identity_producer_named_expiry_reload_restart_rollback_and_ui() {
         tokio::time::timeout(Duration::from_secs(120), async {
-            let ws_port = portpicker::pick_unused_port().unwrap();
-            let config = format!("authorization {{ users: [{{user: agent, password: fixture-password}}] }}\nwebsocket {{ port: {ws_port}, no_tls: true }}");
+            let ws_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .unwrap();
+            let config = format!("authorization {{ users: [{{user: agent, password: fixture-password}}] }}\nwebsocket {{ host: 127.0.0.1, port: {ws_port}, no_tls: true }}");
             let (mut server, dir, _port, base) = disposable_broker(&config).await;
             let (mut proxy, cert, url) = wss_proxy(ws_port, dir.path(), None).await;
             let opts = || async_nats::ConnectOptions::new().user_and_password("agent".into(), "fixture-password".into())
@@ -2690,9 +2699,12 @@ mod tests {
     #[ignore = "requires disposable nats-server, Python, OpenSSL and loopback sockets"]
     async fn live_connz_wss_users_acceptance_does_not_prove_reported_identity() {
         tokio::time::timeout(Duration::from_secs(40), async {
-            let ws_port = portpicker::pick_unused_port().unwrap();
+            let ws_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .unwrap();
             let config = format!(
-                "authorization {{ users: [{{user: agent, password: test-password}}, {{user: backend, password: other-password}}] }}\nwebsocket {{ port: {ws_port}, no_tls: true }}"
+                "authorization {{ users: [{{user: agent, password: test-password}}, {{user: backend, password: other-password}}] }}\nwebsocket {{ host: 127.0.0.1, port: {ws_port}, no_tls: true }}"
             );
             let (mut server, dir, port, base) = disposable_broker(&config).await;
             let (mut proxy, cert, url) = wss_proxy(ws_port, dir.path(), None).await;
@@ -2791,9 +2803,12 @@ mod tests {
                     LABEL_SHARED_TOKEN,
                 ),
             ] {
-                let ws_port = portpicker::pick_unused_port().unwrap();
+                let ws_port = std::net::TcpListener::bind("127.0.0.1:0")
+                    .and_then(|listener| listener.local_addr())
+                    .map(|addr| addr.port())
+                    .unwrap();
                 let config =
-                    format!("{auth}\nwebsocket {{ port: {ws_port}, no_tls: true, {ws_auth} }}");
+                    format!("{auth}\nwebsocket {{ host: 127.0.0.1, port: {ws_port}, no_tls: true, {ws_auth} }}");
                 let (mut server, dir, _port, base) = disposable_broker(&config).await;
                 if cookie.is_some() {
                     // Without the cookie, the same TLS/WebSocket listener
@@ -2904,8 +2919,11 @@ mod tests {
     #[ignore = "requires disposable nats-server, Python, OpenSSL and loopback sockets"]
     async fn live_connz_wss_reload_restart_and_expiry_do_not_reuse_identity_evidence() {
         tokio::time::timeout(Duration::from_secs(40), async {
-            let ws_port = portpicker::pick_unused_port().unwrap();
-            let config = format!("authorization {{ users: [{{user: agent, password: first-password}}] }}\nwebsocket {{ port: {ws_port}, no_tls: true }}");
+            let ws_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .unwrap();
+            let config = format!("authorization {{ users: [{{user: agent, password: first-password}}] }}\nwebsocket {{ host: 127.0.0.1, port: {ws_port}, no_tls: true }}");
             let (mut server, dir, _port, base) = disposable_broker(&config).await;
             let (mut proxy, cert, url) = wss_proxy(ws_port, dir.path(), None).await;
             let http: MonitorClient = Client::builder(TokioExecutor::new()).build_http();
@@ -3008,8 +3026,11 @@ mod tests {
     #[ignore = "requires disposable nats-server and loopback sockets"]
     async fn live_connz_websocket_no_auth_user_has_a_broker_assigned_identity() {
         tokio::time::timeout(Duration::from_secs(15), async {
-            let ws_port = portpicker::pick_unused_port().unwrap();
-            let config = format!("authorization {{ users: [{{user: guest, password: test-password}}] }}\nwebsocket {{ port: {ws_port}, no_tls: true, no_auth_user: guest }}");
+            let ws_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .unwrap();
+            let config = format!("authorization {{ users: [{{user: guest, password: test-password}}] }}\nwebsocket {{ host: 127.0.0.1, port: {ws_port}, no_tls: true, no_auth_user: guest }}");
             let (mut server, _dir, _port, base) = disposable_broker(&config).await;
             let anonymous = async_nats::ConnectOptions::new()
                 .connect(format!("ws://127.0.0.1:{ws_port}")).await.unwrap();

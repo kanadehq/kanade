@@ -19,7 +19,10 @@ struct Broker {
 impl Broker {
     async fn start(auth: &str) -> Self {
         let dir = TempDir::new().unwrap();
-        let port = portpicker::pick_unused_port().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .unwrap();
         let config = dir.path().join("nats.conf");
         std::fs::write(&config, format!("host: 127.0.0.1\nport: {port}\n{auth}\n")).unwrap();
         let mut child = Command::new("nats-server")

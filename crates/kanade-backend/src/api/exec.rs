@@ -777,10 +777,14 @@ mod typed_gate_e2e {
     }
 
     async fn app() -> App {
-        let port = portpicker::pick_unused_port().expect("pick port");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .expect("pick port");
         let storage = tempfile::TempDir::new().expect("storage tempdir");
         let server = tokio::process::Command::new("nats-server")
             .arg("-js")
+            .args(["-a", "127.0.0.1"])
             .arg("-p")
             .arg(port.to_string())
             .arg("-sd")

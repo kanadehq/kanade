@@ -176,7 +176,10 @@ impl Broker {
     /// A broker on a free port whose authorization is `auth_conf`.
     fn with_conf(auth_conf: &str, cost: u32) -> Self {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let port = portpicker::pick_unused_port().expect("broker port");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .expect("broker port");
         let conf = format!("host: 127.0.0.1\nport: {port}\n{auth_conf}\n");
         std::fs::write(dir.path().join("nats.conf"), conf).expect("write nats.conf");
         Self {

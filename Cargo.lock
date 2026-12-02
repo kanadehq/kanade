@@ -3375,7 +3375,6 @@ dependencies = [
  "image",
  "kanade-shared",
  "libc",
- "portpicker",
  "rand 0.10.2",
  "roxmltree",
  "serde",
@@ -3420,7 +3419,6 @@ dependencies = [
  "kanade-shared",
  "lettre",
  "mime_guess",
- "portpicker",
  "rand 0.10.2",
  "regex",
  "rust-embed",
@@ -3487,7 +3485,6 @@ dependencies = [
  "libc",
  "object",
  "pelite",
- "portpicker",
  "rustls",
  "schemars 1.2.2",
  "semver",
@@ -4690,15 +4687,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a106d1259c23fac8e543272398ae0e3c0b8d33c88ed73d0cc71b0f1d902618"
 dependencies = [
  "portable-atomic",
-]
-
-[[package]]
-name = "portpicker"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be97d76faf1bfab666e1375477b23fde79eccf0276e9b63b92a39d676a889ba9"
-dependencies = [
- "rand 0.8.7",
 ]
 
 [[package]]
