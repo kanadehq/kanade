@@ -132,10 +132,7 @@ pub(crate) fn admit_plan_artifact(
 /// Read raw [`ObjectInfo`] for `key` from `OBJECT_APP_PACKAGES`.
 /// `NotFound` maps to `Ok(None)`; any other store/broker failure fails closed
 /// with `503 Service Unavailable`.
-pub(crate) async fn read_object_info(
-    js: &Context,
-    key: &str,
-) -> Result<Option<ObjectInfo>, Error> {
+pub(crate) async fn read_object_info(js: &Context, key: &str) -> Result<Option<ObjectInfo>, Error> {
     let store = js
         .get_object_store(OBJECT_APP_PACKAGES)
         .await
@@ -715,7 +712,10 @@ mod tests {
         );
         let state = backing.0.lock().unwrap();
         assert_eq!(state.creates, 1);
-        assert_eq!(committed_publication(state.committed.as_ref().unwrap()).unwrap(), p);
+        assert_eq!(
+            committed_publication(state.committed.as_ref().unwrap()).unwrap(),
+            p
+        );
         assert!(!state.stage_metadata);
         assert!(state.chunks);
     }
@@ -1083,7 +1083,10 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         // Metadata alone still exists, but never yields a successful download.
-        assert_eq!(committed_publication(&store.info(&key).await.unwrap()).unwrap(), p);
+        assert_eq!(
+            committed_publication(&store.info(&key).await.unwrap()).unwrap(),
+            p
+        );
         let _ = stream.info().await.unwrap();
     }
 

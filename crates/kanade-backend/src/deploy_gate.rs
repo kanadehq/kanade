@@ -617,7 +617,9 @@ mod tests {
         let pool = pool().await;
         let catalog = catalog();
         let req = create_request(request("plan-1", &["PC-a", "pc-A"], n));
-        let view = create_plan(&pool, &catalog, "alice", &req, n).await.unwrap();
+        let view = create_plan(&pool, &catalog, "alice", &req, n)
+            .await
+            .unwrap();
         let digest = ArtifactSha256::try_from(view.plan_digest).unwrap();
         let job = manifest_of(&job_json(Some(("plan-1", &digest))));
         all_report(&pool, supporting()).await;
