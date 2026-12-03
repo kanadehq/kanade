@@ -53,7 +53,7 @@ with (contents / 'Info.plist').open('wb') as out:
         CFBundleVersion=version, CFBundleShortVersionString=version,
         CFBundlePackageType='APPL', CFBundleIconFile='icon.icns',
         LSMinimumSystemVersion=mac['bundle']['macOS']['minimumSystemVersion'],
-        NSHighResolutionCapable=True), out)
+        KanadeLifecycleProtocol='1', NSHighResolutionCapable=True), out)
 for directory in (app, contents, contents / 'MacOS', contents / 'Resources'):
     os.chmod(directory, 0o755)
 os.chmod(contents / 'MacOS/kanade-client', 0o755)

@@ -348,7 +348,7 @@ def check_arm64_macho_bytes(data, label=EXECUTABLE):
     return minos
 
 
-def check_info_plist_bytes(data, version):
+def check_info_plist_bytes(data, version, *, require_lifecycle=False):
     """Validate UTF-8 XML Info.plist and required keys without rejecting future lifecycle keys."""
     require(isinstance(data, (bytes, bytearray)) and not data.startswith(b"bplist"), "Info.plist must be XML, not binary plist")
     try:
@@ -378,6 +378,8 @@ def check_info_plist_bytes(data, version):
         "CFBundleShortVersionString": version,
         "LSMinimumSystemVersion": MIN_OS,
     }
+    if require_lifecycle or "KanadeLifecycleProtocol" in values:
+        required["KanadeLifecycleProtocol"] = "1"
     for key, want in required.items():
         node = values.get(key)
         require(
@@ -454,13 +456,13 @@ def macho_facts(binary):
     return [format_macho_version(minos_encoded)], libs
 
 
-def validate_app(app, version=None, *, root=ROOT):
+def validate_app(app, version=None, *, root=ROOT, require_lifecycle=False):
     """Check identity, versions, every Mach-O, resources and the ad-hoc signature of an .app."""
     app = pathlib.Path(app)
     version = version or expected_version(root)
     tree = walk_app(app)
     plist_bytes = (app / "Contents/Info.plist").read_bytes()
-    check_info_plist_bytes(plist_bytes, version)
+    check_info_plist_bytes(plist_bytes, version, require_lifecycle=require_lifecycle)
     info = plistlib.loads(plist_bytes)
     machos = [rel for rel, (is_dir, macho) in tree.items() if macho]
     require(machos == [f"Contents/MacOS/{EXECUTABLE}"], f"Mach-O files: {machos}")
@@ -715,7 +717,7 @@ def build(app, out_dir, *, production=True, app_source="external"):
     app = pathlib.Path(app)
     out_dir = pathlib.Path(out_dir)
     version = expected_version()
-    validate_app(app, version)
+    validate_app(app, version, require_lifecycle=True)
     if production:
         validate_production_app(app)
     key = artifact_key(version)
@@ -728,7 +730,7 @@ def build(app, out_dir, *, production=True, app_source="external"):
         staged = stage(app, payload)
         require(tree_digest(staged) == tree_digest(app), "staged bundle differs from input app")
         check_app_modes(staged)
-        validate_app(staged, version)
+        validate_app(staged, version, require_lifecycle=True)
         components = tmp / "component.plist"
         run("pkgbuild", "--analyze", "--root", payload, components)
         components.write_bytes(component_plist(plistlib.loads(components.read_bytes())))

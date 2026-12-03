@@ -129,6 +129,7 @@ def make_app(base, *, target="14.0", version=VERSION, bundle_id=m.BUNDLE_ID, arc
                 CFBundlePackageType="APPL",
                 CFBundleIconFile="icon.icns",
                 LSMinimumSystemVersion=m.MIN_OS,
+                KanadeLifecycleProtocol="1",
             ),
             f,
         )
@@ -426,6 +427,14 @@ class Pure(unittest.TestCase):
         for label, data in bad_plists.items():
             with self.assertRaises(m.PkgError, msg=label):
                 m.check_info_plist_bytes(data, VERSION)
+
+    def test_lifecycle_marker_required_for_new_artifacts(self):
+        marker = "<key>KanadeLifecycleProtocol</key><string>1</string>"
+        m.check_info_plist_bytes(make_info_plist(VERSION, extra_xml=marker), VERSION, require_lifecycle=True)
+        for xml in ("", marker.replace("<string>1</string>", "<integer>1</integer>"),
+                    marker.replace("<string>1</string>", "<string>2</string>")):
+            with self.assertRaises(m.PkgError):
+                m.check_info_plist_bytes(make_info_plist(VERSION, extra_xml=xml), VERSION, require_lifecycle=True)
 
     def test_component_plist_is_not_relocatable(self):
         (item,) = plistlib.loads(m.component_plist())
