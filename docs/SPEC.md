@@ -3338,7 +3338,8 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
   - [x] Stage 1a: 検証付き共有 `ArtifactIdentity` / integrity、明示 target 許可表、canonical app key の純粋な生成・解析、未認証 legacy Windows 候補検査（deploy / endpoint / storage には未接続）
   - [x] Stage 1b (#1638): canonical key の別 identity API、不変 metadata の条件付き確定、同一 publication の冪等性、SHA-256 / size 検証、旧 API 上書き動作の並存、明示 identity CLI publish。
   - [x] Stage 1c: 既存 metadata watcher の受動的な棚卸し（確定済み metadata、不整合、legacy、staging、未知 key、重複 identity、共有 nuid、plan 参照の欠落・不一致）。全観測対象を保持し、実 bytes の検証済み状態や削除可能性は主張しない。
-  - 残り (#1722): CI producer / CLI consumer 移行、PE / provenance 検証済み Windows alias snapshot、署名付き publication、参照追跡付き GC、旧 write API 撤去、§2.13.8.3 の全経路受入。Task 1 全体は未完了。
+  - [x] Stage 1d (#1722、ローカル・受動的な範囲): `app_packages` の cap reconcile を非追い出し型にした（stream を discard-new にし、保存済み bytes 未満への縮小は設定保存前に 409、boot 時は拒否して stream を変更しない）。これにより pending / approved plan が参照する成果物をブローカーが容量縮小で追い出さない。旧 DELETE / 上書き経路は 2 segment 限定で canonical key に到達できないため追加 guard なし。producer として `release-extras.yml` に opt-in（repo 変数 `KANADE_ARTIFACT_PUBLICATION=true`）の identity 二重公開、consumer として `kanade app fetch-artifact`（identity 一致・size / SHA-256 検証後にのみ保存）を追加。旧公開は維持。外部 broker 管理者による削除は保証しない。
+  - 残り (#1722): PE / provenance 検証済み Windows alias snapshot、署名付き publication、選択的（参照追跡付き）GC、旧 write API 撤去、配送を要する consumer（endpoint installer / self-update / `fleet-deploy.ps1` の identity 化）、§2.13.8.3 の全経路受入。配送は無効のため Task 1 全体は未完了。
 - [ ] **Task 2: 署名付きマニフェスト生成と Publisher 検証 (Shared / CLI / Agent)**
   - [x] Stage 2a: `package.manifest.json` のスキーマ定義、決定的署名 bytes、`kanade app sign-artifact` / `verify-artifact` / `publisher-trust` のオフライン実装（§2.13.4.3。managed trust・Agent 検証・署名付き publication 統合は未実装）
   - [x] Stage 2b: 管理者 pin の trust root、署名付き trust state（active/revoked/rotation/freshness/anti-rollback）、原子的永続化、Agent 側 admission 検証（§2.13.4.3）。管理配送の統合、typed handler 接続、署名付き publication は未実装

@@ -656,6 +656,14 @@ pub async fn reconcile_object_store_max_age(
 /// broker's job once the cap lands (`DiscardPolicy::Old`, the object
 /// store default); shrink-to-fit is not instantaneous but needs no
 /// operator action.
+///
+/// **`app_packages` is the exception** ([`is_non_evicting_object_store`]):
+/// it holds artifacts that committed deployment plans reference by
+/// identity, so the broker must never drop them to make room. For that
+/// bucket the stream is switched to `DiscardPolicy::New` (a full bucket
+/// rejects the new publication instead of evicting an old one) and a cap
+/// below the bytes already stored is refused with an error before any
+/// update, leaving the stream configuration untouched.
 pub async fn reconcile_object_store_max_bytes(
     js: &jetstream::Context,
     bucket: &str,
@@ -673,11 +681,19 @@ pub async fn reconcile_object_store_max_bytes(
         .info()
         .await
         .with_context(|| format!("stream info {stream_name}"))?;
-    if info.config.max_bytes == desired {
+    let non_evicting = is_non_evicting_object_store(bucket);
+    if non_evicting {
+        check_cap_not_below_usage(bucket, cap_mib, info.state.bytes)?;
+    }
+    let discard_in_sync = !non_evicting || info.config.discard == DiscardPolicy::New;
+    if info.config.max_bytes == desired && discard_in_sync {
         return Ok(false);
     }
     let mut cfg = info.config.clone();
     cfg.max_bytes = desired;
+    if non_evicting {
+        cfg.discard = DiscardPolicy::New;
+    }
     js.update_stream(cfg)
         .await
         .with_context(|| format!("update_stream {stream_name} max_bytes"))?;
@@ -687,6 +703,52 @@ pub async fn reconcile_object_store_max_bytes(
         "object store: reconciled max_bytes",
     );
     Ok(true)
+}
+
+/// Buckets whose objects the broker must never evict to reclaim space.
+/// `app_packages` holds the publications that deployment plans pin by
+/// canonical identity; there is no other copy to recover from.
+pub fn is_non_evicting_object_store(bucket: &str) -> bool {
+    bucket == OBJECT_APP_PACKAGES
+}
+
+fn check_cap_not_below_usage(bucket: &str, cap_mib: u32, used_bytes: u64) -> Result<()> {
+    let desired = cap_mib as u64 * 1024 * 1024;
+    if desired < used_bytes {
+        anyhow::bail!(
+            "refusing to set the {bucket} cap to {cap_mib} MiB: {used_bytes} bytes are already stored \
+             and artifacts referenced by deployment plans must not be evicted"
+        );
+    }
+    Ok(())
+}
+
+/// Pre-persistence guard for a cap change on a non-evicting bucket:
+/// `Ok(Some(used_bytes))` when `cap_mib` is below what the bucket
+/// already stores (the change must be rejected), `Ok(None)` when the cap
+/// is acceptable or the bucket is not protected.
+pub async fn object_store_cap_shortfall(
+    js: &jetstream::Context,
+    bucket: &str,
+    cap_mib: u32,
+) -> Result<Option<u64>> {
+    if !is_non_evicting_object_store(bucket) {
+        return Ok(None);
+    }
+    let stream_name = object_store_stream_name(bucket);
+    let mut stream = js
+        .get_stream(&stream_name)
+        .await
+        .with_context(|| format!("get_stream {stream_name} for cap check"))?;
+    let used = stream
+        .info()
+        .await
+        .with_context(|| format!("stream info {stream_name}"))?
+        .state
+        .bytes;
+    Ok(check_cap_not_below_usage(bucket, cap_mib, used)
+        .err()
+        .map(|_| used))
 }
 
 #[cfg(test)]
@@ -1009,5 +1071,69 @@ mod tests {
                 .expect("reconcile to 2048 MiB"),
             "changing the cap should report a change",
         );
+    }
+
+    #[test]
+    fn only_app_packages_is_non_evicting() {
+        assert!(is_non_evicting_object_store(OBJECT_APP_PACKAGES));
+        assert!(!is_non_evicting_object_store(
+            crate::kv::OBJECT_RESULT_OUTPUT
+        ));
+        assert!(check_cap_not_below_usage("app_packages", 1, 1024 * 1024).is_ok());
+        assert!(check_cap_not_below_usage("app_packages", 1, 1024 * 1024 + 1).is_err());
+    }
+
+    /// The protected bucket never shrinks below its stored bytes, keeps
+    /// its stream config on refusal, and flips to `Discard::New`.
+    #[tokio::test]
+    #[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+    async fn app_packages_cap_never_evicts_stored_artifacts() {
+        let b = spawn_broker().await;
+        ensure_object_store(
+            &b.js,
+            ObjectStoreConfig {
+                bucket: OBJECT_APP_PACKAGES.into(),
+                max_bytes: 8 * 1024 * 1024,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("bucket");
+        let store =
+            b.js.get_object_store(OBJECT_APP_PACKAGES)
+                .await
+                .expect("store");
+        let mut payload: &[u8] = &vec![7u8; 2 * 1024 * 1024];
+        store.put("k/v", &mut payload).await.expect("put");
+
+        let name = object_store_stream_name(OBJECT_APP_PACKAGES);
+        assert!(
+            reconcile_object_store_max_bytes(&b.js, OBJECT_APP_PACKAGES, 1)
+                .await
+                .is_err(),
+            "shrink below stored bytes must be refused",
+        );
+        assert!(
+            object_store_cap_shortfall(&b.js, OBJECT_APP_PACKAGES, 1)
+                .await
+                .expect("shortfall")
+                .is_some()
+        );
+        let mut stream = b.js.get_stream(&name).await.expect("stream");
+        assert_eq!(
+            stream.info().await.expect("info").config.max_bytes,
+            8 * 1024 * 1024,
+            "refusal must leave the stream untouched",
+        );
+
+        assert!(
+            reconcile_object_store_max_bytes(&b.js, OBJECT_APP_PACKAGES, 16)
+                .await
+                .expect("grow")
+        );
+        let cfg = stream.info().await.expect("info").config.clone();
+        assert_eq!(cfg.discard, DiscardPolicy::New);
+        assert_eq!(cfg.max_bytes, 16 * 1024 * 1024);
+        assert!(store.get("k/v").await.is_ok(), "object survives");
     }
 }

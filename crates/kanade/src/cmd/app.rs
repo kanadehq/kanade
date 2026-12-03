@@ -73,6 +73,16 @@ pub enum AppSub {
         identity: PathBuf,
         binary: PathBuf,
     },
+    /// Fetch an identity-addressed artifact: look up its committed metadata,
+    /// stream the bytes and refuse to keep them unless size and SHA-256 match.
+    /// Integrity only: this does not establish publisher trust.
+    FetchArtifact {
+        #[arg(long)]
+        identity: PathBuf,
+        /// Destination file; created only after the bytes verify. Never overwritten.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Upload a binary / installer to the app_packages Object Store
     /// under `<name>/<version>`, through the backend API (needs
     /// KANADE_AUTH_TOKEN with the operator role; no NATS access).
@@ -137,6 +147,7 @@ pub async fn execute(backend_url: &str, args: AppArgs) -> Result<()> {
         AppSub::PublishArtifact { identity, binary } => {
             publish_artifact(base, identity, binary).await
         }
+        AppSub::FetchArtifact { identity, output } => fetch_artifact(base, identity, output).await,
         AppSub::Publish {
             name,
             binary,
@@ -238,6 +249,90 @@ async fn publish_artifact(base: &str, identity_path: PathBuf, binary: PathBuf) -
     )
     .await?;
     println!("Published integrity-checked artifact {key} (publisher trust not verified)");
+    Ok(())
+}
+
+async fn fetch_artifact(base: &str, identity_path: PathBuf, output: PathBuf) -> Result<()> {
+    use futures::StreamExt;
+    use kanade_shared::artifact::{ArtifactIdentity, ArtifactIntegrity};
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+
+    let identity: ArtifactIdentity = serde_json::from_slice(&tokio::fs::read(identity_path).await?)
+        .context("parse explicit artifact identity")?;
+    let key = identity.app_package_key()?;
+    if tokio::fs::try_exists(&output).await? {
+        bail!("refusing to overwrite existing {}", output.display());
+    }
+    let mut download = reqwest::Url::parse(&format!("{base}/api/app-artifacts"))?;
+    download
+        .path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("invalid backend URL"))?
+        .extend(key.split('/'));
+    let mut lookup = download.clone();
+    lookup
+        .path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("invalid backend URL"))?
+        .push("metadata");
+    let client = crate::http_client::authed_client()?;
+    let stored: serde_json::Value = client
+        .get(lookup)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let stored_identity: ArtifactIdentity =
+        serde_json::from_value(stored.get("identity").cloned().unwrap_or_default())
+            .context("artifact metadata identity")?;
+    if stored_identity != identity {
+        bail!("artifact metadata identity does not match the requested identity");
+    }
+    let integrity: ArtifactIntegrity =
+        serde_json::from_value(stored.get("integrity").cloned().unwrap_or_default())
+            .context("artifact metadata integrity")?;
+
+    let response = client.get(download).send().await?.error_for_status()?;
+    let mut partial = output.clone().into_os_string();
+    partial.push(".part");
+    let partial = PathBuf::from(partial);
+    let mut file = tokio::fs::File::create(&partial).await?;
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let mut body = response.bytes_stream();
+    let mut outcome: Result<()> = Ok(());
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(chunk) => {
+                size += chunk.len() as u64;
+                hash.update(&chunk);
+                if let Err(e) = file.write_all(&chunk).await {
+                    outcome = Err(e.into());
+                    break;
+                }
+            }
+            Err(e) => {
+                outcome = Err(e.into());
+                break;
+            }
+        }
+    }
+    let digest = kanade_shared::artifact::ArtifactSha256::from_bytes(hash.finalize().into());
+    if outcome.is_ok() && (size != integrity.size_bytes || digest != integrity.sha256) {
+        outcome = Err(anyhow::anyhow!(
+            "downloaded artifact does not match its committed integrity"
+        ));
+    }
+    if outcome.is_ok() {
+        outcome = file.sync_all().await.map_err(Into::into);
+    }
+    drop(file);
+    if let Err(e) = outcome {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(e);
+    }
+    tokio::fs::rename(&partial, &output).await?;
+    println!("Fetched integrity-checked artifact {key} (publisher trust not verified)");
     Ok(())
 }
 
@@ -401,6 +496,52 @@ mod tests {
             requests[2].target,
             "/api/app-artifacts/cli/1.2.3+build/linux-aarch64-musl.tar_gz"
         );
+    }
+
+    #[tokio::test]
+    async fn artifact_fetch_verifies_identity_and_integrity_before_keeping_bytes() {
+        export_test_token();
+        let bytes = b"artifact";
+        let identity: kanade_shared::artifact::ArtifactIdentity = serde_json::from_str(r#"{"role":"cli","version":"1.2.3","os":"linux","arch":"aarch64","distro_abi":"musl","format":"tar_gz"}"#).unwrap();
+        let metadata = serde_json::json!({"identity": identity, "integrity": kanade_shared::artifact::ArtifactIntegrity::of(bytes)});
+        let (dir, scratch) = file_with(b"x");
+        let identity_path = scratch.with_extension("json");
+        std::fs::write(&identity_path, serde_json::to_vec(&identity).unwrap()).unwrap();
+
+        let good = dir.path().join("good.tar.gz");
+        let (base, log) = fake_backend_bytes(vec![
+            (200, serde_json::to_vec(&metadata).unwrap()),
+            (200, bytes.to_vec()),
+        ])
+        .await;
+        fetch_artifact(&base, identity_path.clone(), good.clone())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&good).unwrap(), bytes);
+        assert_eq!(
+            seen(&log)[0].target,
+            "/api/app-artifacts/cli/1.2.3/linux-aarch64-musl.tar_gz/metadata"
+        );
+        assert!(
+            fetch_artifact(&base, identity_path.clone(), good)
+                .await
+                .is_err(),
+            "an existing output is never overwritten",
+        );
+
+        let bad = dir.path().join("bad.tar.gz");
+        let (base, _) = fake_backend_bytes(vec![
+            (200, serde_json::to_vec(&metadata).unwrap()),
+            (200, b"tampered".to_vec()),
+        ])
+        .await;
+        assert!(
+            fetch_artifact(&base, identity_path, bad.clone())
+                .await
+                .is_err()
+        );
+        assert!(!bad.exists());
+        assert!(!dir.path().join("bad.tar.gz.part").exists());
     }
 
     #[tokio::test]

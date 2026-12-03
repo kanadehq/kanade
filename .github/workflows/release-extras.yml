@@ -200,3 +200,27 @@ jobs:
           fi
           curl "${curl_args[@]}" "${url}"
           echo "Publish succeeded — operator can now `kanade exec install-kanade-client` without a manual curl step."
+
+      # Opt-in second publication through the identity API (#1722). The legacy
+      # POST above stays unchanged and runs first; this adds the immutable
+      # `client/<version>/windows-x86_64-msvc.exe` publication next to it so the
+      # two namespaces carry the same bytes. Enabled only when the repository
+      # variable KANADE_ARTIFACT_PUBLICATION is `true` AND the target backend
+      # accepts identity publication (its own server-side switch). Publication
+      # only: no deployment plan, delivery or agent update is triggered, and the
+      # integrity check is not a publisher-trust claim. Re-running a tag with
+      # identical bytes is idempotent; different bytes under the same identity
+      # fail with the backend's conflict error by design.
+      - name: Publish kanade-client.exe through the artifact identity API
+        if: steps.gate.outputs.configured == 'true' && vars.KANADE_ARTIFACT_PUBLICATION == 'true'
+        shell: bash
+        env:
+          KANADE_AUTH_TOKEN: ${{ secrets.KANADE_BACKEND_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          binary="target/x86_64-pc-windows-msvc/release/kanade-client.exe"
+          printf '{"role":"client","version":"%s","os":"windows","arch":"x86_64","distro_abi":"msvc","format":"exe"}' \
+            "${version}" > identity.json
+          cargo run --release -p kanade -- --backend-url "${KANADE_BACKEND_URL%/}" \
+            app publish-artifact --identity identity.json "${binary}"
