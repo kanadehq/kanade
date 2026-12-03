@@ -239,7 +239,7 @@ fn service_main(_args: Vec<OsString>) {
 
 以下のコマンドと OIDC 認証は初期案の記録。現行バイナリは `kanade` で、
 `job create` → `exec <job-id> --pcs ...`、`login` と HTTP bearer 認証を使う。
-`deploy plan/apply/status` は将来設計であり、実行可能な CLI 手順ではない。
+`deploy apply` は未提供（常に失敗する）であり、実行可能な CLI 手順ではない。`deploy plan` / `deploy status` は受動的な計画の作成・検査のみを行う（§2.13.5.1）。
 
 **役割**: オペレーターの手元で動くツール。YAML 読み込み、Backend API 呼び出し、進捗表示。
 
@@ -2607,7 +2607,7 @@ pub struct JobProgress {
 
 本節は、Windows / Linux / macOS の全 operator 環境から利用可能な統一 CLI `kanade deploy` と、登録済み Agent 上で安全に動作する型付き操作（Typed Native Operations）の設計仕様である。現行の PowerShell / Bash による個別フリートデプロイスクリプト（`scripts/fleet-deploy.ps1`, `deploy/linux/fleet-deploy.sh` 等）を置き換え、プラットフォーム間の不整合や平文シークレットの漏洩リスク、バージョン/成果物のキー衝突を解消する。
 
-本節の新 deploy CLI / typed operation / identity API は **設計が中心で、実装済みなのは Task 1–2、Task 3 Stage 3 の schema・検証・変換、Task 4 Stage 4 の Backend plan 永続化・認可 gate・capability preflight のみ**（§2.13.8.4）。typed の配送・実行・native handler・CLI は未実装で（plan が承認済みでも配送は常に拒否）、既存運用は移行 gate 完了まで継続する。以下の具体的 schema / option / timeout / policy は、§2.13.1.2 の確定製品判断を除き技術 proposal である。
+本節の新 deploy CLI / typed operation / identity API は **設計が中心で、実装済みなのは Task 1–2、Task 3 Stage 3 の schema・検証・変換、Task 4 Stage 4 の Backend plan 永続化・認可 gate・capability preflight のみ**（§2.13.8.4）。typed の配送・実行・native handler・`deploy apply` は未実装で（受動的な `deploy plan` / `deploy status` CLI のみ実装済み）（plan が承認済みでも配送は常に拒否）、既存運用は移行 gate 完了まで継続する。以下の具体的 schema / option / timeout / policy は、§2.13.1.2 の確定製品判断を除き技術 proposal である。
 
 ### 2.13.1 背景・スコープ・確定判断と技術 proposal
 
@@ -2930,6 +2930,8 @@ kanade deploy apply <plan-id> [approval-flags]
 kanade deploy status <plan-id | exec-id>
 ```
 
+**実装済みの範囲（#1728）**: 上の 3 段階のうち `plan`（`--job` / `--artifact` / 繰り返し可能な `--pc` / `--plan-id` / `--not-before` / `--valid-for` / `--register` / `--json`）と `status <plan-id>` のみ。`--group` / `--all`、`latest` 解決、`approve` / `revoke` 操作、`apply` は未実装で、以下の仕様は目標設計である。
+
 #### 2.13.5.2 ターゲット指定とケースセンシティブ整合性
 - ターゲットは以下のいずれか一つを厳格に指定する（相互排他）。
   - `--pc <pc_id>`: 単一端末指定。
@@ -3037,7 +3039,7 @@ deploy_authorization:
     - **DB 保護**: plan の内容・digest・job・role・有効期間・登録情報は UPDATE trigger で不変にし、状態遷移と revision の単調増加、承認履歴の保持も DB で強制する。既存 consume transaction の approved 状態での revision 更新は許容する。
     - **capability**: `Heartbeat.deploy_capabilities: Option<DeployCapabilities>`（`{schema_version, handlers:[{contract, operation, os, arch}]}`。SPEC の `Vec<String>` 案ではなく構造化し、未知 token は decode 後に無視＝fail-closed）。`None` は旧 Agent・ping（unknown）、`handlers: []` は報告済み非対応で、Backend の `agents` projection と `GET /api/agents` にも省略と空を区別して保存・公開する。同一 heartbeat 由来の証拠（capability・agent_version・command_protocols・command_keys・os_family・agent_arch）と報告時刻・Backend 受信時刻を一組で保持し、capability を省略した heartbeat は証拠を更新も消去もしない。順序逆転した古い報告は無視し、現行 agent_version が証拠の版と異なれば証拠は再利用しない。Agent は handler registry（現状は空）から報告を生成するため、**handler の無い現状は空を報告し、いかなる `typed_deploy_v1`/operation/platform も広告しない**。
     - **preflight**: target の登録（pc_id 完全一致）、証拠の有無・空・鮮度（報告時刻・受信時刻とも 300 秒以内。欠落・未来時刻は不可）・版一致、OS と `agent_arch`（heartbeat と証拠と artifact）、(operation, os, arch) の handler 一致、`command_protocols` に `kanade.command.v2`、`command_keys` に Backend の現在の signer の `kid:fingerprint`、を検査し、None・空・古い・未知・不一致はすべて拒否する。Agent self-update（publish / rollout）はこの検査を一切経由せず、plan の role にも `agent` は存在しない。
-  - **未実装（Task 5 以降）と未決事項**: native OS handler、Agent の `verify_typed_envelope` 接続、trust 鍵配送、CLI の `deploy plan/apply/status`、実際の配送・consume・結果検証、Scheduler が承認済み plan を一回分消費する設計。実質的に未決の選択として、plan 有効期間の上限（暫定 24h）と capability 証拠の鮮度閾値（暫定 300 秒）、**二者承認**（登録者と承認者の分離）の要否と適用閾値（現状は同一 operator による登録・承認も許す。承認者と登録者は別々に記録される）、`--skip-unsupported` に相当する部分 target 計画がある。plan 登録前には `OBJECT_APP_PACKAGES` への publication の確定が必要であり、登録時・承認時に committed publication の canonical identity・SHA-256・size を plan と自動照合する（拒否条件の詳細は Task 4 の plan artifact admission を参照）。ただし、署名済み manifest との `manifest_sha256` の照合、publisher trust との統合、実 bytes の検証は plan artifact admission では未実装であり、publication metadata の照合成功は配送・実行の認可を意味しない。これらが揃うまで typed を有効化しない。
+  - **未実装（Task 5 以降）と未決事項**: native OS handler、Agent の `verify_typed_envelope` 接続、trust 鍵配送、CLI の `deploy apply`、`deploy plan` の動的な成果物解決・target 検査・inventory 照合、`deploy status` の実行 ID 追跡と実版検証、実際の配送・consume・結果検証、Scheduler が承認済み plan を一回分消費する設計。実質的に未決の選択として、plan 有効期間の上限（暫定 24h）と capability 証拠の鮮度閾値（暫定 300 秒）、**二者承認**（登録者と承認者の分離）の要否と適用閾値（現状は同一 operator による登録・承認も許す。承認者と登録者は別々に記録される）、`--skip-unsupported` に相当する部分 target 計画がある。plan 登録前には `OBJECT_APP_PACKAGES` への publication の確定が必要であり、登録時・承認時に committed publication の canonical identity・SHA-256・size を plan と自動照合する（拒否条件の詳細は Task 4 の plan artifact admission を参照）。ただし、署名済み manifest との `manifest_sha256` の照合、publisher trust との統合、実 bytes の検証は plan artifact admission では未実装であり、publication metadata の照合成功は配送・実行の認可を意味しない。これらが揃うまで typed を有効化しない。
 
 - typed branch は shell / script / script_file / script_object / cwd / 任意 install_path を禁止し、未知 field・enum、role/identity 不一致を拒否する。system 実行のみ、timeout と deadline は上限を検査。型別 spec は共通の完全な identity・artifact / manifest digest に加え、backend は上記安全設定、client は `opt_out_policy: respect` と `restart_gui_session_only: true`、cli は管理済み固定配置先を持つ。後掲 Rust は Command 内の概念スケッチであり、この必須 job validation を省略しない。Force opt-out は deploy では許可しない。
 - `kanade job validate/create`、`POST /api/jobs`、更新 API、保存済み manifest の読込で union の排他検証を共有する。typed の script source resolver は呼ばない。schema だけを受理して実行 gate 未実装の状態を release しない。
@@ -3365,9 +3367,9 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
   - macOS Aqua / Linux GNOME ログインセッションの保守的判定ロジック実装
   - ユーザー別 opt-out 設定の永続化と更新時引き継ぎ
 - [ ] **Task 7: kanade deploy CLI コマンド実装 (CLI)**
-  - `kanade deploy plan` (ターゲット検査、不変バージョン解決、Dry-run、Fail-closed)
-  - `kanade deploy apply` (認可ゲート連携、ジョブ発行)
-  - `kanade deploy status` (実版検証、ヘルスチェック照合)
+  - [x] 受動的な部分（#1728）: `kanade deploy plan`（明示した typed job・不変 artifact・固定 `--pc` target からローカルで plan を構築し、digest・job 束縛・artifact 束縛・有効期間を検証する。既定は登録せず、`--register` で既存 `POST /api/deploy-plans` に `pending` として保存するのみ。保存後の digest 一致も確認）と `kanade deploy status <plan-id>`（既存 GET API を読み、digest・job 束縛を再検証。承認状態・有効期間・消費記録を独立して表示し、配送は常に「利用不可」、実版検証は「未実施」と報告する。整合性違反・未知の状態は非ゼロ終了）。deploy コマンドは背景 self-update を行わない。
+  - `kanade deploy apply`: パーサには存在するが、I/O の前に「未提供」で必ず失敗する（認可ゲート連携・ジョブ発行は未実装）。
+  - 残り: `deploy apply`（plan の消費・配送・dispatch・承認操作 CLI）、`--group` / `--all` と inventory / capability の読み取り照合、`latest` の解決、実行 ID による追跡、実機 postcondition 検証とヘルスチェック照合、監査。
 - [ ] **Task 8a: Ubuntu Client GUI 前提 (Client / CI)**
   - Linux exit-fast shim に代わる Ubuntu 24.04 x86_64 GNOME 対応 GUI entrypoint と GNU/WebKitGTK build を整備
   - §2.11.7 の未実装 session / KLP / 通知契約を個別検証。GUI と Task 6 の受入前に Linux packaging を完了扱いしない
