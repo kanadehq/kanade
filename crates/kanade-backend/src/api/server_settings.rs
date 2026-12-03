@@ -284,8 +284,43 @@ pub async fn put(
         } else {
             stored_caps
         };
-        if let Some(c) = merged_caps.as_ref() {
-            validate_object_store_caps(c)?;
+        {
+            let c = merged_caps.unwrap_or_default();
+            validate_object_store_caps(&c)?;
+            // Artifacts referenced by deployment plans must never be evicted
+            // by a shrink: refuse a cap below the stored bytes BEFORE the
+            // document is persisted. Only an explicitly addressed caps key
+            // can shrink; an unchanged stored one is re-applied at boot,
+            // where the reconcile refuses the same way.
+            if incoming.contains_key("object_store_caps") {
+                for (bucket, cap_mib) in c.effective_all() {
+                    match kanade_shared::bootstrap::object_store_cap_shortfall(
+                        &s.jetstream,
+                        bucket,
+                        cap_mib,
+                    )
+                    .await
+                    {
+                        Ok(None) => {}
+                        Ok(Some(used)) => {
+                            return Err((
+                                StatusCode::CONFLICT,
+                                format!(
+                                    "{bucket} cap {cap_mib} MiB is below the {used} bytes already \
+                                     stored; artifacts referenced by deployment plans are never evicted"
+                                ),
+                            ));
+                        }
+                        Err(e) => {
+                            warn!(error = %format!("{e:#}"), bucket, "object store usage check failed");
+                            return Err((
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                format!("cannot verify {bucket} usage before changing its cap"),
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
     // Whether the merge actually changed `collect_retention_days` — set inside

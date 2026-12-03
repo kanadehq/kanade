@@ -37,6 +37,25 @@ and uses discard-new. Capacity exhaustion fails the upload; it never evicts a
 committed artifact. Existing storage capacity settings still apply. Do not change
 retention or broker grants while publication is enabled.
 
+The backend's cap reconcile (boot and `server_settings` save) treats
+`app_packages` as non-evicting: it sets the stream to discard-new, and refuses a
+cap below the bytes already stored. The settings save is rejected with 409
+before anything is persisted; the boot reconcile logs the refusal and leaves the
+stream unchanged. A full bucket rejects new uploads instead of dropping stored
+artifacts, including those pinned by pending or approved deployment plans. This
+cannot stop a broker administrator or an out-of-band stream update.
+
+## Producers and consumers
+
+- `kanade app publish-artifact` publishes by explicit identity.
+  `release-extras.yml` can additionally publish the Windows client under
+  `client/<version>/windows-x86_64-msvc.exe` next to its legacy upload; it is off
+  unless the repository variable `KANADE_ARTIFACT_PUBLICATION` is `true`. This
+  is publication only, not delivery.
+- `kanade app fetch-artifact --identity id.json --output file` reads the
+  committed metadata, requires the identity to match, streams the bytes, and keeps
+  the output only when size and SHA-256 match. It never overwrites a file.
+
 ## HTTP contract
 
 `POST /api/app-artifacts` accepts multipart with exactly two fields in order:
