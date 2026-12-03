@@ -284,8 +284,9 @@ pub async fn put(
         } else {
             stored_caps
         };
-        if let Some(c) = merged_caps.as_ref() {
-            validate_object_store_caps(c)?;
+        {
+            let c = merged_caps.unwrap_or_default();
+            validate_object_store_caps(&c)?;
             // Artifacts referenced by deployment plans must never be evicted
             // by a shrink: refuse a cap below the stored bytes BEFORE the
             // document is persisted. Only an explicitly addressed caps key

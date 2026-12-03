@@ -611,6 +611,9 @@ pub async fn reconcile_object_store_max_age(
 ) -> Result<bool> {
     const SECS_PER_DAY: u64 = 24 * 60 * 60;
     let desired = Duration::from_secs(SECS_PER_DAY * retention_days as u64);
+    if is_non_evicting_object_store(bucket) && !desired.is_zero() {
+        anyhow::bail!("refusing to expire artifacts in {bucket}");
+    }
     let stream_name = object_store_stream_name(bucket);
 
     let mut stream = js
@@ -685,7 +688,8 @@ pub async fn reconcile_object_store_max_bytes(
     if non_evicting {
         check_cap_not_below_usage(bucket, cap_mib, info.state.bytes)?;
     }
-    let discard_in_sync = !non_evicting || info.config.discard == DiscardPolicy::New;
+    let discard_in_sync = !non_evicting
+        || (info.config.discard == DiscardPolicy::New && info.config.max_age.is_zero());
     if info.config.max_bytes == desired && discard_in_sync {
         return Ok(false);
     }
@@ -693,6 +697,7 @@ pub async fn reconcile_object_store_max_bytes(
     cfg.max_bytes = desired;
     if non_evicting {
         cfg.discard = DiscardPolicy::New;
+        cfg.max_age = Duration::ZERO;
     }
     js.update_stream(cfg)
         .await
@@ -1106,6 +1111,11 @@ mod tests {
         let mut payload: &[u8] = &vec![7u8; 2 * 1024 * 1024];
         store.put("k/v", &mut payload).await.expect("put");
 
+        assert!(
+            reconcile_object_store_max_age(&b.js, OBJECT_APP_PACKAGES, 1)
+                .await
+                .is_err()
+        );
         let name = object_store_stream_name(OBJECT_APP_PACKAGES);
         assert!(
             reconcile_object_store_max_bytes(&b.js, OBJECT_APP_PACKAGES, 1)
@@ -1133,6 +1143,7 @@ mod tests {
         );
         let cfg = stream.info().await.expect("info").config.clone();
         assert_eq!(cfg.discard, DiscardPolicy::New);
+        assert!(cfg.max_age.is_zero());
         assert_eq!(cfg.max_bytes, 16 * 1024 * 1024);
         assert!(store.get("k/v").await.is_ok(), "object survives");
     }

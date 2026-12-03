@@ -296,7 +296,7 @@ async fn fetch_artifact(base: &str, identity_path: PathBuf, output: PathBuf) -> 
     let mut partial = output.clone().into_os_string();
     partial.push(".part");
     let partial = PathBuf::from(partial);
-    let mut file = tokio::fs::File::create(&partial).await?;
+    let mut file = tokio::fs::File::create_new(&partial).await?;
     let mut hash = Sha256::new();
     let mut size = 0u64;
     let mut body = response.bytes_stream();
@@ -327,12 +327,25 @@ async fn fetch_artifact(base: &str, identity_path: PathBuf, output: PathBuf) -> 
         outcome = file.sync_all().await.map_err(Into::into);
     }
     drop(file);
-    if let Err(e) = outcome {
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(e);
-    }
-    tokio::fs::rename(&partial, &output).await?;
+    finish_artifact_download(&partial, &output, outcome).await?;
     println!("Fetched integrity-checked artifact {key} (publisher trust not verified)");
+    Ok(())
+}
+
+async fn finish_artifact_download(
+    partial: &std::path::Path,
+    output: &std::path::Path,
+    mut outcome: Result<()>,
+) -> Result<()> {
+    if outcome.is_ok() {
+        // Publish only if the destination is still absent, atomically.
+        outcome = tokio::fs::hard_link(partial, output)
+            .await
+            .map_err(Into::into);
+    }
+    let cleanup = tokio::fs::remove_file(partial).await;
+    outcome?;
+    cleanup?;
     Ok(())
 }
 
@@ -529,6 +542,31 @@ mod tests {
             "an existing output is never overwritten",
         );
 
+        let blocked = dir.path().join("blocked.tar.gz");
+        let partial = dir.path().join("blocked.tar.gz.part");
+        std::fs::write(&partial, b"existing partial").unwrap();
+        let (base, _) = fake_backend_bytes(vec![
+            (200, serde_json::to_vec(&metadata).unwrap()),
+            (200, bytes.to_vec()),
+        ])
+        .await;
+        assert!(
+            fetch_artifact(&base, identity_path.clone(), blocked.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&partial).unwrap(), b"existing partial");
+        assert!(!blocked.exists());
+
+        // Simulate a competing creator after the initial existence check.
+        std::fs::write(&blocked, b"competing output").unwrap();
+        assert!(
+            finish_artifact_download(&partial, &blocked, Ok(()))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"competing output");
+        assert!(!partial.exists());
         let bad = dir.path().join("bad.tar.gz");
         let (base, _) = fake_backend_bytes(vec![
             (200, serde_json::to_vec(&metadata).unwrap()),

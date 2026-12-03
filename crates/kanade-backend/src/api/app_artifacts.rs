@@ -1306,6 +1306,22 @@ mod tests {
             .status(),
             StatusCode::NO_CONTENT
         );
+        for path in [
+            format!("/api/app-packages/{key}"),
+            format!("/api/app-packages/{}", key.replacen('/', "%2F", 1)),
+            format!(
+                "/api/app-packages/{}",
+                key.rsplit_once('/')
+                    .map(|(prefix, suffix)| format!("{}/{}", prefix.replace('/', "%2F"), suffix))
+                    .unwrap()
+            ),
+        ] {
+            // An unmatched route can fall through to the SPA; the invariant
+            // is that none of these requests can delete the publication.
+            let response = request(&app, Method::DELETE, &path, Some("op"), "", vec![]).await;
+            assert_ne!(response.status(), StatusCode::NO_CONTENT, "{path}");
+            assert!(!indexed_store.info(&key).await.unwrap().deleted, "{path}");
+        }
         assert!(store(&app.js).await.unwrap().info(key).await.is_ok());
     }
 }
