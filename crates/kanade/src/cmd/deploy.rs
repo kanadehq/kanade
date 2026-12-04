@@ -218,10 +218,22 @@ async fn plan(base: &str, a: PlanArgs, now: i64) -> Result<()> {
     )?;
 
     let registered = if a.register {
-        let view = register(base, &built).await?;
+        let view = register(base, &built).await.with_context(|| {
+            format!(
+                "registration outcome unknown for plan_id={} plan_digest={}; check `kanade deploy status {}` before retrying",
+                built.content.plan_id,
+                String::from(built.digest),
+                built.content.plan_id
+            )
+        })?;
         let assessment = assess(&view, &built.content.plan_id, now);
         if view.plan_digest != String::from(built.digest) {
-            bail!("the backend stored a different digest than the one built locally");
+            bail!(
+                "the backend returned a different digest for plan_id={} plan_digest={}; check `kanade deploy status {}` before retrying",
+                built.content.plan_id,
+                String::from(built.digest),
+                built.content.plan_id
+            );
         }
         Some((view, assessment))
     } else {
@@ -502,6 +514,8 @@ fn status_json(v: &PlanView, a: &Assessment, now: i64) -> Value {
         "consumption": consumption_json(a.consumption),
         "role": v.content.role,
         "operation": operation_type(&v.content),
+        "content": v.content,
+        "job": v.job,
         "artifact": v.content.artifact,
         "targets": v.content.targets,
         "applied_targets": v.applied_targets,
@@ -559,6 +573,8 @@ fn status_text(v: &PlanView, a: &Assessment, now: i64) -> String {
         serde_json::to_string(&c.artifact.identity).unwrap_or_default()
     ));
     s.push_str(&format!("targets     : {}\n", c.targets.join(", ")));
+    s.push_str(&format!("content     : {}\n", json!(c)));
+    s.push_str(&format!("job         : {}\n", v.job));
     s.push_str(&format!(
         "consumption : {}\n",
         match a.consumption {
@@ -827,6 +843,23 @@ mod tests {
     }
 
     #[test]
+    fn status_exposes_the_stored_approval_subject() {
+        let b = built(&["PC-a"]);
+        let stored = view_json(&b, "pending", &[]);
+        let v = view(stored.clone());
+        let a = assess(&v, "plan-1", NOW);
+        let out = status_json(&v, &a, NOW);
+        assert_eq!(out["content"], stored["content"]);
+        assert_eq!(out["job"], stored["job"]);
+        assert_eq!(out["operation"], "deploy_backend");
+        let text = status_text(&v, &a, NOW);
+        assert!(text.contains(&format!("content     : {}", stored["content"])));
+        assert!(text.contains(&format!("job         : {}", stored["job"])));
+        assert!(text.contains("\"require_db_backup\":true"));
+        assert!(text.contains("\"preserve_config\":true"));
+    }
+
+    #[test]
     fn assess_flags_tampering_and_inconsistency() {
         let b = built(&["PC-a"]);
         // Digest field altered.
@@ -937,5 +970,44 @@ mod tests {
         assert_eq!(got[0].target, "/api/deploy-plans");
         let body: Value = serde_json::from_str(&got[0].body).unwrap();
         assert_eq!(body, expected.request);
+    }
+
+    #[tokio::test]
+    async fn failed_registration_reports_generated_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = dir.path().join("job.json");
+        let art = dir.path().join("artifact.json");
+        std::fs::write(&job, job_yaml()).unwrap();
+        std::fs::write(&art, serde_json::to_string(&artifact()).unwrap()).unwrap();
+        // A successful POST with an unreadable reply leaves persistence uncertain.
+        let (base, log) = fake_backend_bytes(vec![(201, b"invalid reply".to_vec()); 2]).await;
+        for json in [false, true] {
+            let err = plan(
+                &base,
+                PlanArgs {
+                    job: job.clone(),
+                    artifact: art.clone(),
+                    pcs: vec!["PC-a".into()],
+                    plan_id: None,
+                    not_before: Some(NOW),
+                    valid_for: "1h".into(),
+                    register: true,
+                    json,
+                },
+                NOW,
+            )
+            .await
+            .unwrap_err();
+            let got = seen(&log);
+            assert_eq!(got.len(), if json { 2 } else { 1 });
+            let body: Value = serde_json::from_str(&got.last().unwrap().body).unwrap();
+            let id = body["job"]["deploy_authorization"]["plan_id"]
+                .as_str()
+                .unwrap();
+            let digest = body["plan_digest"].as_str().unwrap();
+            assert!(err.to_string().contains(&format!("plan_id={id}")));
+            assert!(err.to_string().contains(&format!("plan_digest={digest}")));
+            assert!(err.to_string().contains(&format!("deploy status {id}")));
+        }
     }
 }
