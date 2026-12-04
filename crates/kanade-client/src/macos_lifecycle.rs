@@ -165,14 +165,14 @@ pub fn explicit_quit() -> io::Result<()> {
     if LEASE.get().is_none() {
         return Ok(());
     }
-    let token = macos::current()?;
-    crate::macos_storage::session_quit(token[6], Some(true))?;
+    let saved =
+        macos::current().and_then(|token| crate::macos_storage::session_quit(token[6], Some(true)));
     if let Some(control) = CONTROL.get() {
         // The persisted veto is authoritative even after coordinator/helper
         // disconnect. Notification failure must never trap an explicit Quit.
         notify_quit(control);
     }
-    Ok(())
+    saved.map(|_| ())
 }
 fn notify_quit(control: &Mutex<UnixStream>) {
     if let Ok(mut stream) = control.lock() {

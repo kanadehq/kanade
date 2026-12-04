@@ -50,6 +50,8 @@ impl Gate {
             return Err(denied());
         }
         let mut dir = File::open("/")?;
+        #[cfg(target_os = "macos")]
+        let mut prefix = PathBuf::from("/");
         for part in path.components() {
             let Component::Normal(name) = part else {
                 if part == Component::RootDir {
@@ -57,6 +59,8 @@ impl Gate {
                 }
                 return Err(denied());
             };
+            #[cfg(target_os = "macos")]
+            prefix.push(name);
             let name = CString::new(name.as_bytes())?;
             let mut created = false;
             if create {
@@ -82,7 +86,16 @@ impl Gate {
             }
             let m = dir.metadata()?;
             #[cfg(target_os = "macos")]
-            super::macos::no_acl(&dir)?;
+            if prefix.as_path() != path
+                && matches!(
+                    prefix.to_str(),
+                    Some("/Library" | "/Library/Application Support")
+                )
+            {
+                super::macos::no_grant_acl(&dir)?;
+            } else {
+                super::macos::no_acl(&dir)?;
+            }
             // Root's sticky temporary ancestors are safe for isolated tests.
             if (m.uid() != 0 && m.uid() != owner)
                 || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
@@ -228,7 +241,11 @@ fn bootstrap_file(path: &Path, owner: u32) -> io::Result<File> {
         return Err(denied());
     }
     #[cfg(target_os = "macos")]
-    super::macos::no_acl(&f)?;
+    if path == Path::new("/Library") {
+        super::macos::no_grant_acl(&f)?;
+    } else {
+        super::macos::no_acl(&f)?;
+    }
     Ok(f)
 }
 impl Writer {

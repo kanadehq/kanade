@@ -30,6 +30,26 @@ int kl_no_acl(int fd) {
     acl_free(acl);
     return result == -1 && saved == EINVAL ? 0 : -1;
 }
+
+// OS-managed parent directories may carry restrictive ACLs. Never accept
+// an ACL grant, and keep the stricter check for package and gate contents.
+int kl_no_grant_acl(int fd) {
+    acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+    if (!acl) return errno == ENOENT ? 0 : -1;
+    acl_entry_t entry;
+    int result = acl_get_entry(acl, ACL_FIRST_ENTRY, &entry);
+    while (result == 0) {
+        acl_tag_t tag;
+        if (acl_get_tag_type(entry, &tag) || tag != ACL_EXTENDED_DENY) {
+            acl_free(acl);
+            return -1;
+        }
+        result = acl_get_entry(acl, ACL_NEXT_ENTRY, &entry);
+    }
+    int saved = errno;
+    acl_free(acl);
+    return result == -1 && saved == EINVAL ? 0 : -1;
+}
 int kl_image(audit_token_t *token, const char *path, uint64_t *device, uint64_t *inode) {
     @autoreleasepool {
         char running[PROC_PIDPATHINFO_MAXSIZE];
@@ -45,7 +65,8 @@ int kl_image(audit_token_t *token, const char *path, uint64_t *device, uint64_t 
             if ((st.st_mode & 0022) && !systemApplications) return -1;
             int dir = open(parent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (dir < 0) return -1;
-            int safe = kl_no_acl(dir); close(dir);
+            int safe = [parent isEqualToString:@"/Applications"] ? kl_no_grant_acl(dir) : kl_no_acl(dir);
+            close(dir);
             if (safe) return -1;
             parent = [parent stringByDeletingLastPathComponent];
         }

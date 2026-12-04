@@ -886,8 +886,14 @@ fn coordination_unavailable_or_active_client_defers_update_without_termination()
         } else {
             f.sys.lease_safe.set(false);
         }
-        assert!(matches!(f.run(&q), Err(Error::Deferred(_))));
-        assert_eq!(f.sys.calls.get(), 1);
+        for _ in 0..4 {
+            assert!(matches!(f.run(&q), Err(Error::Deferred(_))));
+            assert_eq!(f.sys.calls.get(), 1);
+        }
+        f.sys.coordinate.set(true);
+        f.sys.lease_safe.set(true);
+        assert_eq!(f.run(&q).unwrap().outcome, Outcome::InstalledVerified);
+        assert_eq!(f.sys.calls.get(), 2);
     }
 }
 #[test]

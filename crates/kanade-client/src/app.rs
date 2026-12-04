@@ -1012,11 +1012,10 @@ pub fn run() {
         .expect("error while building kanade-client tauri application")
         .run(|_app, event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+            if let tauri::RunEvent::ExitRequested { code, .. } = event {
                 if code != Some(75) {
                     if let Err(error) = kanade_client::macos_lifecycle::explicit_quit() {
                         warn!(%error, "Quit intent could not be saved");
-                        api.prevent_exit();
                     }
                 }
             }

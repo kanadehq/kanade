@@ -647,7 +647,7 @@ impl Installer<'_> {
             next,
             previous,
             recovery_attempts: 0,
-            installer_attempts: attempts + 1,
+            installer_attempts: attempts,
             recovery_plan: None,
             evidence: vec![],
         };
@@ -691,6 +691,8 @@ impl Installer<'_> {
             self.path_still_pinned(&ctx)?;
             lease.recheck()?;
             lease.mutation_intent()?;
+            j.installer_attempts += 1;
+            self.write_state(&ctx, JOURNAL, &j)?;
             let exit = match self
                 .system
                 .install(&ctx.cache_path.join(j.next.cache_name()), lease.as_ref())

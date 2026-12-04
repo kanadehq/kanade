@@ -23,10 +23,15 @@ unsafe extern "C" {
     fn kl_presence_invalidate();
     fn kl_presence_poll() -> i32;
     fn kl_no_acl(fd: i32) -> i32;
+    fn kl_no_grant_acl(fd: i32) -> i32;
 }
 pub fn no_acl(f: &impl AsRawFd) -> io::Result<()> {
     check(unsafe { kl_no_acl(f.as_raw_fd()) })
 }
+pub(super) fn no_grant_acl(f: &impl AsRawFd) -> io::Result<()> {
+    check(unsafe { kl_no_grant_acl(f.as_raw_fd()) })
+}
+
 pub fn peer(s: &impl AsRawFd) -> io::Result<[u32; 8]> {
     let mut t = [0; 8];
     check(unsafe { kl_peer(s.as_raw_fd(), &mut t) })?;
@@ -132,6 +137,33 @@ pub fn user_context() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restrictive_parent_acl_does_not_relax_strict_content_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = std::fs::File::open(temp.path()).unwrap();
+        let chmod = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("/bin/chmod")
+                    .args(args)
+                    .arg(temp.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        chmod(&["+a", "everyone deny delete"]);
+        let parent_ok = no_grant_acl(&dir).is_ok();
+        let content_rejected = no_acl(&dir).is_err();
+        chmod(&["-N"]);
+        assert!(parent_ok);
+        assert!(content_rejected);
+        chmod(&["+a", "everyone allow readattr"]);
+        let grant_rejected = no_grant_acl(&dir).is_err();
+        chmod(&["-N"]);
+        assert!(grant_rejected);
+    }
+
     struct ChildGuard(std::process::Child);
     impl std::ops::Deref for ChildGuard {
         type Target = std::process::Child;
