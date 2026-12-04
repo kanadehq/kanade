@@ -92,6 +92,10 @@ enum SubCmd {
     /// CRUD the generic app-package Object Store (`OBJECT_APP_PACKAGES`, #207).
     /// Goes through the backend API (needs KANADE_AUTH_TOKEN), not NATS.
     App(cmd::app::AppArgs),
+    /// Passive deployment plans: `plan` (local build / verify, optional
+    /// pending registration) and `status` (read-only). `apply` is not
+    /// available yet. Goes through the backend API, not NATS.
+    Deploy(cmd::deploy::DeployArgs),
     /// CRUD the manifest-script Object Store (`OBJECT_SCRIPTS`, #211).
     /// Bodies referenced by `execute.script_object` (#213 / #214). Goes
     /// through the backend API (needs KANADE_AUTH_TOKEN), not NATS.
@@ -157,6 +161,7 @@ async fn main() -> Result<()> {
     // Skipped for `self-update` itself — it IS the update path.
     let update_handle = updater::maybe_spawn(
         matches!(command, SubCmd::SelfUpdate(_))
+            || matches!(command, SubCmd::Deploy(_))
             || matches!(&command, SubCmd::App(a) if a.sub.is_offline()),
     );
     let result = dispatch(server, backend_url, command).await;
@@ -180,6 +185,8 @@ async fn dispatch(server: String, backend_url: String, command: SubCmd) -> Resul
         return cmd::agent::execute(&backend_url, args).await;
     } else if let SubCmd::App(args) = command {
         return cmd::app::execute(&backend_url, args).await;
+    } else if let SubCmd::Deploy(args) = command {
+        return cmd::deploy::execute(&backend_url, args).await;
     } else if let SubCmd::Script(args) = command {
         return cmd::script::execute(&backend_url, args).await;
     } else if let SubCmd::Freeze(args) = command {
@@ -256,6 +263,7 @@ async fn dispatch(server: String, backend_url: String, command: SubCmd) -> Resul
         | SubCmd::Meta(_)
         | SubCmd::App(_)
         | SubCmd::Script(_)
+        | SubCmd::Deploy(_)
         | SubCmd::Config(_)
         | SubCmd::Freeze(_)
         | SubCmd::Ping(_)

@@ -118,6 +118,7 @@ mod tests {
 
 pub mod command_key;
 pub mod config;
+pub mod deploy;
 pub mod exec;
 pub mod freeze;
 pub mod group;
