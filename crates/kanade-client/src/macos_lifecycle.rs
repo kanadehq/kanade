@@ -542,7 +542,7 @@ mod tests {
         let mut value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
         value["body"] = serde_json::json!([0]);
-        std::fs::write(marker, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::write(&marker, serde_json::to_vec(&value).unwrap()).unwrap();
         assert!(crate::macos_storage::session_quit_at(&paths, 9).is_err());
         assert!(
             evaluate_cold_start(
