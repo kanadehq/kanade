@@ -4,9 +4,6 @@
 Client pkg transaction state machine for SPEC §2.11.7/§2.13. It uses the
 payload-only packaging contract and the native CLI installer's Unix filesystem
 primitives, without reusing the CLI's executable swaps or rollback logic.
-今回の launcher 検証済み base は
-`01eff06f3f00690551e69367536f6f0c67e05a7d`（2026-10-31 の fetch snapshot）。
-その後の remote の不変性を示すものではない。
 
 ## 実装境界
 
@@ -46,7 +43,8 @@ helper は最初から対象 user の UID/GID/groups と bootstrap context で�
 `launchctl asuser` だけで GUI を作らない。固定 argv `--tray`、空環境に account 由来
 HOME と検証した Darwin TMPDIR と固定 PATH だけを設定する。
 Quit marker と永続 opt-out はユーザー所有 state 内の別ファイルで保持し、更新で消さない。
-Quit marker 保存後の helper 通知失敗は Quit を阻止しない。
+Quit marker の書込・削除失敗は明示 Quit や手動起動を阻止しない。
+自動起動では壊れた state や読取不能を安全側に拒否する。
 既存の startup/reveal、second-instance、deep-link、emergency fallback の入口で同じ
 ゲートを再確認する。未実装の login 登録や native 通知全体を制御するとは主張しない。
 
@@ -152,28 +150,19 @@ unfreeze API. Both require explicit integration policy before live use.
 使い捨て環境の手順と記録項目は
 [macOS Client pkg + coordination smoke](client-macos-coordination-smoke.md) を参照。
 
-必須 e2e の `scripts/ci/magi-e2e.py` は Client pkg 全体、shared gate、Client の
-startup/storage/lifecycle を nonempty harness として実行する。追加した adapter 試験も
-同じフィルタに含まれる。親 run が complete suite、e2e、最終 gate と最終 head を所有する。
-この修正席は対象 test と clippy/format を実行し、実際の結果を応答に記録する。
+必須 e2e は `scripts/ci/magi-e2e.py` を実行し、Client pkg、shared gate、Client の
+startup/storage/lifecycle の対象 harness が nonempty であることを確認する。
 
 ネイティブに実行する対象は一時ディレクトリでの flock、no-follow、権限、永続 state、
 Unix socket 切断処理と spawn しない command 構築試験。加えて shared lifecycle の
-既存 native 試験は、一時 synthetic bundle に複製したテスト専用子プロセスだけに
-audit-token signal を送信し、PID 世代の不一致を拒否することを確認した。
+native 試験では一時 synthetic bundle に複製したテスト専用子プロセスだけに
+audit-token signal を送り、PID 世代の不一致を拒否することを確認する。
 セッションの二 UID/fast switching、
 lock/logout、Quit/opt-out、PID 再利用、未登録 Client、graceful timeout、installer/receipt と
 transaction の復帰結果は偽アダプターで検証する。これは本物の Aqua session や pkg
 installer transaction の検証ではない。
 
-この修正では operator の Client/Agent の停止・復帰、実 pkg 導入、live key provisioning、
-queue/question の変更を実施していない。使い捨て VM での native pkg + GUI smoke は未実施。
-
-この修正席での最終 focused 結果: Client pkg 42 件、Client lifecycle 3 件、
-Client storage 1 件、shared lifecycle 8 件、e2e runner 単体 15 件が成功。
-shared の実出力は required e2e の nonempty/count 検査も成功した。
-対象三 crate の all-target clippy（`-D warnings`、`--locked`）、workspace format、
-`git diff --check` も成功した。Client pkg の native fixture 試験は test-owned の
+Client pkg の native fixture 試験は test-owned の
 pkgbuild/productbuild/BOM/ad-hoc signature の読取検証であり、OS installer は実行しない。
-初回の fixture/lint エラーは修正して再試験した。全 e2e・最終 gate・修正後の再レビューは
-親 run の担当であり、この focused 結果だけで完了したとは扱わない。
+使い捨て VM で実 pkg と GUI の停止・復帰を確認する手順は上記 smoke を参照。
+lock snapshot が不明な場合は自動復帰しない。実機検証と偽アダプター試験は区別する。

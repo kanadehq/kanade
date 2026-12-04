@@ -46,6 +46,24 @@ pub fn evaluate_cold_start(
     )?;
     Ok(lease)
 }
+
+fn prepare_cold_start(
+    directory: &Path,
+    owner: u32,
+    paths: &crate::paths::ClientPaths,
+    session: u32,
+    intent: crate::startup::StartupIntent,
+) -> io::Result<Reader> {
+    let lease = evaluate_cold_start(directory, owner, paths, session, intent)?;
+    if !intent.tray
+        && let Err(error) = crate::macos_storage::quit_marker_name(session)
+            .and_then(|name| crate::macos_storage::lifecycle_marker_at(paths, &name, Some(false)))
+    {
+        tracing::warn!(%error, "Could not persist clearing Quit intent");
+    }
+    Ok(lease)
+}
+
 pub fn evaluate_runtime_entrypoint(
     lease: &Reader,
     paths: &crate::paths::ClientPaths,
@@ -109,17 +127,13 @@ pub fn prepare() -> io::Result<bool> {
         return Ok(false);
     }
     let intent = crate::startup::StartupIntent::from_args(&args);
-    let lease = evaluate_cold_start(
+    let lease = prepare_cold_start(
         Path::new(gate::DIRECTORY),
         0,
         &crate::macos_storage::paths()?,
         token[6],
         intent,
     )?;
-    let automatic = intent.tray;
-    if !automatic {
-        crate::macos_storage::session_quit(token[6], Some(false))?;
-    }
     let (control, child) = UnixStream::pair()?;
     // Inherited socket records the creating GUI's kernel audit token. Worker
     // verifies its original parent, UID/session and fixed installed image.
@@ -136,10 +150,7 @@ pub fn prepare() -> io::Result<bool> {
         .set(Mutex::new(control))
         .map_err(|_| macos::denied())?;
     LEASE.set(lease).map_err(|_| macos::denied())?;
-    if LEASE.get().unwrap().recheck().is_err() {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(LEASE.get().unwrap().recheck().is_ok())
 }
 /// Called after the app handle exists, before the first reveal.
 pub fn watch(app: tauri::AppHandle) {
@@ -543,6 +554,30 @@ mod tests {
             )
             .is_err()
         );
+        crate::macos_storage::lifecycle_marker_at(
+            &paths,
+            &crate::macos_storage::quit_marker_name(9).unwrap(),
+            Some(true),
+        )
+        .unwrap();
+        // An invalid private state directory prevents clearing the marker
+        // even when the test itself runs as root. Manual launch still works,
+        // but neither automatic launch nor a closed gate is bypassed.
+        use std::os::unix::fs::PermissionsExt;
+        let state_dir = marker.parent().unwrap();
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let manual = StartupIntent::from_args(&[]);
+        let automatic = StartupIntent::from_args(&["--tray".into()]);
+        assert!(prepare_cold_start(&directory, owner, &paths, 9, manual).is_ok());
+        assert!(marker.exists());
+        assert!(prepare_cold_start(&directory, owner, &paths, 9, automatic).is_err());
+        let writer = open().writer("update").unwrap();
+        assert!(prepare_cold_start(&directory, owner, &paths, 9, manual).is_err());
+        writer.finish().unwrap();
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(crate::macos_storage::session_quit_at(&paths, 9).unwrap());
+        assert!(prepare_cold_start(&directory, owner, &paths, 9, manual).is_ok());
+        assert!(!crate::macos_storage::session_quit_at(&paths, 9).unwrap());
         drop(lease);
         std::fs::remove_dir_all(root).unwrap();
     }
