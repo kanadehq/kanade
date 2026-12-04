@@ -14,7 +14,7 @@ root = HERE.parent.parent
 app = pathlib.Path(sys.argv[1])
 assert os.environ.get("KANADE_CLIENT_DEMO") != "1", "Production validation refused while KANADE_CLIENT_DEMO=1"
 version = pkg_contract.expected_version(root)
-info = pkg_contract.check_info_plist_bytes((app / "Contents/Info.plist").read_bytes(), version)
+info = pkg_contract.check_info_plist_bytes((app / "Contents/Info.plist").read_bytes(), version, require_lifecycle=True)
 binary = app / "Contents/MacOS" / info["CFBundleExecutable"]
 pkg_contract.check_arm64_macho_bytes(binary.read_bytes(), binary.name)
 arch = subprocess.check_output(
