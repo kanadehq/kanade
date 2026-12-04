@@ -99,6 +99,8 @@ pub struct Response {
     pub launched: bool,
 }
 pub fn configure(stream: &UnixStream) -> io::Result<()> {
+    // Darwin accepted sockets inherit the listener's O_NONBLOCK; framing relies
+    // on bounded blocking reads, so restore blocking mode before the timeouts.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))
@@ -150,10 +152,21 @@ mod tests {
     }
 
     #[test]
-    fn configured_nonblocking_stream_receives_split_frame() {
-        let (mut reader, mut writer) = UnixStream::pair().unwrap();
-        reader.set_nonblocking(true).unwrap();
+    fn accepted_stream_receives_split_frame_from_nonblocking_listener() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("split.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&endpoint).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut writer = UnixStream::connect(&endpoint).unwrap();
+        let (mut reader, _) = listener.accept().unwrap();
+        let flags = |s: &UnixStream| {
+            let flags = unsafe { libc::fcntl(s.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            flags & libc::O_NONBLOCK
+        };
+        assert_ne!(flags(&reader), 0);
         configure(&reader).unwrap();
+        assert_eq!(flags(&reader), 0);
         let bytes = serde_json::to_vec(&42u32).unwrap();
         writer
             .write_all(&(bytes.len() as u32).to_be_bytes())
