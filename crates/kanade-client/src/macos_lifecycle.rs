@@ -91,6 +91,13 @@ pub fn prepare() -> io::Result<bool> {
     if !installed {
         return Ok(true);
     } // Developer builds are not managed instances.
+    // A Finder-copied developer bundle at the conventional path is not a
+    // managed pkg installation. Never register it as a controllable instance.
+    use std::os::unix::fs::MetadataExt;
+    let image = std::fs::symlink_metadata(macos::EXECUTABLE)?;
+    if image.is_file() && image.uid() != 0 {
+        return Ok(true);
+    }
     let token = macos::current()?;
     macos::identity(token, Path::new(macos::EXECUTABLE))?;
     if args.iter().any(|a| a == "--disable-autostart") {
@@ -276,9 +283,20 @@ fn worker() -> io::Result<()> {
                 continue;
             }
             if ready == 0 {
-                return Ok(());
+                if stopped {
+                    return Ok(());
+                }
+                connection = None;
+                continue;
             }
-            let request: Request = macos::receive(s)?;
+            let request: Request = match macos::receive(s) {
+                Ok(request) => request,
+                Err(_) if !stopped => {
+                    connection = None;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let mut launched = false;
             match request {
                 Request::Observe => {}
@@ -308,15 +326,26 @@ fn worker() -> io::Result<()> {
                     )?;
                     return Ok(());
                 }
-                Request::Release => return Ok(()),
+                Request::Release => {
+                    if stopped {
+                        return Ok(());
+                    }
+                    connection = None;
+                    continue;
+                }
             }
-            macos::send(
+            if let Err(error) = macos::send(
                 s,
                 &Response {
                     presence: p,
                     launched,
                 },
-            )?;
+            ) {
+                if stopped {
+                    return Err(error);
+                }
+                connection = None;
+            }
         }
     })();
     let _ = std::fs::remove_file(endpoint);

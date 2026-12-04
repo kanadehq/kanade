@@ -705,13 +705,14 @@ pub(crate) async fn run_agent() -> Result<()> {
     {
         // Provision the stable machine gate without altering any durable
         // closure left by a transaction. No Client process is touched here.
-        if unsafe { libc::geteuid() } == 0 {
-            kanade_shared::client_lifecycle::gate::Gate::open(
+        if unsafe { libc::geteuid() } == 0
+            && let Err(error) = kanade_shared::client_lifecycle::gate::Gate::open(
                 std::path::Path::new(kanade_shared::client_lifecycle::gate::DIRECTORY),
                 0,
                 true,
             )
-            .context("initialize Client launch exclusion")?;
+        {
+            tracing::warn!(%error, "Client launch exclusion unavailable; Client updates will defer");
         }
     }
     #[cfg(target_os = "macos")]

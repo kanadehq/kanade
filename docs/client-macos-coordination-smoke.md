@@ -41,14 +41,18 @@ root Agent の再起動を要求しないことを確認する。試験のため
 しない。初回 provisioning と競合する起動は下記の handler 分岐と isolated flock 試験で確認する。
 この分岐が終わったら clean snapshot に戻す。
 
+別 snapshot で管理者が `.app` を Finder から Applications にコピーし、
+ユーザー所有の executable のまま手動起動できること、管理対象 helper として登録されないことを確認する。
+不適合な gate が存在する別 snapshot では Agent の通常起動が成功し、Client 更新のみが延期されることを確認する。
+
 ## handler の新規導入・更新・no-op・rollback
 
 1. bundle、OS receipt、managed receipt が全て無い snapshot で harness の旧版 install を実行。
    `installed_verified` と GUI `not_launched` を別々に確認する。初回導入から未稼働 session を
    勝手に起動してはならない。root:wheel、mode/ACL、bundle version、pkgutil receipt を確認する。
 2. 標準 GUI user A で Client を開き、helper の存在と同 UID/session・親子関係を記録する。
-   user B に切り替えて同様に開く。helper 起動後に VM を一度 lock/unlock し、
-   unlock 通知と現在の lock snapshot の両方が得られた B で新版更新を実行する。
+   user B に切り替えて同様に開く。helper 起動後に lock/unlock を行わず、
+   現在の lock snapshot が明示的に unlocked の B で新版更新を実行する。
    snapshot が得られない OS では unknown として復帰ゼロを期待し、対応を未確認と記録する。
    closure 保存後は新規/second-instance/deep-link/既存 emergency fallback の表示が抑止されること、
    A/B の検証済み instance だけが停止すること、非 active の A が復帰しないことを確認する。
@@ -61,7 +65,8 @@ root Agent の再起動を要求しないことを確認する。試験のため
    lock、logout、SSH/headless、helper 失効/応答遅延、legacy/未登録 Client をそれぞれ試す。
    該当 session の自動復帰はゼロ、未登録 instance がある場合は停止自体がゼロであることを確認する。
    Quit と opt-out の marker は独立して保持され、手動起動だけが当該 session の Quit を解除する。
-   discovery 中断後も GUI が残るケースでは、helper 切断後の明示 Quit が完了することを確認する。
+   discovery 中断後も GUI が残るケースでは、未登録 instance を終了した後の再試行で
+   残った GUI が再び登録済みとして認識されることと、明示 Quit が完了することを確認する。
 6. graceful timeout/escalation や PID 再利用の native 試験は VM 内の test-owned synthetic app
    だけで行う。basename が同じ別 executable、変わった inode/token、別 UID/session、
    任意 caller PID を signal 対象にしないことを記録する。偽 adapter の結果で代用した項目は

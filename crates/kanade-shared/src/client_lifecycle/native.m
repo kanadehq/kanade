@@ -92,16 +92,18 @@ int kl_signal(audit_token_t *token, int signal) {
 
 @interface KLPresence : NSObject
 @property BOOL unlocked;
+@property BOOL initialSnapshotPending;
 @end
 @implementation KLPresence
-- (void)locked:(NSNotification *)note { (void)note; self.unlocked = NO; }
-- (void)unlocked:(NSNotification *)note { (void)note; self.unlocked = YES; }
-- (void)inactive:(NSNotification *)note { (void)note; self.unlocked = NO; }
+- (void)locked:(NSNotification *)note { (void)note; self.initialSnapshotPending = NO; self.unlocked = NO; }
+- (void)unlocked:(NSNotification *)note { (void)note; self.initialSnapshotPending = NO; self.unlocked = YES; }
+- (void)inactive:(NSNotification *)note { (void)note; self.initialSnapshotPending = NO; self.unlocked = NO; }
 @end
 static KLPresence *presence;
 void kl_presence_init(void) {
     @autoreleasepool {
         presence = [KLPresence new]; // Initially UNKNOWN, never infer unlocked.
+        presence.initialSnapshotPending = YES;
         NSDistributedNotificationCenter *distributed = NSDistributedNotificationCenter.defaultCenter;
         [distributed addObserver:presence selector:@selector(locked:) name:@"com.apple.screenIsLocked" object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
         [distributed addObserver:presence selector:@selector(unlocked:) name:@"com.apple.screenIsUnlocked" object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
@@ -110,10 +112,12 @@ void kl_presence_init(void) {
         [workspace addObserver:presence selector:@selector(inactive:) name:NSWorkspaceWillSleepNotification object:nil];
     }
 }
-void kl_presence_invalidate(void) { presence.unlocked = NO; }
+void kl_presence_invalidate(void) { presence.initialSnapshotPending = NO; presence.unlocked = NO; }
 int kl_presence_poll(void) {
     @autoreleasepool {
         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        BOOL initial = presence.initialSnapshotPending;
+        presence.initialSnapshotPending = NO;
         SecuritySessionId sid = 0;
         SessionAttributeBits attributes = 0;
         audit_token_t token;
@@ -133,6 +137,9 @@ int kl_presence_poll(void) {
         // alone cannot authorize restore after a missed transition.
         NSNumber *locked = dict[@"CGSSessionScreenIsLocked"];
         if (!active || ![locked isKindOfClass:NSNumber.class] || locked.boolValue) { presence.unlocked = NO; return 0; }
+        // A positive, current startup snapshot seeds the initial state only.
+        // After invalidation a fresh unlock notification is still required.
+        if (initial) presence.unlocked = YES;
         return presence.unlocked ? 1 : 0;
     }
 }
