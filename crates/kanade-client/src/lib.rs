@@ -9,6 +9,7 @@ pub mod paths;
 /// Conservative automatic notification routing (never KLP authorization).
 pub mod session;
 pub mod startup;
+pub mod ubuntu_gui;
 pub mod window_size;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
