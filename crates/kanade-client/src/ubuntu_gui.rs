@@ -70,10 +70,18 @@ pub fn session_evidence(
     }
     // Count before considering activity, locality, seat0 or lock state. A
     // background, remote or seatless GUI session must not win by exclusion.
-    let mut candidates = sessions.iter().filter(|s| {
-        s.target.uid == uid && matches!(s.session_type, SessionType::X11 | SessionType::Wayland)
+    let mut candidates = sessions.iter().filter_map(|s| {
+        if s.target.uid != uid {
+            return None;
+        }
+        let environment = match s.session_type {
+            SessionType::X11 => Environment::Ubuntu2404X86_64GnomeX11,
+            SessionType::Wayland => Environment::Ubuntu2404X86_64GnomeWayland,
+            SessionType::Other => return None,
+        };
+        Some((s, environment))
     });
-    let Some(session) = candidates.next() else {
+    let Some((session, environment)) = candidates.next() else {
         evidence.unique = Verification::Rejected;
         return evidence;
     };
@@ -83,11 +91,7 @@ pub fn session_evidence(
     }
     SessionEvidence {
         target: Some(session.target.clone()),
-        environment: match session.session_type {
-            SessionType::X11 => Environment::Ubuntu2404X86_64GnomeX11,
-            SessionType::Wayland => Environment::Ubuntu2404X86_64GnomeWayland,
-            SessionType::Other => Environment::Unsupported,
-        },
+        environment,
         seat0: if session.seat.as_deref() == Some("seat0") {
             Verification::Verified
         } else {
@@ -370,6 +374,16 @@ mod tests {
         let resolve = |sessions: &[LoginSession]| {
             session_evidence(target.uid, Verified, sessions, Freshness::Current)
         };
+        for supported_host in [Unknown, Rejected] {
+            let facts = session_evidence(
+                target.uid,
+                supported_host,
+                &[session("gui")],
+                Freshness::Current,
+            );
+            assert_eq!(facts.environment, Environment::Unsupported);
+            assert_ne!(facts.delivery(&target), AutomaticDelivery::Eligible);
+        }
         for session_type in [SessionType::X11, SessionType::Wayland] {
             let good = LoginSession {
                 session_type,
@@ -485,5 +499,35 @@ mod tests {
             Readable("[Desktop Entry]\nHidden=true")
         ));
         assert!(!autostart_enabled(Absent, Absent));
+        assert!(!autostart_enabled(Absent, Unverified));
+    }
+
+    #[test]
+    fn malformed_user_override_never_falls_back_to_enabled_package_entry() {
+        let system = Readable("[Desktop Entry]\nExec=kanade-client --tray");
+        for malformed in [
+            "[Desktop Entry]\nExec=client\n[]",
+            "[Desktop Entry]\nExec=client\n[Bad[Group]]",
+            "[Desktop Entry]\nExec=client\n[Desktop Entry]\nHidden=false",
+            "Hidden=false\n[Desktop Entry]\nExec=client",
+            "[Desktop Entry]\nExec=client\n=false",
+            "[Desktop Entry]\nExec=client\nInvalid Key=false",
+            "[Desktop Entry]\nExec=client\0",
+            "[Desktop Entry]\nName=Client",
+        ] {
+            assert!(
+                !autostart_enabled(Readable(malformed), system),
+                "{malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_opt_in_and_other_groups_are_interpreted_independently() {
+        let system = Readable("[Desktop Entry]\nHidden=true");
+        let user = Readable(
+            "# User override\n\n[Desktop Entry]\nExec=client\nHidden=false\nX-GNOME-Autostart-enabled=true\n[Desktop Action Test]\nHidden=true",
+        );
+        assert!(autostart_enabled(user, system));
     }
 }
