@@ -33,6 +33,78 @@ fn concordant(evidence: &[Verification]) -> Verification {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionType {
+    X11,
+    Wayland,
+    Other,
+}
+
+/// One session from a complete, trusted logind-style enumeration.
+/// Lock evidence from the desktop helper must refer to the same target.
+#[derive(Debug)]
+pub struct LoginSession {
+    pub target: GuiTarget,
+    pub seat: Option<String>,
+    pub session_type: SessionType,
+    pub local: Verification,
+    pub active: Verification,
+    pub graphical_user: Verification,
+    pub logind_unlocked: Verification,
+    pub desktop_unlocked: Verification,
+}
+
+pub fn session_evidence(
+    uid: u32,
+    supported_host: Verification,
+    sessions: &[LoginSession],
+    freshness: Freshness,
+) -> SessionEvidence {
+    let mut evidence = SessionEvidence {
+        freshness,
+        ..Default::default()
+    };
+    if supported_host != Verification::Verified {
+        evidence.environment = Environment::Unsupported;
+        return evidence;
+    }
+    // Count before considering activity, locality, seat0 or lock state. A
+    // background GUI session or one on another seat must not win by exclusion.
+    let mut candidates = sessions.iter().filter(|s| {
+        s.target.uid == uid
+            && s.seat.is_some()
+            && matches!(s.session_type, SessionType::X11 | SessionType::Wayland)
+    });
+    let Some(session) = candidates.next() else {
+        evidence.unique = Verification::Rejected;
+        return evidence;
+    };
+    if candidates.next().is_some() {
+        evidence.unique = Verification::Rejected;
+        return evidence;
+    }
+    SessionEvidence {
+        target: Some(session.target.clone()),
+        environment: match session.session_type {
+            SessionType::X11 => Environment::Ubuntu2404X86_64GnomeX11,
+            SessionType::Wayland => Environment::Ubuntu2404X86_64GnomeWayland,
+            SessionType::Other => Environment::Unsupported,
+        },
+        seat0: if session.seat.as_deref() == Some("seat0") {
+            Verification::Verified
+        } else {
+            Verification::Rejected
+        },
+        local: session.local,
+        active: session.active,
+        graphical_user: session.graphical_user,
+        unique: Verification::Verified,
+        logind_unlocked: session.logind_unlocked,
+        desktop_unlocked: session.desktop_unlocked,
+        freshness,
+    }
+}
+
 impl SessionEvidence {
     pub fn delivery(&self, target: &GuiTarget) -> AutomaticDelivery {
         automatic_delivery(
@@ -81,7 +153,7 @@ pub struct GuiPrerequisites {
     pub gui_build: bool,
 }
 
-pub const SHIM_DIAGNOSTIC: &str = "Ubuntu GUI target: Ubuntu 24.04 x86_64 GNOME (X11 or Wayland); requires WebKitGTK 4.1, a graphical runtime and a GUI-enabled build (not yet provided).";
+pub const SHIM_DIAGNOSTIC: &str = "Ubuntu GUI target: Ubuntu 24.04 x86_64 GNOME (X11 or Wayland); requires libwebkit2gtk-4.1-0 (WebKitGTK 4.1), libgtk-3-0t64 (GTK 3), a graphical runtime and a GUI-enabled build (not yet provided).";
 
 impl GuiPrerequisites {
     /// Manual GUI use does not require automatic delivery eligibility.
@@ -94,10 +166,10 @@ impl GuiPrerequisites {
             missing.push("Ubuntu 24.04 x86_64 GNOME (X11 or Wayland)");
         }
         if self.webkitgtk != Verification::Verified {
-            missing.push("WebKitGTK 4.1");
+            missing.push("libwebkit2gtk-4.1-0");
         }
         if self.graphical_runtime != Verification::Verified {
-            missing.push("graphical runtime");
+            missing.push("libgtk-3-0t64 (graphical runtime)");
         }
         if !self.gui_build {
             missing.push("GUI-enabled build");
@@ -281,9 +353,81 @@ mod tests {
     }
 
     #[test]
+    fn enumeration_requires_one_seated_gui_session_of_the_uid() {
+        use Verification::*;
+        let session = |id: &str| LoginSession {
+            target: GuiTarget {
+                uid: 1001,
+                session_id: id.into(),
+            },
+            seat: Some("seat0".into()),
+            session_type: SessionType::Wayland,
+            local: Verified,
+            active: Verified,
+            graphical_user: Verified,
+            logind_unlocked: Verified,
+            desktop_unlocked: Verified,
+        };
+        let target = session("gui").target;
+        let resolve = |sessions: &[LoginSession]| {
+            session_evidence(target.uid, Verified, sessions, Freshness::Current)
+        };
+        for session_type in [SessionType::X11, SessionType::Wayland] {
+            let good = LoginSession {
+                session_type,
+                ..session("gui")
+            };
+            let mut foreign = session("foreign");
+            foreign.target.uid += 1;
+            let tty = LoginSession {
+                session_type: SessionType::Other,
+                ..session("tty")
+            };
+            let headless = LoginSession {
+                seat: None,
+                ..session("headless")
+            };
+            assert_eq!(
+                resolve(&[good, foreign, tty, headless]).delivery(&target),
+                AutomaticDelivery::Eligible
+            );
+        }
+        for second in [
+            session("other"),
+            LoginSession {
+                active: Rejected,
+                seat: Some("seat1".into()),
+                ..session("background")
+            },
+            session("gui"),
+        ] {
+            let evidence = resolve(&[session("gui"), second]);
+            assert_eq!(evidence.unique, Rejected);
+            assert!(evidence.target.is_none());
+        }
+        assert!(resolve(&[]).target.is_none());
+        assert_ne!(
+            resolve(&[LoginSession {
+                desktop_unlocked: Unknown,
+                ..session("gui")
+            }])
+            .delivery(&target),
+            AutomaticDelivery::Eligible
+        );
+    }
+
+    #[test]
     fn prerequisites_distinguish_manual_gui_from_automatic_session_policy() {
         let mut facts = GuiPrerequisites::default();
-        assert_eq!(facts.missing().len(), 4);
+        assert_eq!(
+            facts.missing(),
+            [
+                "Ubuntu 24.04 x86_64 GNOME (X11 or Wayland)",
+                "libwebkit2gtk-4.1-0",
+                "libgtk-3-0t64 (graphical runtime)",
+                "GUI-enabled build",
+            ]
+        );
         for environment in [
             Environment::Ubuntu2404X86_64GnomeX11,
             Environment::Ubuntu2404X86_64GnomeWayland,
