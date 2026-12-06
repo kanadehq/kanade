@@ -69,11 +69,9 @@ pub fn session_evidence(
         return evidence;
     }
     // Count before considering activity, locality, seat0 or lock state. A
-    // background GUI session or one on another seat must not win by exclusion.
+    // background, remote or seatless GUI session must not win by exclusion.
     let mut candidates = sessions.iter().filter(|s| {
-        s.target.uid == uid
-            && s.seat.is_some()
-            && matches!(s.session_type, SessionType::X11 | SessionType::Wayland)
+        s.target.uid == uid && matches!(s.session_type, SessionType::X11 | SessionType::Wayland)
     });
     let Some(session) = candidates.next() else {
         evidence.unique = Verification::Rejected;
@@ -353,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn enumeration_requires_one_seated_gui_session_of_the_uid() {
+    fn enumeration_requires_unique_gui_session_on_seat0() {
         use Verification::*;
         let session = |id: &str| LoginSession {
             target: GuiTarget {
@@ -385,6 +383,7 @@ mod tests {
             };
             let headless = LoginSession {
                 seat: None,
+                session_type: SessionType::Other,
                 ..session("headless")
             };
             assert_eq!(
@@ -399,13 +398,32 @@ mod tests {
                 seat: Some("seat1".into()),
                 ..session("background")
             },
+            LoginSession {
+                seat: None,
+                session_type: SessionType::X11,
+                local: Rejected,
+                ..session("remote")
+            },
+            LoginSession {
+                seat: None,
+                ..session("seatless")
+            },
             session("gui"),
         ] {
             let evidence = resolve(&[session("gui"), second]);
             assert_eq!(evidence.unique, Rejected);
             assert!(evidence.target.is_none());
+            assert_ne!(evidence.delivery(&target), AutomaticDelivery::Eligible);
         }
         assert!(resolve(&[]).target.is_none());
+        assert_ne!(
+            resolve(&[LoginSession {
+                seat: None,
+                ..session("gui")
+            }])
+            .delivery(&target),
+            AutomaticDelivery::Eligible
+        );
         assert_ne!(
             resolve(&[LoginSession {
                 desktop_unlocked: Unknown,
