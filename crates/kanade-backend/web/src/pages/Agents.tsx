@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, AlertTriangle, CalendarClock, ChevronDown, Download, History, Loader2, MonitorPlay, Play, Plus, ScrollText, Server, Settings2, Trash2, Upload, Users, X } from 'lucide-react';
+import { Activity, AlertTriangle, CalendarClock, ChevronDown, Download, History, Loader2, MonitorPlay, Play, Plus, ScrollText, Server, Settings2, Terminal, Trash2, Upload, Users, X } from 'lucide-react';
 import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -1374,6 +1374,14 @@ export function Agents() {
                           {t('actions.facts')}
                         </Link>
                       </DropdownMenuItem>
+                      {canSee('run') && (
+                        <DropdownMenuItem asChild>
+                          <Link to={`/run?pc=${encodeURIComponent(a.pc_id)}`}>
+                            <Terminal className="size-4 shrink-0" />
+                            {t('actions.openRun')}
+                          </Link>
+                        </DropdownMenuItem>
+                      )}
                       {canSee('exec') && (
                         <DropdownMenuItem asChild>
                           <Link to={`/exec?pc=${encodeURIComponent(a.pc_id)}`}>

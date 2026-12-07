@@ -115,6 +115,7 @@
     "menu": "操作",
     "menuAria": "{{pcId}} の操作メニューを開く",
     "facts": "facts",
+    "openRun": "実行画面を開く",
     "runJob": "ジョブを実行",
     "viewActivity": "アクティビティを見る",
     "viewEvents": "イベントを見る",

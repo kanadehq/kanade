@@ -1117,6 +1117,30 @@ mod capture_tests {
 
     #[test]
     fn launch_handle_list_excludes_other_jobs_pipes() {
+        // Other tests may launch processes with blanket handle inheritance.
+        // Run the pipe lifetime assertion in its own test process so only
+        // the launch under test can inherit the unrelated writer.
+        const ISOLATED: &str = "KANADE_TEST_ISOLATED_HANDLE_LIST";
+        if std::env::var_os(ISOLATED).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process_as_user::capture_tests::launch_handle_list_excludes_other_jobs_pipes",
+                    "--nocapture",
+                ])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "isolated handle list test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         use windows::Win32::System::Threading::CreateProcessW;
         let (_out_read, out_write) = make_inheritable_pipe().unwrap();
         let (other_read, other_write) = make_inheritable_pipe().unwrap();

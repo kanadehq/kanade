@@ -2,7 +2,7 @@ import { useMutation } from '@tanstack/react-query';
 import { Loader2, Play } from 'lucide-react';
 import { useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 
 import { ErrorCard } from '@/components/ErrorCard';
 import { ExitCodeBadge } from '@/components/ExitCodeBadge';
@@ -37,7 +37,9 @@ export function Run() {
   const { hasRole } = useAuth();
   const confirm = useConfirm();
   const canOperate = hasRole('operator');
-  const [pcId, setPcId] = useState('');
+  const [searchParams] = useSearchParams();
+  // Seed once, as on Exec: later picker edits must not be overwritten by the URL.
+  const [pcId, setPcId] = useState(() => searchParams.get('pc') ?? '');
   const [shell, setShell] = useState('powershell');
   const [runAs, setRunAs] = useState<RunAsValue>('system');
   const [timeout, setTimeout] = useState(60);
