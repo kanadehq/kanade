@@ -55,7 +55,7 @@ fn prepare_cold_start(
     intent: crate::startup::StartupIntent,
 ) -> io::Result<Reader> {
     let lease = evaluate_cold_start(directory, owner, paths, session, intent)?;
-    if !intent.tray
+    if intent.manual()
         && let Err(error) = crate::macos_storage::quit_marker_name(session)
             .and_then(|name| crate::macos_storage::lifecycle_marker_at(paths, &name, Some(false)))
     {
@@ -576,6 +576,16 @@ mod tests {
         writer.finish().unwrap();
         std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(crate::macos_storage::session_quit_at(&paths, 9).unwrap());
+        for args in [
+            vec!["--show-notification", "id"],
+            vec!["--resurface"],
+            vec!["kanade-client://show?id=id"],
+        ] {
+            let intent =
+                StartupIntent::from_args(&args.into_iter().map(String::from).collect::<Vec<_>>());
+            assert!(prepare_cold_start(&directory, owner, &paths, 9, intent).is_ok());
+            assert!(crate::macos_storage::session_quit_at(&paths, 9).unwrap());
+        }
         assert!(prepare_cold_start(&directory, owner, &paths, 9, manual).is_ok());
         assert!(!crate::macos_storage::session_quit_at(&paths, 9).unwrap());
         drop(lease);

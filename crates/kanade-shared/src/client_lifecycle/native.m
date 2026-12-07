@@ -156,6 +156,8 @@ int kl_presence_poll(void) {
         // Poll the lock snapshot as an additional conservative check. Absence
         // of this undocumented key does not establish unlocked. Notifications
         // alone cannot authorize restore after a missed transition.
+        // A missing key therefore prevents both initial snapshot seeding and
+        // later restoration, even following an unlock notification.
         NSNumber *locked = dict[@"CGSSessionScreenIsLocked"];
         if (!active || ![locked isKindOfClass:NSNumber.class] || locked.boolValue) { presence.unlocked = NO; return 0; }
         // A positive, current startup snapshot seeds the initial state only.

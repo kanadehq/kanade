@@ -368,6 +368,24 @@ mod tests {
     }
     #[test]
     fn payload_only_startup_and_first_provisioning_share_exclusion() {
+        // A parallel test spawning a child can transiently inherit the reader's
+        // open file description before exec closes its CLOEXEC descriptor.
+        // Test the immediate release on drop in a process that spawns no children.
+        const CHILD: &str = "KANADE_GATE_BOOTSTRAP_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "client_lifecycle::gate::tests::payload_only_startup_and_first_provisioning_share_exclusion"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let t = tempfile::tempdir().unwrap();
         let bootstrap = t.path().canonicalize().unwrap();
         let root = bootstrap.join("new-gate");

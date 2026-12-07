@@ -62,6 +62,8 @@ fn main() {
 )))]
 fn main() {
     eprintln!("kanade-client GUI requires Windows or Apple Silicon macOS 14+ in this build.");
+    #[cfg(target_os = "linux")]
+    eprintln!("{}", kanade_client::ubuntu_gui::SHIM_DIAGNOSTIC);
     std::process::exit(1);
 }
 

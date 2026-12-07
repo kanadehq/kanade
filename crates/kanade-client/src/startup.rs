@@ -90,6 +90,11 @@ pub enum ExistingInstanceAction {
 }
 
 impl StartupIntent {
+    /// Explicit application launch, not a notification activation.
+    pub fn manual(self) -> bool {
+        !(self.tray || self.notification || self.resurface || self.deep_link)
+    }
+
     /// Unix argv policy; Windows wiring deliberately retains its legacy tray
     /// handling. URL-open adapters may supply deep_link separately.
     pub fn from_args(args: &[String]) -> Self {
@@ -307,5 +312,20 @@ mod argv_tests {
                 action
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_manual_start_clears_quit_intent() {
+    assert!(StartupIntent::from_args(&[]).manual());
+    for args in [
+        vec!["--tray"],
+        vec!["--show-notification", "id"],
+        vec!["--resurface"],
+        vec!["kanade-client://show?id=id"],
+    ] {
+        let args: Vec<_> = args.into_iter().map(String::from).collect();
+        assert!(!StartupIntent::from_args(&args).manual());
     }
 }

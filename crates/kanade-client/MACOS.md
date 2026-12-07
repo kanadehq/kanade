@@ -174,10 +174,10 @@ needs upstream (kata-managed) release-workflow work; this repo only uploads a
 * **Same-commit `.app` rebuild reproducibility:** Not verified or claimed; only
   payload and semantic metadata reproducibility from the same `.app` input is
   covered here.
-* **Automatic startup is not implemented:** There is no LaunchAgent, session
-  helper or opt-out store, so this package does not enable login start and must
-  not be described as doing so. Later integration owns the Aqua `--tray`
-  LaunchAgent, session helper and opt-out (SPEC 2.11.7.4).
+* **Automatic login startup is not implemented:** The local update lifecycle
+  now includes a launch gate, session-presence helper, independent opt-out
+  and Quit markers, rollback and conditional restoration. It does not install
+  a LaunchAgent or enable login start for all GUI users (SPEC 2.11.7.4).
 * **Clean macOS 14 acceptance not run:** Real `installer` execution and receipt
   generation on a clean macOS 14 hardware/VM host, Gatekeeper behavior, GUI
   session, KLP against an installed agent, update/uninstall and session/opt-out
@@ -247,3 +247,8 @@ a newer build host plus a deployment-target check does not prove that acceptance
 
 CI validates compilation and bundle structure, not a real GUI session, KLP access
 to an installed agent, Gatekeeper approval, notification delivery or fleet rollout.
+
+## Local Client lifecycle acceptance (SPEC 2.13.8.4 Tasks 6 and 8a)
+
+See the [local Client lifecycle acceptance checklist](../../docs/client-gui-lifecycle-acceptance.md)
+for deterministic policy coverage and outstanding macOS and Ubuntu real-host checks.
