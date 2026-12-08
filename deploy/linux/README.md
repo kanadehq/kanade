@@ -256,7 +256,7 @@ Same collect-then-install model, for the **agent** (`bundle-agent.sh` /
 systemd service). Unlike the backend bundle there is nothing to fetch
 (no NATS/Caddy), so it is **arch-agnostic** — you pass the `kanade-agent`
 binary matching the target's architecture
-(`kanade-agent-<arch>-unknown-linux-musl` from a Release).
+(`kanade-agent` inside `kanade-agent-<arch>-unknown-linux-musl.tar.gz` from a Release).
 
 ```bash
 # On a box with internet — collect the agent binary + config + unit:

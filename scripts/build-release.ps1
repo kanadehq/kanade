@@ -194,7 +194,7 @@ $roleSpec = @{
         # service — so `BinaryOnly` stages just the .exe and skips the
         # config / deploy-script resolve + copy. The GitHub-Releases
         # download path keys off `Crate`, so the asset still resolves to
-        # `kanade-client-x86_64-pc-windows-msvc.exe` like the others.
+        # `kanade-client-x86_64-pc-windows-msvc.zip` like the others.
         Crate       = 'kanade-client'
         ExeName     = 'kanade-client.exe'
         BinaryOnly  = $true
@@ -412,18 +412,15 @@ Original error: $($_.Exception.Message)
                 if ($gotZip) {
                     $extractDir = Join-Path $dlTemp 'unzipped'
                     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
-                    $exeSrc = Get-ChildItem -Path $extractDir -Recurse -Filter $exeName |
-                              Select-Object -First 1
-                    if (-not $exeSrc) {
-                        # Archive may name the bin differently than the deploy
-                        # filename; fall back to the sole .exe inside.
-                        $exeSrc = Get-ChildItem -Path $extractDir -Recurse -Filter '*.exe' |
-                                  Select-Object -First 1
+                    $exeSrc = Join-Path $extractDir $exeName
+                    if (-not (Test-Path -LiteralPath $exeSrc -PathType Leaf)) {
+                        # Older tags contain the target-suffixed executable.
+                        $exeSrc = Join-Path $extractDir $exeAsset
                     }
-                    if (-not $exeSrc) {
-                        throw "No .exe found inside $zipAsset after extraction (expected '$exeName')."
+                    if (-not (Test-Path -LiteralPath $exeSrc -PathType Leaf)) {
+                        throw "No expected executable found inside $zipAsset after extraction."
                     }
-                    Copy-Item $exeSrc.FullName $exeDst -Force
+                    Copy-Item -LiteralPath $exeSrc -Destination $exeDst -Force
                 }
             }
             finally {

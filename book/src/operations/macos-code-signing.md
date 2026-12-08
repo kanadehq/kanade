@@ -21,9 +21,10 @@ for a launchd-run command-line tool.
   into an ephemeral keychain and signs each binary:
   `codesign --force --sign <sha1> --keychain <kc> --identifier <id> -r="designated => identifier \"<id>\" and certificate leaf = H\"<sha1>\"" --timestamp=none <bin>`
 - **Post-package verification (`verify-dist` hook)**: Runs after packaging and
-  before uploading artifacts. This step is strictly **secretless**: it unpacks
-  the shipped `dist/*.tar.gz` and verifies the binaries against the pinned
-  fingerprint in `deploy/macos/signing-cert.sha1`.
+  before uploading artifacts. This step is strictly **secretless**: each
+  `dist/<bin>-<target>.tar.gz` must contain exactly one regular executable
+  named `<bin>` (not `<bin>-<target>`). The helper verifies that binary against
+  the pinned fingerprint in `deploy/macos/signing-cert.sha1`.
 - **Integrity checks**:
   - `codesign --verify --strict -v` ensures Mach-O code directory validity.
   - Designated requirement verification checks that the binary specifies

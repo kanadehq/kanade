@@ -4978,6 +4978,10 @@ msgstr "リポジトリには `kanade-agent` などの macOS バイナリを **�
 msgid "Invoking `verify-dist` checks the unpacked `.tar.gz`. A future workflow integration must run it before upload and propagate failure to the release gate; the current workflow does not run this check."
 msgstr "`verify-dist` を呼ぶと展開した `.tar.gz` を検査します。将来の workflow 連携ではアップロード前に実行し、失敗をリリースの gate へ伝える必要があります。現行 workflow はこの検査を行いません。"
 
+#: src/operations/macos-code-signing.md:23
+msgid "**Post-package verification (`verify-dist` hook)**: Runs after packaging and before uploading artifacts. This step is strictly **secretless**: each `dist/<bin>-<target>.tar.gz` must contain exactly one regular executable named `<bin>` (not `<bin>-<target>`). The helper verifies that binary against the pinned fingerprint in `deploy/macos/signing-cert.sha1`."
+msgstr "**梱包後の検証（`verify-dist` hook）**: 梱包後、成果物をアップロードする前に実行します。この処理は厳密に **secret 不要** です。各 `dist/<bin>-<target>.tar.gz` は `<bin>` という名前（`<bin>-<target>` ではない）の通常の実行可能ファイルを正確に1つ含む必要があります。補助スクリプトは `deploy/macos/signing-cert.sha1` に固定された fingerprint に対して、そのバイナリを検証します。"
+
 #: src/operations/macos-code-signing.md:33
 msgid "When invoked without secrets and without a pinned certificate, the helper prints a notice and skips. A pinned certificate with missing secrets fails. With only one of the two secrets, or on any import/sign/verify failure, the helper returns nonzero."
 msgstr "secret も証明書 pin もない場合、補助スクリプトは通知してスキップします。証明書 pin があるのに secret がなければ失敗します。secret が片方だけ、または import / 署名 / 検証が失敗した場合も非ゼロを返します。"

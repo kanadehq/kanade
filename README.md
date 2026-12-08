@@ -70,6 +70,12 @@ upload. It requires each binary's `--version` to exit successfully and report
 the expected product/version; missing artifacts/tools, SIGILL, and timeouts fail
 the gate.
 
+Release assets retain the target triple in their filenames
+(`<bin>-<target>.tar.gz` or `<bin>-<target>.zip`), but contain exactly one
+regular executable named `<bin>` (Unix) or `<bin>.exe` (Windows).
+The macOS native CLI installer requires this layout; older archives with
+target-suffixed members are not accepted by that installer.
+
 To check trusted, locally built release archives:
 
 ```sh
