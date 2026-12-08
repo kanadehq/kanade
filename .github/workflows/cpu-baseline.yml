@@ -30,7 +30,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools qemu-user
       - name: Test release archive contract
-        run: python3 -m unittest discover -s scripts/ci -p test_release_archive.py
+        run: python3 -I scripts/ci/test_release_archive.py
       - uses: Swatinem/rust-cache@v2.9.2
         with:
           shared-key: cpu-baseline-musl

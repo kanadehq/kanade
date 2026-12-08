@@ -244,11 +244,11 @@ mod tests {
         assert_eq!(extract_cli_member(&dup), Err(ArchiveError::ExtraMember));
         let extra = build(&[
             (EXPECTED_MEMBER, b'0', 0o755, "", b"a"),
-            ("._kanade-aarch64-apple-darwin", b'0', 0o644, "", b"meta"),
+            ("._kanade", b'0', 0o644, "", b"meta"),
         ]);
         assert_eq!(extract_cli_member(&extra), Err(ArchiveError::ExtraMember));
         let first_junk = build(&[
-            ("._kanade-aarch64-apple-darwin", b'0', 0o644, "", b"meta"),
+            ("._kanade", b'0', 0o644, "", b"meta"),
             (EXPECTED_MEMBER, b'0', 0o755, "", b"a"),
         ]);
         assert!(matches!(
