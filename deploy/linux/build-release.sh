@@ -92,8 +92,8 @@ fetch_role_bin() {
 	# Current releases contain the bare name; explicitly selected historical
 	# tags may instead contain the target-suffixed name.
 	local bin="$d/$crate"
-	[ -f "$bin" ] || bin="$d/$crate-$target"
-	[ -f "$bin" ] || { echo "no '$crate' binary found inside $asset" >&2; return 1; }
+	[[ -f "$bin" && ! -L "$bin" ]] || bin="$d/$crate-$target"
+	[[ -f "$bin" && ! -L "$bin" ]] || { echo "no '$crate' binary found inside $asset" >&2; return 1; }
 	chmod +x "$bin"
 	printf '%s\n' "$bin"
 }

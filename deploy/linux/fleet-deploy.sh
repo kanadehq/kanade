@@ -140,8 +140,8 @@ if [ "$MODE" = "update" ]; then
 		curl -fsSL "$url" -o "$work/$asset" || { echo "download failed: $url" >&2; exit 1; }
 		tar -xzf "$work/$asset" -C "$work"
 		elf="$work/kanade-agent"
-		[ -f "$elf" ] || elf="$work/${asset%.tar.gz}"
-		[ -f "$elf" ] || { echo "agent ELF not found inside $asset" >&2; exit 1; }
+		[[ -f "$elf" && ! -L "$elf" ]] || elf="$work/${asset%.tar.gz}"
+		[[ -f "$elf" && ! -L "$elf" ]] || { echo "agent ELF not found inside $asset" >&2; exit 1; }
 	fi
 
 	echo "==> kanade agent publish --version ${ver} <elf>"
