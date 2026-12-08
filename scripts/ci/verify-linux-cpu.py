@@ -16,34 +16,15 @@ import signal
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 from pathlib import Path
+
+from release_archive import read_binary
 
 
 TARGET = "x86_64-unknown-linux-musl"
 BINARIES = ("kanade-agent", "kanade-backend", "kanade")
 CPU = "qemu64,-sse3,-cx16,-lahf-lm"
-
-
-def read_binary(path, name):
-    """Accept only the exact single regular executable, never archive paths."""
-    with tarfile.open(path, "r:gz") as archive:
-        members = archive.getmembers()
-        if len(members) != 1:
-            raise ValueError(f"expected exactly one archive member, found {len(members)}")
-        member = members[0]
-        if member.name != name:
-            raise ValueError(f"unexpected archive member {member.name!r}; expected {name!r}")
-        if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
-            raise ValueError("archive member must be a regular file, not a link or special entry")
-        if not member.mode & 0o111:
-            raise ValueError("archive member is not executable")
-        with archive.extractfile(member) as source:
-            data = source.read()
-        if not data or len(data) != member.size:
-            raise ValueError("empty or truncated archive member")
-        return data
 
 
 def verify_elf(data):
@@ -153,7 +134,7 @@ def main():
             name = f"{binary}-{TARGET}"
             archive = dist / f"{name}.tar.gz"
             try:
-                data = read_binary(archive, name)
+                data = read_binary(archive, binary)
                 verify_elf(data)
                 # The output path and mode come only from us, never tar metadata.
                 executable = Path(tmp) / binary

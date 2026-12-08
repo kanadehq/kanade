@@ -1,10 +1,9 @@
 //! Bounded, in-memory inspection of the admin CLI release archive.
 //!
 //! The release workflow packs exactly one regular file, named
-//! `kanade-aarch64-apple-darwin`, into `kanade-aarch64-apple-darwin.tar.gz`
-//! (`tar czf dist/$stem.tar.gz $stem`). That member is the only thing this
-//! module returns; its *install* name (`kanade`) is a separate, fixed policy
-//! of the installer and is never taken from the archive.
+//! `kanade`, into `kanade-aarch64-apple-darwin.tar.gz`. That member is the
+//! only thing this module returns; its install name is a separate, fixed
+//! policy of the installer and is never taken from the archive.
 //!
 //! Nothing is written to disk here. Every other shape is refused: absolute or
 //! `..` paths, directories, links, devices, FIFOs, duplicate or extra members
@@ -19,7 +18,7 @@ use flate2::read::GzDecoder;
 use tar::EntryType;
 
 /// The single member the release workflow packs for the arm64 macOS CLI.
-pub const EXPECTED_MEMBER: &str = "kanade-aarch64-apple-darwin";
+pub const EXPECTED_MEMBER: &str = "kanade";
 /// Largest accepted `.tar.gz` (compressed) — checked by the caller's size
 /// binding and again here.
 pub const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -207,11 +206,11 @@ mod tests {
     #[test]
     fn traversal_absolute_and_renamed_members_are_refused() {
         for name in [
-            "../kanade-aarch64-apple-darwin",
+            "../kanade",
             "/usr/local/bin/kanade",
-            "./kanade-aarch64-apple-darwin",
-            "kanade",
-            "dir/kanade-aarch64-apple-darwin",
+            "./kanade",
+            "kanade-aarch64-apple-darwin",
+            "dir/kanade",
         ] {
             let a = build(&[(name, b'0', 0o755, "", b"x")]);
             assert!(

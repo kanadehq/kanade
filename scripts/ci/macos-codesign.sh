@@ -120,18 +120,8 @@ case "$mode" in
       [[ -f "$a" ]] || { echo "::error::missing $a"; exit 1; }
       d="$work/x-$bin"; mkdir -p "$d"
       # Only copy the expected regular executable; never follow archive links.
-      python3 - "$a" "$bin-$TARGET" "$d/$bin-$TARGET" <<'PYTHON'
-import shutil
-import sys
-import tarfile
-with tarfile.open(sys.argv[1], 'r:gz') as archive:
-    members = archive.getmembers()
-    if len(members) != 1 or members[0].name != sys.argv[2] or not members[0].isfile():
-        raise SystemExit('archive must contain exactly the expected regular executable')
-    with archive.extractfile(members[0]) as src, open(sys.argv[3], 'wb') as dst:
-        shutil.copyfileobj(src, dst)
-PYTHON
-      verify_bin "$d/$bin-$TARGET" "$(ident_for "$bin")" "$expected_sha"
+      python3 "$(dirname "${BASH_SOURCE[0]}")/release_archive.py" "$a" "$bin" "$d/$bin"
+      verify_bin "$d/$bin" "$(ident_for "$bin")" "$expected_sha"
     done
     echo "all archives carry the expected signature"
     ;;

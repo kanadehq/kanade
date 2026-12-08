@@ -139,8 +139,9 @@ if [ "$MODE" = "update" ]; then
 		echo "==> downloading ${url}"
 		curl -fsSL "$url" -o "$work/$asset" || { echo "download failed: $url" >&2; exit 1; }
 		tar -xzf "$work/$asset" -C "$work"
-		elf="$(find "$work" -maxdepth 2 -type f -name 'kanade-agent*' ! -name '*.tar.gz' | head -n1)"
-		[ -n "$elf" ] || { echo "agent ELF not found inside $asset" >&2; exit 1; }
+		elf="$work/kanade-agent"
+		[ -f "$elf" ] || elf="$work/${asset%.tar.gz}"
+		[ -f "$elf" ] || { echo "agent ELF not found inside $asset" >&2; exit 1; }
 	fi
 
 	echo "==> kanade agent publish --version ${ver} <elf>"

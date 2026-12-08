@@ -50,7 +50,7 @@ mkdir -p "$work/repo/target/$mock_target/release"
 mkdir -p "$work/repo/dist"
 mkdir -p "$work/repo/deploy/macos"
 mkdir -p "$work/repo/scripts/ci"
-cp "$here/macos-codesign.sh" "$work/repo/scripts/ci/"
+cp "$here/macos-codesign.sh" "$here/release_archive.py" "$work/repo/scripts/ci/"
 
 # Create a small valid Mach-O binary
 echo 'int main(void) { return 0; }' | clang -x c - -target "$mock_target" -o "$work/repo/target/$mock_target/release/kanade-agent"
@@ -122,9 +122,7 @@ echo "=== Test 3: Secretless verify-dist against packaged archive ==="
 stem="kanade-agent-$mock_target"
 (
   cd "$work/repo"
-  cp "target/$mock_target/release/kanade-agent" "$stem"
-  COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" "$stem"
-  rm "$stem"
+  COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" -C "target/$mock_target/release" kanade-agent
 )
 (
   cd "$work/repo"
@@ -139,14 +137,15 @@ echo "PASS: secretless verify-dist succeeded"
 echo "=== Test 4: Rejection of ad-hoc (unsigned / cdhash-only) binary ==="
 (
   cd "$work/repo"
-  echo 'int main(void) { return 1; }' | clang -x c - -target "$mock_target" -o "$stem"
-  codesign --force -s - "$stem" # replace the linker ad-hoc signature
-  COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" "$stem"
-  rm "$stem"
+  echo 'int main(void) { return 1; }' | clang -x c - -target "$mock_target" -o kanade-agent
+  codesign --force -s - kanade-agent
+  COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" kanade-agent
+  rm kanade-agent
   export TARGET="$mock_target"
   unset MACOS_SIGN_CERT_P12_BASE64
   unset MACOS_SIGN_CERT_PASSWORD
   PATH="$work/bin:$PATH"
+  python3 scripts/ci/release_archive.py "dist/$stem.tar.gz" kanade-agent "$work/checked"
   if bash scripts/ci/macos-codesign.sh verify-dist 2>/dev/null; then
     echo "FAIL: verify-dist accepted ad-hoc signed binary"
     exit 1
@@ -158,14 +157,13 @@ echo "=== Test 5: Rejection of mismatched pinned SHA-1 on valid signed binary ==
 (
   cd "$work/repo"
   # Re-package the validly signed binary
-  cp "target/$mock_target/release/kanade-agent" "$stem"
-  COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" "$stem"
-  rm "$stem"
+  COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" -C "target/$mock_target/release" kanade-agent
   echo "0000000000000000000000000000000000000000" > deploy/macos/signing-cert.sha1
   export TARGET="$mock_target"
   unset MACOS_SIGN_CERT_P12_BASE64
   unset MACOS_SIGN_CERT_PASSWORD
   PATH="$work/bin:$PATH"
+  python3 scripts/ci/release_archive.py "dist/$stem.tar.gz" kanade-agent "$work/checked"
   if bash scripts/ci/macos-codesign.sh verify-dist 2>/dev/null; then
     echo "FAIL: verify-dist accepted signed binary with mismatched pinned sha1"
     exit 1
@@ -177,15 +175,16 @@ echo "=== Test 6: Rejection of tampered binary inside archive ==="
 (
   cd "$work/repo"
   echo "$test_sha" > deploy/macos/signing-cert.sha1
-  cp "target/$mock_target/release/kanade-agent" "$stem"
+  cp "target/$mock_target/release/kanade-agent" kanade-agent
   # Corrupt the binary slightly
-  printf '\xff' >> "$stem"
-  COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" "$stem"
-  rm "$stem"
+  printf '\xff' >> kanade-agent
+  COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" kanade-agent
+  rm kanade-agent
   export TARGET="$mock_target"
   unset MACOS_SIGN_CERT_P12_BASE64
   unset MACOS_SIGN_CERT_PASSWORD
   PATH="$work/bin:$PATH"
+  python3 scripts/ci/release_archive.py "dist/$stem.tar.gz" kanade-agent "$work/checked"
   if bash scripts/ci/macos-codesign.sh verify-dist 2>/dev/null; then
     echo "FAIL: verify-dist accepted tampered binary"
     exit 1
@@ -204,8 +203,7 @@ echo "=== Test 7: Different builds preserve the same signing identity ==="
   bash scripts/ci/macos-codesign.sh sign
   [[ "$before" != "$(shasum -a 256 "$binary")" ]]
   [[ "$dr" == "$(codesign -dr - "$binary" 2>&1)" ]]
-  cp "$binary" "$stem"
-  COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" "$stem"
+  COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" -C "target/$mock_target/release" kanade-agent
   unset MACOS_SIGN_CERT_P12_BASE64 MACOS_SIGN_CERT_PASSWORD
   bash scripts/ci/macos-codesign.sh verify-dist
 )
@@ -216,7 +214,7 @@ echo "=== Test 8: Archive links and unexpected members are rejected ==="
   cd "$work/repo"
   export TARGET="$mock_target" PATH="$work/bin:$PATH"
   for shape in symlink hardlink extra duplicate traversal; do
-    python3 - "dist/$stem.tar.gz" "$stem" "$shape" <<'PYTHON'
+    python3 - "dist/$stem.tar.gz" kanade-agent "$shape" <<'PYTHON'
 import sys
 import tarfile
 with tarfile.open(sys.argv[1], 'w:gz') as archive:
@@ -234,7 +232,7 @@ PYTHON
     if bash scripts/ci/macos-codesign.sh verify-dist >"$work/rejected.log" 2>&1; then
       echo "FAIL: accepted archive $shape"; exit 1
     fi
-    grep -q 'archive must contain exactly' "$work/rejected.log"
+    grep -Eq 'archive must contain exactly|archive member must be a regular file' "$work/rejected.log"
   done
 )
 

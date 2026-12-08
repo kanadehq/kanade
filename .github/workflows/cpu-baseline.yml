@@ -29,6 +29,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools qemu-user
+      - name: Test release archive contract
+        run: python3 -m unittest discover -s scripts/ci -p test_release_archive.py
       - uses: Swatinem/rust-cache@v2.9.2
         with:
           shared-key: cpu-baseline-musl
@@ -47,8 +49,6 @@ jobs:
           mkdir -p dist
           # kanade-client is deliberately an unsupported-GUI shim on Linux.
           for bin in kanade-agent kanade-backend kanade; do
-            stem="$bin-$TARGET"
-            cp "target/$TARGET/release/$bin" "$stem"
-            tar czf "dist/$stem.tar.gz" "$stem"
+            tar czf "dist/$bin-$TARGET.tar.gz" -C "target/$TARGET/release" "$bin"
           done
           python3 scripts/ci/verify-linux-cpu.py dist "$version"

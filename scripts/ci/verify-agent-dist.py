@@ -14,10 +14,9 @@ packaging. Exit 0 = ok, 1 = verification failed, 2 = usage.
 import json
 import struct
 import sys
-import tarfile
-import tempfile
-import zipfile
 from pathlib import Path
+
+from release_archive import read_binary
 
 
 def sections(data):
@@ -82,19 +81,14 @@ def verify(data, version, platform):
     return meta
 
 
-def binaries(path, tmp):
+def binary(path, platform):
     name = path.name
-    if name.endswith((".tar.gz", ".tgz")):
-        with tarfile.open(path) as t:
-            for m in t.getmembers():
-                if m.isfile() and not Path(m.name).name.startswith("._"):
-                    yield m.name, t.extractfile(m).read()
-    elif name.endswith(".zip"):
-        with zipfile.ZipFile(path) as z:
-            for n in z.namelist():
-                yield n, z.read(n)
-    else:
-        yield name, path.read_bytes()
+    if name.endswith((".tar.gz", ".tgz", ".zip")):
+        member = "kanade-agent.exe" if platform.startswith("windows-") else "kanade-agent"
+        if name.endswith(".zip") != (member.endswith(".exe")):
+            raise ValueError("archive format does not match platform")
+        return member, read_binary(path, member)
+    return name, path.read_bytes()
 
 
 def main():
@@ -103,12 +97,8 @@ def main():
         return 2
     path, version, platform = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            items = list(binaries(path, tmp))
-            if len(items) != 1:
-                raise ValueError(f"{path}: expected exactly one file, found {len(items)}")
-            member, data = items[0]
-            meta = verify(data, version, platform)
+        member, data = binary(path, platform)
+        meta = verify(data, version, platform)
     except Exception as e:  # noqa: BLE001 - report any failure as a verification error
         print(f"::error::{path}: agent release metadata check failed: {e}", file=sys.stderr)
         return 1

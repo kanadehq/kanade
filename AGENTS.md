@@ -876,6 +876,10 @@ mise を使わない環境では、子プロセスまで Python 3.11 以上が�
   policy into kata-managed `release.yml`. The three supported Linux binaries are
   listed in both the verifier and CPU workflow packaging loop; update both when a
   Linux binary is added. The Linux client is intentionally an unsupported GUI shim.
+- Release assets have target-triple filenames but a single bare member
+  (`<bin>` in tar.gz, `<bin>.exe` in ZIP). Keep `scripts/ci/release_archive.py`,
+  the CPU workflow and `native_install/archive.rs` aligned with that contract.
+  Strict release verification never accepts the historical suffixed member.
 - The QEMU gate proves startup/version on the minimum Linux CPU, not every runtime
   feature or Windows/ARM compatibility. Keep native CI coverage for those targets.
 

@@ -89,13 +89,11 @@ fetch_role_bin() {
 	echo "    downloading ${url}" >&2
 	curl -fsSL "$url" -o "$d/$asset" || { echo "download failed: $url" >&2; return 1; }
 	tar -xzf "$d/$asset" -C "$d"
-	# The archived binary carries the target triple
-	# (kanade-backend-x86_64-unknown-linux-musl), not the bare crate name —
-	# match on the crate prefix, but exclude the .tar.gz asset itself
-	# (which also starts with the crate name).
-	local bin
-	bin="$(find "$d" -maxdepth 2 -type f -name "${crate}*" ! -name '*.tar.gz' | head -n1)"
-	[ -n "$bin" ] || { echo "no '${crate}*' binary found inside $asset" >&2; return 1; }
+	# Current releases contain the bare name; explicitly selected historical
+	# tags may instead contain the target-suffixed name.
+	local bin="$d/$crate"
+	[ -f "$bin" ] || bin="$d/$crate-$target"
+	[ -f "$bin" ] || { echo "no '$crate' binary found inside $asset" >&2; return 1; }
 	chmod +x "$bin"
 	printf '%s\n' "$bin"
 }

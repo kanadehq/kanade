@@ -62,12 +62,11 @@ function Get-RoleBin([string]$Crate) {
 	Write-Host "    downloading $url"
 	Invoke-WebRequest -Uri $url -OutFile (Join-Path $d $asset)
 	& tar.exe -xzf (Join-Path $d $asset) -C $d
-	# The archived binary carries the target triple
-	# (kanade-backend-x86_64-unknown-linux-musl), not the bare crate name,
-	# so match on the crate prefix.
-	$bin = Get-ChildItem -Path $d -Recurse -File | Where-Object { $_.Name -like "$Crate*" } | Select-Object -First 1
-	if (-not $bin) { throw "no '$Crate*' binary found inside $asset" }
-	return $bin.FullName
+	# Current releases contain the bare name; older tags used the target suffix.
+	$bin = Join-Path $d $Crate
+	if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { $bin = Join-Path $d "$Crate-$target" }
+	if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { throw "no '$Crate' binary found inside $asset" }
+	return $bin
 }
 
 Write-Host "==> build-release: roles=[$($Roles -join ',')] version=$tag arch=$Arch out=$Out"
