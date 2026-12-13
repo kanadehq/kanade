@@ -696,6 +696,155 @@ fn rollback_resumes_after_promoted_image_releases_delete_sharing() {
     assert_eq!(f.snapshot(), old);
 }
 
+fn assert_journal_recovery_pending(result: ResultRecord, step: &str) {
+    assert_eq!(result.status, ResultStatus::RecoveryRequired, "{result:?}");
+    assert!(!result.installed_verified);
+    assert!(result.detail.contains("sharing"), "{result:?}");
+    assert!(result.detail.contains(step), "{result:?}");
+    assert_code(result, "recovery_required");
+}
+
+#[test]
+fn rollback_retries_when_journal_denies_delete_sharing() {
+    for phase in [Phase::RollingBack, Phase::RolledBack] {
+        let mut f = Fixture::new();
+        let two = f.pkg("2.0.0");
+        assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
+        let old = f.snapshot();
+        f.installer.interrupt = Some((Phase::Promoted, false));
+        assert_code(two.apply(&f.installer), "interrupted");
+        let promoted = f.snapshot();
+        assert_ne!(promoted.0, old.0);
+        assert_eq!(promoted.1, old.1);
+
+        if phase == Phase::RolledBack {
+            f.installer.interrupt = Some((Phase::RollingBack, false));
+            assert!(matches!(
+                f.installer.recover(),
+                Err(InstallError::Interrupted)
+            ));
+        }
+        let state = &f.installer.layout.state;
+        let journal = state.read(JOURNAL, 64 << 10).unwrap().unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&journal.1).unwrap();
+        let txn = record["body"]["txn"].as_str().unwrap();
+        let (_, held) = state.open_read(JOURNAL).unwrap().unwrap();
+
+        assert_journal_recovery_pending(two.apply(&f.reopen()), &format!("record {phase:?}"));
+        if phase == Phase::RollingBack {
+            assert_eq!(f.snapshot(), promoted);
+        } else {
+            assert_eq!(f.snapshot(), old);
+        }
+        assert_eq!(state.read(JOURNAL, 64 << 10).unwrap(), Some(journal));
+        for (dir, name, max, original, key) in [
+            (
+                &f.installer.layout.install,
+                format!("{txn}.backup.exe"),
+                160 << 20,
+                &old.0,
+                "binary_copy",
+            ),
+            (
+                state,
+                format!("{txn}.backup.json"),
+                64 << 10,
+                &old.1,
+                "receipt_copy",
+            ),
+        ] {
+            let stage = dir.child("stage").unwrap();
+            let (id, bytes) = stage.read(&name, max).unwrap().unwrap();
+            assert_eq!(bytes, original.as_ref().unwrap().1);
+            assert_eq!(
+                serde_json::to_value(id).unwrap(),
+                record["body"]["previous"][key]["id"]
+            );
+        }
+
+        drop(held);
+        assert_eq!(f.reopen().recover().unwrap().as_deref(), Some(txn));
+        assert_eq!(f.snapshot(), old);
+        assert!(f.reopen().recover().unwrap().is_none());
+    }
+}
+
+#[test]
+fn unreadable_journal_after_promotion_preserves_failure_and_allows_retry() {
+    use std::cell::{Cell, RefCell};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let f = Fixture::new();
+    let two = f.pkg("2.0.0");
+    assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
+    let old = f.snapshot();
+    let calls = Cell::new(0);
+    let held = RefCell::new(None);
+    let result = f.installer.apply(&two.request(&exec()), || {
+        // The fourth approval check runs after promotion and before receipt retirement.
+        if calls.replace(calls.get() + 1) == 3 {
+            *held.borrow_mut() = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(f.installer.layout.state.path(JOURNAL))
+                    .unwrap(),
+            );
+            return Err(InstallError::Approval("withdrawn after promotion".into()));
+        }
+        two.approval(PC, NOW + 60, "plan")
+    });
+    assert!(
+        result.detail.contains("withdrawn after promotion"),
+        "{result:?}"
+    );
+    assert_journal_recovery_pending(result, "cannot reload transaction journal");
+    let promoted = f.snapshot();
+    assert_ne!(promoted.0, old.0);
+    assert_eq!(promoted.1, old.1);
+    assert_journal_recovery_pending(two.apply(&f.reopen()), "read journal");
+    assert_eq!(f.snapshot(), promoted);
+
+    drop(held.into_inner().unwrap());
+    assert!(f.reopen().recover().unwrap().is_some());
+    assert_eq!(f.snapshot(), old);
+}
+
+#[test]
+fn journal_sharing_before_prepared_is_a_rejection() {
+    use std::cell::RefCell;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let f = Fixture::new();
+    let two = f.pkg("2.0.0");
+    assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
+    let old = f.snapshot();
+    let state = &f.installer.layout.state;
+    let journal = state.read(JOURNAL, 64 << 10).unwrap();
+    for (share_mode, step) in [(0, "read journal"), (FILE_SHARE_READ.0, "persist journal")] {
+        let held = RefCell::new(None);
+        let result = f.installer.apply(&two.request(&exec()), || {
+            // Recovery has already verified the committed pair under this lease.
+            *held.borrow_mut() = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(share_mode)
+                    .open(state.path(JOURNAL))
+                    .unwrap(),
+            );
+            two.approval(PC, NOW + 60, "plan")
+        });
+        assert_eq!(result.status, ResultStatus::Rejected, "{result:?}");
+        assert!(result.detail.contains(step), "{result:?}");
+        assert_code(result, "io_error");
+        drop(held.into_inner().unwrap());
+        assert_eq!(f.snapshot(), old);
+        assert_eq!(state.read(JOURNAL, 64 << 10).unwrap(), journal);
+    }
+}
+
 #[test]
 fn busy_retired_image_does_not_block_no_op_or_next_update() {
     let mut f = Fixture::new();

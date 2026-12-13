@@ -311,28 +311,20 @@ impl Installer {
         Ok(line)
     }
 
-    fn load_journal(&self) -> Result<Option<(FileId, Journal)>, InstallError> {
-        let loaded = || -> Result<_> {
-            let Some((id, bytes)) = self.layout.state.read(JOURNAL, MAX_RECORD)? else {
-                return Ok(None);
-            };
-            let journal: Journal = decode(&bytes)?;
-            ensure!(
-                journal.new.target == self.target,
-                "journal belongs to a different target"
-            );
-            Ok(Some((id, journal)))
+    fn load_journal(&self) -> Result<Option<(FileId, Journal)>> {
+        let Some((id, bytes)) = self.layout.state.read(JOURNAL, MAX_RECORD)? else {
+            return Ok(None);
         };
-        loaded().map_err(|e| InstallError::JournalCorrupt(e.to_string()))
+        let journal: Journal = decode(&bytes)?;
+        ensure!(
+            journal.new.target == self.target,
+            "journal belongs to a different target"
+        );
+        Ok(Some((id, journal)))
     }
 
-    fn save_journal(
-        &self,
-        prev: Option<FileId>,
-        journal: &Journal,
-    ) -> Result<FileId, InstallError> {
-        let store = || persist(&self.layout.state, JOURNAL, &encode(journal)?, prev);
-        store().map_err(|e| InstallError::io("persist journal", e))
+    fn save_journal(&self, prev: Option<FileId>, journal: &Journal) -> Result<FileId> {
+        persist(&self.layout.state, JOURNAL, &encode(journal)?, prev)
     }
 
     fn phase(
@@ -342,8 +334,23 @@ impl Installer {
         phase: Phase,
     ) -> Result<(), InstallError> {
         self.checkpoint(phase, true)?;
-        journal.phase = phase;
-        *jid = self.save_journal(Some(*jid), journal)?;
+        let previous = std::mem::replace(&mut journal.phase, phase);
+        match self.save_journal(Some(*jid), journal) {
+            Ok(id) => *jid = id,
+            Err(error) => {
+                journal.phase = previous;
+                return Err(if matches!(phase, Phase::RollingBack | Phase::RolledBack) {
+                    let step = format!("record {phase:?}");
+                    if self.layout.state.replace_contended(JOURNAL, &error) {
+                        journal_contention(&step, &error)
+                    } else {
+                        InstallError::RecoveryRequired(format!("cannot {step}: {error:#}"))
+                    }
+                } else {
+                    InstallError::io("persist journal", error)
+                });
+            }
+        }
         self.checkpoint(phase, false)
     }
 
@@ -452,11 +459,16 @@ impl Installer {
         let mut journal =
             prepare().map_err(|e| InstallError::io("prepare and verify staging", e))?;
         drop(binary);
-        let previous_journal = self.load_journal()?.map(|(id, _)| id);
+        let previous_journal = self
+            .load_journal()
+            .map_err(journal_read_error)?
+            .map(|(id, _)| id);
         // Once publication is attempted, the journal may be durable even if
         // the final flush reports an error. Keep every file it may reference.
         preparing.0.clear();
-        let mut jid = self.save_journal(previous_journal, &journal)?;
+        let mut jid = self
+            .save_journal(previous_journal, &journal)
+            .map_err(|e| InstallError::io("persist journal", e))?;
         self.checkpoint(Phase::Prepared, false)?;
 
         let mut advance = || -> Result<String, InstallError> {
@@ -524,9 +536,20 @@ impl Installer {
             Err(error) => {
                 // Re-read rather than guessing which side of a failed metadata
                 // flush is visible. A committed install is never rolled back.
-                let (_, observed) = self.load_journal()?.ok_or_else(|| {
-                    InstallError::RecoveryRequired("transaction journal disappeared".into())
-                })?;
+                let observed = match self.load_journal() {
+                    Ok(Some((_, observed))) => observed,
+                    Ok(None) => {
+                        return Err(InstallError::RecoveryRequired(format!(
+                            "{error}; transaction journal disappeared"
+                        )));
+                    }
+                    Err(read) => {
+                        return Err(InstallError::RecoveryRequired(format!(
+                            "{error}; cannot reload transaction journal: {}",
+                            journal_read_error(read)
+                        )));
+                    }
+                };
                 if observed.phase == Phase::Committed {
                     return Err(InstallError::RecoveryRequired(error.to_string()));
                 }
@@ -569,7 +592,14 @@ impl Installer {
     }
 
     pub(super) fn recover_locked(&self) -> Result<Option<String>, InstallError> {
-        let Some((mut jid, mut journal)) = self.load_journal()? else {
+        let loaded = self.load_journal().map_err(|error| {
+            if contention(&error) {
+                journal_contention("read journal", &error)
+            } else {
+                InstallError::JournalCorrupt(format!("{error:#}"))
+            }
+        })?;
+        let Some((mut jid, mut journal)) = loaded else {
             return Ok(None);
         };
         if journal.phase == Phase::RecoveryRequired {
@@ -665,6 +695,20 @@ impl Installer {
             },
         ]
     }
+}
+
+fn journal_read_error(error: anyhow::Error) -> InstallError {
+    if contention(&error) {
+        InstallError::io("read journal (file sharing)", format_args!("{error:#}"))
+    } else {
+        InstallError::JournalCorrupt(format!("{error:#}"))
+    }
+}
+
+fn journal_contention(step: &str, error: &anyhow::Error) -> InstallError {
+    InstallError::RecoveryRequired(format!(
+        "recovery deferred by journal sharing: {step}: {error:#}"
+    ))
 }
 
 struct Slot<'a> {

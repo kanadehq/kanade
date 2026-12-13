@@ -437,6 +437,20 @@ impl Dir {
             .with_context(|| format!("atomically move CLI deployment file {from} to {to}"))
     }
 
+    /// MoveFileExW can report access denied when replacing a file held without
+    /// delete sharing. Confirm contention with a non-mutating DELETE open
+    /// rather than treating every access denial as transient.
+    pub(super) fn replace_contended(&self, name: &str, error: &anyhow::Error) -> bool {
+        contention(error)
+            || (error
+                .root_cause()
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+                && self
+                    .open_file(name, DELETE, FILE_SHARE_READ)
+                    .is_err_and(|e| contention(&e)))
+    }
+
     pub(super) fn remove(&self, name: &str, expected: FileId) -> Result<()> {
         let (file, id, _) = self
             .open_file(name, DELETE, FILE_SHARE_READ)?
