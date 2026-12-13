@@ -3371,7 +3371,7 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
 - [ ] **Task 2: 署名付きマニフェスト生成と Publisher 検証 (Shared / CLI / Agent)**
   - [x] Stage 2a: `package.manifest.json` のスキーマ定義、決定的署名 bytes、`kanade app sign-artifact` / `verify-artifact` / `publisher-trust` のオフライン実装（§2.13.4.3。managed trust・Agent 検証・署名付き publication 統合は未実装）
   - [x] Stage 2b: 管理者 pin の trust root、署名付き trust state（active/revoked/rotation/freshness/anti-rollback）、原子的永続化、Agent 側 admission 検証（§2.13.4.3）。管理配送の統合、typed handler 接続、署名付き publication は未実装
-  - 残り (#1723): Windows の trust 永続化、管理配送、Agent 実行への統合、署名付き publication、deployment admission と実機受入。ローカル fixture の合格のみで Task 2 を完了扱いしない。
+  - 残り (#1723): Windows 全体の trust 永続化（Stage 5c の隔離ストアのみ実装。汎用 CLI には未公開）、管理配送、Agent 実行への統合、署名付き publication、deployment admission と実機受入。ローカル fixture の合格のみで Task 2 を完了扱いしない。
 - [ ] **Task 3: Command Wire Protocol 拡張 & Typed Native Operations 定義 (Shared)**
   - [x] Stage 3: typed job / command の schema・検証・変換、Manifest.execute 互換 union、v2 envelope 内の署名・旧 Agent 拒否、全 manifest 読込・CLI・backend・Agent の入口での typed 明示拒否（§2.13.6.2。配送・実行は無効のまま。plan 承認・capability・handler・trust 配送は Task 4 以降）
   - `Command` struct への `command_kind` および `TypedOperation` フィールド追加
@@ -3386,6 +3386,9 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
     - **未配線（意図的）**: `deploy_handlers::implemented()` は空のまま、heartbeat は capability を広告しない。`tested_but_not_dispatch_ready()` は「installer が実装・試験済み」という事実だけを示し、`END_TO_END_DEPLOY_READY` は false。backend の typed 配信遮断、署名 command / replay / approval / result の統合は変更しない。
     - **次の統合前提**: Agent の `verify_typed_envelope` と `AuthorizedDeployment` の接続、署名付き artifact + manifest の publication と取得、結果の ledger / outbox 送出、frozen journal の operator 解除手順、実機（root:wheel、ACL / quarantine xattr、macOS 14+ の実 Mach-O `--version`、`/usr/local/bin` の実 PATH 優先）の受入。
   - Stage 5b（macOS Client pkg、隔離したローカル基盤）: `native_install/client_pkg/` に承認・publisher admission・固定 pkg 構造の検査、OS receipt と bundle の照合、pkg 専用 journal・復旧状態機械を追加。実 transaction は fake adapter で試験し、native の BOM / ad-hoc signature 検査は実 package で検証する。安全な launch gate がないため native 導入は延期し、GUI 復帰は unsupported。production 配信・capability・LaunchAgent・`/var/run/kanade` lock は未実装のまま。[実装範囲と受入待ち](native-client-pkg-handler.md) を参照。
+  - Stage 5c（Windows x86_64/MSVC Admin CLI、オフライン／ローカル基盤、#1725）: `native_install/windows_cli/` は `kanade-x86_64-pc-windows-msvc.zip` の単一 `kanade.exe`（AMD64 PE32+ console）のみを受理する。Windows の既知フォルダーから `%ProgramFiles%\Kanade\kanade.exe`、`%ProgramData%\Kanade\deploy\cli\`、`%ProgramData%\Kanade\locks\deploy.lock` を解決する。承認済み plan digest は receipt と journal に記録する。署名付き publisher trust のルート固定・失効・期限・巻き戻し防止は、同じ排他下の隔離ストアに保持する。既存の receipt に一致しない CLI は採用しない。
+    - 旧 CLI を停止せず、退避できない場合は更新を延期する。旧バイナリと receipt の復元用コピーを先に検証・永続化してから、旧バイナリを退避し新規バイナリを上書きなしで昇格する。配置・receipt・Job Object 内の有界 `--version` が一致して初めて成功とする。未確定の中断時は承認失効後も旧ペアを復元できるが、新規適用を再開しない。不明なファイルを上書きせず、復元不能ならバックアップを保持する。
+    - **未配線**: Windows trust 配送、Agent dispatch、capability 広告、`deploy apply`、実機受入、旧スクリプトの移行は含まない。§2.13.8.3 の受入基準はこのローカル試験では充足しない。
   - Linux: Backend/CLI 用 x86_64・aarch64 tar.gz 展開・receipt・atomic swap・固定 systemd unit、Client 用 apt/dpkg の独立 handler を実装
   - 排他ロック、管理プロセスのみの停止、配置/稼働別の成功検証、ジャーナル、有界リトライを実装
   - Backend の整合 DB snapshot・maintenance/readiness gate・DB/binary 組復元・5経路の静止 checkpoint / consumer 再作成 / replay readiness・boot sentinel 協調を独立した小変更で実装後、handler に結合

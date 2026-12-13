@@ -420,7 +420,8 @@ pub enum FailureClass {
     Rejected,
     /// The install path was changed and has been restored.
     RolledBack,
-    /// Operator action is required; the installer will not act again.
+    /// The live state needs reconciliation. Recovery may be retryable or
+    /// frozen for operator action, depending on the cause.
     RecoveryRequired,
 }
 
