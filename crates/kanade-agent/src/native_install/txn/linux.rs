@@ -87,17 +87,18 @@ impl Installer {
     }
 
     fn verify_linux_cleanup(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
-        let Some(evidence) = &j.linux_swap else {
-            // The rename intent was never recorded.
-            return Ok(());
-        };
-        let pairs = LinuxPairs::new(ctx, j)?;
-        let (bin, receipt) = if j.phase == Phase::Committed {
-            (pairs.old_binary.as_ref(), pairs.old_receipt)
+        let committed = if j.phase == Phase::Committed {
+            Some(LinuxPairs::new(ctx, j)?)
         } else {
-            (Some(&evidence.new_binary), Some(&evidence.new_receipt))
+            None
         };
-        for (pair, expected) in [(&pairs.binary, bin), (&pairs.receipt, receipt)] {
+        let (bin, receipt) = match (&committed, &j.linux_swap) {
+            (Some(pairs), _) => (pairs.old_binary.as_ref(), pairs.old_receipt),
+            (None, Some(evidence)) => (Some(&evidence.new_binary), Some(&evidence.new_receipt)),
+            // A crash before Staged can leave files without recorded identity.
+            (None, None) => (None, None),
+        };
+        for (pair, expected) in [(Pair::binary(ctx), bin), (Pair::receipt(ctx), receipt)] {
             if let Some(found) = pair.observe(pair.staged, pair.staged_name)?
                 && Some(&found) != expected
             {
@@ -177,7 +178,29 @@ impl Installer {
         j: &mut JournalBody,
     ) -> Result<(), RollbackStop> {
         let restore = (|| -> R<()> {
-            self.persist(ctx, j, Phase::RollingBack)?;
+            if let Err(e) = self.persist(ctx, j, Phase::RollingBack) {
+                if matches!(e, InstallError::Interrupted) {
+                    return Err(e);
+                }
+                // The durable swap intent recognizes both sides of an exchange,
+                // including a rollback that only restored one of the two files.
+                // A visible commit (e.g. after a failed directory fsync) is not
+                // an intent from which a later restart could resume this rollback.
+                let resumable = self.read_journal(&ctx.deploy)?.is_some_and(|disk| {
+                    disk.txn_id == j.txn_id
+                        && disk.linux_swap == j.linux_swap
+                        && matches!(
+                            disk.phase,
+                            Phase::Swapping
+                                | Phase::Swapped
+                                | Phase::ReceiptWritten
+                                | Phase::RollingBack
+                        )
+                });
+                if !resumable {
+                    return Err(e);
+                }
+            }
             let pairs = LinuxPairs::new(ctx, j)?;
             // Do not touch either live name until both positions and the
             // retained backups have been verified.

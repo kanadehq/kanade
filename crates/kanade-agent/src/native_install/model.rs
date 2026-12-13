@@ -343,7 +343,8 @@ pub enum InstallKind {
 pub enum Phase {
     /// Inputs verified, intent recorded; nothing on the install path touched.
     Prepared,
-    /// New executable staged, flushed, verified and probed.
+    /// New executable staged, flushed and verified. Linux also records both
+    /// staged file identities here; macOS probes the staged executable.
     Staged,
     /// Previous executable and receipt copied, flushed and verified.
     BackedUp,

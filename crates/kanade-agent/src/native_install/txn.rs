@@ -696,7 +696,9 @@ impl Installer {
                 "the staged executable does not match the verified bytes".into(),
             ));
         }
-        if !self.target.is_linux() {
+        if self.target.is_linux() {
+            self.prepare_linux_swap(ctx, j, st, receipt_raw)?;
+        } else {
             self.check_version(&self.staged_path(STAGED), pkg.version())?;
         }
         self.persist(ctx, j, Phase::Staged)?;
@@ -723,9 +725,6 @@ impl Installer {
                 ));
             }
             self.persist(ctx, j, Phase::BackedUp)?;
-        }
-        if self.target.is_linux() {
-            self.prepare_linux_swap(ctx, j, st, receipt_raw)?;
         }
         Ok(())
     }
@@ -1277,7 +1276,11 @@ impl Installer {
             return Err(self.freeze(ctx, &mut j, "recovery attempts exhausted", &cause));
         }
         j.recovery_attempts += 1;
-        self.write_journal(ctx, &j)?;
+        // Linux rollback records the attempt with RollingBack. The existing
+        // swap intent is already sufficient if the journal cannot be updated.
+        if !self.target.is_linux() || !j.phase.may_have_changed_install() {
+            self.write_journal(ctx, &j)?;
+        }
 
         if j.phase == Phase::SwapBackRequired {
             return Err(self.freeze(
@@ -1322,9 +1325,14 @@ impl Installer {
             }
         }
         if !j.phase.may_have_changed_install() {
-            self.clean_staging(ctx)?;
+            if !self.target.is_linux() {
+                self.clean_staging(ctx)?;
+            }
             j.note = Some("interrupted before the install path was touched".into());
             self.persist(ctx, &mut j, Phase::Abandoned)?;
+            if self.target.is_linux() {
+                self.clean_linux_terminal(ctx, &mut j)?;
+            }
             return Ok(Some(
                 "an interrupted install that had not changed anything was abandoned".into(),
             ));

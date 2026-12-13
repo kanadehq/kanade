@@ -473,7 +473,17 @@ fn every_install_checkpoint_recovers_without_roll_forward() {
                 );
                 let probes = fx.probe.calls();
                 fx.trust(&[], &[&fx.publisher], 2);
-                installer.recover_linux().unwrap();
+                if point == Point::BeforePhase(Phase::Staged) {
+                    let before = fx.snapshot();
+                    assert!(matches!(
+                        installer.recover_linux(),
+                        Err(InstallError::RecoveryRequired(_))
+                    ));
+                    assert_eq!(fx.snapshot(), before);
+                    assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
+                } else {
+                    installer.recover_linux().unwrap();
+                }
                 assert_eq!(fx.probe.calls(), probes, "{point:?}");
                 if point == Point::AfterPhase(Phase::Committed) {
                     assert_eq!(fx.exe().unwrap(), b.binary);
@@ -488,7 +498,14 @@ fn every_install_checkpoint_recovers_without_roll_forward() {
                         assert_eq!(ino(&fx.exe_path()), id);
                     }
                 }
-                assert_eq!(installer.recover_linux().unwrap(), None, "{point:?}");
+                if point == Point::BeforePhase(Phase::Staged) {
+                    assert!(matches!(
+                        installer.recover_linux(),
+                        Err(InstallError::RecoveryRequired(_))
+                    ));
+                } else {
+                    assert_eq!(installer.recover_linux().unwrap(), None, "{point:?}");
+                }
             }
         }
     }
@@ -528,6 +545,87 @@ fn rollback_restarts_with_same_binary_digest_and_restores_both_inodes() {
                 old,
                 "{checkpoint:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn rollback_restores_live_pair_when_journal_cannot_be_written() {
+    for target in TARGETS {
+        for after_receipt in [false, true] {
+            let fx = Fx::new();
+            let a = build(&fx, target, "1.0.0").build();
+            let b = build(&fx, target, "2.0.0").build();
+            let installer = inst(&fx, target);
+            run(&fx, &installer, &a).unwrap();
+            let receipt = fx.roots.deploy_dir.join(RECEIPT_NAME);
+            let old = (ino(&fx.exe_path()), ino(&receipt), fx.receipt_raw());
+            let blocker = fx.roots.deploy_dir.join("cli.journal.json.tmp");
+            let tmp = blocker.clone();
+            fx.probe.fail_when(move |_| !after_receipt);
+            let failing = inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+                if (!after_receipt && p == Point::BeforePhase(Phase::RollingBack))
+                    || (after_receipt && p == Point::AfterReceiptSwap)
+                {
+                    std::fs::create_dir(&tmp).unwrap();
+                    if after_receipt {
+                        return Fault::Errno(ENOSPC);
+                    }
+                }
+                Fault::Pass
+            }))));
+            assert!(matches!(
+                run(&fx, &failing, &b),
+                Err(InstallError::RecoveryRequired(_))
+            ));
+            assert_eq!((ino(&fx.exe_path()), ino(&receipt), fx.receipt_raw()), old);
+            assert_eq!(fx.journal().unwrap().phase, Phase::Swapped);
+            assert!(fx.backup("kanade.prev").is_some());
+            assert_eq!(fx.staging_entries(), vec!["kanade.new"]);
+            std::fs::remove_dir(blocker).unwrap();
+            installer.recover_linux().unwrap();
+            assert_eq!((ino(&fx.exe_path()), ino(&receipt), fx.receipt_raw()), old);
+            assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
+            assert!(fx.staging_entries().is_empty());
+        }
+    }
+}
+
+#[test]
+fn pre_swap_cleanup_retains_same_bytes_on_an_unidentified_inode() {
+    for target in TARGETS {
+        for receipt in [false, true] {
+            let fx = Fx::new();
+            let a = build(&fx, target, "1.0.0").build();
+            let b = build(&fx, target, "2.0.0").build();
+            let installer = inst(&fx, target);
+            run(&fx, &installer, &a).unwrap();
+            let interrupted = inst(&fx, target).with_faults(Box::new(Hook(Box::new(|p| {
+                if p == Point::AfterPhase(Phase::Staged) {
+                    Fault::Crash
+                } else {
+                    Fault::Pass
+                }
+            }))));
+            assert_eq!(run(&fx, &interrupted, &b), Err(InstallError::Interrupted));
+            let path = if receipt {
+                fx.roots.deploy_dir.join("cli.receipt.json.tmp")
+            } else {
+                fx.roots.install_dir.join(STAGING_DIR).join("kanade.new")
+            };
+            let replacement = path.with_extension("foreign");
+            std::fs::copy(&path, &replacement).unwrap();
+            assert_ne!(ino(&path), ino(&replacement));
+            let id = ino(&replacement);
+            std::fs::rename(&replacement, &path).unwrap();
+            let before = fx.snapshot();
+            assert!(matches!(
+                installer.recover_linux(),
+                Err(InstallError::RecoveryRequired(_))
+            ));
+            assert_eq!(ino(&path), id);
+            assert_eq!(fx.snapshot(), before);
+            assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
         }
     }
 }
