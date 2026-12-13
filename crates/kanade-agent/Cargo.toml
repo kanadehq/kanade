@@ -100,6 +100,8 @@ windows-service = "0.8.1"
 # v0.21: CreateProcessAsUserW + WTSQueryUserToken for run_as: user /
 # system_gui. Feature flags scope the binding to just what we need.
 windows = { version = "0.62.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
     # SDDL → SECURITY_DESCRIPTOR for the KLP Named Pipe ACL (SPEC
@@ -123,6 +125,7 @@ windows = { version = "0.62.2", features = [
     # the WinSock module — so the connectivity gate needs this feature.
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Environment",
     # #841 PR2: native Windows Event Log reader (EvtQuery / EvtNext /
     # EvtRender / EvtClose) replacing the collect-winlog-events PowerShell
@@ -152,6 +155,7 @@ windows = { version = "0.62.2", features = [
     # SYSTEM service, is stale for an active console session; GetLastInputInfo
     # is session-affine and only truthful inside the user's session).
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
 ] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]

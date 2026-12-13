@@ -733,18 +733,86 @@ thread_local! {
 /// re-reads and re-verifies the files, so a change (including revocation)
 /// takes effect without a restart.
 pub struct PublisherTrustStore {
-    dir: PathBuf,
+    storage: StoreStorage,
     clock: Arc<dyn WallClock>,
     base_wall: u64,
     base_mono: Duration,
 }
 
+enum StoreStorage {
+    Platform(PathBuf),
+    #[cfg(windows)]
+    WindowsCli(Box<dyn WindowsCliTrustStorage>),
+}
+
+/// Internal storage boundary for the isolated Windows native CLI installer.
+/// Implementations must validate protected directory and file handles, and
+/// serialize every store call with the same deployment lease. The generic
+/// path-based store deliberately remains unsupported on Windows.
+#[cfg(windows)]
+pub trait WindowsCliTrustStorage: Send + Sync {
+    fn read(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>, TrustError>;
+    fn persist(&self, name: &str, bytes: &[u8], replace: bool) -> Result<(), TrustError>;
+}
+
+impl StoreStorage {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, TrustError> {
+        match self {
+            Self::Platform(dir) => read_private(&dir.join(name)),
+            #[cfg(windows)]
+            Self::WindowsCli(store) => store.read(name, MAX_FILE_BYTES),
+        }
+    }
+
+    fn exists(&self, name: &str) -> Result<bool, TrustError> {
+        match self {
+            Self::Platform(dir) => Ok(dir.join(name).exists()),
+            #[cfg(windows)]
+            Self::WindowsCli(_) => Ok(self.read(name)?.is_some()),
+        }
+    }
+
+    fn lock(&self, provision: bool) -> Result<Option<std::fs::File>, TrustError> {
+        match self {
+            Self::Platform(dir) => {
+                if provision {
+                    ensure_private_dir(dir)?;
+                }
+                lock_directory(dir).map(Some)
+            }
+            #[cfg(windows)]
+            Self::WindowsCli(_) => Ok(None),
+        }
+    }
+
+    fn persist(&self, name: &str, bytes: &[u8], replace: bool) -> Result<(), TrustError> {
+        match self {
+            Self::Platform(dir) if replace => write_atomic(&dir.join(name), bytes),
+            Self::Platform(dir) => write_new(&dir.join(name), bytes),
+            #[cfg(windows)]
+            Self::WindowsCli(store) => store.persist(name, bytes, replace),
+        }
+    }
+}
+
 impl PublisherTrustStore {
     pub fn open(dir: impl Into<PathBuf>, clock: Arc<dyn WallClock>) -> Self {
+        Self::with_storage(StoreStorage::Platform(dir.into()), clock)
+    }
+
+    #[cfg(windows)]
+    pub fn for_windows_cli(
+        storage: Box<dyn WindowsCliTrustStorage>,
+        clock: Arc<dyn WallClock>,
+    ) -> Self {
+        Self::with_storage(StoreStorage::WindowsCli(storage), clock)
+    }
+
+    fn with_storage(storage: StoreStorage, clock: Arc<dyn WallClock>) -> Self {
         let base_wall = clock.unix_now();
         let base_mono = clock.monotonic();
         Self {
-            dir: dir.into(),
+            storage,
             clock,
             base_wall,
             base_mono,
@@ -785,10 +853,8 @@ impl PublisherTrustStore {
     pub fn provision_root(&self, root_json: &[u8]) -> Result<TrustRoot, TrustError> {
         let root = TrustRoot::from_root_json(root_json)?;
         let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        ensure_private_dir(&self.dir)?;
-        let _process_lock = lock_directory(&self.dir)?;
-        let path = self.dir.join(ROOT_FILE);
-        if path.exists() {
+        let _process_lock = self.storage.lock(true)?;
+        if self.storage.exists(ROOT_FILE)? {
             let existing = self.load_root()?;
             return if existing == root {
                 Ok(root)
@@ -796,18 +862,18 @@ impl PublisherTrustStore {
                 Err(TrustError::RootAlreadyPinned)
             };
         }
-        if self.dir.join(STATE_FILE).exists() {
+        if self.storage.exists(STATE_FILE)? {
             return Err(TrustError::Broken(
                 "a state exists without a pinned root; remove it explicitly first".into(),
             ));
         }
-        write_new(&path, &root.to_root_json())?;
+        self.storage
+            .persist(ROOT_FILE, &root.to_root_json(), false)?;
         Ok(root)
     }
 
     pub fn load_root(&self) -> Result<TrustRoot, TrustError> {
-        let path = self.dir.join(ROOT_FILE);
-        match read_private(&path)? {
+        match self.storage.read(ROOT_FILE)? {
             None => Err(TrustError::NoRoot),
             Some(b) => TrustRoot::from_root_json(&b)
                 .map_err(|e| TrustError::Broken(format!("pinned root: {e}"))),
@@ -815,7 +881,7 @@ impl PublisherTrustStore {
     }
 
     fn load(&self, root: &TrustRoot) -> Result<Option<Loaded>, TrustError> {
-        let Some(bytes) = read_private(&self.dir.join(STATE_FILE))? else {
+        let Some(bytes) = self.storage.read(STATE_FILE)? else {
             return Ok(None);
         };
         let broken = |e: &dyn std::fmt::Display| TrustError::Broken(format!("state record: {e}"));
@@ -841,7 +907,7 @@ impl PublisherTrustStore {
         };
         let mut out = serde_json::to_vec(&rec).expect("record serializes");
         out.push(b'\n');
-        write_atomic(&self.dir.join(STATE_FILE), &out)
+        self.storage.persist(STATE_FILE, &out, true)
     }
 
     /// Verify (against the pinned root only) and persist a candidate state.
@@ -850,7 +916,7 @@ impl PublisherTrustStore {
         let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         // Preserve the unconfigured-store error without creating storage.
         self.load_root()?;
-        let _process_lock = lock_directory(&self.dir)?;
+        let _process_lock = self.storage.lock(false)?;
         let root = self.load_root()?;
         let new = verify_trust_state(state_bytes, &root)?;
         let current = self.load(&root)?;
@@ -878,7 +944,7 @@ impl PublisherTrustStore {
         let now = self.checked_now(loaded.high_water)?;
         if now >= loaded.high_water.saturating_add(HIGH_WATER_PERSIST_SECS) {
             let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-            let _process_lock = lock_directory(&self.dir)?;
+            let _process_lock = self.storage.lock(false)?;
             // Re-read under the lock so a concurrent apply is not clobbered.
             let again = self.load(&root)?.ok_or(TrustError::NoState)?;
             if now > again.high_water {
