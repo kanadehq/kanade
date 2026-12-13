@@ -262,6 +262,7 @@ impl WindowsCliTrustStorage for TrustFiles {
     fn persist(&self, name: &str, bytes: &[u8], replace: bool) -> Result<(), TrustError> {
         let persist = || -> Result<()> {
             let dir = self.dir()?;
+            dir.retry_aborted_writes();
             let existing = if replace {
                 dir.read(name, 256 * 1024)?.map(|(id, _)| id)
             } else {
@@ -291,7 +292,7 @@ fn persist(dir: &Dir, name: &str, bytes: &[u8], previous: Option<FileId>) -> Res
         if let fs::OpenDelete::Ready(candidate) = dir.open_delete(&tmp)
             && candidate.id() == id
         {
-            dir.discard(candidate);
+            dir.discard(&tmp, candidate);
             return Err(e.context(NotPublished));
         }
         return Err(e);

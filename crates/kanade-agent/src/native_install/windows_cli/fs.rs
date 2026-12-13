@@ -9,11 +9,12 @@ use std::mem::offset_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
@@ -65,10 +66,6 @@ const LOCK_INTERVAL: Duration = Duration::from_millis(25);
 const DRIVE_FIXED: u32 = 3; // GetDriveTypeW
 const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
-// Keep the validated, exclusive handle if abort-time deletion fails. A later
-// lease in this process can retry without opening a possibly reused name.
-static ABORTED_WRITES: Mutex<Vec<(FileId, File)>> = Mutex::new(Vec::new());
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct FileId {
     volume: u64,
@@ -89,7 +86,6 @@ pub(super) struct Layout {
     pub(super) install: Dir,
     pub(super) state: Dir,
     pub(super) locks: Dir,
-    cleanup_scope: FileId,
 }
 
 impl Layout {
@@ -143,31 +139,28 @@ impl Layout {
         let data = program_data.child_in("Kanade", Area::SharedData)?;
         let mut state = data.child_in("deploy", Area::Private)?.child("cli")?;
         let locks = data.child_in("locks", Area::Private)?;
-        let cleanup_scope = file_id(&state.pin.file)?;
-        install.cleanup_scope = Some(cleanup_scope);
-        state.cleanup_scope = Some(cleanup_scope);
+        let cleanup = Arc::new(locks.child("pending-writes")?);
+        install.cleanup = Some(Arc::clone(&cleanup));
+        state.cleanup = Some(cleanup);
         Ok(Self {
             install,
             state,
             locks,
-            cleanup_scope,
         })
     }
 
     pub(super) fn retry_aborted_writes(&self) {
-        ABORTED_WRITES
-            .lock()
-            .expect("aborted write queue poisoned")
-            .retain(|(scope, file)| {
-                if *scope != self.cleanup_scope {
-                    return true;
-                }
-                if let Err(error) = delete_handle(file) {
-                    tracing::debug!(%error, "failed to retry deletion of aborted CLI deployment file");
-                    return true;
-                }
-                false
-            });
+        self.state.retry_aborted_writes();
+        for parent in [&self.install, &self.state] {
+            match parent.open_dir(OsStr::new("stage"), parent.area.owned_child(), None) {
+                Ok(stage) => stage.retry_aborted_writes(),
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+                Err(error) => tracing::debug!(%error, "cannot open CLI staging for write cleanup"),
+            }
+        }
     }
 }
 
@@ -223,7 +216,7 @@ pub(super) struct Dir {
     pin: Arc<Pin>,
     policy: Policy,
     area: Area,
-    cleanup_scope: Option<FileId>,
+    cleanup: Option<Arc<Dir>>,
     #[cfg(test)]
     test_writer: Option<Arc<TestWriter>>,
 }
@@ -323,7 +316,7 @@ impl Dir {
             }),
             policy: policy.clone(),
             area: Area::SystemPath,
-            cleanup_scope: None,
+            cleanup: None,
             #[cfg(test)]
             test_writer: None,
         };
@@ -393,7 +386,7 @@ impl Dir {
             }),
             policy: self.policy.clone(),
             area,
-            cleanup_scope: self.cleanup_scope,
+            cleanup: self.cleanup.clone(),
             #[cfg(test)]
             test_writer: self.test_writer.clone(),
         })
@@ -486,9 +479,42 @@ impl Dir {
         sync: impl FnOnce(&File) -> io::Result<()>,
         delete: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<FileId> {
+        let (mut file, id) = self.create_file(name)?;
+        // Publish ownership before writing any payload. The record is a
+        // protected empty file: its atomic name carries the parent and file IDs
+        // and the staging name, so recording ownership needs no payload write.
+        let marker = match self.mark_write(name, id) {
+            Ok(marker) => marker,
+            Err(error) => {
+                delete_private(&file);
+                return Err(error);
+            }
+        };
+        let result = write(&mut file)
+            .with_context(|| format!("write CLI deployment file {name}"))
+            .and_then(|()| {
+                sync(&file).with_context(|| format!("flush CLI deployment file {name}"))
+            });
+        if let Err(error) = result {
+            match delete(&file) {
+                Ok(()) => delete_private(&marker),
+                Err(cleanup) => tracing::debug!(%name, %cleanup, "left CLI write cleanup record"),
+            }
+            return Err(error);
+        }
+        if let Err(error) = delete_handle(&marker) {
+            // The caller must not publish a file still subject to write cleanup.
+            delete_private(&file);
+            return Err(error)
+                .with_context(|| format!("clear CLI write cleanup record for {name}"));
+        }
+        Ok(id)
+    }
+
+    fn create_file(&self, name: &str) -> Result<(File, FileId)> {
         let entry = managed_name(name)?;
         let sd = self.policy.descriptor(self.area.owned_child())?;
-        let mut file = open_relative(
+        let file = open_relative(
             &self.pin.file,
             entry,
             FILE_GENERIC_WRITE | FILE_CHECK | DELETE,
@@ -499,33 +525,103 @@ impl Dir {
         )
         .with_context(|| format!("exclusively create CLI deployment file {name}"))?;
         let (id, _) = self.check_file(&file, name)?;
-        let result = write(&mut file)
-            .with_context(|| format!("write CLI deployment file {name}"))
-            .and_then(|()| {
-                sync(&file).with_context(|| format!("flush CLI deployment file {name}"))
-            });
-        if let Err(error) = result {
-            self.discard_with(file, delete);
-            return Err(error);
-        }
-        Ok(id)
+        Ok((file, id))
     }
 
-    pub(super) fn discard(&self, candidate: DeleteCandidate) {
-        self.discard_with(candidate.file, delete_handle);
+    fn write_scope(&self) -> Result<String> {
+        let parent = file_id(&self.pin.file)?;
+        Ok(format!(
+            "{:016x}.{}.",
+            parent.volume,
+            Uuid::from_bytes(parent.id)
+        ))
     }
 
-    fn discard_with(&self, file: File, delete: impl FnOnce(&File) -> io::Result<()>) {
-        if let Err(error) = delete(&file) {
-            let scope = self
-                .cleanup_scope
-                .expect("managed writes require a cleanup scope");
-            tracing::debug!(%error, "queued private CLI deployment file for deletion");
-            ABORTED_WRITES
-                .lock()
-                .expect("aborted write queue poisoned")
-                .push((scope, file));
+    fn mark_write(&self, name: &str, id: FileId) -> Result<File> {
+        let cleanup = self
+            .cleanup
+            .as_ref()
+            .expect("managed writes require a cleanup directory");
+        let marker = format!("{}{}.{name}", self.write_scope()?, Uuid::from_bytes(id.id));
+        let (file, _) = cleanup.create_file(&marker)?;
+        file.sync_all()
+            .with_context(|| format!("flush CLI write cleanup record for {name}"))?;
+        Ok(file)
+    }
+
+    pub(super) fn discard(&self, name: &str, candidate: DeleteCandidate) {
+        if let Err(error) = delete_handle(&candidate.file) {
+            tracing::debug!(%name, %error, "could not discard unpublished CLI file");
+            if let Err(record) = self.mark_write(name, candidate.id) {
+                tracing::warn!(%name, %record, "could not record unpublished CLI file for cleanup");
+            }
         }
+    }
+
+    pub(super) fn retry_aborted_writes(&self) {
+        if let Err(error) = self.retry_aborted_writes_inner() {
+            tracing::debug!(%error, "cannot retry aborted CLI writes");
+        }
+    }
+
+    fn retry_aborted_writes_inner(&self) -> Result<()> {
+        let cleanup = self
+            .cleanup
+            .as_ref()
+            .expect("managed writes require a cleanup directory");
+        let scope = self.write_scope()?;
+        for entry in std::fs::read_dir(&cleanup.pin.path)? {
+            let entry = entry?.file_name();
+            let Some(record_name) = entry.to_str() else {
+                continue;
+            };
+            let Some((id, name)) = record_name
+                .strip_prefix(&scope)
+                .and_then(|record| record.split_once('.'))
+            else {
+                continue;
+            };
+            let Ok(id) = Uuid::parse_str(id) else {
+                continue;
+            };
+            let Some((txn, suffix)) = name.split_once('.') else {
+                continue;
+            };
+            if Uuid::parse_str(txn).is_err()
+                || !matches!(
+                    suffix,
+                    "tmp" | "new.exe" | "new.json" | "backup.exe" | "backup.json"
+                )
+            {
+                continue;
+            }
+            let OpenDelete::Ready(marker) = cleanup.open_delete(record_name) else {
+                continue;
+            };
+            if marker.size() != 0 {
+                continue;
+            }
+
+            let expected = FileId {
+                volume: self.pin.volume,
+                id: *id.as_bytes(),
+            };
+            match self.open_delete(name) {
+                OpenDelete::Ready(file) if file.id() == expected => {
+                    if let Err(error) = file.delete() {
+                        tracing::debug!(%name, %error, "CLI write cleanup is still pending");
+                        continue;
+                    }
+                }
+                OpenDelete::Busy(_) => continue,
+                OpenDelete::Missing => {}
+                OpenDelete::Ready(_) | OpenDelete::Unsafe(_) => {
+                    tracing::warn!(%name, "leaving unrecognized file at aborted CLI write path");
+                }
+            }
+            delete_private(&marker.file);
+        }
+        Ok(())
     }
 
     /// The caller holds the deployment lock. Only Administrators and SYSTEM
@@ -711,6 +807,12 @@ pub(super) enum OpenDelete {
     Busy(anyhow::Error),
     Unsafe(anyhow::Error),
     Ready(DeleteCandidate),
+}
+
+fn delete_private(file: &File) {
+    if let Err(error) = delete_handle(file) {
+        tracing::debug!(%error, "could not delete private CLI deployment file");
+    }
 }
 
 fn delete_handle(file: &File) -> io::Result<()> {

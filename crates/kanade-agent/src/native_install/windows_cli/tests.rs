@@ -1158,7 +1158,32 @@ fn staging_partial_write_and_flush_failures_leave_no_abandoned_files() {
 }
 
 #[test]
-fn recovery_retries_failed_abort_deletion_for_staging_and_journal_temp() {
+fn recovery_in_fresh_process_retries_failed_abort_deletion() {
+    const ROOT: &str = "KANADE_TEST_ABORTED_WRITE_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let installer = Fixture::open(Path::new(&root), Arc::new(Clock::default()));
+        assert!(installer.recover().unwrap().is_none());
+        return;
+    }
+
+    let recover_in_child = |root: &Path| {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_install::windows_cli::tests::recovery_in_fresh_process_retries_failed_abort_deletion",
+                "--nocapture",
+            ])
+            .env(ROOT, root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "child recovery did not pass: {stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+
     let f = Fixture::new();
     let two = f.pkg("2.0.0");
     assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
@@ -1166,14 +1191,15 @@ fn recovery_retries_failed_abort_deletion_for_staging_and_journal_temp() {
     let state = &f.installer.layout.state;
     let journal = state.read(JOURNAL, 64 << 10).unwrap();
     let unrelated = state.write_new("unrelated.tmp", b"keep").unwrap();
-    let bin_stage = f.installer.layout.install.path("stage");
-    let state_stage = state.path("stage");
+    let bin_stage = f.installer.layout.install.child("stage").unwrap();
+    let state_stage = state.child("stage").unwrap();
 
-    for (suffix, partial, dir) in [
-        (".backup.exe", true, bin_stage.as_path()),
-        (".backup.json", false, state_stage.as_path()),
-        (".tmp", true, state.dir_path()),
-        (".tmp", false, state.dir_path()),
+    for (suffix, partial, dir, replace) in [
+        (".backup.exe", true, &bin_stage, false),
+        (".backup.json", false, &state_stage, false),
+        (".tmp", true, state, false),
+        (".tmp", false, state, false),
+        (".backup.exe", true, &bin_stage, true),
     ] {
         let mut layout = Layout::isolated(f.temp.path()).unwrap();
         layout.set_writer_for_test(move |dir, name, bytes| {
@@ -1194,7 +1220,7 @@ fn recovery_retries_failed_abort_deletion_for_staging_and_journal_temp() {
         assert_code(result, "io_error");
         drop(installer);
 
-        let pending: Vec<_> = dir_entries(dir)
+        let pending: Vec<_> = dir_entries(dir.dir_path())
             .into_iter()
             .filter(|name| name.ends_with(suffix) && name != "unrelated.tmp")
             .collect();
@@ -1202,10 +1228,32 @@ fn recovery_retries_failed_abort_deletion_for_staging_and_journal_temp() {
         assert_eq!(f.snapshot(), old);
         assert_eq!(state.read(JOURNAL, 64 << 10).unwrap(), journal);
 
-        assert!(f.reopen().recover().unwrap().is_none());
-        assert!(!dir_entries(dir).contains(&pending[0]));
-        assert!(dir_entries(&bin_stage).is_empty());
-        assert!(dir_entries(&state_stage).is_empty());
+        let name = &pending[0];
+        let (id, held) = dir.open_read(name).unwrap().unwrap();
+        if replace {
+            drop(held);
+            dir.remove(name, id).unwrap();
+            let replacement = dir
+                .write_new(name, b"not owned by the failed write")
+                .unwrap();
+            assert_ne!(replacement, id);
+            recover_in_child(f.temp.path());
+            assert_eq!(
+                dir.read(name, 64).unwrap(),
+                Some((replacement, b"not owned by the failed write".to_vec()))
+            );
+            dir.remove(name, replacement).unwrap();
+        } else {
+            // Another process must keep the cleanup record while deletion is
+            // blocked, then the next process must pick it up after close.
+            recover_in_child(f.temp.path());
+            assert_eq!(dir.open_read(name).unwrap().unwrap().0, id);
+            drop(held);
+            recover_in_child(f.temp.path());
+            assert!(dir.open_read(name).unwrap().is_none());
+        }
+        assert!(dir_entries(bin_stage.dir_path()).is_empty());
+        assert!(dir_entries(state_stage.dir_path()).is_empty());
         assert_eq!(
             state.read("unrelated.tmp", 64).unwrap(),
             Some((unrelated, b"keep".to_vec()))
