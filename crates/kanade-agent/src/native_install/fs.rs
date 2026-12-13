@@ -162,6 +162,8 @@ impl Dir {
             ));
         }
         let mut cur = Dir::open_root()?;
+        #[cfg(target_os = "linux")]
+        cur.require_trusted_ancestor(owner)?;
         for c in path.components() {
             match c {
                 Component::RootDir => {}
@@ -245,6 +247,11 @@ impl Dir {
                     } else {
                         d.chown(owner)?;
                         check(unsafe { libc::fchmod(d.raw(), mode as libc::mode_t) })?;
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        d.fsync()?;
+                        self.fsync()?;
                     }
                     return Ok(d);
                 }
@@ -516,7 +523,93 @@ fn reject_extended_acl(fd: RawFd) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn reject_extended_acl(fd: RawFd) -> io::Result<()> {
+    for (name, default) in [
+        (c"system.posix_acl_access", false),
+        (c"system.posix_acl_default", true),
+    ] {
+        // A larger attribute cannot be a mode-equivalent ACL (three entries).
+        let mut raw = [0; 4 + 3 * 8];
+        // SAFETY: valid descriptor and name; raw is writable for its full length.
+        let len = unsafe { libc::fgetxattr(fd, name.as_ptr(), raw.as_mut_ptr().cast(), raw.len()) };
+        if len >= 0 {
+            if allowed_posix_acl(&raw[..len as usize], default) {
+                continue;
+            }
+        } else {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ENODATA | libc::EOPNOTSUPP) => continue,
+                Some(libc::ERANGE) => {}
+                _ => return Err(err),
+            }
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe POSIX access or default ACL on the install path",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn allowed_posix_acl(raw: &[u8], default: bool) -> bool {
+    let Some(entries) = raw.strip_prefix(&2u32.to_le_bytes()) else {
+        return false;
+    };
+    // Even a base-only default ACL affects permissions inherited by new files.
+    entries.is_empty()
+        || (!default
+            && entries.len() == 3 * 8
+            && entries
+                .chunks_exact(8)
+                .zip([1u16, 4, 32])
+                .all(|(entry, tag)| {
+                    entry[..2] == tag.to_le_bytes()
+                        && u16::from_le_bytes([entry[2], entry[3]]) <= 7
+                        && entry[4..] == u32::MAX.to_le_bytes()
+                }))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn posix_acl_xattr_allows_only_empty_or_mode_equivalent_access() {
+    let mut raw = [0u8; 28];
+    raw[0] = 2;
+    for (entry, tag) in raw[4..].chunks_exact_mut(8).zip([1, 4, 32]) {
+        entry[0] = tag;
+        entry[2] = 5;
+        entry[4..].fill(0xff);
+    }
+    assert!(allowed_posix_acl(&raw[..4], false));
+    assert!(allowed_posix_acl(&raw[..4], true));
+    assert!(allowed_posix_acl(&raw, false));
+    assert!(!allowed_posix_acl(&raw, true));
+    for len in 0..raw.len() {
+        if len != 4 {
+            assert!(!allowed_posix_acl(&raw[..len], false), "length {len}");
+        }
+    }
+    for (offset, byte) in [
+        (0, 3),
+        (12, 2),
+        (12, 8),
+        (12, 16),
+        (12, 1),
+        (14, 8),
+        (16, 0),
+    ] {
+        let mut invalid = raw;
+        invalid[offset] = byte;
+        assert!(
+            !allowed_posix_acl(&invalid, false),
+            "byte {offset} = {byte}"
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn reject_extended_acl(_: RawFd) -> io::Result<()> {
     Ok(())
 }

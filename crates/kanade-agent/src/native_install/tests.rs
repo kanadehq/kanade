@@ -31,6 +31,12 @@ use super::model::*;
 use super::probe::VersionProbe;
 use super::txn::*;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod linux;
+
 const T0: u64 = 1_800_000_000;
 const DAY: u64 = 86_400;
 const ENOSPC: i32 = 28;
@@ -260,15 +266,22 @@ struct B<'a> {
     manifest_version: Option<&'a str>,
     signer: Option<PublisherSigningKey>,
     package_id: &'a str,
+    target: CliTarget,
+    payload: Option<Vec<u8>>,
 }
 
 fn identity(version: &str) -> ArtifactIdentity {
+    identity_for(version, CliTarget::MacosArm64)
+}
+
+fn identity_for(version: &str, target: CliTarget) -> ArtifactIdentity {
+    let (os, arch, abi) = target.platform();
     ArtifactIdentity::new(
         ArtifactRole::Cli,
         version.parse().unwrap(),
-        TargetOs::Macos,
-        TargetArch::Aarch64,
-        DistroAbi::Darwin,
+        os,
+        arch,
+        abi,
         PackageFormat::TarGz,
     )
     .unwrap()
@@ -289,6 +302,8 @@ impl<'a> B<'a> {
             manifest_version: None,
             signer: None,
             package_id: "com.kanade.cli",
+            target: CliTarget::MacosArm64,
+            payload: None,
         }
     }
     fn variant(mut self, v: &'a str) -> Self {
@@ -312,19 +327,26 @@ impl<'a> B<'a> {
         self
     }
     fn build(self) -> Pkg {
-        let bin = binary(self.version, self.variant);
+        let bin = self
+            .payload
+            .unwrap_or_else(|| binary(self.version, self.variant));
         let archive = self.archive.unwrap_or_else(|| tarball::good(&bin));
         let signer = self.signer.as_ref().unwrap_or(&self.fx.publisher);
         let claims = ManifestClaims::new(
-            identity(self.manifest_version.unwrap_or(self.version)),
+            identity_for(self.manifest_version.unwrap_or(self.version), self.target),
             self.package_id.into(),
-            "14.0".into(),
+            (if self.target.is_linux() {
+                "5.4"
+            } else {
+                "14.0"
+            })
+            .into(),
             vec![],
             ArtifactIntegrity::of(&archive),
         )
         .unwrap();
         let manifest = sign_manifest(claims, signer).to_canonical_bytes();
-        let id = identity(self.version);
+        let id = identity_for(self.version, self.target);
         let op = TypedOperation::DeployCli(DeployCliSpec {
             package_object_key: id.app_package_key().unwrap(),
             artifact_identity: id,
@@ -404,24 +426,26 @@ impl Pkg {
             revoked_by: None,
             applied_targets: vec![],
         };
+        let os = spec.artifact_identity.os();
+        let arch = spec.artifact_identity.arch();
         let facts = TargetFacts {
             pc_id: "host".into(),
             registered: true,
             current_agent_version: Some("1.0.0".into()),
-            current_os_family: Some("macos".into()),
-            current_agent_arch: Some("aarch64".into()),
+            current_os_family: Some(os.as_str().into()),
+            current_agent_arch: Some(arch.as_str().into()),
             evidence: CapabilityEvidence {
                 capabilities: Some(DeployCapabilities::from_handlers(&[DeployHandler::new(
                     TYPED_DEPLOY_CONTRACT_V1,
                     OPERATION_DEPLOY_CLI,
-                    TargetOs::Macos,
-                    TargetArch::Aarch64,
+                    os,
+                    arch,
                 )])),
                 agent_version: Some("1.0.0".into()),
                 protocols: Some(vec![PROTOCOL_V2.into()]),
                 keys: Some(vec!["offline-signer".into()]),
-                os_family: Some("macos".into()),
-                agent_arch: Some("aarch64".into()),
+                os_family: Some(os.as_str().into()),
+                agent_arch: Some(arch.as_str().into()),
                 reported_at_ms: Some(T0 as i64 * 1000),
                 received_at: Some(T0 as i64),
             },
