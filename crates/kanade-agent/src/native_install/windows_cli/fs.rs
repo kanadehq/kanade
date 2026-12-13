@@ -10,6 +10,8 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -71,6 +73,16 @@ pub(super) struct FileId {
     id: [u8; 16],
 }
 
+#[cfg(test)]
+impl FileId {
+    pub(super) fn zero_for_test() -> Self {
+        Self {
+            volume: 0,
+            id: [0; 16],
+        }
+    }
+}
+
 pub(super) struct Layout {
     pub(super) install: Dir,
     pub(super) state: Dir,
@@ -104,11 +116,19 @@ impl Layout {
 
     #[cfg(test)]
     pub(super) fn isolated(root: &Path) -> Result<Self> {
-        let policy = Policy::Test(token_user(sid_string)?.into());
+        let policy = Policy::Test {
+            sid: token_user(sid_string)?.into(),
+            write_fault: Arc::new(Mutex::new(None)),
+        };
         let root = Dir::existing_path(root, &policy)?;
         let program_files = root.child_in("ProgramFiles", Area::Private)?;
         let program_data = root.child_in("ProgramData", Area::Private)?;
         Self::under(&program_files, &program_data)
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_write_fault(&self, suffix: &str, fault: WriteFault) {
+        self.state.policy.inject_write_fault(suffix, fault);
     }
 
     fn under(program_files: &Dir, program_data: &Dir) -> Result<Self> {
@@ -124,11 +144,21 @@ impl Layout {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteFault {
+    PartialWrite,
+    Flush,
+}
+
 #[derive(Clone)]
 enum Policy {
     System(&'static str),
     #[cfg(test)]
-    Test(Arc<str>),
+    Test {
+        sid: Arc<str>,
+        write_fault: Arc<Mutex<Option<(String, WriteFault)>>>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -250,6 +280,11 @@ impl Dir {
             .join(managed_name(name).expect("installer name must be one safe component"))
     }
 
+    #[cfg(test)]
+    pub(super) fn dir_path(&self) -> &Path {
+        &self.pin.path
+    }
+
     pub(super) fn child(&self, name: &str) -> Result<Self> {
         self.child_in(name, self.area.owned_child())
     }
@@ -364,21 +399,46 @@ impl Dir {
     pub(super) fn write_new(&self, name: &str, bytes: &[u8]) -> Result<FileId> {
         let entry = managed_name(name)?;
         let sd = self.policy.descriptor(self.area.owned_child())?;
-        let mut file = open_relative(
+        let file = open_relative(
             &self.pin.file,
             entry,
-            FILE_GENERIC_WRITE | FILE_CHECK,
+            FILE_GENERIC_WRITE | FILE_CHECK | DELETE,
             FILE_SHARE_MODE(0),
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE,
             Some(&sd),
         )
         .with_context(|| format!("exclusively create CLI deployment file {name}"))?;
+        // Verify ownership, DACL, regular-file kind, single link and FileId on
+        // the newly created exclusive handle before arming automatic cleanup.
         let (id, _) = self.check_file(&file, name)?;
-        file.write_all(bytes)
+        let mut guard = NewFileGuard::new(file);
+        #[cfg(test)]
+        let fault = self.policy.take_write_fault(name);
+        #[cfg(test)]
+        if fault == Some(WriteFault::PartialWrite) {
+            let prefix = bytes.len().min(4);
+            guard
+                .file
+                .write_all(&bytes[..prefix])
+                .with_context(|| format!("write CLI deployment file {name}"))?;
+            return Err(io::Error::other("injected partial write"))
+                .with_context(|| format!("write CLI deployment file {name}"));
+        }
+        guard
+            .file
+            .write_all(bytes)
             .with_context(|| format!("write CLI deployment file {name}"))?;
-        file.sync_all()
+        #[cfg(test)]
+        if fault == Some(WriteFault::Flush) {
+            return Err(io::Error::other("injected flush failure"))
+                .with_context(|| format!("flush CLI deployment file {name}"));
+        }
+        guard
+            .file
+            .sync_all()
             .with_context(|| format!("flush CLI deployment file {name}"))?;
+        guard.commit();
         Ok(id)
     }
 
@@ -459,25 +519,42 @@ impl Dir {
             id == expected,
             "refusing to delete unexpected CLI deployment file {name}"
         );
-        let disposition = FILE_DISPOSITION_INFO_EX {
-            Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
-                FILE_DISPOSITION_FLAG_DELETE.0
-                    | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
-                    | FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK.0,
-            ),
+        // Delete via the same validated regular-file handle, which excludes
+        // competing DELETE opens, not through a second path lookup.
+        delete_handle(&file).with_context(|| format!("delete CLI deployment file {name}"))
+    }
+
+    /// Open a retired file with READ + DELETE access on one handle so the caller
+    /// can verify its identity, size, digest and ACL before deleting that exact
+    /// handle without reopening by name.
+    pub(super) fn open_delete(&self, name: &str) -> OpenDelete {
+        let entry = match managed_name(name) {
+            Ok(entry) => entry,
+            Err(error) => return OpenDelete::Unsafe(error),
         };
-        // SAFETY: delete via the same validated regular-file handle, which
-        // excludes competing DELETE opens, not through a second path lookup.
-        unsafe {
-            SetFileInformationByHandle(
-                raw(&file),
-                FileDispositionInfoEx,
-                (&raw const disposition).cast(),
-                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-            )
+        let file = match open_relative(
+            &self.pin.file,
+            entry,
+            FILE_GENERIC_READ | DELETE | FILE_CHECK,
+            FILE_SHARE_READ,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            None,
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return OpenDelete::Missing,
+            Err(error) => {
+                return OpenDelete::Busy(
+                    anyhow::Error::new(error)
+                        .context(format!("open CLI deployment file {name} for deletion")),
+                );
+            }
+        };
+        match self.check_file(&file, name) {
+            Ok((id, size)) => OpenDelete::Ready(DeleteCandidate { file, id, size }),
+            Err(error) if contention(&error) => OpenDelete::Busy(error),
+            Err(error) => OpenDelete::Unsafe(error),
         }
-        .map_err(windows_io)
-        .with_context(|| format!("delete CLI deployment file {name}"))
     }
 
     pub(super) fn lock(&self, name: &str) -> Result<File> {
@@ -517,6 +594,85 @@ impl Dir {
             }
         }
     }
+}
+
+pub(super) struct DeleteCandidate {
+    file: File,
+    id: FileId,
+    size: u64,
+}
+
+impl DeleteCandidate {
+    pub(super) fn id(&self) -> FileId {
+        self.id
+    }
+
+    pub(super) fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub(super) fn read_file(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    pub(super) fn delete(self) -> Result<()> {
+        delete_handle(&self.file).context("delete verified CLI deployment file")
+    }
+}
+
+pub(super) enum OpenDelete {
+    Missing,
+    Busy(anyhow::Error),
+    Unsafe(anyhow::Error),
+    Ready(DeleteCandidate),
+}
+
+struct NewFileGuard {
+    file: File,
+    delete_on_drop: bool,
+}
+
+impl NewFileGuard {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            delete_on_drop: true,
+        }
+    }
+
+    fn commit(mut self) {
+        self.delete_on_drop = false;
+    }
+}
+
+impl Drop for NewFileGuard {
+    fn drop(&mut self) {
+        if self.delete_on_drop
+            && let Err(error) = delete_handle(&self.file)
+        {
+            tracing::debug!(%error, "failed to delete aborted CLI deployment file");
+        }
+    }
+}
+
+fn delete_handle(file: &File) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                | FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK.0,
+        ),
+    };
+    // SAFETY: caller holds a validated regular-file handle with DELETE access.
+    unsafe {
+        SetFileInformationByHandle(
+            raw(file),
+            FileDispositionInfoEx,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    }
+    .map_err(windows_io)
 }
 
 fn raw(file: &File) -> HANDLE {
@@ -730,6 +886,14 @@ pub(super) fn contention(error: &anyhow::Error) -> bool {
     })
 }
 
+pub(super) fn permission_denied(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+    })
+}
+
 struct LocalMem(*mut c_void);
 
 impl Drop for LocalMem {
@@ -769,11 +933,34 @@ fn sid_string(sid: PSID) -> Result<String> {
 }
 
 impl Policy {
+    #[cfg(test)]
+    fn inject_write_fault(&self, suffix: &str, fault: WriteFault) {
+        if let Self::Test { write_fault, .. } = self {
+            *write_fault.lock().expect("write fault lock") = Some((suffix.into(), fault));
+        }
+    }
+
+    #[cfg(test)]
+    fn take_write_fault(&self, name: &str) -> Option<WriteFault> {
+        let Self::Test { write_fault, .. } = self else {
+            return None;
+        };
+        let mut guard = write_fault.lock().expect("write fault lock");
+        if guard
+            .as_ref()
+            .is_some_and(|(suffix, _)| name.ends_with(suffix))
+        {
+            guard.take().map(|(_, fault)| fault)
+        } else {
+            None
+        }
+    }
+
     fn descriptor(&self, area: Area) -> Result<LocalMem> {
         let owner = match self {
             Self::System(sid) => *sid,
             #[cfg(test)]
-            Self::Test(sid) => sid,
+            Self::Test { sid, .. } => sid,
         };
         // This shared parent also covers legacy data such as user-session
         // launchers. Preserve inherited Users RX there without granting write.
@@ -784,7 +971,7 @@ impl Policy {
             write!(sddl, "(A;{inherit};FRFX;;;BU)")?;
         }
         #[cfg(test)]
-        if let Self::Test(sid) = self {
+        if let Self::Test { sid, .. } = self {
             use std::fmt::Write as _;
             write!(sddl, "(A;{inherit};FA;;;{sid})")?;
         }
@@ -797,7 +984,7 @@ impl Policy {
         // the installer ACL policy; ancestor handles still reject reparse
         // points and are pinned against renames just as in production.
         #[cfg(test)]
-        if matches!(self, Self::Test(_)) && area == Area::SystemPath {
+        if matches!(self, Self::Test { .. }) && area == Area::SystemPath {
             return Ok(());
         }
 
@@ -930,7 +1117,7 @@ impl Policy {
             return Ok(true);
         }
         #[cfg(test)]
-        if let Self::Test(current) = self {
+        if let Self::Test { sid: current, .. } = self {
             let sid = sid_string(sid)?;
             return Ok(sid == current.as_ref());
         }
@@ -1142,7 +1329,13 @@ mod tests {
         for (users, usable) in [("FRFX", true), ("FRFWFX", false)] {
             let temp = tempfile::tempdir()?;
             let user = token_user(sid_string)?;
-            let root = Dir::existing_path(temp.path(), &Policy::Test(user.clone().into()))?;
+            let root = Dir::existing_path(
+                temp.path(),
+                &Policy::Test {
+                    sid: user.clone().into(),
+                    write_fault: Arc::new(Mutex::new(None)),
+                },
+            )?;
             let inherited = security_descriptor(&format!(
                 "O:{user}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})(A;OICI;{users};;;BU)"
             ))?;
@@ -1239,6 +1432,103 @@ mod tests {
         drop(held);
         let acquired = second.locks.lock("deploy.lock")?;
         assert_eq!(file_id(&acquired)?, id);
+        Ok(())
+    }
+
+    fn list_names(dir: &Dir) -> Result<Vec<String>> {
+        let mut names = fs::read_dir(dir.dir_path())?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    #[test]
+    fn write_new_deletes_aborted_file_on_partial_write_and_flush_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let layout = Layout::isolated(root.path())?;
+        let keep = layout.state.write_new("keep", b"preserve me")?;
+
+        for (name, fault, expected) in [
+            (
+                "staged.part",
+                WriteFault::PartialWrite,
+                "injected partial write",
+            ),
+            (
+                "staged.unflushed",
+                WriteFault::Flush,
+                "injected flush failure",
+            ),
+        ] {
+            layout.inject_write_fault(name, fault);
+            let error = layout
+                .state
+                .write_new(name, b"0123456789abcdef")
+                .expect_err("injected write/flush fault must fail");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(layout.state.read(name, 64)?.is_none());
+            assert_eq!(list_names(&layout.state)?, vec!["keep".to_string()]);
+        }
+
+        assert_eq!(
+            layout.state.read("keep", 64)?,
+            Some((keep, b"preserve me".to_vec()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn persist_cleans_temporary_file_on_write_flush_and_replace_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let layout = Layout::isolated(root.path())?;
+        let state = &layout.state;
+        let orig = state.write_new("journal.json", b"original")?;
+
+        for (fault, expected) in [
+            (WriteFault::PartialWrite, "injected partial write"),
+            (WriteFault::Flush, "injected flush failure"),
+        ] {
+            layout.inject_write_fault(".tmp", fault);
+            let error = super::super::persist(state, "journal.json", b"replacement", Some(orig))
+                .expect_err("injected temp fault must fail persist");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert_eq!(
+                state.read("journal.json", 64)?,
+                Some((orig, b"original".to_vec()))
+            );
+            assert_eq!(list_names(state)?, vec!["journal.json".to_string()]);
+        }
+
+        // Replace failure from sharing contention must remove the created .tmp file.
+        let (_, held) = state
+            .open_read("journal.json")?
+            .context("missing journal")?;
+        let error = super::super::persist(state, "journal.json", b"replacement", Some(orig))
+            .expect_err("held destination must reject replace");
+        assert!(state.replace_contended("journal.json", &error), "{error:#}");
+        assert_eq!(
+            state.read("journal.json", 64)?,
+            Some((orig, b"original".to_vec()))
+        );
+        assert_eq!(list_names(state)?, vec!["journal.json".to_string()]);
+        drop(held);
+
+        // Replace failure from unexpected destination identity must also remove .tmp.
+        assert!(super::super::persist(state, "journal.json", b"replacement", None).is_err());
+        assert_eq!(
+            state.read("journal.json", 64)?,
+            Some((orig, b"original".to_vec()))
+        );
+        assert_eq!(list_names(state)?, vec!["journal.json".to_string()]);
+
+        let replaced = super::super::persist(state, "journal.json", b"replacement", Some(orig))?;
+        assert_ne!(replaced, orig);
+        assert_eq!(
+            state.read("journal.json", 64)?,
+            Some((replaced, b"replacement".to_vec()))
+        );
+        assert_eq!(list_names(state)?, vec!["journal.json".to_string()]);
         Ok(())
     }
 }

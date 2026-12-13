@@ -275,8 +275,19 @@ impl WindowsCliTrustStorage for TrustFiles {
 /// A synced private file is published with a same-volume rename. Never remove
 /// any name other than the exact temporary file created by this call.
 fn persist(dir: &Dir, name: &str, bytes: &[u8], previous: Option<FileId>) -> Result<FileId> {
+    persist_with_hook(dir, name, bytes, previous, || {})
+}
+
+fn persist_with_hook(
+    dir: &Dir,
+    name: &str,
+    bytes: &[u8],
+    previous: Option<FileId>,
+    before_rename: impl FnOnce(),
+) -> Result<FileId> {
     let tmp = format!("{}.tmp", Uuid::new_v4());
     let id = dir.write_new(&tmp, bytes)?;
+    before_rename();
     if let Err(e) = dir.rename(&tmp, id, dir, name, previous) {
         let _ = dir.remove(&tmp, id);
         return Err(e);
