@@ -108,6 +108,116 @@ fn signed_fresh_update_and_noop_for_both_architecture_fixtures() {
 }
 
 #[test]
+fn rejects_zero_entry_and_soname_in_otherwise_accepted_static_pie() {
+    use super::super::elf::check_static_executable;
+
+    for target in TARGETS {
+        let arch = target.platform().1;
+        let valid = elf(target, true, b"code");
+        assert_eq!(check_static_executable(&valid, arch), Ok(()));
+
+        let mut zero_entry = valid.clone();
+        put(&mut zero_entry, 24, 0u64.to_le_bytes());
+        assert_eq!(
+            check_static_executable(&zero_entry, arch),
+            Err("ELF has no entry point")
+        );
+
+        let mut soname = valid;
+        let dynamic = soname.len() - 16;
+        soname.resize(soname.len() + 16, 0);
+        put(&mut soname, 152, 32u64.to_le_bytes());
+        put(&mut soname, dynamic, 7u64.to_le_bytes()); // DT_RELA
+        assert_eq!(check_static_executable(&soname, arch), Ok(()));
+        put(&mut soname, dynamic, 14u64.to_le_bytes()); // DT_SONAME, still DT_NULL-terminated
+        assert_eq!(
+            check_static_executable(&soname, arch),
+            Err("ELF declares a shared library SONAME")
+        );
+    }
+}
+
+#[test]
+fn validates_elf_program_and_section_ranges() {
+    use super::super::elf::check_static_executable;
+
+    for target in TARGETS {
+        let arch = target.platform().1;
+        let mut image = elf(target, true, b"code");
+        assert_eq!(check_static_executable(&image, arch), Ok(()));
+        for len in 0..image.len() {
+            assert!(
+                check_static_executable(&image[..len], arch).is_err(),
+                "prefix {len}"
+            );
+        }
+
+        let shoff = image.len();
+        let section = shoff + 64; // SHT_NULL followed by a file-backed section
+        image.resize(shoff + 128, 0);
+        put(&mut image, 40, (shoff as u64).to_le_bytes());
+        put(&mut image, 58, 64u16.to_le_bytes());
+        put(&mut image, 60, 2u16.to_le_bytes());
+        put(&mut image, section + 4, 1u32.to_le_bytes()); // SHT_PROGBITS
+        put(&mut image, section + 24, CODE.to_le_bytes());
+        put(&mut image, section + 32, 4u64.to_le_bytes());
+        assert_eq!(check_static_executable(&image, arch), Ok(()));
+        assert!(check_static_executable(&image[..image.len() - 1], arch).is_err());
+
+        for (offset, value) in [
+            (32, u64::MAX),                     // program table overflow
+            (40, u64::MAX),                     // section table overflow
+            (128, u64::MAX),                    // non-load segment overflow
+            (section + 24, u64::MAX),           // section offset overflow
+            (section + 32, image.len() as u64), // section extends beyond EOF
+        ] {
+            let mut bad = image.clone();
+            put(&mut bad, offset, value.to_le_bytes());
+            assert_eq!(
+                check_static_executable(&bad, arch),
+                Err("ELF range extends beyond the executable"),
+                "offset {offset}"
+            );
+        }
+
+        let mut bad = image.clone();
+        put(&mut bad, 60, 0xff00u16.to_le_bytes());
+        assert_eq!(
+            check_static_executable(&bad, arch),
+            Err("invalid ELF section header table")
+        );
+        put(&mut bad, 40, 0u64.to_le_bytes());
+        assert_eq!(
+            check_static_executable(&bad, arch),
+            Err("ELF section counts without a section header table")
+        );
+
+        put(&mut image, section + 4, 8u32.to_le_bytes()); // SHT_NOBITS occupies no file range
+        put(&mut image, section + 32, u64::MAX.to_le_bytes());
+        assert_eq!(check_static_executable(&image, arch), Ok(()));
+
+        let mut exec = elf(target, false, b"code");
+        put(&mut exec, 104, u64::MAX.to_le_bytes());
+        assert_eq!(
+            check_static_executable(&exec, arch),
+            Err("invalid ELF load segment size or address")
+        );
+        put(&mut exec, 104, 4096u64.to_le_bytes());
+        put(&mut exec, 24, (ADDR + CODE + 4).to_le_bytes());
+        assert_eq!(
+            check_static_executable(&exec, arch),
+            Err("ELF entry is outside executable file-backed load segments")
+        );
+        put(&mut exec, 24, (ADDR + CODE).to_le_bytes());
+        put(&mut exec, 68, 4u32.to_le_bytes()); // PF_R without PF_X
+        assert_eq!(
+            check_static_executable(&exec, arch),
+            Err("ELF entry is outside executable file-backed load segments")
+        );
+    }
+}
+
+#[test]
 fn invalid_elf_archive_trust_and_plan_are_rejected_before_any_probe() {
     for (target, wrong) in [(TARGETS[0], TARGETS[1]), (TARGETS[1], TARGETS[0])] {
         let fx = Fx::new();
@@ -479,6 +589,44 @@ fn unexpected_inode_just_before_restore_is_not_moved() {
 }
 
 #[test]
+fn same_bytes_in_a_foreign_inode_freeze_interrupted_fresh_install() {
+    for target in TARGETS {
+        let fx = Fx::new();
+        let pkg = build(&fx, target, "1.0.0").build();
+        let interrupted = inst(&fx, target).with_faults(Box::new(Hook(Box::new(|point| {
+            if point == Point::AfterPhase(Phase::Swapped) {
+                Fault::Crash
+            } else {
+                Fault::Pass
+            }
+        }))));
+        assert_eq!(run(&fx, &interrupted, &pkg), Err(InstallError::Interrupted));
+        assert_eq!(fx.journal().unwrap().phase, Phase::Swapped);
+        assert!(fx.receipt_raw().is_none());
+        let path = fx.exe_path();
+        let copy = path.with_extension("external");
+        std::fs::copy(&path, &copy).unwrap();
+        let foreign = ino(&copy);
+        assert_ne!(ino(&path), foreign);
+        std::fs::rename(copy, &path).unwrap();
+
+        let installer = inst(&fx, target);
+        let probes = fx.probe.calls();
+        for _ in 0..2 {
+            assert!(matches!(
+                installer.recover_linux(),
+                Err(InstallError::RecoveryRequired(_))
+            ));
+            assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
+            assert_eq!(ino(&path), foreign);
+            assert_eq!(fx.exe().unwrap(), pkg.binary);
+            assert!(fx.receipt_raw().is_none());
+            assert_eq!(fx.probe.calls(), probes);
+        }
+    }
+}
+
+#[test]
 fn standalone_recovery_never_opens_production_paths() {
     let fx = Fx::new();
     let mut roots = fx.roots.clone();
@@ -575,24 +723,33 @@ fn native_flock_blocks_install_and_recovery_and_posix_acls_are_refused() {
     assert_eq!(installer.recover_linux(), Err(InstallError::LockTimeout));
     drop(lock);
     run(&fx, &installer, &pkg).unwrap();
-    let mut acl = 2u32.to_le_bytes().to_vec();
-    let named = fx.roots.owner.uid ^ 1;
-    for (tag, perm, id) in [
-        (1u16, 7u16, u32::MAX),
-        (2, 4, named),
-        (4, 5, u32::MAX),
-        (16, 5, u32::MAX),
-        (32, 5, u32::MAX),
-    ] {
-        acl.extend(tag.to_le_bytes());
-        acl.extend(perm.to_le_bytes());
-        acl.extend(id.to_le_bytes());
-    }
-    for (path, attr) in [
-        (fx.base.clone(), c"system.posix_acl_default"),
-        (fx.exe_path(), c"system.posix_acl_access"),
+    for (path, attr, extended) in [
+        (fx.base.clone(), c"system.posix_acl_default", false),
+        (
+            fx.roots.install_dir.clone(),
+            c"system.posix_acl_access",
+            true,
+        ),
+        (fx.exe_path(), c"system.posix_acl_access", true),
+        (fx.exe_path(), c"system.posix_acl_access", false),
     ] {
         let fd = std::fs::File::open(&path).unwrap();
+        let mode = fd.metadata().unwrap().mode() as u16;
+        let perms = [(mode >> 6) & 7, (mode >> 3) & 7, mode & 7];
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1u16, perms[0], u32::MAX),
+            (2, 4, fx.roots.owner.uid ^ 1),
+            (4, perms[1], u32::MAX),
+            (16, perms[1], u32::MAX),
+            (32, perms[2], u32::MAX),
+        ] {
+            if extended || !matches!(tag, 2 | 16) {
+                acl.extend(tag.to_le_bytes());
+                acl.extend(perm.to_le_bytes());
+                acl.extend(id.to_le_bytes());
+            }
+        }
         // SAFETY: descriptor, name, and ACL bytes stay live for the call.
         let rc = unsafe {
             libc::fsetxattr(
@@ -609,16 +766,24 @@ fn native_flock_blocks_install_and_recovery_and_posix_acls_are_refused() {
             "ACL was not set: {}",
             std::io::Error::last_os_error()
         );
-        let err = run(&fx, &installer, &pkg).unwrap_err();
-        assert!(
-            err.to_string().contains("POSIX access or default ACL"),
-            "{err}"
-        );
-        // SAFETY: descriptor and name remain live.
-        assert_eq!(
-            unsafe { libc::fremovexattr(fd.as_raw_fd(), attr.as_ptr()) },
-            0
-        );
+        // Linux folds a mode-equivalent access ACL into the file mode.
+        if !extended && path == fx.exe_path() {
+            assert_eq!(
+                run(&fx, &installer, &pkg).unwrap().outcome,
+                InstallOutcome::NoOp
+            );
+        } else {
+            let err = run(&fx, &installer, &pkg).unwrap_err();
+            assert!(
+                err.to_string().contains("POSIX access or default ACL"),
+                "{err}"
+            );
+            // SAFETY: descriptor and name remain live.
+            assert_eq!(
+                unsafe { libc::fremovexattr(fd.as_raw_fd(), attr.as_ptr()) },
+                0
+            );
+        }
     }
     assert_eq!(fx.probe.calls(), vec![fx.exe_path()]);
 }

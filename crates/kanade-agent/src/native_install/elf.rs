@@ -29,7 +29,12 @@ pub(super) fn check_static_executable(data: &[u8], arch: TargetArch) -> Result<(
     let count = u16_at(header, 60);
     let strings = u16_at(header, 62);
     if offset != 0 {
-        if offset < 64 || u16_at(header, 58) != 64 || count == 0 || strings >= count {
+        if offset < 64
+            || u16_at(header, 58) != 64
+            || count == 0
+            || count >= 0xff00
+            || strings >= count
+        {
             return Err("invalid ELF section header table");
         }
         for section in region(data, offset, u64::from(count) * 64)?.chunks_exact(64) {
@@ -42,6 +47,9 @@ pub(super) fn check_static_executable(data: &[u8], arch: TargetArch) -> Result<(
     }
 
     let entry = u64_at(header, 24);
+    if entry == 0 {
+        return Err("ELF has no entry point");
+    }
     let mut executable_entry = false;
     let mut dynamic = false;
     for ph in programs.chunks_exact(56) {
@@ -86,6 +94,7 @@ fn check_dynamic(segment: &[u8]) -> Result<(), &'static str> {
     for item in segment.chunks_exact(16) {
         match u64_at(item, 0) {
             0 => return Ok(()),
+            14 => return Err("ELF declares a shared library SONAME"),
             // NEEDED, AUXILIARY, FILTER, AUDIT and DEPAUDIT can name external objects.
             1 | 0x7fff_fffd | 0x7fff_ffff | 0x6fff_fefc | 0x6fff_fefb => {
                 return Err("ELF requests an external shared object");
