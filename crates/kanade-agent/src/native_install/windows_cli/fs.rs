@@ -112,7 +112,7 @@ impl Layout {
     }
 
     fn under(program_files: &Dir, program_data: &Dir) -> Result<Self> {
-        let install = program_files.child_in("Kanade", Area::Install)?;
+        let install = program_files.child_in("Kanade", Area::SharedInstall)?;
         let data = program_data.child_in("Kanade", Area::SharedData)?;
         let state = data.child_in("deploy", Area::Private)?.child("cli")?;
         let locks = data.child_in("locks", Area::Private)?;
@@ -138,6 +138,9 @@ enum Area {
     // cannot set a name-surrogate reparse point on a nonempty directory.
     SystemPath,
     SharedData,
+    // Existing agent installations inherit Program Files ACLs. Unlike the
+    // shared data parent, this directory cannot grant untrusted create rights.
+    SharedInstall,
     Private,
     Install,
 }
@@ -145,6 +148,13 @@ enum Area {
 impl Area {
     fn managed(self) -> bool {
         matches!(self, Self::Private | Self::Install)
+    }
+
+    fn owned_child(self) -> Self {
+        match self {
+            Self::SharedInstall => Self::Install,
+            area => area,
+        }
     }
 }
 
@@ -241,7 +251,7 @@ impl Dir {
     }
 
     pub(super) fn child(&self, name: &str) -> Result<Self> {
-        self.child_in(name, self.area)
+        self.child_in(name, self.area.owned_child())
     }
 
     fn child_in(&self, name: &str, area: Area) -> Result<Self> {
@@ -346,14 +356,14 @@ impl Dir {
     fn check_file(&self, file: &File, name: &str) -> Result<(FileId, u64)> {
         let size = check_kind(file, false).with_context(|| format!("check file {name}"))?;
         self.policy
-            .check_acl(file, self.area)
+            .check_acl(file, self.area.owned_child())
             .with_context(|| format!("check file security for {name}"))?;
         Ok((file_id(file)?, size))
     }
 
     pub(super) fn write_new(&self, name: &str, bytes: &[u8]) -> Result<FileId> {
         let entry = managed_name(name)?;
-        let sd = self.policy.descriptor(self.area)?;
+        let sd = self.policy.descriptor(self.area.owned_child())?;
         let mut file = open_relative(
             &self.pin.file,
             entry,
@@ -399,7 +409,7 @@ impl Dir {
             source_id == expected,
             "CLI deployment source {from} has unexpected identity"
         );
-        dst.policy.check_acl(&source, dst.area)?;
+        dst.policy.check_acl(&source, dst.area.owned_child())?;
         let mut flags = MOVEFILE_WRITE_THROUGH;
         let target_id = dst
             .open_file(to, FILE_CHECK, FILE_SHARE_READ)?
@@ -755,7 +765,7 @@ impl Policy {
         // launchers. Preserve inherited Users RX there without granting write.
         let inherit = if area == Area::SharedData { "OICI" } else { "" };
         let mut sddl = format!("O:{owner}D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)");
-        if matches!(area, Area::Install | Area::SharedData) {
+        if matches!(area, Area::Install | Area::SharedInstall | Area::SharedData) {
             use std::fmt::Write as _;
             write!(sddl, "(A;{inherit};FRFX;;;BU)")?;
         }
@@ -874,6 +884,7 @@ impl Policy {
             } else if !self.trusted_sid(sid, area)? {
                 let allowed = match area {
                     Area::SystemPath | Area::SharedData => shared,
+                    Area::SharedInstall => rx,
                     Area::Install
                         if unsafe { IsWellKnownSid(sid, WinBuiltinUsersSid) }.as_bool() =>
                     {
@@ -909,7 +920,8 @@ impl Policy {
             let sid = sid_string(sid)?;
             return Ok(sid == current.as_ref());
         }
-        Ok(area == Area::SystemPath && sid_string(sid)? == TRUSTED_INSTALLER)
+        Ok(matches!(area, Area::SystemPath | Area::SharedInstall)
+            && sid_string(sid)? == TRUSTED_INSTALLER)
     }
 }
 
@@ -1108,6 +1120,53 @@ mod tests {
         }
         assert!(fs::read_dir(outside.path())?.next().is_none());
         fs::remove_dir(link)?;
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_agent_directory_allows_fresh_cli_only_without_untrusted_writes() -> Result<()> {
+        for (users, usable) in [("FRFX", true), ("FRFWFX", false)] {
+            let temp = tempfile::tempdir()?;
+            let user = token_user(sid_string)?;
+            let root = Dir::existing_path(temp.path(), &Policy::Test(user.clone().into()))?;
+            let inherited = security_descriptor(&format!(
+                "O:{user}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})(A;OICI;{users};;;BU)"
+            ))?;
+            let program_files = root.open_dir(
+                OsStr::new("ProgramFiles"),
+                Area::SystemPath,
+                Some(inherited),
+            )?;
+            let program_data = root.child_in("ProgramData", Area::Private)?;
+            let agent_dir = program_files.path("Kanade");
+            fs::create_dir(&agent_dir)?;
+            let agent = agent_dir.join("kanade-agent.exe");
+            fs::write(&agent, b"existing agent")?;
+
+            let layout = Layout::under(&program_files, &program_data);
+            if !usable {
+                assert!(layout.is_err());
+                assert!(!agent_dir.join("kanade.exe").exists());
+                continue;
+            }
+
+            let layout = layout?;
+            let install = &layout.install;
+            assert!(install.read("kanade.exe", 32)?.is_none());
+            let stage = install.child("stage")?;
+            let staged = stage.write_new("fresh.exe", b"fresh CLI")?;
+            stage.rename("fresh.exe", staged, install, "kanade.exe", None)?;
+            assert_eq!(
+                install.read("kanade.exe", 32)?,
+                Some((staged, b"fresh CLI".to_vec()))
+            );
+            assert_eq!(fs::read(agent)?, b"existing agent");
+
+            // The directory exception does not grandfather a script-managed image.
+            install.remove("kanade.exe", staged)?;
+            fs::write(install.path("kanade.exe"), b"unmanaged CLI")?;
+            assert!(install.read("kanade.exe", 32).is_err());
+        }
         Ok(())
     }
 

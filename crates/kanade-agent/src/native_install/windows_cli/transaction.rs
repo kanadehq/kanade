@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::super::archive::MAX_MEMBER_BYTES;
 use super::super::model::{ExecutionObservation, FailureClass, ResultStatus};
 use super::super::probe::expected_line;
+use super::fs::contention;
 use super::{
     Approval, Dir, FileId, InstallError, Installer, Request, ResultRecord, archive, persist,
 };
@@ -179,18 +180,41 @@ impl<'a> Staged<'a> {
         )?;
         cleanup_file(self.state, &self.new_receipt, journal.receipt, MAX_RECORD)?;
         if let Some(old) = &journal.previous {
-            cleanup_file(self.bin, &self.old_bin, old.binary, MAX_MEMBER_BYTES)?;
+            self.cleanup_retired_image(old.binary)?;
             cleanup_file(self.state, &self.old_receipt, old.receipt, MAX_RECORD)?;
             cleanup_file(self.bin, &self.bin_copy, old.binary_copy, MAX_MEMBER_BYTES)?;
             cleanup_file(self.state, &self.receipt_copy, old.receipt_copy, MAX_RECORD)?;
         }
         Ok(())
     }
+
+    fn cleanup_retired_image(&self, stamp: Stamp) -> Result<()> {
+        match staged_file_matches(self.bin, &self.old_bin, stamp, MAX_MEMBER_BYTES) {
+            Ok(true) => {
+                // Delete access may be denied by a running image even after a
+                // successful move. This unique name is not reused or swept.
+                if let Err(error) = self.bin.remove(&self.old_bin, stamp.id) {
+                    tracing::debug!(%error, "retained verified retired CLI image");
+                }
+            }
+            Ok(false) => {}
+            Err(error) if contention(&error) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+}
+
+fn staged_file_matches(dir: &Dir, name: &str, stamp: Stamp, max: u64) -> Result<bool> {
+    let Some(found) = Stamp::read(dir, name, max)? else {
+        return Ok(false);
+    };
+    ensure!(found == stamp, "unexpected staged file {name}");
+    Ok(true)
 }
 
 fn cleanup_file(dir: &Dir, name: &str, stamp: Stamp, max: u64) -> Result<()> {
-    if let Some(found) = Stamp::read(dir, name, max)? {
-        ensure!(found == stamp, "unexpected staged file {name}");
+    if staged_file_matches(dir, name, stamp, max)? {
         dir.remove(name, stamp.id)?;
     }
     Ok(())
@@ -488,7 +512,8 @@ impl Installer {
                 )
                 .map_err(|e| InstallError::io("publish receipt", e))?;
             self.phase(&mut jid, &mut journal, Phase::ReceiptWritten)?;
-            self.verify_pair(Some((journal.new.binary, journal.receipt)))?;
+            self.verify_pair(Some((journal.new.binary, journal.receipt)))
+                .map_err(|error| InstallError::Inconsistent(error.to_string()))?;
             self.phase(&mut jid, &mut journal, Phase::Committed)?;
             Ok(line)
         };
@@ -517,8 +542,8 @@ impl Installer {
                 });
             }
         };
-        // A retired image might still be in use. The committed journal and
-        // verified live pair are durable; cleanup can retry under the lease.
+        // The verified live pair is durable. Retry cleanup under the lease
+        // while this committed transaction remains current.
         let _ = stage.cleanup(&journal);
         Ok(Success {
             code: if journal.previous.is_some() {
@@ -532,18 +557,15 @@ impl Installer {
         })
     }
 
-    fn verify_pair(&self, expected: Option<(Stamp, Stamp)>) -> Result<(), InstallError> {
-        let verify = || -> Result<()> {
-            let binary = Stamp::read(&self.layout.install, EXE, MAX_MEMBER_BYTES)?;
-            let receipt = Stamp::read(&self.layout.state, RECEIPT, MAX_RECORD)?;
-            let (want_bin, want_receipt) = expected.unzip();
-            ensure!(
-                (binary, receipt) == (want_bin, want_receipt),
-                "binary and receipt differ from the recorded pair"
-            );
-            Ok(())
-        };
-        verify().map_err(|e| InstallError::Inconsistent(e.to_string()))
+    fn verify_pair(&self, expected: Option<(Stamp, Stamp)>) -> Result<()> {
+        let binary = Stamp::read(&self.layout.install, EXE, MAX_MEMBER_BYTES)?;
+        let receipt = Stamp::read(&self.layout.state, RECEIPT, MAX_RECORD)?;
+        let (want_bin, want_receipt) = expected.unzip();
+        ensure!(
+            (binary, receipt) == (want_bin, want_receipt),
+            "binary and receipt differ from the recorded pair"
+        );
+        Ok(())
     }
 
     pub(super) fn recover_locked(&self) -> Result<Option<String>, InstallError> {
@@ -575,14 +597,14 @@ impl Installer {
                     self.phase(&mut jid, &mut journal, Phase::RollingBack)?;
                 }
                 self.restore(&stage, &journal)
-                    .map_err(|e| InstallError::RecoveryRequired(e.to_string()))
                     .and_then(|()| self.verify_pair(old))
-                    .and_then(|()| self.phase(&mut jid, &mut journal, Phase::RolledBack))
             }
         };
         if let Err(error) = result {
-            if matches!(error, InstallError::Interrupted) {
-                return Err(error);
+            if contention(&error) {
+                // Keep the durable intent and backups. A later lease can
+                // reconcile the same file IDs after the handle is closed.
+                return Err(InstallError::io("recovery deferred by file sharing", error));
             }
             // Never discard backups after a failed restore. In particular an
             // unknown destination must survive untouched for operator analysis.
@@ -592,6 +614,9 @@ impl Installer {
                 )));
             }
             return Err(InstallError::RecoveryRequired(error.to_string()));
+        }
+        if pending {
+            self.phase(&mut jid, &mut journal, Phase::RolledBack)?;
         }
         stage
             .cleanup(&journal)

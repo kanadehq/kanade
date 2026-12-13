@@ -660,6 +660,69 @@ fn interruption_after_rollback_intent_resumes_under_a_new_lease() {
 }
 
 #[test]
+fn rollback_resumes_after_promoted_image_releases_delete_sharing() {
+    let mut f = Fixture::new();
+    let one = f.pkg("1.0.0");
+    let two = f.pkg("2.0.0");
+    assert_code(one.apply(&f.installer), "installed");
+    let old = f.snapshot();
+    f.installer.interrupt = Some((Phase::Promoted, false));
+    assert_code(two.apply(&f.installer), "interrupted");
+    let promoted = f.snapshot();
+    assert_ne!(promoted.0, old.0);
+    assert_eq!(promoted.1, old.1);
+    let (_, running) = f.installer.layout.install.open_read(EXE).unwrap().unwrap();
+
+    let reopened = f.reopen();
+    let blocked = reopened.recover().unwrap_err();
+    assert_eq!(blocked.code(), "io_error", "{blocked}");
+    assert!(
+        blocked
+            .to_string()
+            .contains("recovery deferred by file sharing"),
+        "{blocked}"
+    );
+    assert_code(two.apply(&reopened), "io_error");
+    assert_eq!(f.snapshot(), promoted);
+
+    drop(running);
+    assert!(f.reopen().recover().unwrap().is_some());
+    assert_eq!(f.snapshot(), old);
+}
+
+#[test]
+fn busy_retired_image_does_not_block_no_op_or_next_update() {
+    let mut f = Fixture::new();
+    let one = f.pkg("1.0.0");
+    let two = f.pkg("2.0.0");
+    let three = f.pkg("3.0.0");
+    assert_code(one.apply(&f.installer), "installed");
+    let original = f.snapshot().0.unwrap();
+    f.installer.interrupt = Some((Phase::Committed, false));
+    assert_code(two.apply(&f.installer), "interrupted");
+    let current = f.snapshot();
+    let stage = f.installer.layout.install.child("stage").unwrap();
+    let (_, bytes) = f
+        .installer
+        .layout
+        .state
+        .read(JOURNAL, 64 << 10)
+        .unwrap()
+        .unwrap();
+    let journal: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let retired = format!("{}.retired.exe", journal["body"]["txn"].as_str().unwrap());
+    let (id, running) = stage.open_read(&retired).unwrap().unwrap();
+    assert_eq!(id, original.0);
+    let reopened = f.reopen();
+    assert_code(two.apply(&reopened), "no_op");
+    assert_eq!(f.snapshot(), current);
+    assert_code(three.apply(&reopened), "updated");
+    assert_ne!(f.snapshot(), current);
+    assert_eq!(stage.read(&retired, 160 << 20).unwrap(), Some(original));
+    drop(running);
+}
+
+#[test]
 fn recovery_does_not_open_unusable_trust_storage() {
     let mut f = Fixture::new();
     assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
