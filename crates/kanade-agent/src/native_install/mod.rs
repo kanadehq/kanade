@@ -1,7 +1,8 @@
 //! Native installer foundation (SPEC §2.13 Task 5):
 //! the macOS Apple Silicon admin CLI — install, update, adopt, no-op and
 //! recovery — plus the isolated Client pkg state machine in [`client_pkg`]
-//! on Unix, and an isolated Windows x64 admin CLI installer. Client changes
+//! on Unix, and isolated Windows x64 and Linux x86_64/aarch64 admin CLI
+//! installers. Client changes
 //! always use installer, never the CLI raw swap.
 //!
 //! This is a **local, offline** interface. Nothing in the agent calls it:
@@ -25,6 +26,7 @@
 
 pub mod admit;
 pub mod archive;
+mod elf;
 pub mod macho;
 pub mod model;
 pub mod probe;

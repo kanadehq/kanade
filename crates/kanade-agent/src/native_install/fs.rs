@@ -162,6 +162,8 @@ impl Dir {
             ));
         }
         let mut cur = Dir::open_root()?;
+        #[cfg(target_os = "linux")]
+        cur.require_trusted_ancestor(owner)?;
         for c in path.components() {
             match c {
                 Component::RootDir => {}
@@ -245,6 +247,11 @@ impl Dir {
                     } else {
                         d.chown(owner)?;
                         check(unsafe { libc::fchmod(d.raw(), mode as libc::mode_t) })?;
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        d.fsync()?;
+                        self.fsync()?;
                     }
                     return Ok(d);
                 }
@@ -516,7 +523,26 @@ fn reject_extended_acl(fd: RawFd) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn reject_extended_acl(fd: RawFd) -> io::Result<()> {
+    for name in [c"system.posix_acl_access", c"system.posix_acl_default"] {
+        // SAFETY: valid descriptor and name; a null buffer with length zero
+        // queries the attribute size without allocating or copying it.
+        if unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) } >= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "POSIX access or default ACL on the install path",
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn reject_extended_acl(_: RawFd) -> io::Result<()> {
     Ok(())
 }

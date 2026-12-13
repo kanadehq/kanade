@@ -1,15 +1,13 @@
 //! Turning raw inputs into the only thing the installer will accept: bytes
 //! that were independently re-hashed, bound to the typed operation, admitted
 //! against the *current* managed publisher trust, and structurally proven to
-//! be the expected arm64 CLI.
+//! match the selected Unix CLI target.
 //!
 //! Approval is deliberately not produced here: admission says the package is
 //! genuine; the operator's approval (see [`super::model::Approval`]) says it
 //! may be deployed to this host. Neither implies the other.
 
-use kanade_shared::artifact::{
-    ArtifactIntegrity, ArtifactRole, ArtifactSha256, DistroAbi, PackageFormat, TargetArch, TargetOs,
-};
+use kanade_shared::artifact::{ArtifactIntegrity, ArtifactSha256};
 use kanade_shared::package_admission::{
     AdmissionRequest, AdmittedPackage, CompatibilityPolicy, admit_package,
 };
@@ -17,8 +15,8 @@ use kanade_shared::publisher_trust::PublisherTrustStore;
 use kanade_shared::typed_operation::{DeployCliSpec, TypedOperation};
 
 use super::archive::{self, MAX_ARCHIVE_BYTES};
-use super::macho;
-use super::model::{HostInfo, InstallError};
+use super::model::{CliTarget, HostInfo, InstallError};
+use super::{elf, macho};
 
 /// Raw, untrusted inputs of one install request.
 pub struct InstallInputs<'a> {
@@ -55,6 +53,35 @@ pub fn verify_inputs(
     store: &PublisherTrustStore,
     inputs: &InstallInputs<'_>,
 ) -> Result<VerifiedPackage, InstallError> {
+    verify_for_target(store, inputs, CliTarget::MacosArm64)
+}
+
+pub(super) fn verify_for_target(
+    store: &PublisherTrustStore,
+    inputs: &InstallInputs<'_>,
+    target: CliTarget,
+) -> Result<VerifiedPackage, InstallError> {
+    let (spec, admitted) = admit_inputs(store, inputs, target)?;
+    let binary = archive::extract_for_target(inputs.artifact_bytes, target.is_linux())?;
+    if target.is_linux() {
+        elf::check_static_executable(&binary, target.platform().1).map_err(InstallError::Elf)?;
+    } else {
+        macho::check_arm64_executable(&binary)?;
+    }
+    let binary_sha256 = ArtifactSha256::of(&binary);
+    Ok(VerifiedPackage {
+        spec: spec.clone(),
+        admitted,
+        binary,
+        binary_sha256,
+    })
+}
+
+pub(super) fn admit_inputs<'a>(
+    store: &PublisherTrustStore,
+    inputs: &InstallInputs<'a>,
+    target: CliTarget,
+) -> Result<(&'a DeployCliSpec, AdmittedPackage), InstallError> {
     let TypedOperation::DeployCli(spec) = inputs.operation else {
         return Err(InstallError::Unsupported(
             "only deploy_cli is implemented by this handler".into(),
@@ -65,20 +92,13 @@ pub fn verify_inputs(
         .validate()
         .map_err(InstallError::Admission)?;
     let id = &spec.artifact_identity;
-    if (id.role(), id.os(), id.arch(), id.distro_abi(), id.format())
-        != (
-            ArtifactRole::Cli,
-            TargetOs::Macos,
-            TargetArch::Aarch64,
-            DistroAbi::Darwin,
-            PackageFormat::TarGz,
-        )
-    {
-        return Err(InstallError::Unsupported(
-            "this handler installs only the macOS arm64 admin CLI tar.gz".into(),
-        ));
+    let (os, arch, abi) = target.platform();
+    if !target.matches(id) {
+        return Err(InstallError::Unsupported(format!(
+            "expected the {os:?}/{arch:?}/{abi:?} admin CLI tar.gz"
+        )));
     }
-    if host_major(&inputs.host.os_version).is_none_or(|m| m < 14) {
+    if !target.is_linux() && host_major(&inputs.host.os_version).is_none_or(|m| m < 14) {
         return Err(InstallError::Unsupported(
             "macOS 14 or newer is required".into(),
         ));
@@ -95,8 +115,8 @@ pub fn verify_inputs(
         size_bytes: spec.artifact_size_bytes,
     };
     let policy = CompatibilityPolicy::new(
-        TargetOs::Macos,
-        TargetArch::Aarch64,
+        os,
+        arch,
         inputs.host.os_version.clone(),
         inputs.host.capabilities.clone(),
     )
@@ -118,13 +138,5 @@ pub fn verify_inputs(
         .check_admission(&admitted)
         .map_err(InstallError::Admission)?;
 
-    let binary = archive::extract_cli_member(inputs.artifact_bytes)?;
-    macho::check_arm64_executable(&binary)?;
-    let binary_sha256 = ArtifactSha256::of(&binary);
-    Ok(VerifiedPackage {
-        spec: spec.clone(),
-        admitted,
-        binary,
-        binary_sha256,
-    })
+    Ok((spec, admitted))
 }

@@ -1,0 +1,410 @@
+//! Linux never rolls forward. Each exchange keeps its displaced inode in the
+//! original staging slot until the transaction is terminal. Reversing the
+//! exchange is itself restartable, even if both releases have identical bytes.
+
+use std::io::Read;
+
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+impl Installer {
+    /// Offline only. The architecture is the running agent's, not the plan's
+    /// or the archive's. The production paths and lock are not opened here.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn new_linux(roots: Roots) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let target = CliTarget::LinuxX64;
+        #[cfg(target_arch = "aarch64")]
+        let target = CliTarget::LinuxArm64;
+        Self::for_target(
+            roots,
+            Box::new(super::super::probe::RealProbe::default()),
+            target,
+        )
+    }
+
+    /// Repair an interrupted local Linux CLI transaction without accepting any
+    /// deployment input or executing the CLI. Revocation/expiry cannot prevent
+    /// restoration of the previously verified pair.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn recover_linux(&self) -> R<Option<String>> {
+        if !self.target.is_linux() {
+            return Err(InstallError::Unsupported(
+                "not a Linux CLI installer".into(),
+            ));
+        }
+        self.validate_roots()?;
+        let deploy = match self.open_deploy(None) {
+            Ok(deploy) => deploy,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(InstallError::UnsafeRoot(format!("deploy directory: {e}"))),
+        };
+        let _lock = self.lock(&deploy)?;
+        let journal = self.read_journal(&deploy)?;
+        if journal
+            .as_ref()
+            .is_none_or(|j| j.phase.is_terminal() && j.phase != Phase::RecoveryRequired)
+        {
+            return Ok(None);
+        }
+        let ctx = self
+            .open_ctx(deploy, false)
+            .map_err(|e| InstallError::RecoveryRequired(e.to_string()))?;
+        self.recover(&ctx, journal)
+    }
+
+    pub(super) fn reject_orphaned_staging(&self, ctx: &Ctx) -> R<()> {
+        for (dir, name) in [
+            (&ctx.staging, STAGED),
+            (&ctx.staging, RESTORE),
+            (&ctx.staging, DISCARD),
+            (&ctx.deploy, RECEIPT_TMP),
+        ] {
+            if dir
+                .stat(name)
+                .map_err(|e| io_err("inspect staging", e))?
+                .is_some()
+            {
+                return Err(InstallError::RecoveryRequired(format!(
+                    "found {name} without a journal; retained"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_linux_swap(
+        &self,
+        ctx: &Ctx,
+        j: &mut JournalBody,
+        staged: Stat,
+        receipt_raw: Option<&[u8]>,
+    ) -> R<()> {
+        let new_raw = Receipt::new(j.new_receipt.clone()).to_bytes();
+        ctx.deploy
+            .write_new(RECEIPT_TMP, &new_raw, 0o600, ctx.owner)
+            .and_then(|_| ctx.deploy.fsync())
+            .map_err(|e| io_err("stage receipt", e))?;
+        let new_receipt = Pair::receipt(ctx)
+            .observe(&ctx.deploy, RECEIPT_TMP)?
+            .filter(|r| r.sha256 == digest(&new_raw))
+            .ok_or_else(|| {
+                InstallError::Inconsistent("staged receipt failed verification".into())
+            })?;
+        let old_receipt = Pair::receipt(ctx).observe(&ctx.deploy, RECEIPT_NAME)?;
+        if old_receipt.as_ref().map(|r| r.sha256) != receipt_raw.map(digest) {
+            return Err(InstallError::Concurrent(
+                "the old receipt changed before swap".into(),
+            ));
+        }
+        j.linux_swap = Some(LinuxSwap {
+            new_binary: FileEvidence::new(staged, j.new_receipt.binary_sha256),
+            old_receipt,
+            new_receipt,
+        });
+        Ok(())
+    }
+
+    pub(super) fn linux_before_swap(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
+        let pairs = LinuxPairs::new(ctx, j)?;
+        let (binary, receipt) = pairs.positions()?;
+        pairs.verify_backups(ctx)?;
+        if binary || receipt {
+            return Err(InstallError::Concurrent(
+                "files moved before the executable swap".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn linux_commit_receipt(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
+        let pairs = LinuxPairs::new(ctx, j)?;
+        if pairs.positions()? != (true, false) {
+            return Err(InstallError::Concurrent(
+                "files moved before the receipt swap".into(),
+            ));
+        }
+        pairs.receipt.move_to(true, pairs.old_receipt.is_some())?;
+        self.hit(Point::AfterReceiptSwap)?;
+        if pairs.positions()? != (true, true) {
+            return Err(InstallError::Concurrent(
+                "installed pair failed verification".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn rollback_linux(
+        &self,
+        ctx: &Ctx,
+        j: &mut JournalBody,
+    ) -> Result<(), RollbackStop> {
+        let restore = (|| -> R<()> {
+            self.persist(ctx, j, Phase::RollingBack)?;
+            let pairs = LinuxPairs::new(ctx, j)?;
+            // Do not touch either live name until both positions and the
+            // retained backups have been verified.
+            let (binary, receipt) = pairs.positions()?;
+            pairs.verify_backups(ctx)?;
+            if binary {
+                self.hit(Point::RestoreSwap)?;
+                if pairs.positions()? != (true, receipt) {
+                    return Err(InstallError::Concurrent(
+                        "files moved before restoring the executable".into(),
+                    ));
+                }
+                pairs.binary.move_to(false, pairs.old_binary.is_some())?;
+                self.hit(Point::AfterRestoreSwap)?;
+            }
+            if receipt {
+                self.hit(Point::RestoreReceipt)?;
+                if pairs.positions()? != (false, true) {
+                    return Err(InstallError::Concurrent(
+                        "files moved before restoring the receipt".into(),
+                    ));
+                }
+                pairs.receipt.move_to(false, pairs.old_receipt.is_some())?;
+            }
+            if pairs.positions()? != (false, false) {
+                return Err(InstallError::Inconsistent(
+                    "restored pair failed verification".into(),
+                ));
+            }
+            // Retry after a crash can observe the restored names even if the
+            // previous attempt died before syncing the rename.
+            ctx.install
+                .fsync()
+                .and_then(|_| ctx.staging.fsync())
+                .and_then(|_| ctx.deploy.fsync())
+                .map_err(|e| io_err("sync restored pair", e))?;
+            self.persist(ctx, j, Phase::RolledBack)?;
+            let _ = self.clean_staging(ctx);
+            Ok(())
+        })();
+        restore.map_err(|e| match e {
+            InstallError::Interrupted => RollbackStop::Crash,
+            e => RollbackStop::Failed(e.to_string()),
+        })
+    }
+}
+
+impl FileEvidence {
+    fn new(stat: Stat, sha256: ArtifactSha256) -> Self {
+        Self {
+            id: [stat.dev, stat.ino],
+            sha256,
+            size: stat.size,
+        }
+    }
+}
+
+struct Pair<'a> {
+    live: &'a Dir,
+    live_name: &'static str,
+    staged: &'a Dir,
+    staged_name: &'static str,
+    owner: Owner,
+    mode: u32,
+    max: u64,
+}
+
+impl<'a> Pair<'a> {
+    fn binary(ctx: &'a Ctx) -> Self {
+        Self {
+            live: &ctx.install,
+            live_name: INSTALL_NAME,
+            staged: &ctx.staging,
+            staged_name: STAGED,
+            owner: ctx.owner,
+            mode: INSTALL_MODE,
+            max: MAX_STREAM_BYTES,
+        }
+    }
+
+    fn receipt(ctx: &'a Ctx) -> Self {
+        Self {
+            live: &ctx.deploy,
+            live_name: RECEIPT_NAME,
+            staged: &ctx.deploy,
+            staged_name: RECEIPT_TMP,
+            owner: ctx.owner,
+            mode: 0o600,
+            max: MAX_STATE_FILE_BYTES,
+        }
+    }
+
+    fn observe(&self, dir: &Dir, name: &str) -> R<Option<FileEvidence>> {
+        observe(dir, name, self.owner, self.mode, self.max)
+    }
+
+    /// False = original state, true = after swap. No inference from digest
+    /// alone or from absence of a file expected to still be in either slot.
+    fn position(&self, old: Option<&FileEvidence>, new: &FileEvidence) -> R<bool> {
+        let live = self.observe(self.live, self.live_name)?;
+        let staged = self.observe(self.staged, self.staged_name)?;
+        if live.as_ref() == old && staged.as_ref() == Some(new) {
+            Ok(false)
+        } else if live.as_ref() == Some(new) && staged.as_ref() == old {
+            Ok(true)
+        } else {
+            Err(InstallError::Concurrent(format!(
+                "unidentified file in {} or {}",
+                self.live_name, self.staged_name
+            )))
+        }
+    }
+
+    fn move_to(&self, forward: bool, updating: bool) -> R<()> {
+        let mode = if updating {
+            RenameMode::Swap
+        } else {
+            RenameMode::NoReplace
+        };
+        let result = if forward {
+            self.staged
+                .rename_to(self.staged_name, self.live, self.live_name, mode)
+        } else {
+            self.live
+                .rename_to(self.live_name, self.staged, self.staged_name, mode)
+        };
+        result
+            .and_then(|_| self.live.fsync())
+            .and_then(|_| {
+                if std::ptr::eq(self.live, self.staged) {
+                    Ok(())
+                } else {
+                    self.staged.fsync()
+                }
+            })
+            .map_err(|e| io_err("move transaction file", e))
+    }
+}
+
+struct LinuxPairs<'a> {
+    binary: Pair<'a>,
+    receipt: Pair<'a>,
+    old_binary: Option<FileEvidence>,
+    old_receipt: Option<&'a FileEvidence>,
+    evidence: &'a LinuxSwap,
+}
+
+impl<'a> LinuxPairs<'a> {
+    fn new(ctx: &'a Ctx, j: &'a JournalBody) -> R<Self> {
+        let missing =
+            || InstallError::Inconsistent("Linux swap evidence is missing or invalid".into());
+        let evidence = j.linux_swap.as_ref().ok_or_else(missing)?;
+        let old_binary = match (j.kind, &j.prev, &evidence.old_receipt) {
+            (InstallKind::Fresh, None, None) => None,
+            (InstallKind::Update, Some(p), Some(old))
+                if p.had_receipt && p.mode == INSTALL_MODE && old.id != evidence.new_receipt.id =>
+            {
+                let id = p
+                    .file_id
+                    .filter(|id| *id != evidence.new_binary.id)
+                    .ok_or_else(missing)?;
+                Some(FileEvidence {
+                    id,
+                    sha256: p.binary_sha256,
+                    size: p.binary_size_bytes,
+                })
+            }
+            _ => return Err(missing()),
+        };
+        if evidence.new_binary.sha256 != j.new_receipt.binary_sha256
+            || evidence.new_binary.size != j.new_receipt.binary_size_bytes
+        {
+            return Err(missing());
+        }
+        Ok(Self {
+            binary: Pair::binary(ctx),
+            receipt: Pair::receipt(ctx),
+            old_binary,
+            old_receipt: evidence.old_receipt.as_ref(),
+            evidence,
+        })
+    }
+
+    fn verify_backups(&self, ctx: &Ctx) -> R<()> {
+        if let (Some(bin), Some(rcpt)) = (&self.old_binary, self.old_receipt) {
+            verify_backup(ctx, BACKUP_BIN, MAX_STREAM_BYTES, bin)?;
+            verify_backup(ctx, BACKUP_RECEIPT, MAX_STATE_FILE_BYTES, rcpt)?;
+        }
+        Ok(())
+    }
+
+    fn positions(&self) -> R<(bool, bool)> {
+        Ok((
+            self.binary
+                .position(self.old_binary.as_ref(), &self.evidence.new_binary)?,
+            self.receipt
+                .position(self.old_receipt, &self.evidence.new_receipt)?,
+        ))
+    }
+}
+
+fn observe(dir: &Dir, name: &str, owner: Owner, mode: u32, max: u64) -> R<Option<FileEvidence>> {
+    let Some(at) = dir
+        .stat(name)
+        .map_err(|e| io_err("inspect transaction name", e))?
+    else {
+        return Ok(None);
+    };
+    if at.kind != Kind::Regular {
+        return Err(InstallError::ForeignPath(format!(
+            "{name} is not a regular file"
+        )));
+    }
+    let (file, st) = dir
+        .open_read(name)
+        .map_err(|e| io_err("open transaction file", e))?;
+    if !at.same_file(&st)
+        || st.uid != owner.uid
+        || st.gid != owner.gid
+        || st.mode != mode
+        || st.nlink != 1
+        || st.size > max
+    {
+        return Err(InstallError::Concurrent(format!(
+            "{name} has unexpected file metadata"
+        )));
+    }
+    let mut input = file.take(st.size + 1);
+    let mut hash = Sha256::new();
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        let n = input
+            .read(&mut chunk)
+            .map_err(|e| io_err("hash transaction file", e))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&chunk[..n]);
+    }
+    if input.limit() != 1 {
+        return Err(InstallError::Concurrent(format!(
+            "{name} changed size during verification"
+        )));
+    }
+    Ok(Some(FileEvidence::new(
+        st,
+        ArtifactSha256::from_bytes(hash.finalize().into()),
+    )))
+}
+
+fn verify_backup(ctx: &Ctx, name: &str, max: u64, old: &FileEvidence) -> R<()> {
+    if observe(&ctx.backup, name, ctx.owner, 0o600, max)?
+        .is_some_and(|file| file.sha256 == old.sha256 && file.size == old.size)
+    {
+        return Ok(());
+    }
+    Err(InstallError::Inconsistent(format!(
+        "retained backup {name} does not match the journal"
+    )))
+}

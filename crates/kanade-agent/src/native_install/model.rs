@@ -1,4 +1,4 @@
-//! Data contracts of the macOS admin CLI installer: fixed layout, receipt,
+//! Data contracts of the Unix admin CLI installer: fixed layout, receipt,
 //! transaction journal, approval, and the narrow result record.
 //!
 //! The receipt and journal are plain JSON with a SHA-256 over the canonical
@@ -6,7 +6,9 @@
 
 use std::path::PathBuf;
 
-use kanade_shared::artifact::{ArtifactIdentity, ArtifactSha256};
+use kanade_shared::artifact::{
+    ArtifactIdentity, ArtifactRole, ArtifactSha256, DistroAbi, PackageFormat, TargetArch, TargetOs,
+};
 use kanade_shared::deploy_plan::{
     DispatchActor, GateInput, PlanRecord, RequestedScope, TargetFacts, evaluate,
 };
@@ -24,6 +26,36 @@ pub const INSTALL_MODE: u32 = 0o755;
 /// Fixed production locations (SPEC §2.13.6.4, macOS Admin CLI).
 pub const PRODUCTION_INSTALL_DIR: &str = "/usr/local/bin";
 pub const PRODUCTION_DEPLOY_DIR: &str = "/Library/Application Support/Kanade/deploy";
+pub const LINUX_DEPLOY_DIR: &str = "/var/lib/kanade-agent/deploy/cli";
+pub const LINUX_PRODUCTION_LOCK: &str = "/run/kanade/deploy.lock";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CliTarget {
+    MacosArm64,
+    LinuxX64,
+    LinuxArm64,
+}
+
+impl CliTarget {
+    pub(super) fn platform(self) -> (TargetOs, TargetArch, DistroAbi) {
+        match self {
+            Self::MacosArm64 => (TargetOs::Macos, TargetArch::Aarch64, DistroAbi::Darwin),
+            Self::LinuxX64 => (TargetOs::Linux, TargetArch::X86_64, DistroAbi::Musl),
+            Self::LinuxArm64 => (TargetOs::Linux, TargetArch::Aarch64, DistroAbi::Musl),
+        }
+    }
+
+    pub(super) fn matches(self, id: &ArtifactIdentity) -> bool {
+        (id.os(), id.arch(), id.distro_abi()) == self.platform()
+            && id.role() == ArtifactRole::Cli
+            && id.format() == PackageFormat::TarGz
+    }
+
+    pub(super) fn is_linux(self) -> bool {
+        self != Self::MacosArm64
+    }
+}
+
 /// Largest receipt/journal file we will read.
 pub const MAX_STATE_FILE_BYTES: u64 = 256 * 1024;
 
@@ -66,7 +98,9 @@ impl Roots {
             let resolved = ancestor
                 .canonicalize()
                 .map_err(|e| InstallError::io("offline root", e))?;
-            let inside = |base: &std::path::Path| resolved.starts_with(base) && resolved != base;
+            let inside = |base: &std::path::Path| {
+                base.parent().is_some() && resolved.starts_with(base) && resolved != base
+            };
             if !inside(&temp) && !shared.as_deref().is_some_and(inside) {
                 return Err(InstallError::UnsafeRoot(
                     "offline installer requires a temporary subdirectory".into(),
@@ -378,7 +412,26 @@ pub struct JournalBody {
     pub recovery_attempts: u32,
     pub new_receipt: ReceiptBody,
     pub prev: Option<PrevState>,
+    // Omitted for the existing macOS journal digest/wire contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) linux_swap: Option<LinuxSwap>,
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileEvidence {
+    pub id: [u64; 2],
+    pub sha256: ArtifactSha256,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LinuxSwap {
+    pub new_binary: FileEvidence,
+    pub old_receipt: Option<FileEvidence>,
+    pub new_receipt: FileEvidence,
 }
 
 pub const JOURNAL_SCHEMA: u32 = 1;
@@ -437,6 +490,8 @@ pub enum InstallError {
     Archive(#[from] ArchiveError),
     #[error("executable refused: {0}")]
     MachO(#[from] MachOError),
+    #[error("executable refused: {0}")]
+    Elf(&'static str),
     #[error("executable reports {found:?}, expected {expected:?}")]
     VersionMismatch { expected: String, found: String },
     #[error("version probe failed: {0}")]
@@ -493,7 +548,7 @@ impl InstallError {
             InstallError::Admission(_) => "admission_refused",
             InstallError::Approval(_) => "approval_refused",
             InstallError::Archive(_) => "archive_refused",
-            InstallError::MachO(_) => "executable_refused",
+            InstallError::MachO(_) | InstallError::Elf(_) => "executable_refused",
             InstallError::VersionMismatch { .. } => "version_mismatch",
             InstallError::Probe(_) => "probe_failed",
             InstallError::UnsafeRoot(_) => "unsafe_root",

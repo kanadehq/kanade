@@ -1,0 +1,589 @@
+use super::*;
+use std::os::fd::AsRawFd;
+
+const TARGETS: [CliTarget; 2] = [CliTarget::LinuxX64, CliTarget::LinuxArm64];
+const CODE: u64 = 176;
+const ADDR: u64 = 0x400000;
+
+fn inst(fx: &Fx, target: CliTarget) -> Installer {
+    Installer::for_target(fx.roots.clone(), Box::new(Shared(fx.probe.clone())), target)
+        .with_clock(Box::new(Clock))
+}
+
+fn run(fx: &Fx, installer: &Installer, pkg: &Pkg) -> Result<InstallReport, InstallError> {
+    let host = HostInfo {
+        os_version: "6.8.0".into(),
+        capabilities: vec![],
+    };
+    installer.install(&fx.store, &pkg.inputs(&host), &pkg.approval(), &pkg.exec())
+}
+
+fn build<'a>(fx: &'a Fx, target: CliTarget, version: &'a str) -> B<'a> {
+    let mut b = B::new(fx, version);
+    b.target = target;
+    b.payload = Some(elf(target, false, format!("VERSION={version};").as_bytes()));
+    b
+}
+
+fn put(data: &mut [u8], offset: usize, value: impl AsRef<[u8]>) {
+    let bytes = value.as_ref();
+    data[offset..offset + bytes.len()].copy_from_slice(bytes);
+}
+
+fn elf(target: CliTarget, pie: bool, body: &[u8]) -> Vec<u8> {
+    let mut data = vec![0; CODE as usize];
+    data.extend(body);
+    let size = data.len() as u64;
+    let addr = if pie { 0 } else { ADDR };
+    put(&mut data, 0, b"\x7fELF\x02\x01\x01");
+    put(&mut data, 16, (if pie { 3u16 } else { 2 }).to_le_bytes());
+    put(
+        &mut data,
+        18,
+        (if target == CliTarget::LinuxX64 {
+            62u16
+        } else {
+            183
+        })
+        .to_le_bytes(),
+    );
+    put(&mut data, 20, 1u32.to_le_bytes());
+    put(&mut data, 24, (addr + CODE).to_le_bytes());
+    put(&mut data, 32, 64u64.to_le_bytes());
+    put(&mut data, 52, 64u16.to_le_bytes());
+    put(&mut data, 54, 56u16.to_le_bytes());
+    put(&mut data, 56, (if pie { 2u16 } else { 1 }).to_le_bytes());
+    put(&mut data, 64, 1u32.to_le_bytes());
+    put(&mut data, 68, 5u32.to_le_bytes());
+    put(&mut data, 80, addr.to_le_bytes());
+    put(&mut data, 96, size.to_le_bytes());
+    put(&mut data, 104, size.to_le_bytes());
+    put(&mut data, 112, 4096u64.to_le_bytes());
+    if pie {
+        data.resize(data.len() + 16, 0); // one DT_NULL
+        put(&mut data, 120, 2u32.to_le_bytes());
+        put(&mut data, 128, size.to_le_bytes());
+        put(&mut data, 152, 16u64.to_le_bytes());
+    }
+    data
+}
+
+fn ino(path: &Path) -> u64 {
+    std::fs::metadata(path).unwrap().ino()
+}
+
+#[test]
+fn signed_fresh_update_and_noop_for_both_architecture_fixtures() {
+    for target in TARGETS {
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let mut b = build(&fx, target, "2.0.0");
+        b.payload = Some(elf(target, true, b"VERSION=2.0.0;"));
+        let b = b.build();
+        let inst = inst(&fx, target);
+        assert_eq!(
+            run(&fx, &inst, &a).unwrap().outcome,
+            InstallOutcome::Installed
+        );
+        let original = ino(&fx.exe_path());
+        let rep = run(&fx, &inst, &b).unwrap();
+        assert_eq!(rep.outcome, InstallOutcome::Updated);
+        assert_eq!(rep.receipt.body.plan_digest, *b.approval().plan_digest());
+        assert_eq!(fx.receipt().unwrap(), rep.receipt);
+        assert_eq!(fx.exe().unwrap(), b.binary);
+        let meta = std::fs::metadata(fx.exe_path()).unwrap();
+        assert_ne!(meta.ino(), original);
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+            (fx.roots.owner.uid, fx.roots.owner.gid, 0o755)
+        );
+        let snap = fx.snapshot();
+        let rep = run(&fx, &inst, &b).unwrap();
+        assert_eq!(rep.outcome, InstallOutcome::NoOp);
+        assert_eq!(rep.execution, ExecutionObservation::NotObserved);
+        assert_eq!(fx.snapshot(), snap);
+        assert_eq!(ino(&fx.exe_path()), meta.ino());
+        assert_eq!(fx.probe.calls(), vec![fx.exe_path(), fx.exe_path()]);
+    }
+}
+
+#[test]
+fn invalid_elf_archive_trust_and_plan_are_rejected_before_any_probe() {
+    for (target, wrong) in [(TARGETS[0], TARGETS[1]), (TARGETS[1], TARGETS[0])] {
+        let fx = Fx::new();
+        let inst = inst(&fx, target);
+        for (pie, offset, value) in [
+            (false, 24, ADDR + 4096), // entry outside file-backed segment
+            (false, 32, u64::MAX),    // out-of-bounds header table
+            (false, 96, u64::MAX),    // overflowing segment
+            (false, 104, 1),          // file size exceeds memory size
+            (false, 112, 3),          // invalid alignment
+            (true, 120, 3),           // PT_INTERP
+            (true, 192, 1),           // DT_NEEDED
+            (true, 192, 0x7fff_ffff), // DT_FILTER
+        ] {
+            let mut b = build(&fx, target, "1.0.0");
+            let mut bad = elf(target, pie, &[b'x'; 16]);
+            if offset == 120 {
+                put(&mut bad, offset, (value as u32).to_le_bytes());
+            } else {
+                put(&mut bad, offset, value.to_le_bytes());
+            }
+            b.payload = Some(bad);
+            assert!(
+                matches!(run(&fx, &inst, &b.build()), Err(InstallError::Elf(_))),
+                "offset {offset}"
+            );
+        }
+        let mut b = build(&fx, target, "1.0.0");
+        b.payload = Some(elf(wrong, false, b"wrong architecture"));
+        assert!(matches!(
+            run(&fx, &inst, &b.build()),
+            Err(InstallError::Elf(_))
+        ));
+        assert!(matches!(
+            run(&fx, &inst, &build(&fx, wrong, "1.0.0").build()),
+            Err(InstallError::Unsupported(_))
+        ));
+        let good = build(&fx, target, "1.0.0").build();
+        let mut crc = good.archive.clone();
+        let n = crc.len();
+        crc[n - 8] ^= 1;
+        let mut trailing = good.archive.clone();
+        trailing.extend(b"extra gzip data");
+        let mut second = good.archive.clone();
+        second.extend(good.archive.clone());
+        let mut hidden = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(good.archive.as_slice()),
+            &mut hidden,
+        )
+        .unwrap();
+        hidden.extend(b"not tar padding");
+        for bad in [
+            crc,
+            trailing,
+            second,
+            tarball::gzip(&hidden),
+            tarball::build(&[("../kanade", b'0', 0o755, "", &good.binary)]),
+            tarball::build(&[("kanade", b'2', 0o755, "other", b"")]),
+        ] {
+            assert!(matches!(
+                run(
+                    &fx,
+                    &inst,
+                    &build(&fx, target, "1.0.0").archive(bad).build()
+                ),
+                Err(InstallError::Archive(_))
+            ));
+        }
+        let mut wrong_plan = build(&fx, target, "2.0.0").build();
+        wrong_plan.approved_op = good.op.clone();
+        assert!(matches!(
+            run(&fx, &inst, &wrong_plan),
+            Err(InstallError::Approval(_))
+        ));
+        let untrusted = build(&fx, target, "1.0.0").signer(key(3)).build();
+        assert!(matches!(
+            run(&fx, &inst, &untrusted),
+            Err(InstallError::Admission(_))
+        ));
+        assert!(!fx.roots.deploy_dir.exists());
+        assert!(fx.probe.calls().is_empty());
+    }
+}
+
+#[test]
+fn refuses_unmanaged_symlink_receipt_only_and_wrong_target_pairs() {
+    for target in TARGETS {
+        let fx = Fx::new();
+        let pkg = build(&fx, target, "1.0.0").build();
+        let inst = inst(&fx, target);
+        std::fs::create_dir(&fx.roots.install_dir).unwrap();
+        std::fs::write(fx.exe_path(), &pkg.binary).unwrap();
+        let id = ino(&fx.exe_path());
+        assert!(matches!(
+            run(&fx, &inst, &pkg),
+            Err(InstallError::UnmanagedExisting(_))
+        ));
+        assert_eq!(ino(&fx.exe_path()), id);
+        assert_eq!(fx.exe().unwrap(), pkg.binary);
+        std::fs::remove_file(fx.exe_path()).unwrap();
+        symlink("elsewhere", fx.exe_path()).unwrap();
+        assert!(matches!(
+            run(&fx, &inst, &pkg),
+            Err(InstallError::ForeignPath(_))
+        ));
+        assert_eq!(
+            std::fs::read_link(fx.exe_path()).unwrap(),
+            Path::new("elsewhere")
+        );
+        assert!(fx.probe.calls().is_empty());
+        std::fs::remove_file(fx.exe_path()).unwrap();
+        let receipt = fx.roots.deploy_dir.join(RECEIPT_NAME);
+        let mut old = run(&fx, &inst, &pkg).unwrap().receipt.body;
+        old.identity = identity_for("1.0.0", CliTarget::MacosArm64);
+        std::fs::write(&receipt, Receipt::new(old).to_bytes()).unwrap();
+        assert!(matches!(run(&fx, &inst, &pkg), Err(InstallError::Drift(_))));
+        std::fs::remove_file(fx.exe_path()).unwrap();
+        assert!(matches!(
+            run(&fx, &inst, &pkg),
+            Err(InstallError::Inconsistent(_))
+        ));
+        assert_eq!(fx.probe.calls(), vec![fx.exe_path()]);
+    }
+}
+
+#[test]
+fn every_install_checkpoint_recovers_without_roll_forward() {
+    for target in TARGETS {
+        for update in [false, true] {
+            let phases = [
+                Phase::Prepared,
+                Phase::Staged,
+                Phase::BackedUp,
+                Phase::Swapping,
+                Phase::Swapped,
+                Phase::ReceiptWritten,
+                Phase::Committed,
+            ];
+            for point in phases
+                .into_iter()
+                .filter(|&p| update || p != Phase::BackedUp)
+                .flat_map(|p| [Point::BeforePhase(p), Point::AfterPhase(p)])
+                .chain(update.then_some(Point::BackupWrite))
+                .chain([
+                    Point::StageWrite,
+                    Point::Swap,
+                    Point::ReceiptWrite,
+                    Point::AfterReceiptSwap,
+                ])
+            {
+                let fx = Fx::new();
+                let installer = inst(&fx, target);
+                let a = build(&fx, target, "1.0.0").build();
+                let b = build(&fx, target, "2.0.0").build();
+                if update {
+                    run(&fx, &installer, &a).unwrap();
+                }
+                let (old, receipt, id) = (
+                    fx.exe(),
+                    fx.receipt_raw(),
+                    update.then(|| ino(&fx.exe_path())),
+                );
+                let interrupted =
+                    inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+                        if p == point {
+                            Fault::Crash
+                        } else {
+                            Fault::Pass
+                        }
+                    }))));
+                assert_eq!(
+                    run(&fx, &interrupted, &b),
+                    Err(InstallError::Interrupted),
+                    "{point:?}"
+                );
+                let probes = fx.probe.calls();
+                fx.trust(&[], &[&fx.publisher], 2);
+                installer.recover_linux().unwrap();
+                assert_eq!(fx.probe.calls(), probes, "{point:?}");
+                if point == Point::AfterPhase(Phase::Committed) {
+                    assert_eq!(fx.exe().unwrap(), b.binary);
+                    assert_eq!(
+                        fx.receipt().unwrap().body.identity.version().as_str(),
+                        "2.0.0"
+                    );
+                } else {
+                    assert_eq!(fx.exe(), old, "{point:?}");
+                    assert_eq!(fx.receipt_raw(), receipt, "{point:?}");
+                    if let Some(id) = id {
+                        assert_eq!(ino(&fx.exe_path()), id);
+                    }
+                }
+                assert_eq!(installer.recover_linux().unwrap(), None, "{point:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rollback_restarts_with_same_binary_digest_and_restores_both_inodes() {
+    for target in TARGETS {
+        for checkpoint in [
+            Point::BeforePhase(Phase::RollingBack),
+            Point::AfterPhase(Phase::RollingBack),
+            Point::RestoreSwap,
+            Point::AfterRestoreSwap,
+            Point::RestoreReceipt,
+            Point::BeforePhase(Phase::RolledBack),
+            Point::AfterPhase(Phase::RolledBack),
+        ] {
+            let fx = Fx::new();
+            let a = build(&fx, target, "1.0.0").build();
+            // Same executable/different tar bytes triggers an update, not No-op.
+            let b = build(&fx, target, "1.0.0")
+                .archive(tarball::build(&[("kanade", b'0', 0o700, "", &a.binary)]))
+                .build();
+            run(&fx, &inst(&fx, target), &a).unwrap();
+            let receipt = fx.roots.deploy_dir.join(RECEIPT_NAME);
+            let old = (ino(&fx.exe_path()), ino(&receipt), fx.receipt_raw());
+            let interrupted =
+                inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| match p {
+                    Point::AfterReceiptSwap => Fault::Errno(ENOSPC),
+                    p if p == checkpoint => Fault::Crash,
+                    _ => Fault::Pass,
+                }))));
+            assert_eq!(run(&fx, &interrupted, &b), Err(InstallError::Interrupted));
+            inst(&fx, target).recover_linux().unwrap();
+            assert_eq!(
+                (ino(&fx.exe_path()), ino(&receipt), fx.receipt_raw()),
+                old,
+                "{checkpoint:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_installed_probe_rolls_back_a_fresh_install_and_an_update() {
+    for target in TARGETS {
+        for update in [false, true] {
+            let fx = Fx::new();
+            let installer = inst(&fx, target);
+            let a = build(&fx, target, "1.0.0").build();
+            let b = build(&fx, target, "2.0.0").build();
+            if update {
+                run(&fx, &installer, &a).unwrap();
+            }
+            let old = (fx.exe(), fx.receipt_raw());
+            fx.probe.fail_when(|_| true);
+            assert!(matches!(
+                run(&fx, &installer, &b),
+                Err(InstallError::RolledBack { .. })
+            ));
+            assert_eq!((fx.exe(), fx.receipt_raw()), old);
+            assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
+            assert_eq!(fx.probe.calls().len(), if update { 2 } else { 1 });
+        }
+    }
+}
+
+#[test]
+fn unexpected_inode_just_before_restore_is_not_moved() {
+    let fx = Fx::new();
+    let target = TARGETS[0];
+    let a = build(&fx, target, "1.0.0").build();
+    let b = build(&fx, target, "2.0.0").build();
+    run(&fx, &inst(&fx, target), &a).unwrap();
+    let path = fx.exe_path();
+    let replacement = path.with_extension("replacement");
+    std::fs::write(&replacement, &b.binary).unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let foreign = ino(&replacement);
+    let fault = inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| match p {
+        Point::ReceiptWrite => Fault::Errno(ENOSPC),
+        Point::RestoreSwap => {
+            std::fs::rename(&replacement, &path).unwrap();
+            Fault::Pass
+        }
+        _ => Fault::Pass,
+    }))));
+    assert!(matches!(
+        run(&fx, &fault, &b),
+        Err(InstallError::RecoveryRequired(_))
+    ));
+    assert_eq!(ino(&fx.exe_path()), foreign);
+    assert_eq!(
+        fx.receipt().unwrap().body.identity.version().as_str(),
+        "1.0.0"
+    );
+    assert_eq!(fx.backup("kanade.prev").unwrap(), a.binary);
+}
+
+#[test]
+fn standalone_recovery_never_opens_production_paths() {
+    let fx = Fx::new();
+    let mut roots = fx.roots.clone();
+    roots.install_dir = PathBuf::from(PRODUCTION_INSTALL_DIR);
+    let installer = Installer::new_linux(roots);
+    assert!(matches!(
+        installer.recover_linux(),
+        Err(InstallError::UnsafeRoot(_))
+    ));
+    assert!(!fx.roots.deploy_dir.exists());
+}
+
+#[test]
+fn frozen_state_preserves_evidence_on_wrong_target_drift_and_failed_restore() {
+    for target in TARGETS {
+        for failure in ["replace binary", "replace receipt", "backup", "restore"] {
+            let fx = Fx::new();
+            let a = build(&fx, target, "1.0.0").build();
+            let b = build(&fx, target, "2.0.0").build();
+            let wrong = TARGETS.into_iter().find(|&t| t != target).unwrap();
+            run(&fx, &inst(&fx, target), &a).unwrap();
+            let interrupted = inst(&fx, target).with_faults(Box::new(Hook(Box::new(|p| {
+                if p == Point::AfterPhase(Phase::ReceiptWritten) {
+                    Fault::Crash
+                } else {
+                    Fault::Pass
+                }
+            }))));
+            assert_eq!(run(&fx, &interrupted, &b), Err(InstallError::Interrupted));
+            let j = fx.journal().unwrap();
+            assert!(matches!(
+                inst(&fx, wrong).recover_linux(),
+                Err(InstallError::RecoveryRequired(_))
+            ));
+            assert_eq!(fx.journal().unwrap(), j);
+            if failure.starts_with("replace") {
+                let (path, mode) = if failure == "replace binary" {
+                    (fx.exe_path(), 0o755)
+                } else {
+                    (fx.roots.deploy_dir.join(RECEIPT_NAME), 0o600)
+                };
+                let identical = path.with_extension("foreign");
+                std::fs::copy(&path, &identical).unwrap();
+                std::fs::set_permissions(&identical, std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+                assert_ne!(ino(&path), ino(&identical));
+                std::fs::rename(&identical, path).unwrap();
+            } else if failure == "backup" {
+                std::fs::write(
+                    fx.roots
+                        .deploy_dir
+                        .join(BACKUP_DIR)
+                        .join("cli.receipt.prev.json"),
+                    b"tampered",
+                )
+                .unwrap();
+            }
+            let snapshot = fx.snapshot();
+            let recover = inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+                if failure == "restore" && p == Point::RestoreSwap {
+                    Fault::Errno(libc::EIO)
+                } else {
+                    Fault::Pass
+                }
+            }))));
+            assert!(
+                matches!(
+                    recover.recover_linux(),
+                    Err(InstallError::RecoveryRequired(_))
+                ),
+                "{failure}"
+            );
+            assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
+            assert_eq!(fx.snapshot(), snapshot);
+            assert!(matches!(
+                inst(&fx, target).recover_linux(),
+                Err(InstallError::RecoveryRequired(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn native_flock_blocks_install_and_recovery_and_posix_acls_are_refused() {
+    let fx = Fx::new();
+    let target = CliTarget::LinuxX64;
+    let pkg = build(&fx, target, "1.0.0").build();
+    let installer = inst(&fx, target).with_lock_wait(Duration::ZERO);
+    let d = Dir::open_absolute(&fx.roots.deploy_dir, Some(0o700), fx.roots.owner).unwrap();
+    let lock = FileLock::acquire(&d, LOCK_NAME, fx.roots.owner, Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    assert_eq!(run(&fx, &installer, &pkg), Err(InstallError::LockTimeout));
+    assert_eq!(installer.recover_linux(), Err(InstallError::LockTimeout));
+    drop(lock);
+    run(&fx, &installer, &pkg).unwrap();
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    let named = fx.roots.owner.uid ^ 1;
+    for (tag, perm, id) in [
+        (1u16, 7u16, u32::MAX),
+        (2, 4, named),
+        (4, 5, u32::MAX),
+        (16, 5, u32::MAX),
+        (32, 5, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    for (path, attr) in [
+        (fx.base.clone(), c"system.posix_acl_default"),
+        (fx.exe_path(), c"system.posix_acl_access"),
+    ] {
+        let fd = std::fs::File::open(&path).unwrap();
+        // SAFETY: descriptor, name, and ACL bytes stay live for the call.
+        let rc = unsafe {
+            libc::fsetxattr(
+                fd.as_raw_fd(),
+                attr.as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "ACL was not set: {}",
+            std::io::Error::last_os_error()
+        );
+        let err = run(&fx, &installer, &pkg).unwrap_err();
+        assert!(
+            err.to_string().contains("POSIX access or default ACL"),
+            "{err}"
+        );
+        // SAFETY: descriptor and name remain live.
+        assert_eq!(
+            unsafe { libc::fremovexattr(fd.as_raw_fd(), attr.as_ptr()) },
+            0
+        );
+    }
+    assert_eq!(fx.probe.calls(), vec![fx.exe_path()]);
+}
+
+#[test]
+fn native_fixed_path_probe_executes_a_static_elf_on_this_host() {
+    let fx = Fx::new();
+    #[cfg(target_arch = "x86_64")]
+    let (target, mut code) = (
+        CliTarget::LinuxX64,
+        vec![
+            0xb8, 1, 0, 0, 0, 0xbf, 1, 0, 0, 0, 0x48, 0x8d, 0x35, 0x10, 0, 0, 0, 0xba, 13, 0, 0, 0,
+            0x0f, 0x05, 0xb8, 60, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05,
+        ],
+    );
+    #[cfg(target_arch = "aarch64")]
+    let (target, mut code) = (
+        CliTarget::LinuxArm64,
+        [
+            0xd2800020u32,
+            0x100000e1,
+            0xd28001a2,
+            0xd2800808,
+            0xd4000001,
+            0xd2800000,
+            0xd2800ba8,
+            0xd4000001,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>(),
+    );
+    // Tiny write/exit program, generated for the test host; not a release binary.
+    code.extend(b"kanade 1.0.0\n");
+    let mut b = build(&fx, target, "1.0.0");
+    b.payload = Some(elf(target, false, &code));
+    let installer = Installer::new_linux(fx.roots.clone()).with_clock(Box::new(Clock));
+    let rep = run(&fx, &installer, &b.build()).unwrap();
+    assert_eq!(
+        rep.execution,
+        ExecutionObservation::VersionObserved {
+            line: "kanade 1.0.0".into()
+        }
+    );
+}

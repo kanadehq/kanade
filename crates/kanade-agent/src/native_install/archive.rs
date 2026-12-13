@@ -1,7 +1,7 @@
 //! Bounded, in-memory inspection of the admin CLI release archive.
 //!
 //! The release workflow packs exactly one regular file, named
-//! `kanade`, into `kanade-aarch64-apple-darwin.tar.gz`. That member is the
+//! `kanade`, into the Unix admin CLI release tarballs. That member is the
 //! only thing this module returns; its install name is a separate, fixed
 //! policy of the installer and is never taken from the archive.
 //!
@@ -14,10 +14,10 @@
 
 use std::io::{self, Read};
 
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use tar::EntryType;
 
-/// The single member the release workflow packs for the arm64 macOS CLI.
+/// The single member the release workflow packs for the Unix CLI.
 pub const EXPECTED_MEMBER: &str = "kanade";
 /// Largest accepted `.tar.gz` (compressed) — checked by the caller's size
 /// binding and again here.
@@ -92,6 +92,13 @@ fn map_io(e: io::Error) -> ArchiveError {
 
 /// Inspect `archive` and return the bytes of the one expected member.
 pub fn extract_cli_member(archive: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    extract_for_target(archive, false)
+}
+
+pub(super) fn extract_for_target(
+    archive: &[u8],
+    strict_tar: bool,
+) -> Result<Vec<u8>, ArchiveError> {
     if archive.len() as u64 > MAX_ARCHIVE_BYTES {
         return Err(ArchiveError::ArchiveTooLarge);
     }
@@ -103,7 +110,7 @@ pub fn extract_cli_member(archive: &[u8]) -> Result<Vec<u8>, ArchiveError> {
     // Never apply anything to a filesystem; we only read entry bodies.
     tar.set_unpack_xattrs(false);
     tar.set_preserve_permissions(false);
-    let entries = tar.entries().map_err(map_io)?;
+    let entries = tar.entries().map_err(map_io)?.raw(strict_tar);
 
     let mut member: Option<Vec<u8>> = None;
     for (seen, entry) in entries.enumerate() {
@@ -148,6 +155,27 @@ pub fn extract_cli_member(archive: &[u8]) -> Result<Vec<u8>, ArchiveError> {
             return Err(ArchiveError::Malformed("member length mismatch".into()));
         }
         member = Some(buf);
+    }
+    // `tar` stops at the first zero header. Drive gzip through its trailer,
+    // and reject any hidden tar data or a second gzip member.
+    let mut gz = tar.into_inner();
+    let mut padding = 0usize;
+    let mut block = [0; 8192];
+    loop {
+        let n = gz.read(&mut block).map_err(map_io)?;
+        if n == 0 {
+            break;
+        }
+        if block[..n].iter().any(|&byte| byte != 0) {
+            return Err(ArchiveError::ExtraMember);
+        }
+        padding += n;
+    }
+    if !gz.inner.into_inner().is_empty() {
+        return Err(ArchiveError::Malformed("trailing gzip data".into()));
+    }
+    if strict_tar && (padding < 512 || padding % 512 != 0) {
+        return Err(ArchiveError::Malformed("invalid tar end marker".into()));
     }
     member.ok_or(ArchiveError::Empty)
 }
