@@ -9,15 +9,17 @@ use uuid::Uuid;
 use super::super::archive::MAX_MEMBER_BYTES;
 use super::super::model::{ExecutionObservation, FailureClass, ResultStatus};
 use super::super::probe::expected_line;
-use super::fs::contention;
+use super::fs::{OpenDelete, contention, permission_denied};
 use super::{
-    Approval, Dir, FileId, InstallError, Installer, Request, ResultRecord, archive, persist,
+    Approval, Dir, FileId, InstallError, Installer, NotPublished, Request, ResultRecord, archive,
+    persist,
 };
 
 pub(super) const EXE: &str = "kanade.exe";
 pub(super) const RECEIPT: &str = "receipt.json";
 pub(super) const JOURNAL: &str = "journal.json";
 const MAX_RECORD: u64 = 64 * 1024;
+pub(super) const MAX_RETIRED_BINARIES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 struct Stamp {
@@ -40,23 +42,8 @@ impl Stamp {
         let Some((id, file)) = dir.open_read(name)? else {
             return Ok(None);
         };
-        let mut input = file.take(limit + 1);
-        let mut hash = Sha256::new();
-        let mut chunk = [0; 16 * 1024];
-        loop {
-            let n = input.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&chunk[..n]);
-        }
-        let size = limit + 1 - input.limit();
-        ensure!(size <= limit, "{name} exceeds its size limit");
-        Ok(Some(Self {
-            id,
-            sha256: ArtifactSha256::from_bytes(hash.finalize().into()),
-            size,
-        }))
+        let (sha256, size) = hash_file(file, limit, name)?;
+        Ok(Some(Self { id, sha256, size }))
     }
 
     fn verify(self, dir: &Dir, name: &str, limit: u64) -> Result<()> {
@@ -66,6 +53,22 @@ impl Stamp {
         );
         Ok(())
     }
+}
+
+fn hash_file(file: impl Read, limit: u64, name: &str) -> Result<(ArtifactSha256, u64)> {
+    let mut input = file.take(limit.saturating_add(1));
+    let mut hash = Sha256::new();
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        let n = input.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&chunk[..n]);
+    }
+    let size = limit.saturating_add(1) - input.limit();
+    ensure!(size <= limit, "{name} exceeds its size limit");
+    Ok((ArtifactSha256::from_bytes(hash.finalize().into()), size))
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -136,6 +139,13 @@ struct Previous {
     receipt_copy: Stamp,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredBinary {
+    txn: Uuid,
+    stamp: Stamp,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
@@ -144,6 +154,12 @@ struct Journal {
     new: Receipt,
     receipt: Stamp,
     previous: Option<Previous>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_binaries: Vec<RetiredBinary>,
+}
+
+fn retired_binary_name(txn: Uuid) -> String {
+    format!("{txn}.retired.exe")
 }
 
 struct Staged<'a> {
@@ -164,7 +180,7 @@ impl<'a> Staged<'a> {
             state,
             new_bin: format!("{txn}.new.exe"),
             new_receipt: format!("{txn}.new.json"),
-            old_bin: format!("{txn}.retired.exe"),
+            old_bin: retired_binary_name(txn),
             old_receipt: format!("{txn}.retired.json"),
             bin_copy: format!("{txn}.backup.exe"),
             receipt_copy: format!("{txn}.backup.json"),
@@ -180,29 +196,142 @@ impl<'a> Staged<'a> {
         )?;
         cleanup_file(self.state, &self.new_receipt, journal.receipt, MAX_RECORD)?;
         if let Some(old) = &journal.previous {
-            self.cleanup_retired_image(old.binary)?;
+            if journal.phase == Phase::Committed {
+                let _ = cleanup_retired_binary(
+                    self.bin,
+                    RetiredBinary {
+                        txn: journal.txn,
+                        stamp: old.binary,
+                    },
+                );
+            }
             cleanup_file(self.state, &self.old_receipt, old.receipt, MAX_RECORD)?;
             cleanup_file(self.bin, &self.bin_copy, old.binary_copy, MAX_MEMBER_BYTES)?;
             cleanup_file(self.state, &self.receipt_copy, old.receipt_copy, MAX_RECORD)?;
         }
-        Ok(())
-    }
-
-    fn cleanup_retired_image(&self, stamp: Stamp) -> Result<()> {
-        match staged_file_matches(self.bin, &self.old_bin, stamp, MAX_MEMBER_BYTES) {
-            Ok(true) => {
-                // Delete access may be denied by a running image even after a
-                // successful move. This unique name is not reused or swept.
-                if let Err(error) = self.bin.remove(&self.old_bin, stamp.id) {
-                    tracing::debug!(%error, "retained verified retired CLI image");
-                }
-            }
-            Ok(false) => {}
-            Err(error) if contention(&error) => {}
-            Err(error) => return Err(error),
+        for &entry in &journal.retired_binaries {
+            let _ = cleanup_retired_binary(self.bin, entry);
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetiredCleanup {
+    Gone,
+    Deleted,
+    Retained,
+    Mismatch,
+}
+
+fn cleanup_retired_binary(bin: &Dir, entry: RetiredBinary) -> RetiredCleanup {
+    let name = retired_binary_name(entry.txn);
+    let mut candidate = match bin.open_delete(&name) {
+        OpenDelete::Missing => return RetiredCleanup::Gone,
+        OpenDelete::Busy(error) => {
+            tracing::debug!(txn = %entry.txn, %error, "retained busy retired CLI image");
+            return RetiredCleanup::Retained;
+        }
+        OpenDelete::Unsafe(error) => {
+            tracing::warn!(txn = %entry.txn, %error, "leaving unrecognized file at retired CLI path");
+            return RetiredCleanup::Mismatch;
+        }
+        OpenDelete::Ready(candidate) => candidate,
+    };
+    if candidate.id() != entry.stamp.id
+        || candidate.size() != entry.stamp.size
+        || candidate.size() > MAX_MEMBER_BYTES
+    {
+        tracing::warn!(
+            txn = %entry.txn,
+            "leaving unrecognized file at retired CLI path: identity or size mismatch"
+        );
+        return RetiredCleanup::Mismatch;
+    }
+    match hash_file(candidate.read_file(), MAX_MEMBER_BYTES, &name) {
+        Ok((sha256, size)) if sha256 == entry.stamp.sha256 && size == entry.stamp.size => {}
+        Ok(_) => {
+            tracing::warn!(
+                txn = %entry.txn,
+                "leaving unrecognized file at retired CLI path: digest mismatch"
+            );
+            return RetiredCleanup::Mismatch;
+        }
+        Err(error) if contention(&error) => {
+            tracing::debug!(txn = %entry.txn, %error, "retained busy retired CLI image during read");
+            return RetiredCleanup::Retained;
+        }
+        Err(error) => {
+            tracing::warn!(txn = %entry.txn, %error, "retained retired CLI image after read failure");
+            return RetiredCleanup::Retained;
+        }
+    }
+    match candidate.delete() {
+        Ok(()) => RetiredCleanup::Deleted,
+        Err(error) => {
+            if contention(&error) || permission_denied(&error) {
+                tracing::debug!(txn = %entry.txn, %error, "retained verified retired CLI image");
+            } else {
+                tracing::warn!(txn = %entry.txn, %error, "failed to delete verified retired CLI image");
+            }
+            RetiredCleanup::Retained
+        }
+    }
+}
+
+fn collect_retired_binaries(bin: &Dir, previous: Option<&Journal>) -> Result<Vec<RetiredBinary>> {
+    let Some(prev) = previous else {
+        return Ok(Vec::new());
+    };
+    let mut candidates = Vec::with_capacity(prev.retired_binaries.len() + 1);
+    for &entry in &prev.retired_binaries {
+        if !candidates
+            .iter()
+            .any(|seen: &RetiredBinary| seen.txn == entry.txn)
+        {
+            candidates.push(entry);
+        }
+    }
+    if prev.phase == Phase::Committed
+        && let Some(old) = &prev.previous
+        && !candidates.iter().any(|seen| seen.txn == prev.txn)
+    {
+        candidates.push(RetiredBinary {
+            txn: prev.txn,
+            stamp: old.binary,
+        });
+    }
+    let mut retained = Vec::new();
+    for entry in candidates {
+        if cleanup_retired_binary(bin, entry) == RetiredCleanup::Retained {
+            retained.push(entry);
+        }
+    }
+    ensure!(
+        retained.len() <= MAX_RETIRED_BINARIES,
+        "too many busy retired CLI binaries ({} > {})",
+        retained.len(),
+        MAX_RETIRED_BINARIES
+    );
+    Ok(retained)
+}
+
+fn check_journal_budget(journal: &mut Journal) -> Result<()> {
+    ensure!(
+        journal.retired_binaries.len() <= MAX_RETIRED_BINARIES,
+        "too many busy retired CLI binaries ({} > {})",
+        journal.retired_binaries.len(),
+        MAX_RETIRED_BINARIES
+    );
+    let original = std::mem::replace(&mut journal.phase, Phase::RecoveryRequired);
+    let encoded = encode(journal);
+    journal.phase = original;
+    let bytes = encoded?;
+    ensure!(
+        bytes.len() as u64 <= MAX_RECORD,
+        "transaction journal exceeds its size limit"
+    );
+    Ok(())
 }
 
 fn staged_file_matches(dir: &Dir, name: &str, stamp: Stamp, max: u64) -> Result<bool> {
@@ -324,7 +453,29 @@ impl Installer {
     }
 
     fn save_journal(&self, prev: Option<FileId>, journal: &Journal) -> Result<FileId> {
-        persist(&self.layout.state, JOURNAL, &encode(journal)?, prev)
+        let bytes = encode(journal)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_RECORD,
+            "transaction journal exceeds its size limit"
+        );
+        persist(&self.layout.state, JOURNAL, &bytes, prev)
+    }
+
+    #[cfg(test)]
+    pub(super) fn append_retired_for_test(
+        &self,
+        entries: &[(Uuid, FileId, &[u8])],
+    ) -> Result<FileId> {
+        let (jid, mut journal) = self
+            .load_journal()?
+            .ok_or_else(|| anyhow::anyhow!("missing journal"))?;
+        for &(txn, id, bytes) in entries {
+            journal.retired_binaries.push(RetiredBinary {
+                txn,
+                stamp: Stamp::new(id, bytes),
+            });
+        }
+        self.save_journal(Some(jid), &journal)
     }
 
     fn phase(
@@ -404,6 +555,14 @@ impl Installer {
             .state
             .child("stage")
             .map_err(|e| InstallError::io("open receipt staging", e))?;
+        let previous_journal = self.load_journal().map_err(journal_read_error)?;
+        let retired_binaries = collect_retired_binaries(
+            &bin_dir,
+            previous_journal.as_ref().map(|(_, journal)| journal),
+        )
+        .map_err(|e| InstallError::io("prepare retired binary tracking", e))?;
+        let previous_journal = previous_journal.map(|(id, _)| id);
+
         let txn = Uuid::new_v4();
         let stage = Staged::new(&bin_dir, &state_dir, txn);
         let mut preparing = Preparing::default();
@@ -448,27 +607,40 @@ impl Installer {
                     })
                 })
                 .transpose()?;
-            Ok(Journal {
+            let mut journal = Journal {
                 txn,
                 phase: Phase::Prepared,
                 new,
                 receipt,
                 previous,
-            })
+                retired_binaries,
+            };
+            check_journal_budget(&mut journal)?;
+            Ok(journal)
         };
         let mut journal =
             prepare().map_err(|e| InstallError::io("prepare and verify staging", e))?;
         drop(binary);
-        let previous_journal = self
-            .load_journal()
-            .map_err(journal_read_error)?
-            .map(|(id, _)| id);
-        // Once publication is attempted, the journal may be durable even if
-        // the final flush reports an error. Keep every file it may reference.
+        let mut jid = match self.save_journal(previous_journal, &journal) {
+            Ok(id) => id,
+            Err(error) => {
+                // A failed write-through move may have published Prepared.
+                // Keep its staging unless the source or destination proves otherwise.
+                if !error.is::<NotPublished>()
+                    && !matches!(
+                        self.load_journal(),
+                        Ok(visible) if visible.as_ref().map(|(id, _)| *id) == previous_journal
+                    )
+                {
+                    preparing.0.clear();
+                }
+                return Err(InstallError::io(
+                    "persist journal",
+                    format_args!("{error:#}"),
+                ));
+            }
+        };
         preparing.0.clear();
-        let mut jid = self
-            .save_journal(previous_journal, &journal)
-            .map_err(|e| InstallError::io("persist journal", e))?;
         self.checkpoint(Phase::Prepared, false)?;
 
         let mut advance = || -> Result<String, InstallError> {
@@ -555,7 +727,14 @@ impl Installer {
                 }
                 let old = journal.previous.as_ref().map(|p| (p.binary, p.receipt));
                 let untouched = self.verify_pair(old).is_ok();
-                self.recover_locked()?;
+                if let Err(recovery) = self.recover_locked() {
+                    return Err(match recovery {
+                        InstallError::RecoveryRequired(detail) => {
+                            InstallError::RecoveryRequired(format!("{error}; {detail}"))
+                        }
+                        other => other,
+                    });
+                }
                 return Err(if untouched {
                     error
                 } else {
@@ -800,5 +979,68 @@ pub(super) fn result_record(result: Result<Success, InstallError>) -> ResultReco
             execution: ExecutionObservation::NotObserved,
             recovered: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use kanade_shared::artifact::{ArtifactRole, DistroAbi, PackageFormat, TargetArch, TargetOs};
+
+    use super::*;
+
+    #[test]
+    fn journal_budget_checks_longest_phase_against_max_record() {
+        let id = ArtifactIdentity::new(
+            ArtifactRole::Cli,
+            "1.0.0".parse().unwrap(),
+            TargetOs::Windows,
+            TargetArch::X86_64,
+            DistroAbi::Msvc,
+            PackageFormat::Zip,
+        )
+        .unwrap();
+        let digest = ArtifactSha256::of(b"sample");
+        let stamp = Stamp {
+            id: FileId::zero_for_test(),
+            sha256: digest,
+            size: 16,
+        };
+        let mut journal = Journal {
+            txn: Uuid::new_v4(),
+            phase: Phase::Prepared,
+            new: Receipt {
+                identity: id,
+                artifact: ArtifactIntegrity {
+                    sha256: digest,
+                    size_bytes: 16,
+                },
+                manifest_sha256: digest,
+                package_id: "com.kanade.cli".into(),
+                publisher_key_id: "key".into(),
+                trust_set_id: "trust".into(),
+                trust_sequence: 1,
+                binary: stamp,
+                plan_id: String::new(),
+                plan_digest: digest,
+                target: "windows-pc".into(),
+                job_id: "job".into(),
+                exec_id: "exec".into(),
+            },
+            receipt: stamp,
+            previous: None,
+            retired_binaries: Vec::new(),
+        };
+        let base_prepared = encode(&journal).unwrap().len() as u64;
+        // Pad plan_id so Prepared fits in MAX_RECORD while RecoveryRequired (+9 bytes) exceeds it.
+        let pad = (MAX_RECORD - base_prepared - 4) as usize;
+        journal.new.plan_id = "p".repeat(pad);
+        assert!(encode(&journal).unwrap().len() as u64 <= MAX_RECORD);
+        assert!(check_journal_budget(&mut journal).is_err());
+        assert_eq!(journal.phase, Phase::Prepared);
+
+        // Trimming enough room for RecoveryRequired makes the budget check pass.
+        journal.new.plan_id.truncate(pad - 16);
+        assert!(check_journal_budget(&mut journal).is_ok());
+        assert_eq!(journal.phase, Phase::Prepared);
     }
 }

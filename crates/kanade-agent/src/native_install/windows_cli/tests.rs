@@ -16,7 +16,8 @@ use kanade_shared::wire::{
 
 use super::super::model::ResultStatus;
 use super::archive::test_support::{amd64, amd64_code, zip};
-use super::transaction::{EXE, JOURNAL, Phase, RECEIPT};
+use super::fs::failed_write_for_test;
+use super::transaction::{EXE, JOURNAL, MAX_RETIRED_BINARIES, Phase, RECEIPT};
 use super::*;
 
 const NOW: u64 = 1_800_000_000;
@@ -58,8 +59,12 @@ type Snapshot = (Option<(FileId, Vec<u8>)>, Option<(FileId, Vec<u8>)>);
 
 impl Fixture {
     fn open(path: &Path, clock: Arc<Clock>) -> Installer {
+        Self::open_layout(Layout::isolated(path).unwrap(), clock)
+    }
+
+    fn open_layout(layout: Layout, clock: Arc<Clock>) -> Installer {
         Installer::open(
-            Layout::isolated(path).unwrap(),
+            layout,
             PC.into(),
             HostInfo {
                 os_version: "10.0.26300".into(),
@@ -823,6 +828,7 @@ fn journal_sharing_before_prepared_is_a_rejection() {
     let old = f.snapshot();
     let state = &f.installer.layout.state;
     let journal = state.read(JOURNAL, 64 << 10).unwrap();
+    let unrelated = state.write_new("unrelated.tmp", b"keep").unwrap();
     for (share_mode, step) in [(0, "read journal"), (FILE_SHARE_READ.0, "persist journal")] {
         let held = RefCell::new(None);
         let result = f.installer.apply(&two.request(&exec()), || {
@@ -839,10 +845,70 @@ fn journal_sharing_before_prepared_is_a_rejection() {
         assert_eq!(result.status, ResultStatus::Rejected, "{result:?}");
         assert!(result.detail.contains(step), "{result:?}");
         assert_code(result, "io_error");
+        for dir in [&f.installer.layout.install, state] {
+            assert!(dir_entries(&dir.path("stage")).is_empty());
+        }
+        let temps: Vec<_> = dir_entries(state.dir_path())
+            .into_iter()
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert_eq!(temps, ["unrelated.tmp"]);
+        assert_eq!(
+            state.read("unrelated.tmp", 4).unwrap(),
+            Some((unrelated, b"keep".to_vec()))
+        );
         drop(held.into_inner().unwrap());
         assert_eq!(f.snapshot(), old);
         assert_eq!(state.read(JOURNAL, 64 << 10).unwrap(), journal);
     }
+}
+
+#[test]
+fn exclusive_reader_arriving_during_staging_does_not_strand_unpublished_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::Mutex;
+
+    let f = Fixture::new();
+    let two = f.pkg("2.0.0");
+    assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
+    let old = f.snapshot();
+    let state = &f.installer.layout.state;
+    let journal = state.read(JOURNAL, 64 << 10).unwrap();
+    let journal_path = state.path(JOURNAL);
+    let held = Arc::new(Mutex::new(None));
+    let mut layout = Layout::isolated(f.temp.path()).unwrap();
+    let reader = Arc::clone(&held);
+    layout.set_writer_for_test(move |_, name, _| {
+        if name.ends_with(".backup.json") {
+            // This is the last staging write, after the old journal was read.
+            *reader.lock().unwrap() = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&journal_path)
+                    .unwrap(),
+            );
+        }
+        None
+    });
+
+    let installer = Fixture::open_layout(layout, f.clock.clone());
+    let result = two.apply(&installer);
+    assert_eq!(result.status, ResultStatus::Rejected, "{result:?}");
+    assert!(result.detail.contains("persist journal"), "{result:?}");
+    assert_code(result, "io_error");
+    assert!(dir_entries(&installer.layout.install.path("stage")).is_empty());
+    assert!(dir_entries(&state.path("stage")).is_empty());
+    assert!(
+        !dir_entries(state.dir_path())
+            .iter()
+            .any(|name| name.ends_with(".tmp"))
+    );
+    drop(held.lock().unwrap().take().unwrap());
+
+    assert_eq!(state.read(JOURNAL, 64 << 10).unwrap(), journal);
+    assert_eq!(f.snapshot(), old);
+    assert_code(two.apply(&f.reopen()), "updated");
 }
 
 #[test]
@@ -934,4 +1000,557 @@ fn unknown_destination_freezes_recovery_and_preserves_both_backups() {
         Err(InstallError::RecoveryRequired(_))
     ));
     assert!(f.snapshot().0.is_none());
+}
+
+fn dir_entries(path: &Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+fn read_journal_json(installer: &Installer) -> (FileId, Vec<u8>, serde_json::Value) {
+    let (id, bytes) = installer
+        .layout
+        .state
+        .read(JOURNAL, 64 << 10)
+        .unwrap()
+        .unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap();
+    (id, bytes, json)
+}
+
+#[test]
+fn inline_rollback_reports_recovery_required_when_journal_denies_delete_sharing() {
+    use std::cell::{Cell, RefCell};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let f = Fixture::new();
+    let two = f.pkg("2.0.0");
+    assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
+    let old = f.snapshot();
+    let state = &f.installer.layout.state;
+    let calls = Cell::new(0);
+    let held = RefCell::new(None);
+
+    let result = f.installer.apply(&two.request(&exec()), || {
+        // The fourth approval check runs after promotion and before receipt retirement.
+        if calls.replace(calls.get() + 1) == 3 {
+            *held.borrow_mut() = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ.0)
+                    .open(state.path(JOURNAL))
+                    .unwrap(),
+            );
+            return Err(InstallError::Approval("withdrawn after promotion".into()));
+        }
+        two.approval(PC, NOW + 60, "plan")
+    });
+
+    assert!(
+        result.detail.contains("withdrawn after promotion"),
+        "{result:?}"
+    );
+    assert_journal_recovery_pending(result, "record RollingBack");
+    let promoted = f.snapshot();
+    assert_ne!(promoted.0, old.0);
+    assert_eq!(promoted.1, old.1);
+
+    let (jid, jbytes, record) = read_journal_json(&f.installer);
+    let txn = record["body"]["txn"].as_str().unwrap().to_owned();
+    assert_eq!(record["body"]["phase"], "promoted");
+    for (dir, name, max, original, key) in [
+        (
+            &f.installer.layout.install,
+            format!("{txn}.backup.exe"),
+            160 << 20,
+            &old.0,
+            "binary_copy",
+        ),
+        (
+            state,
+            format!("{txn}.backup.json"),
+            64 << 10,
+            &old.1,
+            "receipt_copy",
+        ),
+    ] {
+        let stage = dir.child("stage").unwrap();
+        let (id, bytes) = stage.read(&name, max).unwrap().unwrap();
+        assert_eq!(bytes, original.as_ref().unwrap().1);
+        assert_eq!(
+            serde_json::to_value(id).unwrap(),
+            record["body"]["previous"][key]["id"]
+        );
+    }
+
+    // Retry while reader still holds the journal must remain RecoveryRequired and preserve evidence.
+    assert_journal_recovery_pending(two.apply(&f.reopen()), "record RollingBack");
+    assert_eq!(f.snapshot(), promoted);
+    assert_eq!(state.read(JOURNAL, 64 << 10).unwrap(), Some((jid, jbytes)));
+
+    drop(held.into_inner().unwrap());
+    assert_eq!(f.reopen().recover().unwrap().as_deref(), Some(txn.as_str()));
+    assert_eq!(f.snapshot(), old);
+    assert!(f.reopen().recover().unwrap().is_none());
+}
+
+#[test]
+fn staging_partial_write_and_flush_failures_leave_no_abandoned_files() {
+    let f = Fixture::new();
+    let one = f.pkg("1.0.0");
+    let two = f.pkg("2.0.0");
+    assert_code(one.apply(&f.installer), "installed");
+    let old = f.snapshot();
+    let journal_before = f.installer.layout.state.read(JOURNAL, 64 << 10).unwrap();
+
+    for (suffix, partial, expected) in [
+        (".new.exe", true, "write CLI deployment file"),
+        (".new.json", false, "flush CLI deployment file"),
+        (".backup.exe", true, "write CLI deployment file"),
+        (".tmp", false, "flush CLI deployment file"),
+    ] {
+        let mut layout = Layout::isolated(f.temp.path()).unwrap();
+        layout.set_writer_for_test(move |dir, name, bytes| {
+            name.ends_with(suffix)
+                .then(|| failed_write_for_test(dir, name, bytes, partial, false))
+        });
+        let installer = Fixture::open_layout(layout, f.clock.clone());
+        let result = two.apply(&installer);
+        assert_eq!(
+            result.status,
+            ResultStatus::Rejected,
+            "{suffix}: {result:?}"
+        );
+        assert_eq!(result.code, "io_error", "{suffix}: {result:?}");
+        assert!(result.detail.contains(expected), "{suffix}: {result:?}");
+        assert!(result.detail.contains(suffix), "{suffix}: {result:?}");
+        assert_eq!(f.snapshot(), old, "{suffix}");
+        assert_eq!(
+            f.installer.layout.state.read(JOURNAL, 64 << 10).unwrap(),
+            journal_before,
+            "{suffix}"
+        );
+        assert!(
+            dir_entries(&f.installer.layout.install.path("stage")).is_empty(),
+            "abandoned binary staging files after {suffix}"
+        );
+        assert!(
+            dir_entries(&f.installer.layout.state.path("stage")).is_empty(),
+            "abandoned state staging files after {suffix}"
+        );
+        assert!(
+            !dir_entries(f.installer.layout.state.dir_path())
+                .iter()
+                .any(|name| name.ends_with(".tmp")),
+            "abandoned temp file in state dir after {suffix}"
+        );
+    }
+
+    assert_code(two.apply(&f.installer), "updated");
+    assert!(dir_entries(&f.installer.layout.install.path("stage")).is_empty());
+    assert!(dir_entries(&f.installer.layout.state.path("stage")).is_empty());
+}
+
+#[test]
+fn recovery_in_fresh_process_retries_failed_abort_deletion() {
+    const ROOT: &str = "KANADE_TEST_ABORTED_WRITE_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let installer = Fixture::open(Path::new(&root), Arc::new(Clock::default()));
+        assert!(installer.recover().unwrap().is_none());
+        return;
+    }
+
+    let recover_in_child = |root: &Path| {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_install::windows_cli::tests::recovery_in_fresh_process_retries_failed_abort_deletion",
+                "--nocapture",
+            ])
+            .env(ROOT, root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "child recovery did not pass: {stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+
+    let f = Fixture::new();
+    let two = f.pkg("2.0.0");
+    assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
+    let old = f.snapshot();
+    let state = &f.installer.layout.state;
+    let journal = state.read(JOURNAL, 64 << 10).unwrap();
+    let unrelated = state.write_new("unrelated.tmp", b"keep").unwrap();
+    let bin_stage = f.installer.layout.install.child("stage").unwrap();
+    let state_stage = state.child("stage").unwrap();
+
+    for (suffix, partial, dir, replace) in [
+        (".backup.exe", true, &bin_stage, false),
+        (".backup.json", false, &state_stage, false),
+        (".tmp", true, state, false),
+        (".tmp", false, state, false),
+        (".backup.exe", true, &bin_stage, true),
+    ] {
+        let mut layout = Layout::isolated(f.temp.path()).unwrap();
+        layout.set_writer_for_test(move |dir, name, bytes| {
+            name.ends_with(suffix)
+                .then(|| failed_write_for_test(dir, name, bytes, partial, true))
+        });
+        let installer = Fixture::open_layout(layout, f.clock.clone());
+        let result = two.apply(&installer);
+        assert_eq!(result.status, ResultStatus::Rejected, "{result:?}");
+        assert!(
+            result.detail.contains(if partial {
+                "write CLI deployment file"
+            } else {
+                "flush CLI deployment file"
+            }),
+            "{result:?}"
+        );
+        assert_code(result, "io_error");
+        drop(installer);
+
+        let pending: Vec<_> = dir_entries(dir.dir_path())
+            .into_iter()
+            .filter(|name| name.ends_with(suffix) && name != "unrelated.tmp")
+            .collect();
+        assert_eq!(pending.len(), 1, "{suffix}: {pending:?}");
+        assert_eq!(f.snapshot(), old);
+        assert_eq!(state.read(JOURNAL, 64 << 10).unwrap(), journal);
+
+        let name = &pending[0];
+        let (id, held) = dir.open_read(name).unwrap().unwrap();
+        if replace {
+            drop(held);
+            dir.remove(name, id).unwrap();
+            let replacement = dir
+                .write_new(name, b"not owned by the failed write")
+                .unwrap();
+            assert_ne!(replacement, id);
+            recover_in_child(f.temp.path());
+            assert_eq!(
+                dir.read(name, 64).unwrap(),
+                Some((replacement, b"not owned by the failed write".to_vec()))
+            );
+            dir.remove(name, replacement).unwrap();
+        } else {
+            // Another process must keep the cleanup record while deletion is
+            // blocked, then the next process must pick it up after close.
+            recover_in_child(f.temp.path());
+            assert_eq!(dir.open_read(name).unwrap().unwrap().0, id);
+            drop(held);
+            recover_in_child(f.temp.path());
+            assert!(dir.open_read(name).unwrap().is_none());
+        }
+        assert!(dir_entries(bin_stage.dir_path()).is_empty());
+        assert!(dir_entries(state_stage.dir_path()).is_empty());
+        assert_eq!(
+            state.read("unrelated.tmp", 64).unwrap(),
+            Some((unrelated, b"keep".to_vec()))
+        );
+    }
+
+    assert_code(two.apply(&f.reopen()), "updated");
+}
+
+#[test]
+fn busy_retired_images_are_tracked_across_updates_and_cleaned_after_exit() {
+    use std::process::{Child, Command, Stdio};
+
+    struct Running(Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let f = Fixture::new();
+    let one = Pkg::new(
+        &f,
+        "1.0.0",
+        zip(&amd64_code(&[0xeb, 0xfe], b"VERSION=1.0.0")),
+    );
+    let two = Pkg::new(
+        &f,
+        "2.0.0",
+        zip(&amd64_code(&[0xeb, 0xfe], b"VERSION=2.0.0")),
+    );
+    let three = f.pkg("3.0.0");
+    let four = f.pkg("4.0.0");
+
+    assert_code(one.apply(&f.installer), "installed");
+    let v1_snap = f.snapshot().0.unwrap();
+    let mut running_v1 = Running(
+        Command::new(f.installer.layout.install.path(EXE))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(running_v1.0.try_wait().unwrap().is_none());
+
+    assert_code(two.apply(&f.installer), "updated");
+    assert!(
+        running_v1.0.try_wait().unwrap().is_none(),
+        "update to 2.0.0 must not stop running 1.0.0"
+    );
+    let (_, _, j2) = read_journal_json(&f.installer);
+    let txn2 = j2["body"]["txn"].as_str().unwrap().to_owned();
+    let retired_v1 = format!("{txn2}.retired.exe");
+
+    let v2_snap = f.snapshot().0.unwrap();
+    let mut running_v2 = Running(
+        Command::new(f.installer.layout.install.path(EXE))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(running_v2.0.try_wait().unwrap().is_none());
+
+    let stage = f.installer.layout.install.child("stage").unwrap();
+    let stray_id = stage
+        .write_new("unrecognized.exe", b"do not delete")
+        .unwrap();
+    let fake_retired_name = format!("{}.retired.exe", Uuid::new_v4());
+    let fake_retired_id = stage
+        .write_new(&fake_retired_name, b"unrelated retired-looking file")
+        .unwrap();
+
+    assert_code(three.apply(&f.installer), "updated");
+    assert!(
+        running_v1.0.try_wait().unwrap().is_none(),
+        "update to 3.0.0 must not stop running 1.0.0"
+    );
+    assert!(
+        running_v2.0.try_wait().unwrap().is_none(),
+        "update to 3.0.0 must not stop running 2.0.0"
+    );
+
+    let (j3_id, j3_bytes, j3) = read_journal_json(&f.installer);
+    let txn3 = j3["body"]["txn"].as_str().unwrap().to_owned();
+    let retired_v2 = format!("{txn3}.retired.exe");
+    let tracked = j3["body"]["retired_binaries"].as_array().unwrap();
+    assert_eq!(tracked.len(), 1);
+    assert_eq!(tracked[0]["txn"], txn2);
+    assert_eq!(stage.read(&retired_v1, 160 << 20).unwrap(), Some(v1_snap));
+    assert_eq!(
+        stage.read(&retired_v2, 160 << 20).unwrap(),
+        Some(v2_snap.clone())
+    );
+
+    // Stopping only the older process cleans its retired image on recover without rewriting journal.
+    drop(running_v1);
+    assert!(f.reopen().recover().unwrap().is_none());
+    assert!(stage.read(&retired_v1, 160 << 20).unwrap().is_none());
+    assert_eq!(stage.read(&retired_v2, 160 << 20).unwrap(), Some(v2_snap));
+    assert_eq!(
+        f.installer.layout.state.read(JOURNAL, 64 << 10).unwrap(),
+        Some((j3_id, j3_bytes.clone()))
+    );
+
+    // Stopping the second process cleans its retired image on no-op without rewriting journal.
+    drop(running_v2);
+    assert_code(three.apply(&f.reopen()), "no_op");
+    assert!(stage.read(&retired_v2, 160 << 20).unwrap().is_none());
+    assert_eq!(
+        f.installer.layout.state.read(JOURNAL, 64 << 10).unwrap(),
+        Some((j3_id, j3_bytes))
+    );
+
+    // Next update omits empty retired_binaries and leaves unrecognized files intact.
+    assert_code(four.apply(&f.installer), "updated");
+    let (_, _, j4) = read_journal_json(&f.installer);
+    assert!(
+        j4["body"].get("retired_binaries").is_none(),
+        "empty retired_binaries must be omitted for digest compatibility: {j4}"
+    );
+    assert_eq!(
+        stage.read("unrecognized.exe", 64).unwrap(),
+        Some((stray_id, b"do not delete".to_vec()))
+    );
+    assert_eq!(
+        stage.read(&fake_retired_name, 64).unwrap(),
+        Some((fake_retired_id, b"unrelated retired-looking file".to_vec()))
+    );
+}
+
+#[test]
+fn retired_binary_tracking_survives_rollback_and_preserves_replaced_files() {
+    let mut f = Fixture::new();
+    let one = f.pkg("1.0.0");
+    let two = f.pkg("2.0.0");
+    let three = f.pkg("3.0.0");
+    let bad_four = Pkg::new(&f, "4.0.0", zip(&amd64(b"VERSION=wrong")));
+    let five = f.pkg("5.0.0");
+
+    assert_code(one.apply(&f.installer), "installed");
+    let v1_snap = f.snapshot().0.unwrap();
+    f.installer.interrupt = Some((Phase::Committed, false));
+    assert_code(two.apply(&f.installer), "interrupted");
+    let (_, _, j2) = read_journal_json(&f.installer);
+    let txn2 = j2["body"]["txn"].as_str().unwrap().to_owned();
+    let retired_v1 = format!("{txn2}.retired.exe");
+    let stage = f.installer.layout.install.child("stage").unwrap();
+    let (_, hold_v1) = stage.open_read(&retired_v1).unwrap().unwrap();
+
+    let v2_snap = f.snapshot().0.unwrap();
+    f.installer.interrupt = Some((Phase::Committed, false));
+    assert_code(three.apply(&f.installer), "interrupted");
+    let (_, _, j3) = read_journal_json(&f.installer);
+    let txn3 = j3["body"]["txn"].as_str().unwrap().to_owned();
+    let retired_v2 = format!("{txn3}.retired.exe");
+    let (_, hold_v2) = stage.open_read(&retired_v2).unwrap().unwrap();
+    f.installer.interrupt = None;
+
+    // A rolled-back update must keep tracking both older retired images.
+    let v3_pair = f.snapshot();
+    let rolled_back = bad_four.apply(&f.installer);
+    assert_eq!(
+        rolled_back.status,
+        ResultStatus::RolledBack,
+        "{rolled_back:?}"
+    );
+    assert_eq!(f.snapshot(), v3_pair);
+    let (_, _, j4) = read_journal_json(&f.installer);
+    assert_eq!(j4["body"]["phase"], "rolled_back");
+    let tracked = j4["body"]["retired_binaries"].as_array().unwrap();
+    assert_eq!(tracked.len(), 2);
+    assert_eq!(tracked[0]["txn"], txn2);
+    assert_eq!(tracked[1]["txn"], txn3);
+
+    // Replace retired_v1 after closing its handle with a same-name, same-bytes, different-FileId file.
+    drop(hold_v1);
+    stage.remove(&retired_v1, v1_snap.0).unwrap();
+    let imposter_id = stage.write_new(&retired_v1, &v1_snap.1).unwrap();
+    assert_ne!(imposter_id, v1_snap.0);
+
+    // Close hold_v2 so retired_v2 is eligible for deletion on recover.
+    drop(hold_v2);
+    assert!(f.reopen().recover().unwrap().is_none());
+    assert!(stage.read(&retired_v2, 160 << 20).unwrap().is_none());
+    assert_eq!(
+        stage.read(&retired_v1, 160 << 20).unwrap(),
+        Some((imposter_id, v1_snap.1.clone()))
+    );
+
+    // Also verify a file with an unprotected/untrusted ACL at a tracked retired path is left untouched.
+    let acl_txn = Uuid::new_v4();
+    let acl_name = format!("{acl_txn}.retired.exe");
+    let acl_orig_id = stage.write_new(&acl_name, b"retired-acl").unwrap();
+    f.installer
+        .append_retired_for_test(&[(acl_txn, acl_orig_id, b"retired-acl")])
+        .unwrap();
+    stage.remove(&acl_name, acl_orig_id).unwrap();
+    std::fs::write(stage.path(&acl_name), b"unprotected-acl-file").unwrap();
+
+    assert_code(five.apply(&f.installer), "updated");
+    let (_, _, j5) = read_journal_json(&f.installer);
+    assert!(
+        j5["body"].get("retired_binaries").is_none(),
+        "mismatched and deleted entries must not be carried forward: {j5}"
+    );
+    assert_eq!(
+        stage.read(&retired_v1, 160 << 20).unwrap(),
+        Some((imposter_id, v1_snap.1))
+    );
+    assert_eq!(
+        std::fs::read(stage.path(&acl_name)).unwrap(),
+        b"unprotected-acl-file"
+    );
+    assert_ne!(v2_snap.0, imposter_id);
+}
+
+#[test]
+fn legacy_journal_digest_compatibility_and_retired_binary_limit() {
+    let f = Fixture::new();
+    let one = f.pkg("1.0.0");
+    let two = f.pkg("2.0.0");
+    let three = f.pkg("3.0.0");
+
+    assert_code(one.apply(&f.installer), "installed");
+    assert_code(two.apply(&f.installer), "updated");
+    let (jid, jbytes, j2) = read_journal_json(&f.installer);
+    assert!(
+        j2["body"].get("retired_binaries").is_none(),
+        "clean update must keep legacy journal JSON shape: {j2}"
+    );
+    assert!(f.reopen().recover().unwrap().is_none());
+    assert_code(two.apply(&f.reopen()), "no_op");
+    assert_eq!(
+        f.installer.layout.state.read(JOURNAL, 64 << 10).unwrap(),
+        Some((jid, jbytes))
+    );
+
+    // Create MAX_RETIRED_BINARIES + 1 busy retired binaries tracked in the current journal
+    // and verify the update rejects before mutating live state or leaving staged files.
+    let stage = f.installer.layout.install.child("stage").unwrap();
+    let mut held = Vec::with_capacity(MAX_RETIRED_BINARIES + 1);
+    let mut payloads = Vec::with_capacity(MAX_RETIRED_BINARIES + 1);
+    for i in 0..=MAX_RETIRED_BINARIES {
+        let txn = Uuid::new_v4();
+        let name = format!("{txn}.retired.exe");
+        let payload = format!("retired-{i}").into_bytes();
+        let id = stage.write_new(&name, &payload).unwrap();
+        let (_, handle) = stage.open_read(&name).unwrap().unwrap();
+        held.push((name, handle));
+        payloads.push((txn, id, payload));
+    }
+
+    let refs: Vec<(Uuid, FileId, &[u8])> = payloads
+        .iter()
+        .map(|(txn, id, bytes)| (*txn, *id, bytes.as_slice()))
+        .collect();
+    let custom_jid = f.installer.append_retired_for_test(&refs).unwrap();
+    let state = &f.installer.layout.state;
+    let (_, record) = state.read(JOURNAL, 64 << 10).unwrap().unwrap();
+
+    let before = f.snapshot();
+    let rejected = three.apply(&f.installer);
+    assert_eq!(rejected.status, ResultStatus::Rejected, "{rejected:?}");
+    assert_eq!(rejected.code, "io_error", "{rejected:?}");
+    assert!(
+        rejected
+            .detail
+            .contains("too many busy retired CLI binaries"),
+        "{rejected:?}"
+    );
+    assert_eq!(f.snapshot(), before);
+    assert_eq!(
+        state.read(JOURNAL, 64 << 10).unwrap(),
+        Some((custom_jid, record))
+    );
+    assert!(
+        dir_entries(&state.path("stage")).is_empty(),
+        "rejected limit check must not leave state staging files"
+    );
+
+    // Releasing one busy retired binary brings the count back within MAX_RETIRED_BINARIES.
+    let (released_name, released_handle) = held.pop().unwrap();
+    drop(released_handle);
+    assert_code(three.apply(&f.installer), "updated");
+    assert!(stage.read(&released_name, 64).unwrap().is_none());
+
+    // Releasing all remaining handles cleans every tracked retired file on recover.
+    let remaining_names: Vec<String> = held.into_iter().map(|(name, _)| name).collect();
+    assert!(f.reopen().recover().unwrap().is_none());
+    for name in remaining_names {
+        assert!(
+            stage.read(&name, 64).unwrap().is_none(),
+            "{name} was not cleaned"
+        );
+    }
 }
