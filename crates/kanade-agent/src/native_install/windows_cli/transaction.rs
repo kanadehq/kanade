@@ -11,7 +11,8 @@ use super::super::model::{ExecutionObservation, FailureClass, ResultStatus};
 use super::super::probe::expected_line;
 use super::fs::{OpenDelete, contention, permission_denied};
 use super::{
-    Approval, Dir, FileId, InstallError, Installer, Request, ResultRecord, archive, persist,
+    Approval, Dir, FileId, InstallError, Installer, NotPublished, Request, ResultRecord, archive,
+    persist,
 };
 
 pub(super) const EXE: &str = "kanade.exe";
@@ -623,15 +624,20 @@ impl Installer {
         let mut jid = match self.save_journal(previous_journal, &journal) {
             Ok(id) => id,
             Err(error) => {
-                // A failed write-through move may still have published Prepared.
-                // Discard staging only if the previous journal state is still visible.
-                if !matches!(
-                    self.load_journal(),
-                    Ok(visible) if visible.as_ref().map(|(id, _)| *id) == previous_journal
-                ) {
+                // A failed write-through move may have published Prepared.
+                // Keep its staging unless the source or destination proves otherwise.
+                if !error.is::<NotPublished>()
+                    && !matches!(
+                        self.load_journal(),
+                        Ok(visible) if visible.as_ref().map(|(id, _)| *id) == previous_journal
+                    )
+                {
                     preparing.0.clear();
                 }
-                return Err(InstallError::io("persist journal", error));
+                return Err(InstallError::io(
+                    "persist journal",
+                    format_args!("{error:#}"),
+                ));
             }
         };
         preparing.0.clear();

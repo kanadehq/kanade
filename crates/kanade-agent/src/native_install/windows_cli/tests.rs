@@ -864,6 +864,54 @@ fn journal_sharing_before_prepared_is_a_rejection() {
 }
 
 #[test]
+fn exclusive_reader_arriving_during_staging_does_not_strand_unpublished_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::Mutex;
+
+    let f = Fixture::new();
+    let two = f.pkg("2.0.0");
+    assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
+    let old = f.snapshot();
+    let state = &f.installer.layout.state;
+    let journal = state.read(JOURNAL, 64 << 10).unwrap();
+    let journal_path = state.path(JOURNAL);
+    let held = Arc::new(Mutex::new(None));
+    let mut layout = Layout::isolated(f.temp.path()).unwrap();
+    let reader = Arc::clone(&held);
+    layout.set_writer_for_test(move |_, name, _| {
+        if name.ends_with(".backup.json") {
+            // This is the last staging write, after the old journal was read.
+            *reader.lock().unwrap() = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&journal_path)
+                    .unwrap(),
+            );
+        }
+        None
+    });
+
+    let installer = Fixture::open_layout(layout, f.clock.clone());
+    let result = two.apply(&installer);
+    assert_eq!(result.status, ResultStatus::Rejected, "{result:?}");
+    assert!(result.detail.contains("persist journal"), "{result:?}");
+    assert_code(result, "io_error");
+    assert!(dir_entries(&installer.layout.install.path("stage")).is_empty());
+    assert!(dir_entries(&state.path("stage")).is_empty());
+    assert!(
+        !dir_entries(state.dir_path())
+            .iter()
+            .any(|name| name.ends_with(".tmp"))
+    );
+    drop(held.lock().unwrap().take().unwrap());
+
+    assert_eq!(state.read(JOURNAL, 64 << 10).unwrap(), journal);
+    assert_eq!(f.snapshot(), old);
+    assert_code(two.apply(&f.reopen()), "updated");
+}
+
+#[test]
 fn busy_retired_image_does_not_block_no_op_or_next_update() {
     let mut f = Fixture::new();
     let one = f.pkg("1.0.0");
@@ -1070,7 +1118,7 @@ fn staging_partial_write_and_flush_failures_leave_no_abandoned_files() {
         let mut layout = Layout::isolated(f.temp.path()).unwrap();
         layout.set_writer_for_test(move |dir, name, bytes| {
             name.ends_with(suffix)
-                .then(|| failed_write_for_test(dir, name, bytes, partial))
+                .then(|| failed_write_for_test(dir, name, bytes, partial, false))
         });
         let installer = Fixture::open_layout(layout, f.clock.clone());
         let result = two.apply(&installer);
@@ -1107,6 +1155,64 @@ fn staging_partial_write_and_flush_failures_leave_no_abandoned_files() {
     assert_code(two.apply(&f.installer), "updated");
     assert!(dir_entries(&f.installer.layout.install.path("stage")).is_empty());
     assert!(dir_entries(&f.installer.layout.state.path("stage")).is_empty());
+}
+
+#[test]
+fn recovery_retries_failed_abort_deletion_for_staging_and_journal_temp() {
+    let f = Fixture::new();
+    let two = f.pkg("2.0.0");
+    assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
+    let old = f.snapshot();
+    let state = &f.installer.layout.state;
+    let journal = state.read(JOURNAL, 64 << 10).unwrap();
+    let unrelated = state.write_new("unrelated.tmp", b"keep").unwrap();
+    let bin_stage = f.installer.layout.install.path("stage");
+    let state_stage = state.path("stage");
+
+    for (suffix, partial, dir) in [
+        (".backup.exe", true, bin_stage.as_path()),
+        (".backup.json", false, state_stage.as_path()),
+        (".tmp", true, state.dir_path()),
+        (".tmp", false, state.dir_path()),
+    ] {
+        let mut layout = Layout::isolated(f.temp.path()).unwrap();
+        layout.set_writer_for_test(move |dir, name, bytes| {
+            name.ends_with(suffix)
+                .then(|| failed_write_for_test(dir, name, bytes, partial, true))
+        });
+        let installer = Fixture::open_layout(layout, f.clock.clone());
+        let result = two.apply(&installer);
+        assert_eq!(result.status, ResultStatus::Rejected, "{result:?}");
+        assert!(
+            result.detail.contains(if partial {
+                "write CLI deployment file"
+            } else {
+                "flush CLI deployment file"
+            }),
+            "{result:?}"
+        );
+        assert_code(result, "io_error");
+        drop(installer);
+
+        let pending: Vec<_> = dir_entries(dir)
+            .into_iter()
+            .filter(|name| name.ends_with(suffix) && name != "unrelated.tmp")
+            .collect();
+        assert_eq!(pending.len(), 1, "{suffix}: {pending:?}");
+        assert_eq!(f.snapshot(), old);
+        assert_eq!(state.read(JOURNAL, 64 << 10).unwrap(), journal);
+
+        assert!(f.reopen().recover().unwrap().is_none());
+        assert!(!dir_entries(dir).contains(&pending[0]));
+        assert!(dir_entries(&bin_stage).is_empty());
+        assert!(dir_entries(&state_stage).is_empty());
+        assert_eq!(
+            state.read("unrelated.tmp", 64).unwrap(),
+            Some((unrelated, b"keep".to_vec()))
+        );
+    }
+
+    assert_code(two.apply(&f.reopen()), "updated");
 }
 
 #[test]

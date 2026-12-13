@@ -106,14 +106,14 @@ impl Installer {
 
     /// Offline administrator bootstrap; a different root cannot replace a pin.
     pub(super) fn pin_root(&self, root_json: &[u8]) -> Result<()> {
-        let _lock = self.layout.locks.lock(LOCK)?;
+        let _lock = self.lease()?;
         self.trust.provision_root(root_json)?;
         Ok(())
     }
 
     /// Offline administrator input, never a distribution or enrollment endpoint.
     pub(super) fn apply_trust(&self, signed_state: &[u8]) -> Result<ApplyOutcome> {
-        let _lock = self.layout.locks.lock(LOCK)?;
+        let _lock = self.lease()?;
         Ok(self.trust.apply(signed_state)?)
     }
 
@@ -135,13 +135,15 @@ impl Installer {
     }
 
     fn lease(&self) -> Result<std::fs::File, InstallError> {
-        self.layout.locks.lock(LOCK).map_err(|e| {
+        let lock = self.layout.locks.lock(LOCK).map_err(|e| {
             if fs::contention(&e) {
                 InstallError::LockTimeout
             } else {
                 InstallError::io("deploy lock", e)
             }
-        })
+        })?;
+        self.layout.retry_aborted_writes();
+        Ok(lock)
     }
 
     fn approve(
@@ -272,13 +274,26 @@ impl WindowsCliTrustStorage for TrustFiles {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("replacement was not published")]
+struct NotPublished;
+
 /// A synced private file is published with a same-volume rename. Never remove
 /// any name other than the exact temporary file created by this call.
 fn persist(dir: &Dir, name: &str, bytes: &[u8], previous: Option<FileId>) -> Result<FileId> {
     let tmp = format!("{}.tmp", Uuid::new_v4());
-    let id = dir.write_new(&tmp, bytes)?;
+    let id = dir
+        .write_new(&tmp, bytes)
+        .map_err(|e| e.context(NotPublished))?;
     if let Err(e) = dir.rename(&tmp, id, dir, name, previous) {
-        let _ = dir.remove(&tmp, id);
+        // If the exact source still exists, the move did not publish it,
+        // even when an exclusive reader prevents inspecting the destination.
+        if let fs::OpenDelete::Ready(candidate) = dir.open_delete(&tmp)
+            && candidate.id() == id
+        {
+            dir.discard(candidate);
+            return Err(e.context(NotPublished));
+        }
         return Err(e);
     }
     Ok(id)

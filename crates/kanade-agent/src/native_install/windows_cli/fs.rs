@@ -9,7 +9,7 @@ use std::mem::offset_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -65,6 +65,10 @@ const LOCK_INTERVAL: Duration = Duration::from_millis(25);
 const DRIVE_FIXED: u32 = 3; // GetDriveTypeW
 const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
+// Keep the validated, exclusive handle if abort-time deletion fails. A later
+// lease in this process can retry without opening a possibly reused name.
+static ABORTED_WRITES: Mutex<Vec<(FileId, File)>> = Mutex::new(Vec::new());
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct FileId {
     volume: u64,
@@ -85,6 +89,7 @@ pub(super) struct Layout {
     pub(super) install: Dir,
     pub(super) state: Dir,
     pub(super) locks: Dir,
+    cleanup_scope: FileId,
 }
 
 impl Layout {
@@ -134,15 +139,35 @@ impl Layout {
     }
 
     fn under(program_files: &Dir, program_data: &Dir) -> Result<Self> {
-        let install = program_files.child_in("Kanade", Area::SharedInstall)?;
+        let mut install = program_files.child_in("Kanade", Area::SharedInstall)?;
         let data = program_data.child_in("Kanade", Area::SharedData)?;
-        let state = data.child_in("deploy", Area::Private)?.child("cli")?;
+        let mut state = data.child_in("deploy", Area::Private)?.child("cli")?;
         let locks = data.child_in("locks", Area::Private)?;
+        let cleanup_scope = file_id(&state.pin.file)?;
+        install.cleanup_scope = Some(cleanup_scope);
+        state.cleanup_scope = Some(cleanup_scope);
         Ok(Self {
             install,
             state,
             locks,
+            cleanup_scope,
         })
+    }
+
+    pub(super) fn retry_aborted_writes(&self) {
+        ABORTED_WRITES
+            .lock()
+            .expect("aborted write queue poisoned")
+            .retain(|(scope, file)| {
+                if *scope != self.cleanup_scope {
+                    return true;
+                }
+                if let Err(error) = delete_handle(file) {
+                    tracing::debug!(%error, "failed to retry deletion of aborted CLI deployment file");
+                    return true;
+                }
+                false
+            });
     }
 }
 
@@ -198,6 +223,7 @@ pub(super) struct Dir {
     pin: Arc<Pin>,
     policy: Policy,
     area: Area,
+    cleanup_scope: Option<FileId>,
     #[cfg(test)]
     test_writer: Option<Arc<TestWriter>>,
 }
@@ -208,7 +234,15 @@ pub(super) fn failed_write_for_test(
     name: &str,
     bytes: &[u8],
     partial: bool,
+    fail_delete: bool,
 ) -> Result<FileId> {
+    let delete = |file: &File| {
+        if fail_delete {
+            Err(io::Error::other("injected abort deletion failure"))
+        } else {
+            delete_handle(file)
+        }
+    };
     if partial {
         dir.write_new_with(
             name,
@@ -217,12 +251,14 @@ pub(super) fn failed_write_for_test(
                 Err(io::Error::other("injected partial write"))
             },
             File::sync_all,
+            delete,
         )
     } else {
         dir.write_new_with(
             name,
             |file| file.write_all(bytes),
             |_| Err(io::Error::other("injected flush failure")),
+            delete,
         )
     }
 }
@@ -287,6 +323,7 @@ impl Dir {
             }),
             policy: policy.clone(),
             area: Area::SystemPath,
+            cleanup_scope: None,
             #[cfg(test)]
             test_writer: None,
         };
@@ -356,6 +393,7 @@ impl Dir {
             }),
             policy: self.policy.clone(),
             area,
+            cleanup_scope: self.cleanup_scope,
             #[cfg(test)]
             test_writer: self.test_writer.clone(),
         })
@@ -433,7 +471,12 @@ impl Dir {
         {
             return result;
         }
-        self.write_new_with(name, |file| file.write_all(bytes), File::sync_all)
+        self.write_new_with(
+            name,
+            |file| file.write_all(bytes),
+            File::sync_all,
+            delete_handle,
+        )
     }
 
     fn write_new_with(
@@ -441,10 +484,11 @@ impl Dir {
         name: &str,
         write: impl FnOnce(&mut File) -> io::Result<()>,
         sync: impl FnOnce(&File) -> io::Result<()>,
+        delete: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<FileId> {
         let entry = managed_name(name)?;
         let sd = self.policy.descriptor(self.area.owned_child())?;
-        let file = open_relative(
+        let mut file = open_relative(
             &self.pin.file,
             entry,
             FILE_GENERIC_WRITE | FILE_CHECK | DELETE,
@@ -454,14 +498,34 @@ impl Dir {
             Some(&sd),
         )
         .with_context(|| format!("exclusively create CLI deployment file {name}"))?;
-        // Verify ownership, DACL, regular-file kind, single link and FileId on
-        // the newly created exclusive handle before arming automatic cleanup.
         let (id, _) = self.check_file(&file, name)?;
-        let mut guard = NewFileGuard::new(file);
-        write(&mut guard.file).with_context(|| format!("write CLI deployment file {name}"))?;
-        sync(&guard.file).with_context(|| format!("flush CLI deployment file {name}"))?;
-        guard.commit();
+        let result = write(&mut file)
+            .with_context(|| format!("write CLI deployment file {name}"))
+            .and_then(|()| {
+                sync(&file).with_context(|| format!("flush CLI deployment file {name}"))
+            });
+        if let Err(error) = result {
+            self.discard_with(file, delete);
+            return Err(error);
+        }
         Ok(id)
+    }
+
+    pub(super) fn discard(&self, candidate: DeleteCandidate) {
+        self.discard_with(candidate.file, delete_handle);
+    }
+
+    fn discard_with(&self, file: File, delete: impl FnOnce(&File) -> io::Result<()>) {
+        if let Err(error) = delete(&file) {
+            let scope = self
+                .cleanup_scope
+                .expect("managed writes require a cleanup scope");
+            tracing::debug!(%error, "queued private CLI deployment file for deletion");
+            ABORTED_WRITES
+                .lock()
+                .expect("aborted write queue poisoned")
+                .push((scope, file));
+        }
     }
 
     /// The caller holds the deployment lock. Only Administrators and SYSTEM
@@ -647,34 +711,6 @@ pub(super) enum OpenDelete {
     Busy(anyhow::Error),
     Unsafe(anyhow::Error),
     Ready(DeleteCandidate),
-}
-
-struct NewFileGuard {
-    file: File,
-    delete_on_drop: bool,
-}
-
-impl NewFileGuard {
-    fn new(file: File) -> Self {
-        Self {
-            file,
-            delete_on_drop: true,
-        }
-    }
-
-    fn commit(mut self) {
-        self.delete_on_drop = false;
-    }
-}
-
-impl Drop for NewFileGuard {
-    fn drop(&mut self) {
-        if self.delete_on_drop
-            && let Err(error) = delete_handle(&self.file)
-        {
-            tracing::debug!(%error, "failed to delete aborted CLI deployment file");
-        }
-    }
 }
 
 fn delete_handle(file: &File) -> io::Result<()> {
@@ -1451,8 +1487,9 @@ mod tests {
             ("staged.part", true, "injected partial write"),
             ("staged.unflushed", false, "injected flush failure"),
         ] {
-            let error = failed_write_for_test(&layout.state, name, b"0123456789abcdef", partial)
-                .expect_err("injected write/flush fault must fail");
+            let error =
+                failed_write_for_test(&layout.state, name, b"0123456789abcdef", partial, false)
+                    .expect_err("injected write/flush fault must fail");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
             assert!(layout.state.read(name, 64)?.is_none());
             assert_eq!(list_names(&layout.state)?, vec!["keep".to_string()]);
@@ -1476,7 +1513,7 @@ mod tests {
             (false, "injected flush failure"),
         ] {
             layout.set_writer_for_test(move |dir, name, bytes| {
-                Some(failed_write_for_test(dir, name, bytes, partial))
+                Some(failed_write_for_test(dir, name, bytes, partial, false))
             });
             let state = &layout.state;
             let error = super::super::persist(state, "journal.json", b"replacement", Some(orig))
