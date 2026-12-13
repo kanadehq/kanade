@@ -3391,7 +3391,7 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
     - **未配線**: Windows trust 配送、Agent dispatch、capability 広告、`deploy apply`、実機受入、旧スクリプトの移行は含まない。§2.13.8.3 の受入基準はこのローカル試験では充足しない。
   - Stage 5d（Linux x86_64 / aarch64 Admin CLI、オフライン基盤、#1725）: 固定配置先は `/usr/local/bin/kanade`（root:root 0755）、状態領域は `/var/lib/kanade-agent/deploy/cli/`（root 専用）。本スライスの入口は一時 root 内のみで、排他は `<deploy_dir>/cli.install.lock` を使用し、仕様上の `/run/kanade/deploy.lock` は取得しない。CLI は systemd、ユーザー設定、認証情報、PATH を変更しない。
     - 既存の署名付き admission と不変の承認済み plan を照合し、musl release identity の tar.gz から通常ファイル `kanade` 一件のみを受理する。gzip の破損・余剰データと Linux POSIX ACL を拒否する。対象 arch の ELF64 静的実行ファイルまたは static PIE であることを検査するが、ELF の構造だけで musl 由来・CPU 命令互換性は証明しない。
-    - 採用は不可。実体と receipt の両方がない場合のみ新規配置し、対象と一致する管理済みペアのみ更新／No-op とする。配置後に所有者、mode、digest、有界の `--version` と receipt を照合する。未確定の中断は承認・trust を再要求せず巻き戻す。旧ペアと置換意図を先に永続化し、inode を識別できない場合や復元不能時は `recovery_required` として証拠を保持する。
+    - 採用を要求する計画は拒否する。実体と receipt の両方がない場合のみ新規配置し、対象と一致する管理済みペアのみ更新／No-op とする。配置後に所有者、mode、digest、有界の `--version` と receipt を照合する。未確定の中断は承認・trust を再要求せず巻き戻す。旧ペアと置換意図を先に永続化し、復元時や確定後の staging 整理時に inode を識別できない場合、または復元不能時は `recovery_required` として証拠を保持する。
     - **未配線**: production dispatch、capability 広告、`deploy apply`、スクリプト廃止、実ホストの配置・更新は含まない。合成 fixture と一時 root 上の native Linux 試験は、両 arch の公式 tarball による実機受入とは別の証跡とする。
   - Linux の残り: Backend 用 x86_64・aarch64 tar.gz 展開・receipt・atomic swap・固定 systemd unit、Client 用 apt/dpkg の独立 handler を実装
   - 排他ロック、管理プロセスのみの停止、配置/稼働別の成功検証、ジャーナル、有界リトライを実装

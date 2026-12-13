@@ -80,6 +80,36 @@ impl Installer {
         Ok(())
     }
 
+    pub(super) fn clean_linux_terminal(&self, ctx: &Ctx, j: &mut JournalBody) -> R<()> {
+        self.verify_linux_cleanup(ctx, j)
+            .and_then(|()| self.clean_staging(ctx))
+            .map_err(|e| self.freeze(ctx, j, "cannot safely clean up Linux staging", &e))
+    }
+
+    fn verify_linux_cleanup(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
+        let Some(evidence) = &j.linux_swap else {
+            // The rename intent was never recorded.
+            return Ok(());
+        };
+        let pairs = LinuxPairs::new(ctx, j)?;
+        let (bin, receipt) = if j.phase == Phase::Committed {
+            (pairs.old_binary.as_ref(), pairs.old_receipt)
+        } else {
+            (Some(&evidence.new_binary), Some(&evidence.new_receipt))
+        };
+        for (pair, expected) in [(&pairs.binary, bin), (&pairs.receipt, receipt)] {
+            if let Some(found) = pair.observe(pair.staged, pair.staged_name)?
+                && Some(&found) != expected
+            {
+                return Err(InstallError::Concurrent(format!(
+                    "unidentified file in {}; retained",
+                    pair.staged_name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_linux_swap(
         &self,
         ctx: &Ctx,
@@ -185,8 +215,8 @@ impl Installer {
                 .and_then(|_| ctx.deploy.fsync())
                 .map_err(|e| io_err("sync restored pair", e))?;
             self.persist(ctx, j, Phase::RolledBack)?;
-            let _ = self.clean_staging(ctx);
-            Ok(())
+            self.verify_linux_cleanup(ctx, j)?;
+            self.clean_staging(ctx)
         })();
         restore.map_err(|e| match e {
             InstallError::Interrupted => RollbackStop::Crash,

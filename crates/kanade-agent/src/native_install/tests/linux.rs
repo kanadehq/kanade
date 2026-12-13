@@ -194,6 +194,83 @@ fn invalid_elf_archive_trust_and_plan_are_rejected_before_any_probe() {
 }
 
 #[test]
+fn refuses_explicit_adoption_even_when_the_install_path_is_empty_or_managed() {
+    for target in TARGETS {
+        let fx = Fx::new();
+        let installer = inst(&fx, target);
+        let initial = build(&fx, target, "1.0.0").build();
+        let adopt = build(&fx, target, "2.0.0")
+            .adopt(ExistingObservation {
+                sha256: ArtifactSha256::of(&initial.binary),
+                version: "1.0.0".into(),
+                uid: fx.roots.owner.uid,
+                gid: fx.roots.owner.gid,
+                mode: INSTALL_MODE,
+            })
+            .build();
+        for managed in [false, true] {
+            if managed {
+                run(&fx, &installer, &initial).unwrap();
+            }
+            let snapshot = fx.snapshot();
+            let host = HostInfo {
+                os_version: "6.8.0".into(),
+                capabilities: vec![],
+            };
+            let err = installer
+                .install(
+                    &fx.store,
+                    &adopt.inputs(&host),
+                    &initial.approval(),
+                    &adopt.exec(),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, InstallError::Admission(msg) if msg.contains("adopt_existing_cli"))
+            );
+            assert_eq!(fx.snapshot(), snapshot);
+        }
+        assert_eq!(fx.probe.calls(), vec![fx.exe_path()]);
+    }
+}
+
+#[test]
+fn committed_cleanup_retains_a_substituted_staging_inode() {
+    for target in TARGETS {
+        let fx = Fx::new();
+        let installer = inst(&fx, target);
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        run(&fx, &installer, &a).unwrap();
+        let interrupted = inst(&fx, target).with_faults(Box::new(Hook(Box::new(|p| {
+            if p == Point::AfterPhase(Phase::Committed) {
+                Fault::Crash
+            } else {
+                Fault::Pass
+            }
+        }))));
+        assert_eq!(run(&fx, &interrupted, &b), Err(InstallError::Interrupted));
+        let staged = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
+        let replacement = staged.with_extension("foreign");
+        std::fs::copy(&staged, &replacement).unwrap();
+        let id = ino(&replacement);
+        assert_ne!(id, ino(&staged));
+        std::fs::rename(&replacement, &staged).unwrap();
+        assert!(matches!(
+            run(&fx, &installer, &b),
+            Err(InstallError::RecoveryRequired(_))
+        ));
+        assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
+        assert_eq!(ino(&staged), id);
+        assert_eq!(fx.exe().unwrap(), b.binary);
+        assert_eq!(
+            fx.receipt().unwrap().body.identity.version().as_str(),
+            "2.0.0"
+        );
+    }
+}
+
+#[test]
 fn refuses_unmanaged_symlink_receipt_only_and_wrong_target_pairs() {
     for target in TARGETS {
         let fx = Fx::new();

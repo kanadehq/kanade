@@ -246,7 +246,9 @@ impl Installer {
             self.reject_orphaned_staging(&ctx)?;
         }
         let recovered = self.recover(&ctx, journal)?;
-        self.clean_staging(&ctx)?;
+        if !self.target.is_linux() {
+            self.clean_staging(&ctx)?;
+        }
         match self.plan(&ctx, &pkg, approval)? {
             Plan::NoOp(receipt) => Ok(InstallReport {
                 outcome: InstallOutcome::NoOp,
@@ -748,7 +750,12 @@ impl Installer {
                 .and_then(|_| ctx.deploy.fsync())
                 .map_err(|e| io_err("clean receipt staging", e))?;
         }
-        for n in [STAGED, RESTORE, DISCARD] {
+        let names: &[&str] = if self.target.is_linux() {
+            &[STAGED]
+        } else {
+            &[STAGED, RESTORE, DISCARD]
+        };
+        for n in names {
             ctx.staging
                 .remove_if_exists(n)
                 .map_err(|e| io_err("clean staging", e))?;
@@ -896,7 +903,11 @@ impl Installer {
             .map_err(Stop::failed)?;
         self.persist(ctx, j, Phase::Committed)
             .map_err(Stop::failed)?;
-        let _ = self.clean_staging(ctx);
+        if self.target.is_linux() {
+            self.clean_linux_terminal(ctx, j).map_err(Stop::Frozen)?;
+        } else {
+            let _ = self.clean_staging(ctx);
+        }
         Ok(InstallReport {
             outcome: match j.kind {
                 InstallKind::Fresh => InstallOutcome::Installed,
@@ -960,7 +971,9 @@ impl Installer {
         if self.target.is_linux() {
             match self.persist(ctx, j, Phase::Abandoned) {
                 Ok(()) => {
-                    let _ = self.clean_staging(ctx);
+                    if let Err(e) = self.clean_linux_terminal(ctx, j) {
+                        return e;
+                    }
                 }
                 Err(InstallError::Interrupted) => return InstallError::Interrupted,
                 Err(err) => return self.freeze(ctx, j, "cannot record abandonment", &err),
@@ -1245,7 +1258,12 @@ impl Installer {
             return Ok(None);
         };
         match j.phase {
-            Phase::Committed | Phase::RolledBack | Phase::Abandoned => return Ok(None),
+            Phase::Committed | Phase::RolledBack | Phase::Abandoned => {
+                if self.target.is_linux() {
+                    self.clean_linux_terminal(ctx, &mut j)?;
+                }
+                return Ok(None);
+            }
             Phase::RecoveryRequired => {
                 return Err(InstallError::RecoveryRequired(format!(
                     "an earlier install is frozen: {}",
