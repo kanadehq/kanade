@@ -11,8 +11,7 @@ use super::super::model::{ExecutionObservation, FailureClass, ResultStatus};
 use super::super::probe::expected_line;
 use super::fs::{OpenDelete, contention, permission_denied};
 use super::{
-    Approval, Dir, FileId, InstallError, Installer, Request, ResultRecord, archive,
-    persist_with_hook,
+    Approval, Dir, FileId, InstallError, Installer, Request, ResultRecord, archive, persist,
 };
 
 pub(super) const EXE: &str = "kanade.exe";
@@ -453,7 +452,12 @@ impl Installer {
     }
 
     fn save_journal(&self, prev: Option<FileId>, journal: &Journal) -> Result<FileId> {
-        self.save_journal_with_hook(prev, journal, || {})
+        let bytes = encode(journal)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_RECORD,
+            "transaction journal exceeds its size limit"
+        );
+        persist(&self.layout.state, JOURNAL, &bytes, prev)
     }
 
     #[cfg(test)]
@@ -471,20 +475,6 @@ impl Installer {
             });
         }
         self.save_journal(Some(jid), &journal)
-    }
-
-    fn save_journal_with_hook(
-        &self,
-        prev: Option<FileId>,
-        journal: &Journal,
-        before_rename: impl FnOnce(),
-    ) -> Result<FileId> {
-        let bytes = encode(journal)?;
-        ensure!(
-            bytes.len() as u64 <= MAX_RECORD,
-            "transaction journal exceeds its size limit"
-        );
-        persist_with_hook(&self.layout.state, JOURNAL, &bytes, prev, before_rename)
     }
 
     fn phase(
@@ -630,12 +620,21 @@ impl Installer {
         let mut journal =
             prepare().map_err(|e| InstallError::io("prepare and verify staging", e))?;
         drop(binary);
-        // Once publication rename is attempted, the journal may be durable even
-        // if the final flush reports an error. Keep every file it may reference,
-        // while still cleaning staged files if writing the journal temp file fails.
-        let mut jid = self
-            .save_journal_with_hook(previous_journal, &journal, || preparing.0.clear())
-            .map_err(|e| InstallError::io("persist journal", e))?;
+        let mut jid = match self.save_journal(previous_journal, &journal) {
+            Ok(id) => id,
+            Err(error) => {
+                // A failed write-through move may still have published Prepared.
+                // Discard staging only if the previous journal state is still visible.
+                if !matches!(
+                    self.load_journal(),
+                    Ok(visible) if visible.as_ref().map(|(id, _)| *id) == previous_journal
+                ) {
+                    preparing.0.clear();
+                }
+                return Err(InstallError::io("persist journal", error));
+            }
+        };
+        preparing.0.clear();
         self.checkpoint(Phase::Prepared, false)?;
 
         let mut advance = || -> Result<String, InstallError> {

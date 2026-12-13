@@ -10,8 +10,6 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -118,7 +116,6 @@ impl Layout {
     pub(super) fn isolated(root: &Path) -> Result<Self> {
         let policy = Policy::Test {
             sid: token_user(sid_string)?.into(),
-            write_fault: Arc::new(Mutex::new(None)),
         };
         let root = Dir::existing_path(root, &policy)?;
         let program_files = root.child_in("ProgramFiles", Area::Private)?;
@@ -127,8 +124,13 @@ impl Layout {
     }
 
     #[cfg(test)]
-    pub(super) fn inject_write_fault(&self, suffix: &str, fault: WriteFault) {
-        self.state.policy.inject_write_fault(suffix, fault);
+    pub(super) fn set_writer_for_test(
+        &mut self,
+        writer: impl Fn(&Dir, &str, &[u8]) -> Option<Result<FileId>> + Send + Sync + 'static,
+    ) {
+        let writer: Arc<TestWriter> = Arc::new(writer);
+        self.install.test_writer = Some(Arc::clone(&writer));
+        self.state.test_writer = Some(writer);
     }
 
     fn under(program_files: &Dir, program_data: &Dir) -> Result<Self> {
@@ -145,11 +147,7 @@ impl Layout {
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WriteFault {
-    PartialWrite,
-    Flush,
-}
+type TestWriter = dyn Fn(&Dir, &str, &[u8]) -> Option<Result<FileId>> + Send + Sync;
 
 #[derive(Clone)]
 enum Policy {
@@ -157,7 +155,6 @@ enum Policy {
     #[cfg(test)]
     Test {
         sid: Arc<str>,
-        write_fault: Arc<Mutex<Option<(String, WriteFault)>>>,
     },
 }
 
@@ -201,6 +198,33 @@ pub(super) struct Dir {
     pin: Arc<Pin>,
     policy: Policy,
     area: Area,
+    #[cfg(test)]
+    test_writer: Option<Arc<TestWriter>>,
+}
+
+#[cfg(test)]
+pub(super) fn failed_write_for_test(
+    dir: &Dir,
+    name: &str,
+    bytes: &[u8],
+    partial: bool,
+) -> Result<FileId> {
+    if partial {
+        dir.write_new_with(
+            name,
+            |file| {
+                file.write_all(&bytes[..4])?;
+                Err(io::Error::other("injected partial write"))
+            },
+            File::sync_all,
+        )
+    } else {
+        dir.write_new_with(
+            name,
+            |file| file.write_all(bytes),
+            |_| Err(io::Error::other("injected flush failure")),
+        )
+    }
 }
 
 impl Dir {
@@ -263,6 +287,8 @@ impl Dir {
             }),
             policy: policy.clone(),
             area: Area::SystemPath,
+            #[cfg(test)]
+            test_writer: None,
         };
         for part in parts {
             let Component::Normal(name) = part else {
@@ -330,6 +356,8 @@ impl Dir {
             }),
             policy: self.policy.clone(),
             area,
+            #[cfg(test)]
+            test_writer: self.test_writer.clone(),
         })
     }
 
@@ -397,6 +425,23 @@ impl Dir {
     }
 
     pub(super) fn write_new(&self, name: &str, bytes: &[u8]) -> Result<FileId> {
+        #[cfg(test)]
+        if let Some(result) = self
+            .test_writer
+            .as_ref()
+            .and_then(|writer| writer(self, name, bytes))
+        {
+            return result;
+        }
+        self.write_new_with(name, |file| file.write_all(bytes), File::sync_all)
+    }
+
+    fn write_new_with(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<FileId> {
         let entry = managed_name(name)?;
         let sd = self.policy.descriptor(self.area.owned_child())?;
         let file = open_relative(
@@ -413,31 +458,8 @@ impl Dir {
         // the newly created exclusive handle before arming automatic cleanup.
         let (id, _) = self.check_file(&file, name)?;
         let mut guard = NewFileGuard::new(file);
-        #[cfg(test)]
-        let fault = self.policy.take_write_fault(name);
-        #[cfg(test)]
-        if fault == Some(WriteFault::PartialWrite) {
-            let prefix = bytes.len().min(4);
-            guard
-                .file
-                .write_all(&bytes[..prefix])
-                .with_context(|| format!("write CLI deployment file {name}"))?;
-            return Err(io::Error::other("injected partial write"))
-                .with_context(|| format!("write CLI deployment file {name}"));
-        }
-        guard
-            .file
-            .write_all(bytes)
-            .with_context(|| format!("write CLI deployment file {name}"))?;
-        #[cfg(test)]
-        if fault == Some(WriteFault::Flush) {
-            return Err(io::Error::other("injected flush failure"))
-                .with_context(|| format!("flush CLI deployment file {name}"));
-        }
-        guard
-            .file
-            .sync_all()
-            .with_context(|| format!("flush CLI deployment file {name}"))?;
+        write(&mut guard.file).with_context(|| format!("write CLI deployment file {name}"))?;
+        sync(&guard.file).with_context(|| format!("flush CLI deployment file {name}"))?;
         guard.commit();
         Ok(id)
     }
@@ -933,29 +955,6 @@ fn sid_string(sid: PSID) -> Result<String> {
 }
 
 impl Policy {
-    #[cfg(test)]
-    fn inject_write_fault(&self, suffix: &str, fault: WriteFault) {
-        if let Self::Test { write_fault, .. } = self {
-            *write_fault.lock().expect("write fault lock") = Some((suffix.into(), fault));
-        }
-    }
-
-    #[cfg(test)]
-    fn take_write_fault(&self, name: &str) -> Option<WriteFault> {
-        let Self::Test { write_fault, .. } = self else {
-            return None;
-        };
-        let mut guard = write_fault.lock().expect("write fault lock");
-        if guard
-            .as_ref()
-            .is_some_and(|(suffix, _)| name.ends_with(suffix))
-        {
-            guard.take().map(|(_, fault)| fault)
-        } else {
-            None
-        }
-    }
-
     fn descriptor(&self, area: Area) -> Result<LocalMem> {
         let owner = match self {
             Self::System(sid) => *sid,
@@ -1333,7 +1332,6 @@ mod tests {
                 temp.path(),
                 &Policy::Test {
                     sid: user.clone().into(),
-                    write_fault: Arc::new(Mutex::new(None)),
                 },
             )?;
             let inherited = security_descriptor(&format!(
@@ -1449,22 +1447,11 @@ mod tests {
         let layout = Layout::isolated(root.path())?;
         let keep = layout.state.write_new("keep", b"preserve me")?;
 
-        for (name, fault, expected) in [
-            (
-                "staged.part",
-                WriteFault::PartialWrite,
-                "injected partial write",
-            ),
-            (
-                "staged.unflushed",
-                WriteFault::Flush,
-                "injected flush failure",
-            ),
+        for (name, partial, expected) in [
+            ("staged.part", true, "injected partial write"),
+            ("staged.unflushed", false, "injected flush failure"),
         ] {
-            layout.inject_write_fault(name, fault);
-            let error = layout
-                .state
-                .write_new(name, b"0123456789abcdef")
+            let error = failed_write_for_test(&layout.state, name, b"0123456789abcdef", partial)
                 .expect_err("injected write/flush fault must fail");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
             assert!(layout.state.read(name, 64)?.is_none());
@@ -1481,15 +1468,17 @@ mod tests {
     #[test]
     fn persist_cleans_temporary_file_on_write_flush_and_replace_failure() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let layout = Layout::isolated(root.path())?;
-        let state = &layout.state;
-        let orig = state.write_new("journal.json", b"original")?;
+        let mut layout = Layout::isolated(root.path())?;
+        let orig = layout.state.write_new("journal.json", b"original")?;
 
-        for (fault, expected) in [
-            (WriteFault::PartialWrite, "injected partial write"),
-            (WriteFault::Flush, "injected flush failure"),
+        for (partial, expected) in [
+            (true, "injected partial write"),
+            (false, "injected flush failure"),
         ] {
-            layout.inject_write_fault(".tmp", fault);
+            layout.set_writer_for_test(move |dir, name, bytes| {
+                Some(failed_write_for_test(dir, name, bytes, partial))
+            });
+            let state = &layout.state;
             let error = super::super::persist(state, "journal.json", b"replacement", Some(orig))
                 .expect_err("injected temp fault must fail persist");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
@@ -1500,6 +1489,8 @@ mod tests {
             assert_eq!(list_names(state)?, vec!["journal.json".to_string()]);
         }
 
+        layout.state.test_writer = None;
+        let state = &layout.state;
         // Replace failure from sharing contention must remove the created .tmp file.
         let (_, held) = state
             .open_read("journal.json")?

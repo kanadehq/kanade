@@ -16,7 +16,7 @@ use kanade_shared::wire::{
 
 use super::super::model::ResultStatus;
 use super::archive::test_support::{amd64, amd64_code, zip};
-use super::fs::WriteFault;
+use super::fs::failed_write_for_test;
 use super::transaction::{EXE, JOURNAL, MAX_RETIRED_BINARIES, Phase, RECEIPT};
 use super::*;
 
@@ -59,8 +59,12 @@ type Snapshot = (Option<(FileId, Vec<u8>)>, Option<(FileId, Vec<u8>)>);
 
 impl Fixture {
     fn open(path: &Path, clock: Arc<Clock>) -> Installer {
+        Self::open_layout(Layout::isolated(path).unwrap(), clock)
+    }
+
+    fn open_layout(layout: Layout, clock: Arc<Clock>) -> Installer {
         Installer::open(
-            Layout::isolated(path).unwrap(),
+            layout,
             PC.into(),
             HostInfo {
                 os_version: "10.0.26300".into(),
@@ -824,6 +828,7 @@ fn journal_sharing_before_prepared_is_a_rejection() {
     let old = f.snapshot();
     let state = &f.installer.layout.state;
     let journal = state.read(JOURNAL, 64 << 10).unwrap();
+    let unrelated = state.write_new("unrelated.tmp", b"keep").unwrap();
     for (share_mode, step) in [(0, "read journal"), (FILE_SHARE_READ.0, "persist journal")] {
         let held = RefCell::new(None);
         let result = f.installer.apply(&two.request(&exec()), || {
@@ -840,6 +845,18 @@ fn journal_sharing_before_prepared_is_a_rejection() {
         assert_eq!(result.status, ResultStatus::Rejected, "{result:?}");
         assert!(result.detail.contains(step), "{result:?}");
         assert_code(result, "io_error");
+        for dir in [&f.installer.layout.install, state] {
+            assert!(dir_entries(&dir.path("stage")).is_empty());
+        }
+        let temps: Vec<_> = dir_entries(state.dir_path())
+            .into_iter()
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert_eq!(temps, ["unrelated.tmp"]);
+        assert_eq!(
+            state.read("unrelated.tmp", 4).unwrap(),
+            Some((unrelated, b"keep".to_vec()))
+        );
         drop(held.into_inner().unwrap());
         assert_eq!(f.snapshot(), old);
         assert_eq!(state.read(JOURNAL, 64 << 10).unwrap(), journal);
@@ -1044,22 +1061,19 @@ fn staging_partial_write_and_flush_failures_leave_no_abandoned_files() {
     let old = f.snapshot();
     let journal_before = f.installer.layout.state.read(JOURNAL, 64 << 10).unwrap();
 
-    for (suffix, fault, expected) in [
-        (
-            ".new.exe",
-            WriteFault::PartialWrite,
-            "write CLI deployment file",
-        ),
-        (".new.json", WriteFault::Flush, "flush CLI deployment file"),
-        (
-            ".backup.exe",
-            WriteFault::PartialWrite,
-            "write CLI deployment file",
-        ),
-        (".tmp", WriteFault::Flush, "flush CLI deployment file"),
+    for (suffix, partial, expected) in [
+        (".new.exe", true, "write CLI deployment file"),
+        (".new.json", false, "flush CLI deployment file"),
+        (".backup.exe", true, "write CLI deployment file"),
+        (".tmp", false, "flush CLI deployment file"),
     ] {
-        f.installer.layout.inject_write_fault(suffix, fault);
-        let result = two.apply(&f.installer);
+        let mut layout = Layout::isolated(f.temp.path()).unwrap();
+        layout.set_writer_for_test(move |dir, name, bytes| {
+            name.ends_with(suffix)
+                .then(|| failed_write_for_test(dir, name, bytes, partial))
+        });
+        let installer = Fixture::open_layout(layout, f.clock.clone());
+        let result = two.apply(&installer);
         assert_eq!(
             result.status,
             ResultStatus::Rejected,
