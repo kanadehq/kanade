@@ -604,7 +604,9 @@ impl Installer {
             if contention(&error) {
                 // Keep the durable intent and backups. A later lease can
                 // reconcile the same file IDs after the handle is closed.
-                return Err(InstallError::io("recovery deferred by file sharing", error));
+                return Err(InstallError::RecoveryRequired(format!(
+                    "recovery deferred by file sharing: {error}"
+                )));
             }
             // Never discard backups after a failed restore. In particular an
             // unknown destination must survive untouched for operator analysis.

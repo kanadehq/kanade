@@ -675,14 +675,20 @@ fn rollback_resumes_after_promoted_image_releases_delete_sharing() {
 
     let reopened = f.reopen();
     let blocked = reopened.recover().unwrap_err();
-    assert_eq!(blocked.code(), "io_error", "{blocked}");
+    assert!(
+        matches!(blocked, InstallError::RecoveryRequired(_)),
+        "{blocked}"
+    );
     assert!(
         blocked
             .to_string()
             .contains("recovery deferred by file sharing"),
         "{blocked}"
     );
-    assert_code(two.apply(&reopened), "io_error");
+    let result = two.apply(&reopened);
+    assert_eq!(result.status, ResultStatus::RecoveryRequired, "{result:?}");
+    assert!(!result.installed_verified);
+    assert_code(result, "recovery_required");
     assert_eq!(f.snapshot(), promoted);
 
     drop(running);
