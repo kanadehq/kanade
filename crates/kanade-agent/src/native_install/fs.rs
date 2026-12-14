@@ -403,12 +403,12 @@ impl Dir {
     }
 
     /// Unlink `name` only if `fstatat(AT_SYMLINK_NOFOLLOW)` still points to the
-    /// same regular file (`[dev, ino]`) as `expected`.
+    /// same single-link regular file (`[dev, ino]`) as `expected`.
     pub fn unlink_if_file_id(&self, name: &str, expected: [u64; 2]) -> io::Result<bool> {
         let Some(at) = self.stat(name)? else {
             return Ok(false);
         };
-        if at.kind != Kind::Regular || [at.dev, at.ino] != expected {
+        if at.kind != Kind::Regular || [at.dev, at.ino] != expected || at.nlink != 1 {
             return Ok(false);
         }
         self.unlink(name)?;
@@ -416,7 +416,7 @@ impl Dir {
     }
 
     /// Unlink `name` only if `fstatat(AT_SYMLINK_NOFOLLOW)` still points to the
-    /// same regular file as `expected`. Call while the descriptor is still open
+    /// same single-link regular file as `expected`. Call while the descriptor is still open
     /// so its inode cannot be reused before the check.
     pub fn unlink_if_same(&self, name: &str, expected: &Stat) -> io::Result<bool> {
         self.unlink_if_file_id(name, [expected.dev, expected.ino])
@@ -874,6 +874,22 @@ mod tests {
             FileLock::acquire(&d, "lock", owner, std::time::Duration::from_millis(10)),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied
         ));
+    }
+
+    #[test]
+    fn unlink_if_same_preserves_stage_hardlinked_after_verification() {
+        let (t, d) = tmp();
+        let created = d
+            .write_new_stat("stage", b"payload", 0o600, Owner::current())
+            .unwrap();
+        let alias = t.path().join("alias");
+        std::fs::hard_link(t.path().join("stage"), &alias).unwrap();
+
+        assert!(!d.unlink_if_same("stage", &created).unwrap());
+        let linked = d.stat("stage").unwrap().unwrap();
+        assert!(linked.same_file(&created));
+        assert_eq!(linked.nlink, 2);
+        assert_eq!(std::fs::read(alias).unwrap(), b"payload");
     }
 
     #[test]

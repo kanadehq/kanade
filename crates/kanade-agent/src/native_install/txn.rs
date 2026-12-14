@@ -963,7 +963,12 @@ impl Installer {
                     }
                 }
                 Err(InstallError::Interrupted) => return InstallError::Interrupted,
-                Err(err) => return self.freeze(ctx, j, "cannot record abandonment", &err),
+                Err(err) => {
+                    // Keep the last journal and its ownership evidence available to recovery.
+                    return InstallError::RecoveryRequired(format!(
+                        "cannot record abandonment (after: {err}); staging retained for recovery"
+                    ));
+                }
             }
         } else {
             let _ = self.clean_staging(ctx);

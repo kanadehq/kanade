@@ -85,39 +85,6 @@ impl Installer {
     }
 
     fn clean_verified_linux_staging(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
-        let verified = self.verify_linux_cleanup(ctx, j)?;
-        if let Some(id) = verified.receipt_id {
-            if !ctx
-                .deploy
-                .unlink_if_file_id(RECEIPT_TMP, id)
-                .map_err(|e| io_err("clean receipt staging", e))?
-            {
-                return Err(InstallError::Concurrent(format!(
-                    "unidentified file in {RECEIPT_TMP}; retained"
-                )));
-            }
-            ctx.deploy
-                .fsync()
-                .map_err(|e| io_err("sync receipt staging cleanup", e))?;
-        }
-        if let Some(id) = verified.binary_id {
-            if !ctx
-                .staging
-                .unlink_if_file_id(STAGED, id)
-                .map_err(|e| io_err("clean staging", e))?
-            {
-                return Err(InstallError::Concurrent(format!(
-                    "unidentified file in {STAGED}; retained"
-                )));
-            }
-            ctx.staging
-                .fsync()
-                .map_err(|e| io_err("sync staging cleanup", e))?;
-        }
-        Ok(())
-    }
-
-    fn verify_linux_cleanup(&self, ctx: &Ctx, j: &JournalBody) -> R<VerifiedCleanup> {
         let (bin_expected, receipt_expected) = match j.phase {
             Phase::Committed => {
                 let pairs = LinuxPairs::new(ctx, j)?;
@@ -159,28 +126,20 @@ impl Installer {
                 )));
             }
         };
-        let mut verified = [None, None];
-        for (slot, (pair, expected)) in [
-            (Pair::binary(ctx), bin_expected.as_ref()),
-            (Pair::receipt(ctx), receipt_expected.as_ref()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if let Some(found) = pair.observe(pair.staged, pair.staged_name)? {
-                if Some(&found) != expected {
-                    return Err(InstallError::Concurrent(format!(
-                        "unidentified file in {}; retained",
-                        pair.staged_name
-                    )));
-                }
-                verified[slot] = Some(found.id);
+        let binary = Pair::binary(ctx);
+        let receipt = Pair::receipt(ctx);
+        let binary_id = binary.cleanup_id(bin_expected.as_ref())?;
+        let receipt_id = receipt.cleanup_id(receipt_expected.as_ref())?;
+        for (pair, id) in [(receipt, receipt_id), (binary, binary_id)] {
+            if let Some(id) = id {
+                pair.unlink_stage(id)?;
             }
+            // Absence may be from a crash after unlink but before fsync.
+            pair.staged
+                .fsync()
+                .map_err(|e| io_err("sync staging cleanup", e))?;
         }
-        Ok(VerifiedCleanup {
-            binary_id: verified[0],
-            receipt_id: verified[1],
-        })
+        Ok(())
     }
 
     pub(super) fn prepare_linux_swap(
@@ -192,12 +151,7 @@ impl Installer {
         receipt_raw: Option<&[u8]>,
     ) -> R<()> {
         let new_binary = Pair::binary(ctx)
-            .observe(&ctx.staging, STAGED)?
-            .filter(|b| {
-                b.id == [created_binary.dev, created_binary.ino]
-                    && b.sha256 == pkg.binary_sha256
-                    && b.size == pkg.binary.len() as u64
-            })
+            .verify_stage(created_binary, pkg.binary_sha256, pkg.binary.len())?
             .ok_or_else(|| {
                 InstallError::Inconsistent(
                     "the staged executable does not match the verified bytes".into(),
@@ -214,20 +168,16 @@ impl Installer {
 
         let new_raw = Receipt::new(j.new_receipt.clone()).to_bytes();
         let created_receipt = self.write_linux_staged_receipt(ctx, &new_raw)?;
-        let new_receipt = Pair::receipt(ctx)
-            .observe(&ctx.deploy, RECEIPT_TMP)?
-            .filter(|r| {
-                r.id == [created_receipt.dev, created_receipt.ino]
-                    && r.sha256 == digest(&new_raw)
-                    && r.size == new_raw.len() as u64
-            })
+        let receipt = Pair::receipt(ctx);
+        let new_receipt = receipt
+            .verify_stage(created_receipt, digest(&new_raw), new_raw.len())?
             .ok_or_else(|| {
                 InstallError::Inconsistent("staged receipt failed verification".into())
             })?;
         if let Some(staged) = j.linux_staged.as_mut() {
             staged.new_receipt = Some(new_receipt.clone());
         }
-        let old_receipt = Pair::receipt(ctx).observe(&ctx.deploy, RECEIPT_NAME)?;
+        let old_receipt = receipt.observe(&ctx.deploy, RECEIPT_NAME)?;
         if old_receipt.as_ref().map(|r| r.sha256) != receipt_raw.map(digest) {
             return Err(InstallError::Concurrent(
                 "the old receipt changed before swap".into(),
@@ -374,11 +324,6 @@ impl Installer {
     }
 }
 
-struct VerifiedCleanup {
-    binary_id: Option<[u64; 2]>,
-    receipt_id: Option<[u64; 2]>,
-}
-
 impl FileEvidence {
     fn new(stat: Stat, sha256: ArtifactSha256) -> Self {
         Self {
@@ -426,6 +371,47 @@ impl<'a> Pair<'a> {
 
     fn observe(&self, dir: &Dir, name: &str) -> R<Option<FileEvidence>> {
         observe(dir, name, self.owner, self.mode, self.max)
+    }
+
+    fn verify_stage(
+        &self,
+        created: Stat,
+        sha256: ArtifactSha256,
+        size: usize,
+    ) -> R<Option<FileEvidence>> {
+        Ok(self
+            .observe(self.staged, self.staged_name)?
+            .filter(|found| {
+                found.id == [created.dev, created.ino]
+                    && found.sha256 == sha256
+                    && found.size == size as u64
+            }))
+    }
+
+    fn cleanup_id(&self, expected: Option<&FileEvidence>) -> R<Option<[u64; 2]>> {
+        match self.observe(self.staged, self.staged_name)? {
+            None => Ok(None),
+            Some(found) if Some(&found) == expected => Ok(Some(found.id)),
+            Some(_) => Err(self.unidentified_stage()),
+        }
+    }
+
+    fn unlink_stage(&self, id: [u64; 2]) -> R<()> {
+        if !self
+            .staged
+            .unlink_if_file_id(self.staged_name, id)
+            .map_err(|e| io_err("clean transaction stage", e))?
+        {
+            return Err(self.unidentified_stage());
+        }
+        Ok(())
+    }
+
+    fn unidentified_stage(&self) -> InstallError {
+        InstallError::Concurrent(format!(
+            "unidentified file in {}; retained",
+            self.staged_name
+        ))
     }
 
     /// False = original state, true = after swap. No inference from digest

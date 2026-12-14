@@ -1057,7 +1057,7 @@ fn standalone_recovery_retains_substituted_terminal_staging_without_mutating_liv
 fn receipt_staging_failure_recovers_and_allows_retry_from_fresh_installer() {
     for target in TARGETS {
         for update in [false, true] {
-            for journal_blocked in [false, true] {
+            for (journal_blocked, abandon_fails) in [(false, false), (true, false), (false, true)] {
                 let fx = Fx::new();
                 let a = build(&fx, target, "1.0.0").build();
                 let b = build(&fx, target, "2.0.0").build();
@@ -1074,6 +1074,9 @@ fn receipt_staging_failure_recovers_and_allows_retry_from_fresh_installer() {
                         }
                         return Fault::Errno(ENOSPC);
                     }
+                    if abandon_fails && p == Point::BeforePhase(Phase::Abandoned) {
+                        return Fault::Errno(ENOSPC);
+                    }
                     Fault::Pass
                 }))));
 
@@ -1088,14 +1091,16 @@ fn receipt_staging_failure_recovers_and_allows_retry_from_fresh_installer() {
                     "failed staged receipt should be cleaned safely"
                 );
 
-                if journal_blocked {
+                if journal_blocked || abandon_fails {
                     assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err}");
                     let journal = fx.journal().unwrap();
                     assert_eq!(journal.phase, Phase::Prepared);
                     assert!(journal.linux_staged.is_some());
                     assert!(journal.linux_swap.is_none());
                     assert_eq!(fx.staging_entries(), vec!["kanade.new"]);
-                    std::fs::remove_dir(&blocker).unwrap();
+                    if journal_blocked {
+                        std::fs::remove_dir(&blocker).unwrap();
+                    }
 
                     let probes = fx.probe.calls();
                     let fresh = inst(&fx, target);
