@@ -135,19 +135,7 @@ impl Installer {
         }
 
         let cause = InstallError::Interrupted;
-        if j.recovery_attempts >= MAX_RECOVERY_ATTEMPTS {
-            return Err(self.freeze(&ctx, &mut j, "recovery attempts exhausted", &cause));
-        }
-        j.recovery_attempts += 1;
-        if j.phase == Phase::SwapBackRequired {
-            return Err(self.freeze(
-                &ctx,
-                &mut j,
-                "interrupted swap-back; foreign path retained in staging",
-                &cause,
-            ));
-        }
-        match self.rollback_and_clean_linux(&ctx, &mut j) {
+        match self.rollback_and_clean_linux(&ctx, &mut j, true) {
             Ok(cleanup) => Ok((
                 Some("an interrupted Linux CLI transaction was rolled back".into()),
                 cleanup,
@@ -429,8 +417,9 @@ impl Installer {
         &self,
         ctx: &Ctx,
         j: &mut JournalBody,
+        recovering: bool,
     ) -> Result<R<()>, RollbackStop> {
-        let cleanup = match self.rollback_linux(ctx, j)? {
+        let cleanup = match self.rollback_linux(ctx, j, recovering)? {
             Ok(()) => self.clean_linux_terminal(Some(&ctx.staging), ctx.deploy, j),
             err => err,
         };
@@ -440,8 +429,41 @@ impl Installer {
         Ok(cleanup)
     }
 
-    fn rollback_linux(&self, ctx: &Ctx, j: &mut JournalBody) -> Result<R<()>, RollbackStop> {
+    fn rollback_linux(
+        &self,
+        ctx: &Ctx,
+        j: &mut JournalBody,
+        recovering: bool,
+    ) -> Result<R<()>, RollbackStop> {
+        let finalize_only = if recovering && j.phase == Phase::RollingBack {
+            // Once both old inodes are back, retrying the terminal write is
+            // not a restore attempt, even if the restore budget is exhausted.
+            let pairs = LinuxPairs::new(ctx, j).map_err(rollback_stop)?;
+            if pairs.positions().map_err(rollback_stop)? == (false, false) {
+                pairs.verify_backups(ctx).map_err(rollback_stop)?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if recovering && !finalize_only {
+            if j.recovery_attempts >= MAX_RECOVERY_ATTEMPTS {
+                return Err(RollbackStop::Failed("recovery attempts exhausted".into()));
+            }
+            j.recovery_attempts += 1;
+            if j.phase == Phase::SwapBackRequired {
+                return Err(RollbackStop::Failed(
+                    "interrupted swap-back; foreign path retained in staging".into(),
+                ));
+            }
+        }
+
         let restore = (|| -> R<()> {
+            if finalize_only {
+                return Ok(());
+            }
             if let Err(e) = self.persist(ctx, j, Phase::RollingBack) {
                 if matches!(e, InstallError::Interrupted) {
                     return Err(e);
@@ -494,22 +516,26 @@ impl Installer {
                     "restored pair failed verification".into(),
                 ));
             }
-            // Retry after a crash can observe the restored names even if the
-            // previous attempt died before syncing the rename.
-            ctx.install
-                .fsync()
-                .and_then(|_| ctx.staging.fsync())
-                .and_then(|_| ctx.deploy.fsync())
-                .map_err(|e| io_err("sync restored pair", e))?;
             Ok(())
         })();
-        restore.map_err(|e| match e {
-            InstallError::Interrupted => RollbackStop::Crash,
-            e => RollbackStop::Failed(e.to_string()),
-        })?;
+        restore.map_err(rollback_stop)?;
+        // A crash can leave the restored names visible before their renames
+        // are durable, including when this retry only finalizes the journal.
+        ctx.install
+            .fsync()
+            .and_then(|_| ctx.staging.fsync())
+            .and_then(|_| ctx.deploy.fsync())
+            .map_err(|e| rollback_stop(io_err("sync restored pair", e)))?;
         Ok(self
             .persist(ctx, j, Phase::RolledBack)
             .map_err(staging_pending))
+    }
+}
+
+fn rollback_stop(e: InstallError) -> RollbackStop {
+    match e {
+        InstallError::Interrupted => RollbackStop::Crash,
+        e => RollbackStop::Failed(e.to_string()),
     }
 }
 

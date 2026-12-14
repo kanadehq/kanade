@@ -1486,13 +1486,87 @@ fn rollback_persist_failure_does_not_freeze_the_restored_pair() {
             rolling_back
         );
         assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
-        assert_eq!(
-            fx.journal().unwrap().recovery_attempts,
-            u32::from(rolling_back)
-        );
+        assert_eq!(fx.journal().unwrap().recovery_attempts, 0);
         assert_eq!((ino(&fx.exe_path()), fx.receipt_raw()), pair);
         assert_clean(&fx);
     }
+}
+
+#[test]
+fn repeated_rollback_persist_failure_does_not_exhaust_recovery() {
+    for restore_attempt in [1, MAX_RECOVERY_ATTEMPTS] {
+        let fx = Fx::new();
+        let a = build(&fx, TARGETS[0], "1.0.0").build();
+        let b = build(&fx, TARGETS[0], "2.0.0").build();
+        run(&fx, &inst(&fx, TARGETS[0]), &a).unwrap();
+        let receipt = fx.roots.deploy_dir.join(RECEIPT_NAME);
+        let original_pair = || (ino(&fx.exe_path()), ino(&receipt), fx.receipt_raw());
+        let old = original_pair();
+        let interrupted = faulted(&fx, TARGETS[0], |p| match p {
+            Point::AfterReceiptSwap => Fault::Crash,
+            _ => Fault::Pass,
+        });
+        assert_eq!(run(&fx, &interrupted, &b), Err(InstallError::Interrupted));
+
+        for _ in 1..restore_attempt {
+            let crashing = faulted(&fx, TARGETS[0], |p| match p {
+                Point::RestoreSwap => Fault::Crash,
+                _ => Fault::Pass,
+            });
+            assert_eq!(crashing.recover_linux(), Err(InstallError::Interrupted));
+        }
+        for _ in 0..=MAX_RECOVERY_ATTEMPTS {
+            let failing = faulted(&fx, TARGETS[0], |p| match p {
+                Point::BeforePhase(Phase::RolledBack) => Fault::Errno(ENOSPC),
+                _ => Fault::Pass,
+            });
+            assert!(matches!(
+                failing.recover_linux(),
+                Err(InstallError::StagingPending(_))
+            ));
+            assert_eq!(original_pair(), old);
+            let j = fx.journal().unwrap();
+            assert_eq!(j.phase, Phase::RollingBack);
+            assert_eq!(j.recovery_attempts, restore_attempt);
+        }
+        assert!(inst(&fx, TARGETS[0]).recover_linux().unwrap().is_some());
+        assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
+        assert_eq!(fx.journal().unwrap().recovery_attempts, restore_attempt);
+        assert_eq!(original_pair(), old);
+        assert_clean(&fx);
+    }
+}
+
+#[test]
+fn repeated_crashes_before_restoration_still_exhaust_recovery() {
+    let fx = Fx::new();
+    let a = build(&fx, TARGETS[0], "1.0.0").build();
+    let b = build(&fx, TARGETS[0], "2.0.0").build();
+    run(&fx, &inst(&fx, TARGETS[0]), &a).unwrap();
+    let interrupted = faulted(&fx, TARGETS[0], |p| match p {
+        Point::AfterReceiptSwap => Fault::Crash,
+        _ => Fault::Pass,
+    });
+    assert_eq!(run(&fx, &interrupted, &b), Err(InstallError::Interrupted));
+    for attempt in 1..=MAX_RECOVERY_ATTEMPTS {
+        let crashing = faulted(&fx, TARGETS[0], |p| match p {
+            Point::RestoreSwap => Fault::Crash,
+            _ => Fault::Pass,
+        });
+        assert_eq!(crashing.recover_linux(), Err(InstallError::Interrupted));
+        assert_eq!(fx.journal().unwrap().recovery_attempts, attempt);
+    }
+    assert!(matches!(
+        inst(&fx, TARGETS[0]).recover_linux(),
+        Err(InstallError::RecoveryRequired(reason)) if reason.contains("recovery attempts exhausted")
+    ));
+    assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
+    assert_eq!(fx.exe().unwrap(), b.binary);
+    assert_eq!(
+        fx.receipt().unwrap().body.identity.version().as_str(),
+        "2.0.0"
+    );
+    assert_eq!(stage_paths(&fx).map(|path| path.exists()), [true; 2]);
 }
 
 #[test]

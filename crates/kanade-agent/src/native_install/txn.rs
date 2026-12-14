@@ -700,7 +700,7 @@ impl Installer {
             Err(Stop::Frozen(e)) => Err(e),
             Err(Stop::Crash) => Err(InstallError::Interrupted),
             Err(Stop::Failed(e)) if self.target.is_linux() => {
-                match self.rollback_and_clean_linux(ctx, &mut j) {
+                match self.rollback_and_clean_linux(ctx, &mut j, false) {
                     Ok(cleanup) => {
                         let cause = match cleanup {
                             Ok(()) => e.to_string(),
