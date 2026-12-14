@@ -562,6 +562,8 @@ fn rollback_restores_live_pair_when_journal_cannot_be_written() {
                 if (!after_receipt && p == Point::BeforePhase(Phase::RollingBack))
                     || (after_receipt && p == Point::AfterReceiptSwap)
                 {
+                    // The shadow already holds the previous record; swap it for a directory.
+                    let _ = std::fs::remove_file(&tmp);
                     std::fs::create_dir(&tmp).unwrap();
                     if after_receipt {
                         return Fault::Errno(ENOSPC);
@@ -1052,6 +1054,7 @@ fn terminal_cleanup_keeps_replacement_raced_into_stage() {
     let fx = Fx::new();
     let target = CliTarget::LinuxX64;
     interrupt_at_terminal(&fx, target, Phase::Committed);
+    let txn = fx.journal().unwrap().txn_id;
     let live_before = live_pair(&fx);
     let staged = fx.roots.deploy_dir.join("cli.receipt.json.tmp");
     let replacement = staged.with_extension("foreign");
@@ -1060,7 +1063,7 @@ fn terminal_cleanup_keeps_replacement_raced_into_stage() {
     let foreign_ino = ino(&replacement);
     let stage_hook = staged.clone();
     let installer = inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
-        if p == Point::BeforeStageCapture {
+        if p == Point::BeforeStageCapture && replacement.exists() {
             std::fs::rename(&replacement, &stage_hook).unwrap();
         }
         Fault::Pass
@@ -1069,10 +1072,23 @@ fn terminal_cleanup_keeps_replacement_raced_into_stage() {
         installer.recover_linux(),
         Err(InstallError::RecoveryRequired(_))
     ));
-    assert_eq!(std::fs::read(&staged).unwrap(), bytes);
-    assert_eq!(ino(&staged), foreign_ino);
-    assert_eq!(fx.staging_entries(), vec!["kanade.new"]);
+    // The substitute was moved, not deleted, and kept whole.
+    let kept = fx
+        .roots
+        .deploy_dir
+        .join(QUARANTINE_DIR)
+        .join(format!("cli.receipt.json.tmp.{txn}"));
+    assert_eq!(ino(&kept), foreign_ino);
+    assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+    assert!(!staged.exists());
     assert_eq!(fx.journal().unwrap().phase, Phase::Committed);
+    assert_eq!(live_pair(&fx), live_before);
+
+    // Restart: the kept entry is left alone and cleanup completes.
+    assert_eq!(inst(&fx, target).recover_linux().unwrap(), None);
+    assert_eq!(ino(&kept), foreign_ino);
+    assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+    assert!(fx.staging_entries().is_empty());
     assert_eq!(live_pair(&fx), live_before);
 }
 
@@ -1088,7 +1104,7 @@ fn published_receipt_failure_and_failed_unlink_are_retryable() {
         let probes = fx.probe.calls();
         let failing = inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| match p {
             Point::AfterStageReceiptPublish => Fault::Errno(ENOSPC),
-            Point::BeforeCapturedStageUnlink => cleanup_fault,
+            Point::BeforeQuarantineNeutralize => cleanup_fault,
             _ => Fault::Pass,
         }))));
         let err = run(&fx, &failing, &b).unwrap_err();
@@ -1103,14 +1119,16 @@ fn published_receipt_failure_and_failed_unlink_are_retryable() {
         let captured = fx
             .roots
             .deploy_dir
-            .join(format!("cli.receipt.json.tmp.cleanup-{}", journal.txn_id));
+            .join(QUARANTINE_DIR)
+            .join(format!("cli.receipt.json.tmp.{}", journal.txn_id));
         assert_eq!(ino(&captured), evidence.id[1]);
         assert_eq!(fx.staging_entries(), vec!["kanade.new"]);
         assert_eq!(live_pair(&fx), live_before);
 
         let fresh = inst(&fx, target);
         assert_eq!(fresh.recover_linux().unwrap(), None);
-        assert!(!captured.exists());
+        // Emptied in place, never unlinked.
+        assert_eq!(std::fs::metadata(&captured).unwrap().len(), 0);
         assert!(fx.staging_entries().is_empty());
         assert_eq!(live_pair(&fx), live_before);
         assert_eq!(fx.probe.calls(), probes);
@@ -1143,6 +1161,8 @@ fn receipt_staging_failure_recovers_and_allows_retry_from_fresh_installer() {
                 let failing = inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
                     if p == Point::StageReceipt {
                         if journal_blocked {
+                            // The shadow already holds the previous record; swap it for a directory.
+                            let _ = std::fs::remove_file(&tmp);
                             std::fs::create_dir(&tmp).unwrap();
                         }
                         return Fault::Errno(ENOSPC);
@@ -1514,7 +1534,7 @@ fn named_receipt_publication_conflict_keeps_foreign_file_and_cleans_owned_part_l
 }
 
 #[test]
-fn substitution_at_the_deletion_boundary_is_returned_not_deleted() {
+fn substitution_at_the_deletion_boundary_cannot_reach_a_foreign_file() {
     let target = CliTarget::LinuxX64;
     let fx = Fx::new();
     interrupt_at_terminal(&fx, target, Phase::Committed);
@@ -1522,23 +1542,26 @@ fn substitution_at_the_deletion_boundary_is_returned_not_deleted() {
     let live_before = live_pair(&fx);
     let journal_path = fx.roots.deploy_dir.join(JOURNAL_NAME);
     let journal_before = std::fs::read(&journal_path).unwrap();
-    let staged = receipt_tmp(&fx);
     let captured = fx
         .roots
         .deploy_dir
-        .join(format!("cli.receipt.json.tmp.cleanup-{txn}"));
-    let retired = fx
-        .roots
-        .deploy_dir
-        .join(format!("cli.receipt.json.tmp.cleanup-{txn}.del"));
+        .join(QUARANTINE_DIR)
+        .join(format!("cli.receipt.json.tmp.{txn}"));
+    let foreign_bytes = b"foreign content that must survive".to_vec();
     let foreign_ino = Arc::new(Mutex::new(0u64));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hook = {
-        let (captured, foreign_ino) = (captured.clone(), foreign_ino.clone());
+        let (captured, foreign_ino, foreign_bytes) =
+            (captured.clone(), foreign_ino.clone(), foreign_bytes.clone());
         Hook(Box::new(move |p| {
-            if p == Point::BeforeCapturedStageUnlink {
-                // The captured entry was just verified; swap it for a foreign file.
+            if p == Point::BeforeQuarantineNeutralize
+                && !done.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                // The entry was just verified; swap a foreign file in under its name.
                 let replacement = captured.with_extension("foreign");
-                std::fs::copy(&captured, &replacement).unwrap();
+                std::fs::write(&replacement, &foreign_bytes).unwrap();
+                std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
                 *foreign_ino.lock().unwrap() = ino(&replacement);
                 std::fs::rename(&replacement, &captured).unwrap();
             }
@@ -1546,43 +1569,46 @@ fn substitution_at_the_deletion_boundary_is_returned_not_deleted() {
         }))
     };
     let installer = inst(&fx, target).with_faults(Box::new(hook));
-    assert!(matches!(
-        installer.recover_linux(),
-        Err(InstallError::RecoveryRequired(_))
-    ));
+    assert_eq!(installer.recover_linux().unwrap(), None);
     let foreign_ino = *foreign_ino.lock().unwrap();
     assert_ne!(foreign_ino, 0);
-    assert_eq!(ino(&staged), foreign_ino);
-    assert!(!captured.exists() && !retired.exists());
+    // Emptying goes through the verified descriptor, not the name.
+    assert_eq!(ino(&captured), foreign_ino);
+    assert_eq!(std::fs::read(&captured).unwrap(), foreign_bytes);
     assert_eq!(std::fs::read(&journal_path).unwrap(), journal_before);
     assert_eq!(live_pair(&fx), live_before);
+    assert!(fx.staging_entries().is_empty());
 
-    // Restart: the preserved file is still unidentified and still untouched.
-    assert!(matches!(
-        inst(&fx, target).recover_linux(),
-        Err(InstallError::RecoveryRequired(_))
-    ));
-    assert_eq!(ino(&staged), foreign_ino);
+    // Restart changes nothing.
+    assert_eq!(inst(&fx, target).recover_linux().unwrap(), None);
+    assert_eq!(ino(&captured), foreign_ino);
+    assert_eq!(std::fs::read(&captured).unwrap(), foreign_bytes);
     assert_eq!(live_pair(&fx), live_before);
 }
 
 #[test]
 fn terminal_cleanup_does_not_need_the_backup_directory_but_rollback_does() {
     for phase in [Phase::Committed, Phase::RolledBack, Phase::Abandoned] {
-        let fx = Fx::new();
-        let target = CliTarget::LinuxX64;
-        interrupt_at_terminal(&fx, target, phase);
-        let live_before = live_pair(&fx);
-        std::fs::remove_dir_all(fx.roots.deploy_dir.join(BACKUP_DIR)).unwrap();
-        assert_eq!(
-            inst(&fx, target).recover_linux().unwrap(),
-            None,
-            "{phase:?}"
-        );
-        assert!(fx.staging_entries().is_empty(), "{phase:?}");
-        assert!(!receipt_tmp(&fx).exists(), "{phase:?}");
-        assert_eq!(fx.journal().unwrap().phase, phase);
-        assert_eq!(live_pair(&fx), live_before, "{phase:?}");
+        for unusable in ["missing", "regular_file"] {
+            let fx = Fx::new();
+            let target = CliTarget::LinuxX64;
+            interrupt_at_terminal(&fx, target, phase);
+            let live_before = live_pair(&fx);
+            let backup = fx.roots.deploy_dir.join(BACKUP_DIR);
+            std::fs::remove_dir_all(&backup).unwrap();
+            if unusable == "regular_file" {
+                std::fs::write(&backup, b"not a directory").unwrap();
+            }
+            assert_eq!(
+                inst(&fx, target).recover_linux().unwrap(),
+                None,
+                "{phase:?} {unusable}"
+            );
+            assert!(fx.staging_entries().is_empty(), "{phase:?}");
+            assert!(!receipt_tmp(&fx).exists(), "{phase:?}");
+            assert_eq!(fx.journal().unwrap().phase, phase);
+            assert_eq!(live_pair(&fx), live_before, "{phase:?}");
+        }
     }
 
     // A transaction that may still have to restore the old pair keeps the
@@ -1612,69 +1638,160 @@ fn terminal_cleanup_does_not_need_the_backup_directory_but_rollback_does() {
 }
 
 #[test]
-fn cleanup_only_journal_evidence_is_dropped_after_cleanup_resumably_and_beside_foreign_temp_files()
-{
+fn cleanup_only_journal_evidence_is_dropped_by_a_validated_successor_record() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let target = CliTarget::LinuxX64;
-    for case in ["fault", "crash", "foreign_tmp", "identical_foreign_tmp"] {
+    for case in [
+        "fault",
+        "crash",
+        "partial_write",
+        "substituted_shadow",
+        "foreign_shadow",
+    ] {
         let fx = Fx::new();
         let a = build(&fx, target, "1.0.0").build();
         let b = build(&fx, target, "2.0.0").build();
         run(&fx, &inst(&fx, target), &a).unwrap();
         let live_before = live_pair(&fx);
-        let tmp = fx.roots.deploy_dir.join("cli.journal.json.tmp");
-        let tmp_hook = tmp.clone();
-        let journal_hook = fx.roots.deploy_dir.join(JOURNAL_NAME);
-        let failing = inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
-            match p {
-                Point::StageReceipt => return Fault::Errno(ENOSPC),
-                Point::ClearCleanupEvidence if case == "fault" => return Fault::Errno(libc::EIO),
-                Point::ClearCleanupEvidenceCommit if case == "crash" => return Fault::Crash,
-                Point::ClearCleanupEvidence if case == "identical_foreign_tmp" => {
-                    // Byte-for-byte what the cleared journal would contain.
-                    let mut body = JournalFile::parse(&std::fs::read(&journal_hook).unwrap())
-                        .unwrap()
-                        .body;
-                    body.linux_staged = None;
-                    std::fs::write(&tmp_hook, JournalFile::new(body).to_bytes()).unwrap();
+        let shadow = fx.roots.deploy_dir.join("cli.journal.json.tmp");
+        let journal_path = fx.roots.deploy_dir.join(JOURNAL_NAME);
+        let armed = Arc::new(AtomicBool::new(false));
+        let foreign = b"foreign bytes that are not a journal record".to_vec();
+        let failing = {
+            let (shadow, foreign, armed) = (shadow.clone(), foreign.clone(), armed.clone());
+            inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+                let swap_shadow = || {
+                    let other = shadow.with_extension("other");
+                    std::fs::write(&other, &foreign).unwrap();
+                    std::fs::rename(&other, &shadow).unwrap();
+                };
+                match p {
+                    Point::StageReceipt => return Fault::Errno(ENOSPC),
+                    Point::ClearCleanupEvidence => {
+                        armed.store(true, Ordering::SeqCst);
+                        match case {
+                            "fault" => return Fault::Errno(libc::EIO),
+                            "foreign_shadow" => swap_shadow(),
+                            _ => {}
+                        }
+                    }
+                    Point::JournalWrite
+                        if armed.load(Ordering::SeqCst) && case == "partial_write" =>
+                    {
+                        return Fault::Errno(libc::EIO);
+                    }
+                    Point::BeforeJournalPublish if armed.load(Ordering::SeqCst) => match case {
+                        "crash" => return Fault::Crash,
+                        "substituted_shadow" => swap_shadow(),
+                        _ => {}
+                    },
+                    _ => {}
                 }
-                Point::ClearCleanupEvidence if case == "foreign_tmp" => {
-                    std::fs::write(&tmp_hook, b"unrelated journal temporary file").unwrap();
-                }
-                _ => {}
-            }
-            Fault::Pass
-        }))));
+                Fault::Pass
+            }))))
+        };
         let res = run(&fx, &failing, &b);
-        assert!(res.is_err());
+        assert!(res.is_err(), "{case}");
+        assert_eq!(fx.staging_entries().len(), 0, "{case}");
+        assert_eq!(live_pair(&fx), live_before, "{case}");
         let journal = fx.journal().unwrap();
-        assert_eq!(journal.phase, Phase::Abandoned);
-        assert!(fx.staging_entries().is_empty());
-        assert_eq!(live_pair(&fx), live_before);
-        let foreign = case.ends_with("foreign_tmp");
-        let tmp_state = foreign.then(|| (ino(&tmp), std::fs::read(&tmp).unwrap()));
+        assert_eq!(journal.phase, Phase::Abandoned, "{case}");
+        let cleared_at_once = case == "foreign_shadow";
+        // A failed, interrupted or substituted publication leaves the previous
+        // record in force and still readable.
+        assert_eq!(journal.linux_staged.is_none(), cleared_at_once, "{case}");
+        let authoritative = std::fs::read(&journal_path).unwrap();
+        if case == "substituted_shadow" {
+            // The substitute is kept where it was put.
+            assert_eq!(std::fs::read(&shadow).unwrap(), foreign);
+        }
+        if case == "foreign_shadow" {
+            // An unknown shadow is kept whole in quarantine, not overwritten.
+            let kept: Vec<_> = fx
+                .deploy_quarantine()
+                .into_iter()
+                .filter(|n| n.starts_with("cli.journal.json.tmp."))
+                .collect();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(
+                std::fs::read(fx.roots.deploy_dir.join(QUARANTINE_DIR).join(&kept[0])).unwrap(),
+                foreign
+            );
+        }
 
+        // Restart from a fresh installer: any evidence still present goes now.
         let fresh = inst(&fx, target);
-        if matches!(case, "fault" | "crash") {
-            // Everything it named is gone, but the evidence could not be
-            // dropped; an interrupted attempt must not block the next one.
-            assert!(journal.linux_staged.is_some(), "{case}");
-            assert_eq!(fresh.recover_linux().unwrap(), None, "{case}");
-        } else {
-            // A foreign journal temporary file neither blocks nor is touched.
-            assert!(journal.linux_staged.is_none(), "{case}");
+        assert_eq!(fresh.recover_linux().unwrap(), None, "{case}");
+        let raw = std::fs::read(&journal_path).unwrap();
+        assert!(
+            !String::from_utf8(raw.clone())
+                .unwrap()
+                .contains("linux_staged"),
+            "{case}"
+        );
+        assert_eq!(fx.journal().unwrap().phase, Phase::Abandoned, "{case}");
+        if cleared_at_once {
+            assert_eq!(raw, authoritative, "{case}");
         }
-        let raw = std::fs::read(fx.roots.deploy_dir.join(JOURNAL_NAME)).unwrap();
-        assert!(!String::from_utf8(raw).unwrap().contains("linux_staged"));
-        assert_eq!(fx.journal().unwrap().phase, Phase::Abandoned);
-        if let Some(state) = tmp_state {
-            assert_eq!((ino(&tmp), std::fs::read(&tmp).unwrap()), state);
-        }
-        assert_eq!(fresh.recover_linux().unwrap(), None);
-        assert_eq!(live_pair(&fx), live_before);
+        assert_eq!(live_pair(&fx), live_before, "{case}");
+        assert_eq!(fresh.recover_linux().unwrap(), None, "{case}");
         assert_eq!(
             run(&fx, &fresh, &b).unwrap().outcome,
-            InstallOutcome::Updated
+            InstallOutcome::Updated,
+            "{case}"
         );
+    }
+}
+
+#[test]
+fn a_full_quarantine_fails_closed_and_recovery_resumes_once_an_operator_frees_it() {
+    for (in_deploy, label) in [(true, "deploy"), (false, "staging")] {
+        let fx = Fx::new();
+        let target = CliTarget::LinuxX64;
+        interrupt_at_terminal(&fx, target, Phase::Committed);
+        let live_before = live_pair(&fx);
+        let quarantine = if in_deploy {
+            fx.roots.deploy_dir.join(QUARANTINE_DIR)
+        } else {
+            fx.roots.install_dir.join(STAGING_DIR).join(QUARANTINE_DIR)
+        };
+        std::fs::create_dir(&quarantine).unwrap();
+        std::fs::set_permissions(&quarantine, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for n in 0..512 {
+            std::fs::write(quarantine.join(format!("kept-{n}")), format!("entry {n}")).unwrap();
+        }
+        let journal_path = fx.roots.deploy_dir.join(JOURNAL_NAME);
+        let journal_before = std::fs::read(&journal_path).unwrap();
+        let err = inst(&fx, target).recover_linux().unwrap_err();
+        assert!(
+            matches!(&err, InstallError::RecoveryRequired(m) if m.contains("full")),
+            "{label}: {err}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&quarantine).unwrap().count(),
+            512,
+            "{label}"
+        );
+        assert_eq!(std::fs::read(&journal_path).unwrap(), journal_before);
+        assert_eq!(live_pair(&fx), live_before, "{label}");
+        // What the full quarantine could not take stays where it was.
+        if in_deploy {
+            assert!(receipt_tmp(&fx).exists());
+        } else {
+            assert_eq!(fx.staging_entries(), vec!["kanade.new"]);
+        }
+        // Existing kept entries are untouched.
+        assert_eq!(
+            std::fs::read(quarantine.join("kept-7")).unwrap(),
+            b"entry 7"
+        );
+
+        std::fs::remove_file(quarantine.join("kept-0")).unwrap();
+        std::fs::remove_file(quarantine.join("kept-1")).unwrap();
+        assert_eq!(inst(&fx, target).recover_linux().unwrap(), None, "{label}");
+        assert!(fx.staging_entries().is_empty(), "{label}");
+        assert!(!receipt_tmp(&fx).exists(), "{label}");
+        assert_eq!(live_pair(&fx), live_before, "{label}");
     }
 }
 

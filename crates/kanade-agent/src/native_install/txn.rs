@@ -11,6 +11,8 @@
 //! <deploy_dir>/cli.journal.json             transaction journal (0600)
 //! <deploy_dir>/cli.install.lock             cross-process lock (0600)
 //! <deploy_dir>/backup/{kanade.prev,cli.receipt.prev.json}
+//! <install_dir>/.kanade-deploy-staging/quarantine/   Linux: retained staging entries
+//! <deploy_dir>/quarantine/                           Linux: retained staging/journal entries
 //! ```
 //!
 //! A binary and a receipt in different directories cannot be replaced by one
@@ -19,6 +21,31 @@
 //! previous binary and receipt is on stable storage before it happens; and a
 //! journal written before each step lets a restart tell exactly which of the
 //! possible states it is looking at.
+//!
+//! # Linux quarantine
+//!
+//! A pathname cannot be removed conditionally on what it names, so Linux
+//! cleanup never unlinks a staging entry after checking it. An entry is
+//! instead moved, without replacing anything, into a private `quarantine`
+//! directory beside it and verified there through an open descriptor;
+//! a proven transaction-owned entry is emptied through that descriptor
+//! (which cannot reach a file substituted afterwards) and the empty file is
+//! kept. Unknown entries are kept whole. Each quarantine holds at most
+//! `QUARANTINE_CAPACITY` entries; when it is full the installer fails closed
+//! rather than delete anything. An operator frees space by inspecting and
+//! removing entries from the `quarantine` directories while no install is
+//! running. An ordinary update adds two entries (the displaced executable and
+//! receipt), so capacity is consumed by use, not by faults.
+//!
+//! # Linux journal publication
+//!
+//! `cli.journal.json` is the only record readers trust, and it is never
+//! replaced from a path that could have been substituted. The next record is
+//! written into the shadow file `cli.journal.json.tmp` and published with an
+//! atomic exchange, so the previous record always exists under one of the two
+//! names. After the exchange the published inode must be the one that was
+//! written; if not, the exchange is reversed and the previous record is
+//! authoritative again.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -40,6 +67,9 @@ pub const RECEIPT_NAME: &str = "cli.receipt.json";
 pub const JOURNAL_NAME: &str = "cli.journal.json";
 pub const STAGING_DIR: &str = ".kanade-deploy-staging";
 pub const BACKUP_DIR: &str = "backup";
+pub const QUARANTINE_DIR: &str = "quarantine";
+/// Most entries a quarantine directory holds before the installer fails closed.
+const QUARANTINE_CAPACITY: usize = 512;
 const RECEIPT_TMP: &str = "cli.receipt.json.tmp";
 const JOURNAL_TMP: &str = "cli.journal.json.tmp";
 const STAGED: &str = "kanade.new";
@@ -68,10 +98,13 @@ pub enum Point {
     AfterStageReceiptPublish,
     /// Before cleanup-only journal evidence is dropped from a terminal journal.
     ClearCleanupEvidence,
-    /// After the cleared journal is written, before it replaces the journal.
-    ClearCleanupEvidenceCommit,
+    /// Between the two halves of a journal record being written to the shadow.
+    JournalWrite,
+    /// After the next journal record is complete, before it is published.
+    BeforeJournalPublish,
     BeforeStageCapture,
-    BeforeCapturedStageUnlink,
+    /// After a captured entry is verified, before it is emptied.
+    BeforeQuarantineNeutralize,
     BackupWrite,
     Swap,
     SwapBack,
@@ -359,15 +392,19 @@ impl Installer {
             .open_dir(STAGING_DIR, create.then_some(0o700), owner)
             .map_err(|e| InstallError::UnsafeRoot(format!("staging directory: {e}")))?;
         require_private_dir(&staging, owner, "staging directory")?;
-        let backup = match deploy.open_dir(BACKUP_DIR, create.then_some(0o700), owner) {
-            Ok(backup) => {
-                require_private_dir(&backup, owner, "backup directory")?;
-                Some(backup)
-            }
-            Err(e) if !require_backup && e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(InstallError::UnsafeRoot(format!("backup directory: {e}")));
-            }
+        let backup = if require_backup {
+            let backup = deploy
+                .open_dir(BACKUP_DIR, create.then_some(0o700), owner)
+                .map_err(|e| InstallError::UnsafeRoot(format!("backup directory: {e}")))?;
+            require_private_dir(&backup, owner, "backup directory")?;
+            Some(backup)
+        } else {
+            // Terminal cleanup never reads backups, so whatever state that
+            // directory is in (missing, unreadable, replaced) is irrelevant.
+            deploy
+                .open_dir(BACKUP_DIR, None, owner)
+                .ok()
+                .filter(|backup| require_private_dir(backup, owner, "backup directory").is_ok())
         };
         Ok(Ctx {
             install,
@@ -550,6 +587,9 @@ impl Installer {
 
     fn write_journal(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
         let bytes = JournalFile::new(j.clone()).to_bytes();
+        if self.target.is_linux() {
+            return self.publish_journal_linux(ctx, &bytes);
+        }
         ctx.deploy
             .remove_if_exists(JOURNAL_TMP)
             .map_err(|e| io_err("journal", e))?;

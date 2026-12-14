@@ -4,7 +4,7 @@
 
 use std::io::Read;
 #[cfg(target_os = "linux")]
-use std::{io::Write, os::fd::AsRawFd};
+use std::{io::Write, os::fd::AsRawFd, os::unix::fs::FileExt};
 
 use sha2::{Digest, Sha256};
 
@@ -111,8 +111,9 @@ impl Installer {
 
     /// Drop cleanup-only `linux_staged` evidence from an abandoned journal once
     /// nothing it names remains, so the previous installer (which rejects the
-    /// field) can still read the journal. Never removes a journal temporary
-    /// file it cannot prove is its own.
+    /// field) can still read the journal. The successor record is published
+    /// like any other: the current record stays authoritative until the new
+    /// one is durable.
     fn clear_cleanup_evidence(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
         if j.phase != Phase::Abandoned || j.linux_staged.is_none() {
             return Ok(());
@@ -120,20 +121,160 @@ impl Installer {
         let mut cleared = j.clone();
         cleared.linux_staged = None;
         self.hit(Point::ClearCleanupEvidence)?;
-        let bytes = JournalFile::new(cleared).to_bytes();
-        // A fresh exclusive name for every attempt: the shared journal
-        // temporary file is never touched, so foreign files there are left
-        // alone, and a file left by an interrupted attempt cannot block the
-        // next one. Such a leftover is inert; only the rename publishes.
-        let tmp = format!("cli.journal.json.clear-{}", uuid::Uuid::new_v4());
+        self.write_journal(ctx, &cleared)
+    }
+
+    /// The private quarantine beside `parent`; created only when asked.
+    fn open_quarantine(&self, parent: &Dir, owner: Owner, create: bool) -> R<Option<Dir>> {
+        match parent.open_dir(QUARANTINE_DIR, create.then_some(0o700), owner) {
+            Ok(qd) => {
+                require_private_dir(&qd, owner, "quarantine directory")?;
+                Ok(Some(qd))
+            }
+            Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(InstallError::UnsafeRoot(format!(
+                "quarantine directory: {e}"
+            ))),
+        }
+    }
+
+    /// Fail closed, before anything moves, when no room is left.
+    fn ensure_quarantine_room(&self, qd: &Dir) -> R<()> {
+        let held = qd
+            .count_entries()
+            .map_err(|e| io_err("count quarantine", e))?;
+        if held >= QUARANTINE_CAPACITY {
+            return Err(InstallError::RecoveryRequired(format!(
+                "the {QUARANTINE_DIR} directory is full ({held} entries); an operator must \
+                 inspect and remove entries from it while no install is running"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Move an unknown entry out of the way without replacing or deleting it.
+    fn quarantine_unknown(&self, ctx: &Ctx, name: &str) -> R<()> {
+        let qd = self
+            .open_quarantine(&ctx.deploy, ctx.owner, true)?
+            .ok_or_else(|| InstallError::RecoveryRequired("no quarantine".into()))?;
+        self.ensure_quarantine_room(&qd)?;
         ctx.deploy
-            .write_new(&tmp, &bytes, 0o600, ctx.owner)
+            .rename_to(
+                name,
+                &qd,
+                &format!("{name}.{}", uuid::Uuid::new_v4()),
+                RenameMode::NoReplace,
+            )
+            .and_then(|()| qd.fsync())
+            .and_then(|()| ctx.deploy.fsync())
+            .map_err(|e| io_err("move unknown entry into quarantine", e))
+    }
+
+    /// The shadow file the next journal record is written to: a previous
+    /// complete record is reused in place through its descriptor; an absent
+    /// shadow is created exclusively; anything else is kept whole in
+    /// quarantine, and a non-regular object fails closed.
+    #[cfg(target_os = "linux")]
+    fn journal_shadow(&self, ctx: &Ctx) -> R<std::fs::File> {
+        match ctx
+            .deploy
+            .stat(JOURNAL_TMP)
+            .map_err(|e| io_err("inspect journal shadow", e))?
+        {
+            None => {}
+            Some(st) if st.kind != Kind::Regular => {
+                return Err(InstallError::JournalCorrupt(
+                    "the journal shadow path is not a regular file".into(),
+                ));
+            }
+            Some(_) => {
+                if let Ok((file, st)) = ctx.deploy.open_rw(JOURNAL_TMP)
+                    && st.uid == ctx.owner.uid
+                    && st.gid == ctx.owner.gid
+                    && st.mode == 0o600
+                    && st.nlink == 1
+                    && st.size <= MAX_STATE_FILE_BYTES
+                {
+                    let mut raw = Vec::new();
+                    if Read::take(&file, MAX_STATE_FILE_BYTES + 1)
+                        .read_to_end(&mut raw)
+                        .is_ok()
+                        && JournalFile::parse(&raw).is_ok()
+                    {
+                        return Ok(file);
+                    }
+                }
+                self.quarantine_unknown(ctx, JOURNAL_TMP)?;
+            }
+        }
+        ctx.deploy
+            .create_new(JOURNAL_TMP, 0o600, ctx.owner)
+            .map_err(|e| io_err("journal write", e))
+    }
+
+    /// Publish the next journal record without replacing a path that could
+    /// have been substituted: write it to the shadow, then atomically exchange
+    /// shadow and journal, so the previous record survives under the shadow
+    /// name. If the exchanged-in inode is not the one that was written, the
+    /// exchange is reversed and the previous record is authoritative again.
+    #[cfg(target_os = "linux")]
+    pub(super) fn publish_journal_linux(&self, ctx: &Ctx, bytes: &[u8]) -> R<()> {
+        let file = self.journal_shadow(ctx)?;
+        file.set_len(0).map_err(|e| io_err("journal write", e))?;
+        let (head, tail) = bytes.split_at(bytes.len() / 2);
+        file.write_all_at(head, 0)
             .map_err(|e| io_err("journal write", e))?;
-        self.hit(Point::ClearCleanupEvidenceCommit)?;
+        self.hit(Point::JournalWrite)?;
+        file.write_all_at(tail, head.len() as u64)
+            .and_then(|()| sync_fd(file.as_raw_fd()))
+            .map_err(|e| io_err("journal write", e))?;
+        let written = fstat_file(&file).map_err(|e| io_err("stat journal record", e))?;
+        let had_previous = ctx
+            .deploy
+            .stat(JOURNAL_NAME)
+            .map_err(|e| io_err("stat journal", e))?
+            .is_some();
+        self.hit(Point::BeforeJournalPublish)?;
+        let mode = if had_previous {
+            RenameMode::Swap
+        } else {
+            RenameMode::NoReplace
+        };
         ctx.deploy
-            .rename_to(&tmp, &ctx.deploy, JOURNAL_NAME, RenameMode::Replace)
+            .rename_to(JOURNAL_TMP, &ctx.deploy, JOURNAL_NAME, mode)
             .map_err(|e| io_err("journal commit", e))?;
+        let published = ctx
+            .deploy
+            .stat(JOURNAL_NAME)
+            .map_err(|e| io_err("stat journal", e))?;
+        let ours = published.is_some_and(|p| {
+            p.kind == Kind::Regular && [p.dev, p.ino] == [written.dev, written.ino]
+        });
+        if !ours {
+            // Something else was exchanged in. Put the previous record back and
+            // keep whatever was found, untouched.
+            if had_previous {
+                ctx.deploy
+                    .rename_to(JOURNAL_TMP, &ctx.deploy, JOURNAL_NAME, RenameMode::Swap)
+                    .and_then(|()| ctx.deploy.fsync())
+                    .map_err(|e| io_err("restore previous journal record", e))?;
+            } else if published.is_some() {
+                self.quarantine_unknown(ctx, JOURNAL_NAME)?;
+            }
+            return Err(InstallError::Concurrent(
+                "the journal temporary path was replaced; the previous record stays authoritative \
+                 and the replacement was retained"
+                    .into(),
+            ));
+        }
         ctx.deploy.fsync().map_err(|e| io_err("journal sync", e))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn publish_journal_linux(&self, _: &Ctx, _: &[u8]) -> R<()> {
+        Err(InstallError::Unsupported(
+            "Linux journal publication requires Linux".into(),
+        ))
     }
 
     fn clean_verified_linux_staging(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
@@ -197,7 +338,7 @@ impl Installer {
         .collect();
         // Check every slot before moving any of them.
         for (pair, name, expected) in &slots {
-            pair.check_cleanup(name, txn, *expected)?;
+            pair.check_cleanup(self, name, txn, *expected)?;
         }
         for (pair, name, expected) in &slots {
             pair.clean_stage(self, name, txn, *expected)?;
@@ -497,15 +638,6 @@ impl Installer {
     }
 }
 
-/// Transaction-specific names a stage entry passes through while it is
-/// removed: first captured, then retired, then unlinked.
-fn custody_names(name: &str, txn: &str) -> (String, String) {
-    (
-        format!("{name}.cleanup-{txn}"),
-        format!("{name}.cleanup-{txn}.del"),
-    )
-}
-
 /// Per-attempt name under which a receipt is written when it cannot be created
 /// unnamed. Distinct for every transaction, so residue of a failed attempt
 /// never occupies a name a later attempt needs.
@@ -577,25 +709,118 @@ impl<'a> Pair<'a> {
             }))
     }
 
-    /// At most one of the stage name and its two transaction-specific
-    /// custody names may exist, and it must be exactly the expected entry.
-    fn check_cleanup(&self, name: &str, txn: &str, expected: Option<&FileEvidence>) -> R<()> {
-        let (captured, retired) = custody_names(name, txn);
-        let mut found = [name, captured.as_str(), retired.as_str()]
-            .into_iter()
-            .map(|n| self.observe(self.staged, n))
-            .collect::<R<Vec<_>>>()?
-            .into_iter()
-            .flatten();
-        match (found.next(), found.next()) {
-            (None, _) => Ok(()),
-            (Some(only), None) if Some(&only) == expected => Ok(()),
-            _ => Err(Self::unidentified(name)),
+    /// A staging entry is acceptable only when it is exactly the expected one.
+    /// An entry already moved into quarantine is never a reason to stop: it is
+    /// either the owned entry (verified again when cleanup resumes), its
+    /// emptied remains, or something unknown that was kept as found.
+    fn check_cleanup(
+        &self,
+        installer: &Installer,
+        name: &str,
+        txn: &str,
+        expected: Option<&FileEvidence>,
+    ) -> R<()> {
+        let Some(found) = self.observe(self.staged, name)? else {
+            return Ok(());
+        };
+        if Some(&found) != expected {
+            return Err(Self::unidentified(name));
         }
+        let held = installer.open_quarantine(self.staged, self.owner, false)?;
+        if let Some(qd) = held
+            && qd
+                .stat(&format!("{name}.{txn}"))
+                .map_err(|e| io_err("inspect quarantine", e))?
+                .is_some()
+        {
+            return Err(Self::unidentified(name));
+        }
+        Ok(())
     }
 
-    fn is_expected(&self, name: &str, expected: Option<&FileEvidence>) -> bool {
-        matches!(self.observe(self.staged, name), Ok(Some(found)) if Some(&found) == expected)
+    /// Never unlinks. The entry is moved, without replacing anything, into the
+    /// quarantine beside it and examined there through an open descriptor.
+    /// Proven transaction-owned content is emptied through that descriptor,
+    /// which cannot reach anything substituted for the name afterwards; the
+    /// empty file stays. Anything else stays exactly as found. A full
+    /// quarantine stops cleanup before anything moves.
+    fn clean_stage(
+        &self,
+        installer: &Installer,
+        name: &str,
+        txn: &str,
+        expected: Option<&FileEvidence>,
+    ) -> R<()> {
+        let held = format!("{name}.{txn}");
+        let mut moved = false;
+        if self.exists(name)? {
+            installer.hit(Point::BeforeStageCapture)?;
+            let qd = installer
+                .open_quarantine(self.staged, self.owner, true)?
+                .ok_or_else(|| Self::unidentified(name))?;
+            installer.ensure_quarantine_room(&qd)?;
+            self.staged
+                .rename_to(name, &qd, &held, RenameMode::NoReplace)
+                .map_err(|e| io_err("move stage into quarantine", e))?;
+            qd.fsync()
+                .and_then(|()| self.staged.fsync())
+                .map_err(|e| io_err("sync quarantine", e))?;
+            moved = true;
+        }
+        if let Some(qd) = installer.open_quarantine(self.staged, self.owner, false)?
+            && qd
+                .stat(&held)
+                .map_err(|e| io_err("inspect quarantine", e))?
+                .is_some()
+        {
+            self.empty_held(installer, &qd, &held, expected, moved)?;
+        }
+        if self.exists(name)? {
+            return Err(Self::unidentified(name));
+        }
+        self.staged
+            .fsync()
+            .map_err(|e| io_err("sync staging cleanup", e))
+    }
+
+    fn empty_held(
+        &self,
+        installer: &Installer,
+        qd: &Dir,
+        held: &str,
+        expected: Option<&FileEvidence>,
+        moved: bool,
+    ) -> R<()> {
+        let kept_as_found = || {
+            if moved {
+                Err(InstallError::Concurrent(format!(
+                    "unidentified file moved to quarantine as {held}; retained"
+                )))
+            } else {
+                // Already quarantined by an earlier run: nothing left to do.
+                Ok(())
+            }
+        };
+        let Ok((file, st)) = qd.open_rw(held) else {
+            return kept_as_found();
+        };
+        let Ok(found) = evidence_of(&file, &st, self.owner, self.mode, self.max) else {
+            return kept_as_found();
+        };
+        let Some(expected) = expected else {
+            return kept_as_found();
+        };
+        if &found == expected {
+            installer.hit(Point::BeforeQuarantineNeutralize)?;
+            file.set_len(0)
+                .and_then(|()| sync_fd(file.as_raw_fd()))
+                .map_err(|e| io_err("empty quarantined entry", e))
+        } else if found.id == expected.id && found.size == 0 {
+            // Emptied by an earlier run.
+            Ok(())
+        } else {
+            kept_as_found()
+        }
     }
 
     fn exists(&self, name: &str) -> R<bool> {
@@ -604,64 +829,6 @@ impl<'a> Pair<'a> {
             .stat(name)
             .map_err(|e| io_err("inspect stage cleanup", e))?
             .is_some())
-    }
-
-    /// A pathname cannot be unlinked conditionally on what it names, so the
-    /// final removal is never the first operation on a name that was merely
-    /// checked: the entry is moved to a custody name first (a rename without
-    /// replacement moves exactly one entry and never destroys one), the moved
-    /// entry is verified under its new name, and only then removed. A
-    /// substitute that appears at any earlier point is therefore moved, found
-    /// to differ, and put back under the stage name; it is never deleted.
-    /// What remains is the span between the last check and the unlink of a
-    /// name that only this transaction's cleanup uses; a same-UID process
-    /// that deliberately targets that name inside that span can still win.
-    fn clean_stage(
-        &self,
-        installer: &Installer,
-        name: &str,
-        txn: &str,
-        expected: Option<&FileEvidence>,
-    ) -> R<()> {
-        let (captured, retired) = custody_names(name, txn);
-        if self.exists(name)? {
-            installer.hit(Point::BeforeStageCapture)?;
-            self.staged
-                .rename_to(name, self.staged, &captured, RenameMode::NoReplace)
-                .map_err(|e| io_err("capture stage for cleanup", e))?;
-        }
-        if self.exists(&captured)? {
-            if !self.is_expected(&captured, expected) {
-                return self.return_to_stage(&captured, name);
-            }
-            installer.hit(Point::BeforeCapturedStageUnlink)?;
-            self.staged
-                .rename_to(&captured, self.staged, &retired, RenameMode::NoReplace)
-                .map_err(|e| io_err("retire captured stage", e))?;
-        }
-        if self.exists(&retired)? {
-            if !self.is_expected(&retired, expected) {
-                return self.return_to_stage(&retired, name);
-            }
-            self.staged
-                .unlink(&retired)
-                .map_err(|e| io_err("clean retired stage", e))?;
-        }
-        self.check_cleanup(name, txn, None)?;
-        // Absence may be from a crash after unlink but before fsync.
-        self.staged
-            .fsync()
-            .map_err(|e| io_err("sync staging cleanup", e))
-    }
-
-    /// Put an entry that is not ours back where it was found, never
-    /// overwriting a new occupant; on conflict every name stays intact.
-    fn return_to_stage(&self, from: &str, name: &str) -> R<()> {
-        self.staged
-            .rename_to(from, self.staged, name, RenameMode::NoReplace)
-            .and_then(|()| self.staged.fsync())
-            .map_err(|e| io_err("restore unidentified captured stage", e))?;
-        Err(Self::unidentified(name))
     }
 
     fn unidentified(name: &str) -> InstallError {
@@ -795,18 +962,34 @@ fn observe(dir: &Dir, name: &str, owner: Owner, mode: u32, max: u64) -> R<Option
     let (file, st) = dir
         .open_read(name)
         .map_err(|e| io_err("open transaction file", e))?;
-    if !at.same_file(&st)
-        || st.uid != owner.uid
+    if !at.same_file(&st) {
+        return Err(InstallError::Concurrent(format!(
+            "{name} has unexpected file metadata"
+        )));
+    }
+    evidence_of(&file, &st, owner, mode, max).map(Some)
+}
+
+/// Evidence for an already opened file: metadata checked on the descriptor,
+/// content hashed from it.
+fn evidence_of(
+    file: &std::fs::File,
+    st: &Stat,
+    owner: Owner,
+    mode: u32,
+    max: u64,
+) -> R<FileEvidence> {
+    if st.uid != owner.uid
         || st.gid != owner.gid
         || st.mode != mode
         || st.nlink != 1
         || st.size > max
     {
-        return Err(InstallError::Concurrent(format!(
-            "{name} has unexpected file metadata"
-        )));
+        return Err(InstallError::Concurrent(
+            "transaction file has unexpected file metadata".into(),
+        ));
     }
-    let mut input = file.take(st.size + 1);
+    let mut input = Read::take(file, st.size + 1);
     let mut hash = Sha256::new();
     let mut chunk = [0; 16 * 1024];
     loop {
@@ -819,14 +1002,14 @@ fn observe(dir: &Dir, name: &str, owner: Owner, mode: u32, max: u64) -> R<Option
         hash.update(&chunk[..n]);
     }
     if input.limit() != 1 {
-        return Err(InstallError::Concurrent(format!(
-            "{name} changed size during verification"
-        )));
+        return Err(InstallError::Concurrent(
+            "transaction file changed size during verification".into(),
+        ));
     }
-    Ok(Some(FileEvidence::new(
-        st,
+    Ok(FileEvidence::new(
+        *st,
         ArtifactSha256::from_bytes(hash.finalize().into()),
-    )))
+    ))
 }
 
 fn validate_linux_staged(j: &JournalBody, staged: &LinuxStaged) -> R<()> {

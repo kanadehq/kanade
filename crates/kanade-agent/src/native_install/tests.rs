@@ -201,8 +201,23 @@ impl Fx {
         let raw = std::fs::read(self.roots.deploy_dir.join(JOURNAL_NAME)).ok()?;
         Some(JournalFile::parse(&raw).unwrap().body)
     }
+    /// Staging names other than the retained-entries quarantine.
     fn staging_entries(&self) -> Vec<String> {
-        names(&self.roots.install_dir.join(STAGING_DIR))
+        let mut v = names(&self.roots.install_dir.join(STAGING_DIR));
+        v.retain(|n| n != QUARANTINE_DIR);
+        v
+    }
+    fn staging_quarantine(&self) -> Vec<String> {
+        names(
+            &self
+                .roots
+                .install_dir
+                .join(STAGING_DIR)
+                .join(QUARANTINE_DIR),
+        )
+    }
+    fn deploy_quarantine(&self) -> Vec<String> {
+        names(&self.roots.deploy_dir.join(QUARANTINE_DIR))
     }
     fn backup(&self, name: &str) -> Option<Vec<u8>> {
         std::fs::read(self.roots.deploy_dir.join(BACKUP_DIR).join(name)).ok()
@@ -239,7 +254,8 @@ fn walk(dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
         let md = std::fs::symlink_metadata(&p).unwrap();
         if md.is_dir() {
             walk(&p, out);
-        } else if md.is_file() && !p.ends_with(JOURNAL_NAME) {
+        } else if md.is_file() && !p.ends_with(JOURNAL_NAME) && !p.ends_with("cli.journal.json.tmp")
+        {
             out.push((p.to_string_lossy().into_owned(), std::fs::read(&p).unwrap()));
         }
     }

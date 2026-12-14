@@ -325,6 +325,62 @@ impl Dir {
         Ok((file, st))
     }
 
+    /// Open an existing regular file for reading and writing without following
+    /// a link, returning the `fstat` of the *opened* descriptor.
+    pub fn open_rw(&self, name: &str) -> io::Result<(File, Stat)> {
+        let c = component(name)?;
+        // SAFETY: valid fd and name.
+        let fd = check(unsafe {
+            libc::openat(
+                self.raw(),
+                c.as_ptr(),
+                libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        })?;
+        // SAFETY: fd freshly opened.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let st = fstat_file(&file)?;
+        if st.kind != Kind::Regular {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a regular file",
+            ));
+        }
+        Ok((file, st))
+    }
+
+    /// Number of entries other than `.` and `..`.
+    pub fn count_entries(&self) -> io::Result<usize> {
+        // SAFETY: duplicating a valid fd; fdopendir takes ownership of the copy.
+        let fd = check(unsafe { libc::fcntl(self.raw(), libc::F_DUPFD_CLOEXEC, 0) })?;
+        // SAFETY: fd is a fresh directory descriptor.
+        let dir = unsafe { libc::fdopendir(fd) };
+        if dir.is_null() {
+            let e = io::Error::last_os_error();
+            // SAFETY: fdopendir failed, so the copy is still ours to close.
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        // SAFETY: dir is valid; the duplicate shares its offset with `self`.
+        unsafe { libc::rewinddir(dir) };
+        let mut count = 0;
+        loop {
+            // SAFETY: dir is valid until closedir.
+            let entry = unsafe { libc::readdir(dir) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: d_name is NUL-terminated.
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                count += 1;
+            }
+        }
+        // SAFETY: closes dir and the descriptor it owns.
+        unsafe { libc::closedir(dir) };
+        Ok(count)
+    }
+
     /// Read a whole regular file, at most `max` bytes, plus its `fstat`.
     pub fn read_file(&self, name: &str, max: u64) -> io::Result<(Vec<u8>, Stat)> {
         let (file, st) = self.open_read(name)?;
