@@ -1255,12 +1255,9 @@ fn terminal_conflicts_block_updates_but_not_verified_noop() {
                     }
                 }
                 let inode = path.symlink_metadata().unwrap().ino();
-                let conflict = Err(InstallError::StagingConflict(name.into()));
-                assert_eq!(inst(&fx, TARGETS[0]).recover_linux(), conflict);
-                assert_eq!(
-                    run(&fx, &inst(&fx, TARGETS[0]), &c),
-                    Err(conflict.unwrap_err())
-                );
+                let conflict = InstallError::StagingConflict(name.into());
+                assert_eq!(inst(&fx, TARGETS[0]).recover_linux(), Err(conflict.clone()));
+                assert_eq!(run(&fx, &inst(&fx, TARGETS[0]), &c), Err(conflict));
                 let result = run(&fx, &inst(&fx, TARGETS[0]), terminal.live(&a, &b)).unwrap();
                 assert_eq!(result.outcome, InstallOutcome::NoOp);
                 assert!(result.staging_cleanup.unwrap().contains(name));
