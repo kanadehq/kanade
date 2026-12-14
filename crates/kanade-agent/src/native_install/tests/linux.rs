@@ -2110,3 +2110,43 @@ fn a_saved_journal_copy_of_the_same_installation_in_the_shadow_is_kept_not_reuse
     assert_eq!(ino(&kept), saved_ino);
     assert_eq!(std::fs::read(&kept).unwrap(), copy);
 }
+
+#[test]
+fn a_journal_publication_whose_superseded_mark_fails_is_undone_not_left_ambiguous() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let target = CliTarget::LinuxX64;
+    let fx = Fx::new();
+    let a = build(&fx, target, "1.0.0").build();
+    let b = build(&fx, target, "2.0.0").build();
+    run(&fx, &inst(&fx, target), &a).unwrap();
+    let live_before = live_pair(&fx);
+    let armed = Arc::new(AtomicBool::new(false));
+    let failing = {
+        let armed = armed.clone();
+        inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| match p {
+            Point::BeforePhase(Phase::Committed) => {
+                armed.store(true, Ordering::SeqCst);
+                Fault::Pass
+            }
+            // Only the commit publication cannot be marked.
+            Point::MarkSuperseded if armed.swap(false, Ordering::SeqCst) => Fault::Errno(libc::EIO),
+            _ => Fault::Pass,
+        }))))
+    };
+    // The commit was not durably published as verified, so the update is
+    // treated as not committed and rolled back; nothing is left half-marked.
+    let err = run(&fx, &failing, &b).unwrap_err();
+    assert!(matches!(err, InstallError::RolledBack { .. }), "{err}");
+    assert_eq!(live_pair(&fx), live_before);
+    assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
+    // A later retry works, and damage after a verified commit is only reported.
+    assert_eq!(
+        run(&fx, &inst(&fx, target), &b).unwrap().outcome,
+        InstallOutcome::Updated
+    );
+    let shadow = fx.roots.deploy_dir.join("cli.journal.json.tmp");
+    assert_eq!(
+        std::fs::metadata(&shadow).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}

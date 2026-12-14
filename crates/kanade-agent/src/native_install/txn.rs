@@ -111,6 +111,8 @@ pub enum Point {
     BeforeJournalExchange,
     /// Immediately after the exchange, before the published inode is checked.
     AfterJournalExchange,
+    /// Before the displaced journal record is marked superseded.
+    MarkSuperseded,
     BeforeStageCapture,
     /// After a captured entry is verified, before it is emptied.
     BeforeQuarantineNeutralize,

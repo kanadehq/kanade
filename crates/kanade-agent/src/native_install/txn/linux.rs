@@ -362,19 +362,41 @@ impl Installer {
             ));
         }
         // The publication is verified: mark the previous record, now under the
-        // shadow name, as superseded. Until this mark exists the shadow is the
-        // evidence of an unverified exchange (see `restore_journal_from_shadow`).
-        // Best effort: an unmarked shadow is merely kept in quarantine later.
+        // shadow name, as superseded. Until the mark exists the shadow is the
+        // evidence of an unverified exchange (see `restore_journal_from_shadow`),
+        // so a mark that cannot be made must not be left behind as success: the
+        // exchange is undone and the previous record stays authoritative.
         if let Some(previous) = previous
-            && let Ok((old, st)) = ctx.deploy.open_rw(JOURNAL_TMP)
-            && [st.dev, st.ino] == [previous.dev, previous.ino]
-            && old
-                .set_permissions(std::fs::Permissions::from_mode(JOURNAL_SUPERSEDED_MODE))
-                .is_ok()
+            && let Err(e) = self.mark_superseded(ctx, previous)
         {
-            let _ = sync_fd(old.as_raw_fd());
+            if matches!(e, InstallError::Interrupted) {
+                return Err(e);
+            }
+            ctx.deploy
+                .rename_to(JOURNAL_TMP, &ctx.deploy, JOURNAL_NAME, RenameMode::Swap)
+                .and_then(|()| ctx.deploy.fsync())
+                .map_err(|e| io_err("undo unmarked journal publication", e))?;
+            return Err(e);
         }
         ctx.deploy.fsync().map_err(|e| io_err("journal sync", e))
+    }
+
+    /// Mark the displaced previous record, found under the shadow name, as
+    /// superseded. Only the very inode that was displaced is touched; if the
+    /// shadow was replaced meanwhile there is nothing of ours left to mark.
+    #[cfg(target_os = "linux")]
+    fn mark_superseded(&self, ctx: &Ctx, previous: Stat) -> R<()> {
+        let Ok((old, st)) = ctx.deploy.open_rw(JOURNAL_TMP) else {
+            return Ok(());
+        };
+        if [st.dev, st.ino] != [previous.dev, previous.ino] {
+            return Ok(());
+        }
+        self.hit(Point::MarkSuperseded)?;
+        old.set_permissions(std::fs::Permissions::from_mode(JOURNAL_SUPERSEDED_MODE))
+            .map_err(|e| io_err("mark superseded journal record", e))?;
+        let _ = sync_fd(old.as_raw_fd());
+        Ok(())
     }
 
     #[cfg(not(target_os = "linux"))]
