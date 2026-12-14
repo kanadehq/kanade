@@ -2,12 +2,14 @@
 //! original staging slot until the transaction is terminal. Reversing the
 //! exchange is itself restartable, even if both releases have identical bytes.
 
-use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::{io::Write, os::fd::AsRawFd};
 
 use sha2::{Digest, Sha256};
 
-use super::super::fs::{fstat_file, fstat_identity, sync_fd};
+#[cfg(target_os = "linux")]
+use super::super::fs::{fstat_file, sync_fd};
 use super::*;
 
 impl Installer {
@@ -79,9 +81,16 @@ impl Installer {
         Ok(())
     }
 
-    pub(super) fn clean_linux_terminal(&self, ctx: &Ctx, j: &mut JournalBody) -> R<()> {
+    pub(super) fn clean_linux_terminal(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
+        // Never rewrite a durable terminal record: it is the evidence for
+        // retrying cleanup, and no journal temporary file is needed.
         self.clean_verified_linux_staging(ctx, j)
-            .map_err(|e| self.freeze(ctx, j, "cannot safely clean up Linux staging", &e))
+            .map_err(|e| match e {
+                InstallError::Interrupted => e,
+                _ => InstallError::RecoveryRequired(format!(
+                    "cannot safely clean up Linux staging: {e}"
+                )),
+            })
     }
 
     fn clean_verified_linux_staging(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
@@ -128,18 +137,18 @@ impl Installer {
         };
         let binary = Pair::binary(ctx);
         let receipt = Pair::receipt(ctx);
-        let binary_id = binary.cleanup_id(bin_expected.as_ref())?;
-        let receipt_id = receipt.cleanup_id(receipt_expected.as_ref())?;
-        for (pair, id) in [(receipt, receipt_id), (binary, binary_id)] {
-            if let Some(id) = id {
-                pair.unlink_stage(id)?;
-            }
-            // Absence may be from a crash after unlink but before fsync.
-            pair.staged
-                .fsync()
-                .map_err(|e| io_err("sync staging cleanup", e))?;
+        let bin_capture = format!("{STAGED}.cleanup-{}", j.txn_id);
+        let receipt_capture = format!("{RECEIPT_TMP}.cleanup-{}", j.txn_id);
+        // Check both slots before moving either. Recheck the inode actually
+        // captured by rename, not the inode previously observed at the source.
+        for (pair, capture, expected) in [
+            (&receipt, &receipt_capture, receipt_expected.as_ref()),
+            (&binary, &bin_capture, bin_expected.as_ref()),
+        ] {
+            pair.check_cleanup(capture, expected)?;
         }
-        Ok(())
+        receipt.clean_stage(self, &receipt_capture, receipt_expected.as_ref())?;
+        binary.clean_stage(self, &bin_capture, bin_expected.as_ref())
     }
 
     pub(super) fn prepare_linux_swap(
@@ -167,16 +176,13 @@ impl Installer {
         self.write_journal(ctx, j)?;
 
         let new_raw = Receipt::new(j.new_receipt.clone()).to_bytes();
-        let created_receipt = self.write_linux_staged_receipt(ctx, &new_raw)?;
+        let created_receipt = self.write_linux_staged_receipt(ctx, j, &new_raw)?;
         let receipt = Pair::receipt(ctx);
         let new_receipt = receipt
             .verify_stage(created_receipt, digest(&new_raw), new_raw.len())?
             .ok_or_else(|| {
                 InstallError::Inconsistent("staged receipt failed verification".into())
             })?;
-        if let Some(staged) = j.linux_staged.as_mut() {
-            staged.new_receipt = Some(new_receipt.clone());
-        }
         let old_receipt = receipt.observe(&ctx.deploy, RECEIPT_NAME)?;
         if old_receipt.as_ref().map(|r| r.sha256) != receipt_raw.map(digest) {
             return Err(InstallError::Concurrent(
@@ -192,32 +198,39 @@ impl Installer {
         Ok(())
     }
 
-    fn write_linux_staged_receipt(&self, ctx: &Ctx, bytes: &[u8]) -> R<Stat> {
+    #[cfg(target_os = "linux")]
+    fn write_linux_staged_receipt(&self, ctx: &Ctx, j: &mut JournalBody, bytes: &[u8]) -> R<Stat> {
         let mut file = ctx
             .deploy
-            .create_new(RECEIPT_TMP, 0o600, ctx.owner)
+            .create_unnamed(0o600, ctx.owner)
             .map_err(|e| io_err("stage receipt", e))?;
-        let res = (|| -> R<Stat> {
-            self.hit(Point::StageReceipt)?;
-            file.write_all(bytes)
-                .and_then(|_| sync_fd(file.as_raw_fd()))
-                .and_then(|_| ctx.deploy.fsync())
-                .and_then(|_| fstat_file(&file))
-                .map_err(|e| io_err("stage receipt", e))
-        })();
-        if let Err(err) = res {
-            // Stop dead on Crash (no cleanup). On an I/O failure, only unlink
-            // RECEIPT_TMP if the directory entry still matches the open
-            // descriptor we exclusively created.
-            if !matches!(err, InstallError::Interrupted)
-                && let Ok(st) = fstat_identity(&file)
-                && ctx.deploy.unlink_if_same(RECEIPT_TMP, &st).unwrap_or(false)
-            {
-                let _ = ctx.deploy.fsync();
-            }
-            return Err(err);
-        }
-        res
+        self.hit(Point::StageReceipt)?;
+        file.write_all(bytes)
+            .and_then(|_| sync_fd(file.as_raw_fd()))
+            .map_err(|e| io_err("stage receipt", e))?;
+        let created = fstat_file(&file).map_err(|e| io_err("stat staged receipt", e))?;
+        // A failed write leaves no name to unlink. If publication succeeds
+        // but a later operation fails, recovery already knows this inode.
+        j.linux_staged
+            .as_mut()
+            .expect("binary evidence recorded")
+            .new_receipt = Some(FileEvidence::new(created, digest(bytes)));
+        self.write_journal(ctx, j)?;
+        ctx.deploy
+            .publish_unnamed(&file, RECEIPT_TMP)
+            .map_err(|e| io_err("publish staged receipt", e))?;
+        self.hit(Point::AfterStageReceiptPublish)?;
+        ctx.deploy
+            .fsync()
+            .map_err(|e| io_err("sync staged receipt", e))?;
+        Ok(created)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn write_linux_staged_receipt(&self, _: &Ctx, _: &mut JournalBody, _: &[u8]) -> R<Stat> {
+        Err(InstallError::Unsupported(
+            "Linux receipt staging requires Linux".into(),
+        ))
     }
 
     pub(super) fn linux_before_swap(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
@@ -314,8 +327,7 @@ impl Installer {
                 .and_then(|_| ctx.staging.fsync())
                 .and_then(|_| ctx.deploy.fsync())
                 .map_err(|e| io_err("sync restored pair", e))?;
-            self.persist(ctx, j, Phase::RolledBack)?;
-            self.clean_verified_linux_staging(ctx, j)
+            self.persist(ctx, j, Phase::RolledBack)
         })();
         restore.map_err(|e| match e {
             InstallError::Interrupted => RollbackStop::Crash,
@@ -388,23 +400,82 @@ impl<'a> Pair<'a> {
             }))
     }
 
-    fn cleanup_id(&self, expected: Option<&FileEvidence>) -> R<Option<[u64; 2]>> {
-        match self.observe(self.staged, self.staged_name)? {
-            None => Ok(None),
-            Some(found) if Some(&found) == expected => Ok(Some(found.id)),
-            Some(_) => Err(self.unidentified_stage()),
-        }
-    }
-
-    fn unlink_stage(&self, id: [u64; 2]) -> R<()> {
-        if !self
-            .staged
-            .unlink_if_file_id(self.staged_name, id)
-            .map_err(|e| io_err("clean transaction stage", e))?
+    fn check_cleanup(&self, capture: &str, expected: Option<&FileEvidence>) -> R<()> {
+        let stage = self.observe(self.staged, self.staged_name)?;
+        let captured = self.observe(self.staged, capture)?;
+        if (stage.is_some() && captured.is_some())
+            || stage
+                .as_ref()
+                .or(captured.as_ref())
+                .is_some_and(|found| Some(found) != expected)
         {
             return Err(self.unidentified_stage());
         }
         Ok(())
+    }
+
+    fn clean_stage(
+        &self,
+        installer: &Installer,
+        capture: &str,
+        expected: Option<&FileEvidence>,
+    ) -> R<()> {
+        let mut moved = false;
+        if self
+            .staged
+            .stat(self.staged_name)
+            .map_err(|e| io_err("inspect stage", e))?
+            .is_some()
+        {
+            installer.hit(Point::BeforeStageCapture)?;
+            // Never unlink the shared staging name. Capture its current entry
+            // in the transaction's private cleanup slot, without replacement.
+            self.staged
+                .rename_to(
+                    self.staged_name,
+                    self.staged,
+                    capture,
+                    RenameMode::NoReplace,
+                )
+                .map_err(|e| io_err("capture stage for cleanup", e))?;
+            moved = true;
+        }
+        if self
+            .staged
+            .stat(capture)
+            .map_err(|e| io_err("inspect captured stage", e))?
+            .is_some()
+        {
+            installer.hit(Point::BeforeCapturedStageUnlink)?;
+            match self.observe(self.staged, capture) {
+                Ok(Some(found)) if Some(&found) == expected => {
+                    self.staged
+                        .unlink(capture)
+                        .map_err(|e| io_err("clean captured stage", e))?;
+                }
+                _ => {
+                    if moved {
+                        // Put a raced replacement back, but never overwrite a
+                        // new occupant. On conflict both names remain intact.
+                        self.staged
+                            .rename_to(
+                                capture,
+                                self.staged,
+                                self.staged_name,
+                                RenameMode::NoReplace,
+                            )
+                            .and_then(|()| self.staged.fsync())
+                            .map_err(|e| io_err("restore unidentified captured stage", e))?;
+                    }
+                    return Err(self.unidentified_stage());
+                }
+            }
+        }
+        self.check_cleanup(capture, None)?;
+        // Absence may be from a crash after unlink but before fsync.
+        self.staged
+            .fsync()
+            .map_err(|e| io_err("sync staging cleanup", e))
     }
 
     fn unidentified_stage(&self) -> InstallError {

@@ -374,6 +374,50 @@ impl Dir {
         Ok(file)
     }
 
+    /// Create a file without a directory entry. Until it is published, dropping
+    /// the descriptor (including on process death) is enough to discard it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn create_unnamed(&self, mode: u32, owner: Owner) -> io::Result<File> {
+        // SAFETY: dirfd is valid, and O_TMPFILE takes a mode argument.
+        let fd = check(unsafe {
+            libc::openat(
+                self.raw(),
+                c".".as_ptr(),
+                libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        })?;
+        // SAFETY: fd freshly opened.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let st = fstat_identity(&file)?;
+        // SAFETY: valid fd.
+        if st.uid != owner.uid || st.gid != owner.gid {
+            check(unsafe { libc::fchown(fd, owner.uid, owner.gid) })?;
+        }
+        check(unsafe { libc::fchmod(fd, mode as libc::mode_t) })?;
+        Ok(file)
+    }
+
+    /// Publish an open O_TMPFILE without replacing any existing entry.
+    #[cfg(target_os = "linux")]
+    pub(super) fn publish_unnamed(&self, file: &File, name: &str) -> io::Result<()> {
+        let name = component(name)?;
+        // Follow only our own procfs descriptor link. Unlike AT_EMPTY_PATH,
+        // this also works without CAP_DAC_READ_SEARCH.
+        let source = cstr(&format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        // SAFETY: valid dirfd and C strings; file keeps the source fd open.
+        check(unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                self.raw(),
+                name.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        })
+        .map(|_| ())
+    }
+
     /// Write `bytes` to a brand-new file, flush it, and return the `fstat` of
     /// the created descriptor. On write/sync failure, removes `name` only while
     /// the descriptor is still open and still refers to `name`.

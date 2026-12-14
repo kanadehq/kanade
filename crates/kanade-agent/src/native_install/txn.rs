@@ -59,6 +59,9 @@ pub enum Point {
     AfterPhase(Phase),
     StageWrite,
     StageReceipt,
+    AfterStageReceiptPublish,
+    BeforeStageCapture,
+    BeforeCapturedStageUnlink,
     BackupWrite,
     Swap,
     SwapBack,
@@ -657,9 +660,14 @@ impl Installer {
             Err(Stop::Frozen(e)) => Err(e),
             Err(Stop::Crash) => Err(InstallError::Interrupted),
             Err(Stop::Failed(e)) => match self.rollback(ctx, &mut j) {
-                Ok(()) => Err(InstallError::RolledBack {
-                    cause: e.to_string(),
-                }),
+                Ok(()) => {
+                    if self.target.is_linux() {
+                        self.clean_linux_terminal(ctx, &j)?;
+                    }
+                    Err(InstallError::RolledBack {
+                        cause: e.to_string(),
+                    })
+                }
                 Err(RollbackStop::Crash) => Err(InstallError::Interrupted),
                 Err(RollbackStop::Failed(why)) => Err(self.freeze(ctx, &mut j, &why, &e)),
             },
@@ -1252,7 +1260,7 @@ impl Installer {
         match j.phase {
             Phase::Committed | Phase::RolledBack | Phase::Abandoned => {
                 if self.target.is_linux() {
-                    self.clean_linux_terminal(ctx, &mut j)?;
+                    self.clean_linux_terminal(ctx, &j)?;
                 }
                 return Ok(None);
             }
@@ -1285,9 +1293,12 @@ impl Installer {
         }
         if self.target.is_linux() && j.phase.may_have_changed_install() {
             return match self.rollback(ctx, &mut j) {
-                Ok(()) => Ok(Some(
-                    "an interrupted Linux CLI transaction was rolled back".into(),
-                )),
+                Ok(()) => {
+                    self.clean_linux_terminal(ctx, &j)?;
+                    Ok(Some(
+                        "an interrupted Linux CLI transaction was rolled back".into(),
+                    ))
+                }
                 Err(RollbackStop::Crash) => Err(InstallError::Interrupted),
                 Err(RollbackStop::Failed(why)) => Err(self.freeze(ctx, &mut j, &why, &cause)),
             };
@@ -1324,7 +1335,7 @@ impl Installer {
             j.note = Some("interrupted before the install path was touched".into());
             self.persist(ctx, &mut j, Phase::Abandoned)?;
             if self.target.is_linux() {
-                self.clean_linux_terminal(ctx, &mut j)?;
+                self.clean_linux_terminal(ctx, &j)?;
             }
             return Ok(Some(
                 "an interrupted install that had not changed anything was abandoned".into(),
