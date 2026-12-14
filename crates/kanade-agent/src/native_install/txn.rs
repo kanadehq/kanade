@@ -45,7 +45,10 @@
 //! atomic exchange, so the previous record always exists under one of the two
 //! names. After the exchange the published inode must be the one that was
 //! written; if not, the exchange is reversed and the previous record is
-//! authoritative again.
+//! authoritative again. If the process dies between the exchange and that
+//! check, the next read finds an unreadable journal and a complete record of
+//! this installation in the shadow, and exchanges them back. An install
+//! refuses to start when a quarantine has too little room left for it.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -70,6 +73,8 @@ pub const BACKUP_DIR: &str = "backup";
 pub const QUARANTINE_DIR: &str = "quarantine";
 /// Most entries a quarantine directory holds before the installer fails closed.
 const QUARANTINE_CAPACITY: usize = 512;
+/// Entries one install may add to a quarantine; free room is checked up front.
+const QUARANTINE_RESERVE: usize = 4;
 const RECEIPT_TMP: &str = "cli.receipt.json.tmp";
 const JOURNAL_TMP: &str = "cli.journal.json.tmp";
 const STAGED: &str = "kanade.new";
@@ -102,6 +107,10 @@ pub enum Point {
     JournalWrite,
     /// After the next journal record is complete, before it is published.
     BeforeJournalPublish,
+    /// After the shadow was checked, immediately before the exchange.
+    BeforeJournalExchange,
+    /// Immediately after the exchange, before the published inode is checked.
+    AfterJournalExchange,
     BeforeStageCapture,
     /// After a captured entry is verified, before it is emptied.
     BeforeQuarantineNeutralize,
@@ -610,6 +619,21 @@ impl Installer {
     }
 
     fn read_journal(&self, deploy: &Dir) -> R<Option<JournalBody>> {
+        match self.read_journal_once(deploy) {
+            Err(InstallError::JournalCorrupt(why)) if self.target.is_linux() => {
+                // An interrupted exchange can leave a substituted file under
+                // the journal name and the previous record under the shadow.
+                if self.restore_journal_from_shadow(deploy)? {
+                    self.read_journal_once(deploy)
+                } else {
+                    Err(InstallError::JournalCorrupt(why))
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn read_journal_once(&self, deploy: &Dir) -> R<Option<JournalBody>> {
         match deploy
             .stat(JOURNAL_NAME)
             .map_err(|e| io_err("stat journal", e))?
@@ -666,6 +690,11 @@ impl Installer {
         receipt_raw: Option<Vec<u8>>,
         adopted_from: Option<ExistingObservation>,
     ) -> R<InstallReport> {
+        if self.target.is_linux() {
+            // Nothing has changed yet: refuse here rather than discover a
+            // full quarantine after the live pair was already replaced.
+            self.preflight_quarantine(ctx)?;
+        }
         let new_body = ReceiptBody {
             schema: RECEIPT_SCHEMA,
             identity: pkg.spec.artifact_identity.clone(),

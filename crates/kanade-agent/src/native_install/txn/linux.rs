@@ -170,6 +170,68 @@ impl Installer {
             .map_err(|e| io_err("move unknown entry into quarantine", e))
     }
 
+    /// A record that belongs to this installer's target and install path.
+    fn is_installation_record(&self, j: &JournalBody) -> bool {
+        self.target.matches(&j.new_receipt.identity)
+            && j.new_receipt.install_path == self.install_path().to_string_lossy()
+            && j.new_receipt.uid == self.roots.owner.uid
+            && j.new_receipt.gid == self.roots.owner.gid
+    }
+
+    /// The journal name holds something unreadable. If the shadow holds a
+    /// complete record of this installation (the previous record, after an
+    /// exchange that was interrupted), exchange them back: the previous record
+    /// is authoritative again and the unreadable file is kept under the
+    /// shadow name.
+    pub(super) fn restore_journal_from_shadow(&self, deploy: &Dir) -> R<bool> {
+        let Ok((file, st)) = deploy.open_read(JOURNAL_TMP) else {
+            return Ok(false);
+        };
+        if st.uid != self.roots.owner.uid
+            || st.gid != self.roots.owner.gid
+            || st.mode != 0o600
+            || st.nlink != 1
+            || st.size > MAX_STATE_FILE_BYTES
+        {
+            return Ok(false);
+        }
+        let mut raw = Vec::new();
+        if Read::take(&file, MAX_STATE_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+            || !JournalFile::parse(&raw)
+                .is_ok_and(|record| self.is_installation_record(&record.body))
+        {
+            return Ok(false);
+        }
+        deploy
+            .rename_to(JOURNAL_TMP, deploy, JOURNAL_NAME, RenameMode::Swap)
+            .and_then(|()| deploy.fsync())
+            .map_err(|e| io_err("restore previous journal record", e))?;
+        Ok(true)
+    }
+
+    /// Refuse to start an install whose cleanup could not be accommodated:
+    /// an update adds a handful of entries to each quarantine, and finding
+    /// one full only after the live pair changed would be too late.
+    pub(super) fn preflight_quarantine(&self, ctx: &Ctx) -> R<()> {
+        for parent in [&ctx.staging, &ctx.deploy] {
+            if let Some(qd) = self.open_quarantine(parent, ctx.owner, false)? {
+                let held = qd
+                    .count_entries()
+                    .map_err(|e| io_err("count quarantine", e))?;
+                if held + QUARANTINE_RESERVE > QUARANTINE_CAPACITY {
+                    return Err(InstallError::RecoveryRequired(format!(
+                        "the {QUARANTINE_DIR} directory is nearly full ({held} of \
+                         {QUARANTINE_CAPACITY} entries); an operator must inspect and remove \
+                         entries from it while no install is running"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The shadow file the next journal record is written to: a previous
     /// complete record is reused in place through its descriptor; an absent
     /// shadow is created exclusively; anything else is kept whole in
@@ -199,7 +261,8 @@ impl Installer {
                     if Read::take(&file, MAX_STATE_FILE_BYTES + 1)
                         .read_to_end(&mut raw)
                         .is_ok()
-                        && JournalFile::parse(&raw).is_ok()
+                        && JournalFile::parse(&raw)
+                            .is_ok_and(|record| self.is_installation_record(&record.body))
                     {
                         return Ok(file);
                     }
@@ -235,6 +298,21 @@ impl Installer {
             .map_err(|e| io_err("stat journal", e))?
             .is_some();
         self.hit(Point::BeforeJournalPublish)?;
+        let still_ours = ctx
+            .deploy
+            .stat(JOURNAL_TMP)
+            .map_err(|e| io_err("stat journal shadow", e))?
+            .is_some_and(|p| {
+                p.kind == Kind::Regular && [p.dev, p.ino] == [written.dev, written.ino]
+            });
+        if !still_ours {
+            return Err(InstallError::Concurrent(
+                "the journal temporary path was replaced before publication; the previous \
+                 record stays authoritative and the replacement was retained"
+                    .into(),
+            ));
+        }
+        self.hit(Point::BeforeJournalExchange)?;
         let mode = if had_previous {
             RenameMode::Swap
         } else {
@@ -243,6 +321,7 @@ impl Installer {
         ctx.deploy
             .rename_to(JOURNAL_TMP, &ctx.deploy, JOURNAL_NAME, mode)
             .map_err(|e| io_err("journal commit", e))?;
+        self.hit(Point::AfterJournalExchange)?;
         let published = ctx
             .deploy
             .stat(JOURNAL_NAME)
