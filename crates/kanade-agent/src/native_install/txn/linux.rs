@@ -9,7 +9,7 @@ use std::{io::Write, os::fd::AsRawFd};
 use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "linux")]
-use super::super::fs::{fstat_file, fstat_identity, sync_fd};
+use super::super::fs::{fstat_file, sync_fd};
 use super::*;
 
 impl Installer {
@@ -121,18 +121,17 @@ impl Installer {
         cleared.linux_staged = None;
         self.hit(Point::ClearCleanupEvidence)?;
         let bytes = JournalFile::new(cleared).to_bytes();
-        // Exclusive create: an existing journal temporary file is never
-        // removed or reused, whatever it contains, so there is no check
-        // between which a foreign file could appear. It simply defers the
-        // clearing; the evidence stays valid for this and the previous
-        // installer's recovery alike.
-        match ctx.deploy.write_new(JOURNAL_TMP, &bytes, 0o600, ctx.owner) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-            Err(e) => return Err(io_err("journal write", e)),
-        }
+        // A fresh exclusive name for every attempt: the shared journal
+        // temporary file is never touched, so foreign files there are left
+        // alone, and a file left by an interrupted attempt cannot block the
+        // next one. Such a leftover is inert; only the rename publishes.
+        let tmp = format!("cli.journal.json.clear-{}", uuid::Uuid::new_v4());
         ctx.deploy
-            .rename_to(JOURNAL_TMP, &ctx.deploy, JOURNAL_NAME, RenameMode::Replace)
+            .write_new(&tmp, &bytes, 0o600, ctx.owner)
+            .map_err(|e| io_err("journal write", e))?;
+        self.hit(Point::ClearCleanupEvidenceCommit)?;
+        ctx.deploy
+            .rename_to(&tmp, &ctx.deploy, JOURNAL_NAME, RenameMode::Replace)
             .map_err(|e| io_err("journal commit", e))?;
         ctx.deploy.fsync().map_err(|e| io_err("journal sync", e))
     }
@@ -334,9 +333,11 @@ impl Installer {
     /// file. The receipt is written under a name unique to this transaction,
     /// verified by content, journaled, and only then published under the
     /// shared staging name by a rename that never replaces. A failed or
-    /// partial write is therefore never journaled and never occupies the
-    /// shared name; if it also cannot be removed, the residue is preserved as
-    /// unproved and a later attempt (a new transaction) is unaffected.
+    /// partial write is never journaled, never occupies the shared name, and
+    /// is never deleted here: an unproved residue under this attempt's own
+    /// name is preserved, and a later attempt (a new transaction) is
+    /// unaffected by it. Only a verified, journaled part is removed later,
+    /// by terminal cleanup.
     #[cfg(target_os = "linux")]
     fn stage_named_receipt(&self, ctx: &Ctx, j: &mut JournalBody, bytes: &[u8]) -> R<Stat> {
         let part = receipt_part_name(&j.txn_id);
@@ -354,10 +355,7 @@ impl Installer {
                 .map_err(|e| io_err("stage receipt", e))?;
             fstat_file(&file).map_err(|e| io_err("stat staged receipt", e))
         })();
-        let created = match written {
-            Ok(created) => created,
-            Err(e) => return Err(self.discard_named_receipt(ctx, &file, &part, e)),
-        };
+        let created = written?;
         // Only content proved byte-for-byte on this very inode is journaled.
         let verified = Pair::receipt(ctx).observe(&ctx.deploy, &part);
         let evidence = match verified {
@@ -369,17 +367,16 @@ impl Installer {
                 found
             }
             _ => {
-                let e = InstallError::Inconsistent("staged receipt failed verification".into());
-                return Err(self.discard_named_receipt(ctx, &file, &part, e));
+                return Err(InstallError::Inconsistent(
+                    "staged receipt failed verification".into(),
+                ));
             }
         };
         j.linux_staged
             .as_mut()
             .expect("binary evidence recorded")
             .new_receipt = Some(evidence);
-        if let Err(e) = self.write_journal(ctx, j) {
-            return Err(self.discard_named_receipt(ctx, &file, &part, e));
-        }
+        self.write_journal(ctx, j)?;
         ctx.deploy
             .rename_to(&part, &ctx.deploy, RECEIPT_TMP, RenameMode::NoReplace)
             .map_err(|e| io_err("publish staged receipt", e))?;
@@ -388,32 +385,6 @@ impl Installer {
             .fsync()
             .map_err(|e| io_err("sync staged receipt", e))?;
         Ok(created)
-    }
-
-    /// Best-effort removal of the file this call created, only while the open
-    /// descriptor still matches the name. A failure leaves the residue in
-    /// place, unjournaled; it is never treated as owned later.
-    #[cfg(target_os = "linux")]
-    fn discard_named_receipt(
-        &self,
-        ctx: &Ctx,
-        file: &std::fs::File,
-        part: &str,
-        cause: InstallError,
-    ) -> InstallError {
-        if matches!(cause, InstallError::Interrupted) {
-            return cause;
-        }
-        match self.hit(Point::NamedReceiptCleanup) {
-            Err(InstallError::Interrupted) => return InstallError::Interrupted,
-            Err(_) => {}
-            Ok(()) => {
-                if let Ok(st) = fstat_identity(file) {
-                    let _ = ctx.deploy.unlink_if_same(part, &st);
-                }
-            }
-        }
-        cause
     }
 
     #[cfg(not(target_os = "linux"))]

@@ -1405,9 +1405,9 @@ fn forced_named_receipt_fallback_isolates_failed_attempts_and_allows_retry() {
         run(&fx, &inst(&fx, target), &a).unwrap();
         let live_before = live_pair(&fx);
 
-        // A partial named write, then a failure to remove it as well.
+        // A partial named write.
         let failing = inst(&fx, target).with_faults(Box::new(forced_named(|p| match p {
-            Point::NamedReceiptWrite | Point::NamedReceiptCleanup => Fault::Errno(libc::EIO),
+            Point::NamedReceiptWrite => Fault::Errno(libc::EIO),
             _ => Fault::Pass,
         })));
         assert!(run(&fx, &failing, &b).is_err());
@@ -1612,9 +1612,10 @@ fn terminal_cleanup_does_not_need_the_backup_directory_but_rollback_does() {
 }
 
 #[test]
-fn cleanup_only_journal_evidence_is_dropped_only_after_cleanup_and_never_over_a_foreign_temp() {
+fn cleanup_only_journal_evidence_is_dropped_after_cleanup_resumably_and_beside_foreign_temp_files()
+{
     let target = CliTarget::LinuxX64;
-    for case in ["fault", "foreign_tmp", "identical_foreign_tmp"] {
+    for case in ["fault", "crash", "foreign_tmp", "identical_foreign_tmp"] {
         let fx = Fx::new();
         let a = build(&fx, target, "1.0.0").build();
         let b = build(&fx, target, "2.0.0").build();
@@ -1627,6 +1628,7 @@ fn cleanup_only_journal_evidence_is_dropped_only_after_cleanup_and_never_over_a_
             match p {
                 Point::StageReceipt => return Fault::Errno(ENOSPC),
                 Point::ClearCleanupEvidence if case == "fault" => return Fault::Errno(libc::EIO),
+                Point::ClearCleanupEvidenceCommit if case == "crash" => return Fault::Crash,
                 Point::ClearCleanupEvidence if case == "identical_foreign_tmp" => {
                     // Byte-for-byte what the cleared journal would contain.
                     let mut body = JournalFile::parse(&std::fs::read(&journal_hook).unwrap())
@@ -1635,36 +1637,39 @@ fn cleanup_only_journal_evidence_is_dropped_only_after_cleanup_and_never_over_a_
                     body.linux_staged = None;
                     std::fs::write(&tmp_hook, JournalFile::new(body).to_bytes()).unwrap();
                 }
-                Point::ClearCleanupEvidence => {
+                Point::ClearCleanupEvidence if case == "foreign_tmp" => {
                     std::fs::write(&tmp_hook, b"unrelated journal temporary file").unwrap();
                 }
                 _ => {}
             }
             Fault::Pass
         }))));
-        assert!(run(&fx, &failing, &b).is_err());
-        // Everything it named is gone, but the evidence could not be dropped.
+        let res = run(&fx, &failing, &b);
+        assert!(res.is_err());
         let journal = fx.journal().unwrap();
         assert_eq!(journal.phase, Phase::Abandoned);
-        assert!(journal.linux_staged.is_some());
         assert!(fx.staging_entries().is_empty());
         assert_eq!(live_pair(&fx), live_before);
+        let foreign = case.ends_with("foreign_tmp");
+        let tmp_state = foreign.then(|| (ino(&tmp), std::fs::read(&tmp).unwrap()));
 
         let fresh = inst(&fx, target);
-        if case != "fault" {
-            let tmp_ino = ino(&tmp);
-            let tmp_bytes = std::fs::read(&tmp).unwrap();
-            assert_eq!(fresh.recover_linux().unwrap(), None);
-            assert!(fx.journal().unwrap().linux_staged.is_some());
-            assert_eq!(ino(&tmp), tmp_ino);
-            assert_eq!(std::fs::read(&tmp).unwrap(), tmp_bytes);
-            std::fs::remove_file(&tmp).unwrap();
+        if matches!(case, "fault" | "crash") {
+            // Everything it named is gone, but the evidence could not be
+            // dropped; an interrupted attempt must not block the next one.
+            assert!(journal.linux_staged.is_some(), "{case}");
+            assert_eq!(fresh.recover_linux().unwrap(), None, "{case}");
+        } else {
+            // A foreign journal temporary file neither blocks nor is touched.
+            assert!(journal.linux_staged.is_none(), "{case}");
         }
-        assert_eq!(fresh.recover_linux().unwrap(), None);
         let raw = std::fs::read(fx.roots.deploy_dir.join(JOURNAL_NAME)).unwrap();
         assert!(!String::from_utf8(raw).unwrap().contains("linux_staged"));
         assert_eq!(fx.journal().unwrap().phase, Phase::Abandoned);
-        assert!(!tmp.exists());
+        if let Some(state) = tmp_state {
+            assert_eq!((ino(&tmp), std::fs::read(&tmp).unwrap()), state);
+        }
+        assert_eq!(fresh.recover_linux().unwrap(), None);
         assert_eq!(live_pair(&fx), live_before);
         assert_eq!(
             run(&fx, &fresh, &b).unwrap().outcome,
@@ -1686,7 +1691,7 @@ fn unpublishable_unnamed_receipt_does_not_leave_stale_evidence_that_blocks_the_n
         // fails part-way and cannot clean up after itself.
         let failing = inst(&fx, target).with_faults(Box::new(Hook(Box::new(|p| match p {
             Point::PublishUnnamedReceipt => Fault::Errno(libc::ENOENT),
-            Point::NamedReceiptWrite | Point::NamedReceiptCleanup => Fault::Errno(libc::EIO),
+            Point::NamedReceiptWrite => Fault::Errno(libc::EIO),
             _ => Fault::Pass,
         }))));
         assert!(run(&fx, &failing, &b).is_err());

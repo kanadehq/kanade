@@ -65,11 +65,11 @@ pub enum Point {
     PublishUnnamedReceipt,
     /// Between the two halves of a named receipt write.
     NamedReceiptWrite,
-    /// Before a failed named receipt write is removed.
-    NamedReceiptCleanup,
     AfterStageReceiptPublish,
     /// Before cleanup-only journal evidence is dropped from a terminal journal.
     ClearCleanupEvidence,
+    /// After the cleared journal is written, before it replaces the journal.
+    ClearCleanupEvidenceCommit,
     BeforeStageCapture,
     BeforeCapturedStageUnlink,
     BackupWrite,
