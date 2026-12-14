@@ -402,11 +402,11 @@ impl Dir {
     #[cfg(target_os = "linux")]
     pub(super) fn publish_unnamed(&self, file: &File, name: &str) -> io::Result<()> {
         let name = component(name)?;
-        // Follow only our own procfs descriptor link. Unlike AT_EMPTY_PATH,
-        // this also works without CAP_DAC_READ_SEARCH.
+        // Prefer our own procfs descriptor link: it works without
+        // CAP_DAC_READ_SEARCH.
         let source = cstr(&format!("/proc/self/fd/{}", file.as_raw_fd()))?;
         // SAFETY: valid dirfd and C strings; file keeps the source fd open.
-        check(unsafe {
+        let via_proc = check(unsafe {
             libc::linkat(
                 libc::AT_FDCWD,
                 source.as_ptr(),
@@ -414,8 +414,34 @@ impl Dir {
                 name.as_ptr(),
                 libc::AT_SYMLINK_FOLLOW,
             )
-        })
-        .map(|_| ())
+        });
+        match via_proc {
+            Ok(_) => Ok(()),
+            // procfs is not mounted (e.g. a chroot): link the descriptor
+            // directly, which needs CAP_DAC_READ_SEARCH instead.
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                // SAFETY: valid fds and C strings; empty path + AT_EMPTY_PATH
+                // names the open descriptor itself.
+                check(unsafe {
+                    libc::linkat(
+                        file.as_raw_fd(),
+                        c"".as_ptr(),
+                        self.raw(),
+                        name.as_ptr(),
+                        libc::AT_EMPTY_PATH,
+                    )
+                })
+                .map(|_| ())
+                .map_err(|fallback| {
+                    if fallback.raw_os_error() == Some(libc::ENOENT) {
+                        e
+                    } else {
+                        fallback
+                    }
+                })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Write `bytes` to a brand-new file, flush it, and return the `fstat` of
