@@ -1985,3 +1985,34 @@ fn a_journal_copy_of_another_installation_in_the_shadow_is_kept_not_reused() {
     assert_eq!(std::fs::read(&kept).unwrap(), copy);
     assert_ne!(live_pair(&fx), live_before);
 }
+
+#[test]
+fn a_damaged_committed_journal_is_reported_and_never_turned_back_into_a_rollback() {
+    for target in TARGETS {
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        run(&fx, &inst(&fx, target), &a).unwrap();
+        run(&fx, &inst(&fx, target), &b).unwrap();
+        // The shadow now holds the pre-commit record of the update.
+        let shadow = fx.roots.deploy_dir.join("cli.journal.json.tmp");
+        let previous = JournalFile::parse(&std::fs::read(&shadow).unwrap())
+            .unwrap()
+            .body;
+        assert!(!previous.phase.is_terminal());
+        let journal_path = fx.roots.deploy_dir.join(JOURNAL_NAME);
+        std::fs::write(&journal_path, b"damaged").unwrap();
+        std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let live_before = live_pair(&fx);
+
+        for _ in 0..2 {
+            assert!(matches!(
+                inst(&fx, target).recover_linux(),
+                Err(InstallError::JournalCorrupt(_))
+            ));
+            assert_eq!(std::fs::read(&journal_path).unwrap(), b"damaged");
+            assert_eq!(live_pair(&fx), live_before);
+        }
+        assert_eq!(fx.exe().unwrap(), b.binary);
+    }
+}

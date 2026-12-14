@@ -179,10 +179,11 @@ impl Installer {
     }
 
     /// The journal name holds something unreadable. If the shadow holds a
-    /// complete record of this installation (the previous record, after an
-    /// exchange that was interrupted), exchange them back: the previous record
-    /// is authoritative again and the unreadable file is kept under the
-    /// shadow name.
+    /// complete, terminal record of this installation (the previous record,
+    /// after an exchange that was interrupted), exchange them back: that
+    /// record is authoritative again and the unreadable file is kept under the
+    /// shadow name. A non-terminal shadow is never adopted; the corruption is
+    /// reported and the live pair left alone.
     pub(super) fn restore_journal_from_shadow(&self, deploy: &Dir) -> R<bool> {
         let Ok((file, st)) = deploy.open_read(JOURNAL_TMP) else {
             return Ok(false);
@@ -199,8 +200,16 @@ impl Installer {
         if Read::take(&file, MAX_STATE_FILE_BYTES + 1)
             .read_to_end(&mut raw)
             .is_err()
-            || !JournalFile::parse(&raw)
-                .is_ok_and(|record| self.is_installation_record(&record.body))
+            || !JournalFile::parse(&raw).is_ok_and(|record| {
+                // Only a terminal record is adopted: acting on one never
+                // touches the live pair, so a journal that was merely damaged
+                // after a commit can never be turned back into a rollback.
+                self.is_installation_record(&record.body)
+                    && matches!(
+                        record.body.phase,
+                        Phase::Committed | Phase::RolledBack | Phase::Abandoned
+                    )
+            })
         {
             return Ok(false);
         }
