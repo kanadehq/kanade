@@ -59,7 +59,15 @@ pub enum Point {
     AfterPhase(Phase),
     StageWrite,
     StageReceipt,
+    /// `Errno` forces the named receipt staging path (no unnamed file).
+    ForceNamedReceipt,
+    /// Between the two halves of a named receipt write.
+    NamedReceiptWrite,
+    /// Before a failed named receipt write is removed.
+    NamedReceiptCleanup,
     AfterStageReceiptPublish,
+    /// Before cleanup-only journal evidence is dropped from a terminal journal.
+    ClearCleanupEvidence,
     BeforeStageCapture,
     BeforeCapturedStageUnlink,
     BackupWrite,
@@ -118,8 +126,18 @@ struct Ctx {
     install: Dir,
     deploy: Dir,
     staging: Dir,
-    backup: Dir,
+    /// Absent only for standalone terminal-state cleanup, which never reads
+    /// backups. Every other path goes through [`Ctx::backup`].
+    backup: Option<Dir>,
     owner: Owner,
+}
+
+impl Ctx {
+    fn backup(&self) -> R<&Dir> {
+        self.backup
+            .as_ref()
+            .ok_or_else(|| InstallError::RecoveryRequired("the backup directory is missing".into()))
+    }
 }
 
 #[derive(Debug)]
@@ -317,6 +335,12 @@ impl Installer {
     }
 
     fn open_ctx(&self, deploy: Dir, create: bool) -> R<Ctx> {
+        self.open_ctx_with(deploy, create, true)
+    }
+
+    /// `require_backup = false` tolerates a missing backup directory (an
+    /// existing one is still validated). Only terminal cleanup may use it.
+    fn open_ctx_with(&self, deploy: Dir, create: bool, require_backup: bool) -> R<Ctx> {
         let owner = self.roots.owner;
         let install = Dir::open_absolute(&self.roots.install_dir, create.then_some(0o755), owner)
             .map_err(|e| InstallError::UnsafeRoot(format!("install directory: {e}")))?;
@@ -333,10 +357,16 @@ impl Installer {
             .open_dir(STAGING_DIR, create.then_some(0o700), owner)
             .map_err(|e| InstallError::UnsafeRoot(format!("staging directory: {e}")))?;
         require_private_dir(&staging, owner, "staging directory")?;
-        let backup = deploy
-            .open_dir(BACKUP_DIR, create.then_some(0o700), owner)
-            .map_err(|e| InstallError::UnsafeRoot(format!("backup directory: {e}")))?;
-        require_private_dir(&backup, owner, "backup directory")?;
+        let backup = match deploy.open_dir(BACKUP_DIR, create.then_some(0o700), owner) {
+            Ok(backup) => {
+                require_private_dir(&backup, owner, "backup directory")?;
+                Some(backup)
+            }
+            Err(e) if !require_backup && e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(InstallError::UnsafeRoot(format!("backup directory: {e}")));
+            }
+        };
         Ok(Ctx {
             install,
             deploy,
@@ -721,13 +751,15 @@ impl Installer {
             match receipt_raw {
                 Some(raw) => self.put_backup(ctx, BACKUP_RECEIPT, raw)?,
                 None => ctx
-                    .backup
+                    .backup()?
                     .remove_if_exists(BACKUP_RECEIPT)
                     .map_err(|e| io_err("clear stale receipt backup", e))?,
             }
-            ctx.backup.fsync().map_err(|e| io_err("backup sync", e))?;
+            ctx.backup()?
+                .fsync()
+                .map_err(|e| io_err("backup sync", e))?;
             let (back, _) = ctx
-                .backup
+                .backup()?
                 .read_file(BACKUP_BIN, MAX_STREAM_BYTES)
                 .map_err(|e| io_err("backup verify", e))?;
             if digest(&back) != *sha {
@@ -742,14 +774,15 @@ impl Installer {
 
     fn put_backup(&self, ctx: &Ctx, name: &str, bytes: &[u8]) -> R<()> {
         let tmp = format!("{name}.tmp");
-        ctx.backup
+        let backup = ctx.backup()?;
+        backup
             .remove_if_exists(&tmp)
             .map_err(|e| io_err("backup", e))?;
-        ctx.backup
+        backup
             .write_new(&tmp, bytes, 0o600, ctx.owner)
             .map_err(|e| io_err("backup write", e))?;
-        ctx.backup
-            .rename_to(&tmp, &ctx.backup, name, RenameMode::Replace)
+        backup
+            .rename_to(&tmp, backup, name, RenameMode::Replace)
             .map_err(|e| io_err("backup commit", e))
     }
 
@@ -1127,8 +1160,11 @@ impl Installer {
     ) -> Result<(), RollbackStop> {
         let fail = |m: String| RollbackStop::Failed(m);
         let (bytes, _) = ctx
-            .backup
-            .read_file(BACKUP_BIN, MAX_STREAM_BYTES)
+            .backup()
+            .and_then(|b| {
+                b.read_file(BACKUP_BIN, MAX_STREAM_BYTES)
+                    .map_err(|e| io_err("read backup", e))
+            })
             .map_err(|e| fail(format!("the retained backup is unreadable: {e}")))?;
         if digest(&bytes) != p.binary_sha256 {
             return Err(fail(
@@ -1196,8 +1232,11 @@ impl Installer {
             };
         }
         let (prev_raw, _) = ctx
-            .backup
-            .read_file(BACKUP_RECEIPT, MAX_STATE_FILE_BYTES)
+            .backup()
+            .and_then(|b| {
+                b.read_file(BACKUP_RECEIPT, MAX_STATE_FILE_BYTES)
+                    .map_err(|e| io_err("read receipt backup", e))
+            })
             .map_err(|e| fail(format!("the retained receipt backup is unreadable: {e}")))?;
         let prev = Receipt::parse(&prev_raw)
             .map_err(|e| fail(format!("the retained receipt backup is corrupt: {e}")))?;
@@ -1427,10 +1466,10 @@ impl Installer {
             RcptState::Valid { receipt: r, .. } if *r == receipt => Ok(()),
             RcptState::Valid { raw, .. } => {
                 // Only the previous receipt may be replaced.
-                let prev_ok = ctx
-                    .backup
-                    .read_file(BACKUP_RECEIPT, MAX_STATE_FILE_BYTES)
-                    .is_ok_and(|(p, _)| &p == raw);
+                let prev_ok = ctx.backup().is_ok_and(|b| {
+                    b.read_file(BACKUP_RECEIPT, MAX_STATE_FILE_BYTES)
+                        .is_ok_and(|(p, _)| &p == raw)
+                });
                 if !prev_ok {
                     return Err(InstallError::Inconsistent(
                         "an unexpected receipt is present".into(),

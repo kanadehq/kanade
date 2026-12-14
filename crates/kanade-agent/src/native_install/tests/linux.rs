@@ -1371,14 +1371,295 @@ fn receipt_verified_before_stage_failure_cleans_both_slots_on_abandon() {
         let journal = fx2.journal().unwrap();
         assert_eq!(journal.phase, Phase::Abandoned);
         assert!(journal.linux_swap.is_none());
-        assert!(
-            journal
-                .linux_staged
-                .as_ref()
-                .and_then(|s| s.new_receipt.as_ref())
-                .is_some()
-        );
+        // Cleanup finished, so the cleanup-only evidence was dropped and the
+        // abandoned journal stays readable by the previous installer.
+        assert!(journal.linux_staged.is_none());
         assert!(fx2.staging_entries().is_empty());
         assert!(!fx2.roots.deploy_dir.join("cli.receipt.json.tmp").exists());
+    }
+}
+
+fn receipt_tmp(fx: &Fx) -> PathBuf {
+    fx.roots.deploy_dir.join("cli.receipt.json.tmp")
+}
+
+fn receipt_part(fx: &Fx, txn: &str) -> PathBuf {
+    fx.roots
+        .deploy_dir
+        .join(format!("cli.receipt.json.tmp.part-{txn}"))
+}
+
+fn forced_named(extra: impl Fn(Point) -> Fault + Send + Sync + 'static) -> Hook {
+    Hook(Box::new(move |p| match p {
+        Point::ForceNamedReceipt => Fault::Errno(libc::EOPNOTSUPP),
+        p => extra(p),
+    }))
+}
+
+#[test]
+fn forced_named_receipt_fallback_isolates_failed_attempts_and_allows_retry() {
+    for target in TARGETS {
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        run(&fx, &inst(&fx, target), &a).unwrap();
+        let live_before = live_pair(&fx);
+
+        // A partial named write, then a failure to remove it as well.
+        let failing = inst(&fx, target).with_faults(Box::new(forced_named(|p| match p {
+            Point::NamedReceiptWrite | Point::NamedReceiptCleanup => Fault::Errno(libc::EIO),
+            _ => Fault::Pass,
+        })));
+        assert!(run(&fx, &failing, &b).is_err());
+        let journal = fx.journal().unwrap();
+        assert_eq!(journal.phase, Phase::Abandoned);
+        let residue = receipt_part(&fx, &journal.txn_id);
+        let residue_bytes = std::fs::read(&residue).unwrap();
+        let residue_ino = ino(&residue);
+        assert!(!residue_bytes.is_empty());
+        // The shared slot was never occupied, nothing unproved was journaled,
+        // and the owned executable stage is gone.
+        assert!(!receipt_tmp(&fx).exists());
+        assert!(journal.linux_staged.is_none());
+        assert!(fx.staging_entries().is_empty());
+        assert_eq!(live_pair(&fx), live_before);
+
+        // Restart from a fresh installer: the unproved residue is preserved
+        // and does not block recovery.
+        let probes = fx.probe.calls();
+        let fresh = inst(&fx, target);
+        assert_eq!(fresh.recover_linux().unwrap(), None);
+        assert_eq!(ino(&residue), residue_ino);
+        assert_eq!(std::fs::read(&residue).unwrap(), residue_bytes);
+        assert_eq!(live_pair(&fx), live_before);
+        assert_eq!(fx.probe.calls(), probes);
+
+        // Retry on the same forced path succeeds and updates the live pair.
+        let retry = inst(&fx, target).with_faults(Box::new(forced_named(|_| Fault::Pass)));
+        assert_eq!(
+            run(&fx, &retry, &b).unwrap().outcome,
+            InstallOutcome::Updated
+        );
+        assert_eq!(fx.exe().unwrap(), b.binary);
+        assert_eq!(
+            fx.receipt().unwrap().body.identity.version().as_str(),
+            "2.0.0"
+        );
+        assert_ne!(live_pair(&fx), live_before);
+        assert_eq!(ino(&residue), residue_ino);
+        assert_eq!(std::fs::read(&residue).unwrap(), residue_bytes);
+        assert!(fx.staging_entries().is_empty());
+        assert!(!receipt_tmp(&fx).exists());
+    }
+}
+
+#[test]
+fn named_receipt_publication_conflict_keeps_foreign_file_and_cleans_owned_part_later() {
+    for target in TARGETS {
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        run(&fx, &inst(&fx, target), &a).unwrap();
+        let live_before = live_pair(&fx);
+
+        let foreign = receipt_tmp(&fx);
+        let foreign_hook = foreign.clone();
+        let failing = inst(&fx, target).with_faults(Box::new(forced_named(move |p| {
+            if p == Point::StageReceipt {
+                // Appears after the orphan check, before the receipt is published.
+                std::fs::write(&foreign_hook, b"someone else's staging file").unwrap();
+                std::fs::set_permissions(&foreign_hook, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+            Fault::Pass
+        })));
+        let err = run(&fx, &failing, &b).unwrap_err();
+        assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err}");
+        let journal = fx.journal().unwrap();
+        assert_eq!(journal.phase, Phase::Abandoned);
+        let part = receipt_part(&fx, &journal.txn_id);
+        // The owned, verified part is journaled and retained; nothing else
+        // moved while the shared slot is held by an unproved file.
+        assert!(journal.linux_staged.unwrap().new_receipt.is_some());
+        assert!(part.exists());
+        assert_eq!(
+            std::fs::read(&foreign).unwrap(),
+            b"someone else's staging file"
+        );
+        assert_eq!(fx.staging_entries(), vec!["kanade.new"]);
+        assert_eq!(live_pair(&fx), live_before);
+
+        let fresh = inst(&fx, target);
+        assert!(matches!(
+            fresh.recover_linux(),
+            Err(InstallError::RecoveryRequired(_))
+        ));
+        assert_eq!(
+            std::fs::read(&foreign).unwrap(),
+            b"someone else's staging file"
+        );
+
+        // Once the operator clears the foreign file, recovery finishes.
+        std::fs::remove_file(&foreign).unwrap();
+        assert_eq!(fresh.recover_linux().unwrap(), None);
+        assert!(!part.exists());
+        assert!(fx.staging_entries().is_empty());
+        assert!(fx.journal().unwrap().linux_staged.is_none());
+        assert_eq!(live_pair(&fx), live_before);
+        assert_eq!(
+            run(&fx, &fresh, &b).unwrap().outcome,
+            InstallOutcome::Updated
+        );
+    }
+}
+
+#[test]
+fn substitution_at_the_deletion_boundary_is_returned_not_deleted() {
+    let target = CliTarget::LinuxX64;
+    let fx = Fx::new();
+    interrupt_at_terminal(&fx, target, Phase::Committed);
+    let txn = fx.journal().unwrap().txn_id;
+    let live_before = live_pair(&fx);
+    let journal_path = fx.roots.deploy_dir.join(JOURNAL_NAME);
+    let journal_before = std::fs::read(&journal_path).unwrap();
+    let staged = receipt_tmp(&fx);
+    let captured = fx
+        .roots
+        .deploy_dir
+        .join(format!("cli.receipt.json.tmp.cleanup-{txn}"));
+    let retired = fx
+        .roots
+        .deploy_dir
+        .join(format!("cli.receipt.json.tmp.cleanup-{txn}.del"));
+    let foreign_ino = Arc::new(Mutex::new(0u64));
+    let hook = {
+        let (captured, foreign_ino) = (captured.clone(), foreign_ino.clone());
+        Hook(Box::new(move |p| {
+            if p == Point::BeforeCapturedStageUnlink {
+                // The captured entry was just verified; swap it for a foreign file.
+                let replacement = captured.with_extension("foreign");
+                std::fs::copy(&captured, &replacement).unwrap();
+                *foreign_ino.lock().unwrap() = ino(&replacement);
+                std::fs::rename(&replacement, &captured).unwrap();
+            }
+            Fault::Pass
+        }))
+    };
+    let installer = inst(&fx, target).with_faults(Box::new(hook));
+    assert!(matches!(
+        installer.recover_linux(),
+        Err(InstallError::RecoveryRequired(_))
+    ));
+    let foreign_ino = *foreign_ino.lock().unwrap();
+    assert_ne!(foreign_ino, 0);
+    assert_eq!(ino(&staged), foreign_ino);
+    assert!(!captured.exists() && !retired.exists());
+    assert_eq!(std::fs::read(&journal_path).unwrap(), journal_before);
+    assert_eq!(live_pair(&fx), live_before);
+
+    // Restart: the preserved file is still unidentified and still untouched.
+    assert!(matches!(
+        inst(&fx, target).recover_linux(),
+        Err(InstallError::RecoveryRequired(_))
+    ));
+    assert_eq!(ino(&staged), foreign_ino);
+    assert_eq!(live_pair(&fx), live_before);
+}
+
+#[test]
+fn terminal_cleanup_does_not_need_the_backup_directory_but_rollback_does() {
+    for phase in [Phase::Committed, Phase::RolledBack, Phase::Abandoned] {
+        let fx = Fx::new();
+        let target = CliTarget::LinuxX64;
+        interrupt_at_terminal(&fx, target, phase);
+        let live_before = live_pair(&fx);
+        std::fs::remove_dir_all(fx.roots.deploy_dir.join(BACKUP_DIR)).unwrap();
+        assert_eq!(
+            inst(&fx, target).recover_linux().unwrap(),
+            None,
+            "{phase:?}"
+        );
+        assert!(fx.staging_entries().is_empty(), "{phase:?}");
+        assert!(!receipt_tmp(&fx).exists(), "{phase:?}");
+        assert_eq!(fx.journal().unwrap().phase, phase);
+        assert_eq!(live_pair(&fx), live_before, "{phase:?}");
+    }
+
+    // A transaction that may still have to restore the old pair keeps the
+    // backup prerequisite.
+    let fx = Fx::new();
+    let target = CliTarget::LinuxX64;
+    let a = build(&fx, target, "1.0.0").build();
+    let b = build(&fx, target, "2.0.0").build();
+    run(&fx, &inst(&fx, target), &a).unwrap();
+    let interrupted = inst(&fx, target).with_faults(Box::new(Hook(Box::new(|p| {
+        if p == Point::AfterPhase(Phase::BackedUp) {
+            Fault::Crash
+        } else {
+            Fault::Pass
+        }
+    }))));
+    assert_eq!(run(&fx, &interrupted, &b), Err(InstallError::Interrupted));
+    let live_before = live_pair(&fx);
+    std::fs::remove_dir_all(fx.roots.deploy_dir.join(BACKUP_DIR)).unwrap();
+    let snapshot = fx.snapshot();
+    assert!(matches!(
+        inst(&fx, target).recover_linux(),
+        Err(InstallError::RecoveryRequired(_))
+    ));
+    assert_eq!(fx.snapshot(), snapshot);
+    assert_eq!(live_pair(&fx), live_before);
+}
+
+#[test]
+fn cleanup_only_journal_evidence_is_dropped_only_after_cleanup_and_never_over_a_foreign_temp() {
+    let target = CliTarget::LinuxX64;
+    for case in ["fault", "foreign_tmp"] {
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        run(&fx, &inst(&fx, target), &a).unwrap();
+        let live_before = live_pair(&fx);
+        let tmp = fx.roots.deploy_dir.join("cli.journal.json.tmp");
+        let tmp_hook = tmp.clone();
+        let failing = inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+            match p {
+                Point::StageReceipt => return Fault::Errno(ENOSPC),
+                Point::ClearCleanupEvidence if case == "fault" => return Fault::Errno(libc::EIO),
+                Point::ClearCleanupEvidence => {
+                    std::fs::write(&tmp_hook, b"unrelated journal temporary file").unwrap();
+                }
+                _ => {}
+            }
+            Fault::Pass
+        }))));
+        assert!(run(&fx, &failing, &b).is_err());
+        // Everything it named is gone, but the evidence could not be dropped.
+        let journal = fx.journal().unwrap();
+        assert_eq!(journal.phase, Phase::Abandoned);
+        assert!(journal.linux_staged.is_some());
+        assert!(fx.staging_entries().is_empty());
+        assert_eq!(live_pair(&fx), live_before);
+
+        let fresh = inst(&fx, target);
+        if case == "foreign_tmp" {
+            assert_eq!(fresh.recover_linux().unwrap(), None);
+            assert!(fx.journal().unwrap().linux_staged.is_some());
+            assert_eq!(
+                std::fs::read(&tmp).unwrap(),
+                b"unrelated journal temporary file"
+            );
+            std::fs::remove_file(&tmp).unwrap();
+        }
+        assert_eq!(fresh.recover_linux().unwrap(), None);
+        let raw = std::fs::read(fx.roots.deploy_dir.join(JOURNAL_NAME)).unwrap();
+        assert!(!String::from_utf8(raw).unwrap().contains("linux_staged"));
+        assert_eq!(fx.journal().unwrap().phase, Phase::Abandoned);
+        assert!(!tmp.exists());
+        assert_eq!(live_pair(&fx), live_before);
+        assert_eq!(
+            run(&fx, &fresh, &b).unwrap().outcome,
+            InstallOutcome::Updated
+        );
     }
 }

@@ -9,7 +9,7 @@ use std::{io::Write, os::fd::AsRawFd};
 use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "linux")]
-use super::super::fs::{fstat_file, sync_fd};
+use super::super::fs::{fstat_file, fstat_identity, sync_fd};
 use super::*;
 
 impl Installer {
@@ -55,8 +55,18 @@ impl Installer {
         if journal.is_none() {
             return Ok(None);
         }
+        // Terminal cleanup never reads backups, so a missing backup directory
+        // must not keep owned staging files (or the journal evidence naming
+        // them) alive. Every phase that can restore or roll back still
+        // requires and validates it.
+        let terminal = journal.as_ref().is_some_and(|j| {
+            matches!(
+                j.phase,
+                Phase::Committed | Phase::RolledBack | Phase::Abandoned
+            )
+        });
         let ctx = self
-            .open_ctx(deploy, false)
+            .open_ctx_with(deploy, false, !terminal)
             .map_err(|e| InstallError::RecoveryRequired(e.to_string()))?;
         self.recover(&ctx, journal)
     }
@@ -82,15 +92,50 @@ impl Installer {
     }
 
     pub(super) fn clean_linux_terminal(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
-        // Never rewrite a durable terminal record: it is the evidence for
-        // retrying cleanup, and no journal temporary file is needed.
+        // The terminal record is the evidence for retrying cleanup, so it is
+        // rewritten only after every owned entry is gone and durable.
         self.clean_verified_linux_staging(ctx, j)
             .map_err(|e| match e {
                 InstallError::Interrupted => e,
                 _ => InstallError::RecoveryRequired(format!(
                     "cannot safely clean up Linux staging: {e}"
                 )),
-            })
+            })?;
+        match self.clear_cleanup_evidence(ctx, j) {
+            // Best effort: the evidence is merely redundant now, and the next
+            // recovery retries. A crash is still a crash.
+            Err(InstallError::Interrupted) => Err(InstallError::Interrupted),
+            _ => Ok(()),
+        }
+    }
+
+    /// Drop cleanup-only `linux_staged` evidence from an abandoned journal once
+    /// nothing it names remains, so the previous installer (which rejects the
+    /// field) can still read the journal. Never removes a journal temporary
+    /// file it cannot prove is its own.
+    fn clear_cleanup_evidence(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
+        if j.phase != Phase::Abandoned || j.linux_staged.is_none() {
+            return Ok(());
+        }
+        let mut cleared = j.clone();
+        cleared.linux_staged = None;
+        self.hit(Point::ClearCleanupEvidence)?;
+        let bytes = JournalFile::new(cleared.clone()).to_bytes();
+        if ctx
+            .deploy
+            .stat(JOURNAL_TMP)
+            .map_err(|e| io_err("inspect journal temporary file", e))?
+            .is_some()
+        {
+            let ours = ctx
+                .deploy
+                .read_file(JOURNAL_TMP, MAX_STATE_FILE_BYTES)
+                .is_ok_and(|(found, _)| found == bytes);
+            if !ours {
+                return Ok(());
+            }
+        }
+        self.write_journal(ctx, &cleared)
     }
 
     fn clean_verified_linux_staging(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
@@ -137,18 +182,29 @@ impl Installer {
         };
         let binary = Pair::binary(ctx);
         let receipt = Pair::receipt(ctx);
-        let bin_capture = format!("{STAGED}.cleanup-{}", j.txn_id);
-        let receipt_capture = format!("{RECEIPT_TMP}.cleanup-{}", j.txn_id);
-        // Check both slots before moving either. Recheck the inode actually
-        // captured by rename, not the inode previously observed at the source.
-        for (pair, capture, expected) in [
-            (&receipt, &receipt_capture, receipt_expected.as_ref()),
-            (&binary, &bin_capture, bin_expected.as_ref()),
-        ] {
-            pair.check_cleanup(capture, expected)?;
+        let txn = j.txn_id.as_str();
+        let part = receipt_part_name(txn);
+        // The per-attempt name of a receipt that was verified but not yet
+        // published. Without recorded evidence it is unproved residue of an
+        // interrupted write: preserved, and never a reason to block.
+        let slots: Vec<(&Pair, &str, Option<&FileEvidence>)> = [
+            Some((&receipt, RECEIPT_TMP, receipt_expected.as_ref())),
+            receipt_expected
+                .as_ref()
+                .map(|expected| (&receipt, part.as_str(), Some(expected))),
+            Some((&binary, STAGED, bin_expected.as_ref())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        // Check every slot before moving any of them.
+        for (pair, name, expected) in &slots {
+            pair.check_cleanup(name, txn, *expected)?;
         }
-        receipt.clean_stage(self, &receipt_capture, receipt_expected.as_ref())?;
-        binary.clean_stage(self, &bin_capture, bin_expected.as_ref())
+        for (pair, name, expected) in &slots {
+            pair.clean_stage(self, name, txn, *expected)?;
+        }
+        Ok(())
     }
 
     pub(super) fn prepare_linux_swap(
@@ -204,17 +260,22 @@ impl Installer {
         // no name behind. Filesystems without O_TMPFILE, and environments
         // where neither procfs nor CAP_DAC_READ_SEARCH can name the
         // descriptor, fall back to an exclusive named create below.
-        let unnamed = match ctx.deploy.create_unnamed(0o600, ctx.owner) {
-            Ok(file) => Some(file),
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL)
-                ) =>
-            {
-                None
+        let force_named = matches!(self.faults.at(Point::ForceNamedReceipt), Fault::Errno(_));
+        let unnamed = if force_named {
+            None
+        } else {
+            match ctx.deploy.create_unnamed(0o600, ctx.owner) {
+                Ok(file) => Some(file),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL)
+                    ) =>
+                {
+                    None
+                }
+                Err(e) => return Err(io_err("stage receipt", e)),
             }
-            Err(e) => return Err(io_err("stage receipt", e)),
         };
         if let Some(mut file) = unnamed {
             self.hit(Point::StageReceipt)?;
@@ -248,28 +309,93 @@ impl Installer {
         } else {
             self.hit(Point::StageReceipt)?;
         }
-        // Exclusive named create (never replaces an existing name). The
-        // content is complete before its identity is recorded, so recovery
-        // never matches a partial file; a crash in between leaves an
-        // unidentified file that is retained.
-        let created = ctx
+        self.stage_named_receipt(ctx, j, bytes)
+    }
+
+    /// Fallback for a deploy directory that cannot hold or publish an unnamed
+    /// file. The receipt is written under a name unique to this transaction,
+    /// verified by content, journaled, and only then published under the
+    /// shared staging name by a rename that never replaces. A failed or
+    /// partial write is therefore never journaled and never occupies the
+    /// shared name; if it also cannot be removed, the residue is preserved as
+    /// unproved and a later attempt (a new transaction) is unaffected.
+    #[cfg(target_os = "linux")]
+    fn stage_named_receipt(&self, ctx: &Ctx, j: &mut JournalBody, bytes: &[u8]) -> R<Stat> {
+        let part = receipt_part_name(&j.txn_id);
+        let mut file = ctx
             .deploy
-            .write_new_stat(RECEIPT_TMP, bytes, 0o600, ctx.owner)
+            .create_new(&part, 0o600, ctx.owner)
             .map_err(|e| io_err("stage receipt", e))?;
+        let written = (|| -> R<Stat> {
+            let (head, tail) = bytes.split_at(bytes.len() / 2);
+            file.write_all(head)
+                .map_err(|e| io_err("stage receipt", e))?;
+            self.hit(Point::NamedReceiptWrite)?;
+            file.write_all(tail)
+                .and_then(|_| sync_fd(file.as_raw_fd()))
+                .map_err(|e| io_err("stage receipt", e))?;
+            fstat_file(&file).map_err(|e| io_err("stat staged receipt", e))
+        })();
+        let created = match written {
+            Ok(created) => created,
+            Err(e) => return Err(self.discard_named_receipt(ctx, &file, &part, e)),
+        };
+        // Only content proved byte-for-byte on this very inode is journaled.
+        let verified = Pair::receipt(ctx).observe(&ctx.deploy, &part);
+        let evidence = match verified {
+            Ok(Some(found))
+                if found.id == [created.dev, created.ino]
+                    && found.sha256 == digest(bytes)
+                    && found.size == bytes.len() as u64 =>
+            {
+                found
+            }
+            _ => {
+                let e = InstallError::Inconsistent("staged receipt failed verification".into());
+                return Err(self.discard_named_receipt(ctx, &file, &part, e));
+            }
+        };
         j.linux_staged
             .as_mut()
             .expect("binary evidence recorded")
-            .new_receipt = Some(FileEvidence::new(created, digest(bytes)));
+            .new_receipt = Some(evidence);
         if let Err(e) = self.write_journal(ctx, j) {
-            // Still the file this call created: remove only that inode.
-            let _ = ctx.deploy.unlink_if_same(RECEIPT_TMP, &created);
-            return Err(e);
+            return Err(self.discard_named_receipt(ctx, &file, &part, e));
         }
+        ctx.deploy
+            .rename_to(&part, &ctx.deploy, RECEIPT_TMP, RenameMode::NoReplace)
+            .map_err(|e| io_err("publish staged receipt", e))?;
         self.hit(Point::AfterStageReceiptPublish)?;
         ctx.deploy
             .fsync()
             .map_err(|e| io_err("sync staged receipt", e))?;
         Ok(created)
+    }
+
+    /// Best-effort removal of the file this call created, only while the open
+    /// descriptor still matches the name. A failure leaves the residue in
+    /// place, unjournaled; it is never treated as owned later.
+    #[cfg(target_os = "linux")]
+    fn discard_named_receipt(
+        &self,
+        ctx: &Ctx,
+        file: &std::fs::File,
+        part: &str,
+        cause: InstallError,
+    ) -> InstallError {
+        if matches!(cause, InstallError::Interrupted) {
+            return cause;
+        }
+        match self.hit(Point::NamedReceiptCleanup) {
+            Err(InstallError::Interrupted) => return InstallError::Interrupted,
+            Err(_) => {}
+            Ok(()) => {
+                if let Ok(st) = fstat_identity(file) {
+                    let _ = ctx.deploy.unlink_if_same(part, &st);
+                }
+            }
+        }
+        cause
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -382,6 +508,22 @@ impl Installer {
     }
 }
 
+/// Transaction-specific names a stage entry passes through while it is
+/// removed: first captured, then retired, then unlinked.
+fn custody_names(name: &str, txn: &str) -> (String, String) {
+    (
+        format!("{name}.cleanup-{txn}"),
+        format!("{name}.cleanup-{txn}.del"),
+    )
+}
+
+/// Per-attempt name under which a receipt is written when it cannot be created
+/// unnamed. Distinct for every transaction, so residue of a failed attempt
+/// never occupies a name a later attempt needs.
+fn receipt_part_name(txn: &str) -> String {
+    format!("{RECEIPT_TMP}.part-{txn}")
+}
+
 impl FileEvidence {
     fn new(stat: Stat, sha256: ArtifactSha256) -> Self {
         Self {
@@ -446,89 +588,95 @@ impl<'a> Pair<'a> {
             }))
     }
 
-    fn check_cleanup(&self, capture: &str, expected: Option<&FileEvidence>) -> R<()> {
-        let stage = self.observe(self.staged, self.staged_name)?;
-        let captured = self.observe(self.staged, capture)?;
-        if (stage.is_some() && captured.is_some())
-            || stage
-                .as_ref()
-                .or(captured.as_ref())
-                .is_some_and(|found| Some(found) != expected)
-        {
-            return Err(self.unidentified_stage());
+    /// At most one of the stage name and its two transaction-specific
+    /// custody names may exist, and it must be exactly the expected entry.
+    fn check_cleanup(&self, name: &str, txn: &str, expected: Option<&FileEvidence>) -> R<()> {
+        let (captured, retired) = custody_names(name, txn);
+        let mut found = [name, captured.as_str(), retired.as_str()]
+            .into_iter()
+            .map(|n| self.observe(self.staged, n))
+            .collect::<R<Vec<_>>>()?
+            .into_iter()
+            .flatten();
+        match (found.next(), found.next()) {
+            (None, _) => Ok(()),
+            (Some(only), None) if Some(&only) == expected => Ok(()),
+            _ => Err(Self::unidentified(name)),
         }
-        Ok(())
     }
 
+    fn is_expected(&self, name: &str, expected: Option<&FileEvidence>) -> bool {
+        matches!(self.observe(self.staged, name), Ok(Some(found)) if Some(&found) == expected)
+    }
+
+    fn exists(&self, name: &str) -> R<bool> {
+        Ok(self
+            .staged
+            .stat(name)
+            .map_err(|e| io_err("inspect stage cleanup", e))?
+            .is_some())
+    }
+
+    /// A pathname cannot be unlinked conditionally on what it names, so the
+    /// final removal is never the first operation on a name that was merely
+    /// checked: the entry is moved to a custody name first (a rename without
+    /// replacement moves exactly one entry and never destroys one), the moved
+    /// entry is verified under its new name, and only then removed. A
+    /// substitute that appears at any earlier point is therefore moved, found
+    /// to differ, and put back under the stage name; it is never deleted.
+    /// What remains is the span between the last check and the unlink of a
+    /// name that only this transaction's cleanup uses; a same-UID process
+    /// that deliberately targets that name inside that span can still win.
     fn clean_stage(
         &self,
         installer: &Installer,
-        capture: &str,
+        name: &str,
+        txn: &str,
         expected: Option<&FileEvidence>,
     ) -> R<()> {
-        let mut moved = false;
-        if self
-            .staged
-            .stat(self.staged_name)
-            .map_err(|e| io_err("inspect stage", e))?
-            .is_some()
-        {
+        let (captured, retired) = custody_names(name, txn);
+        if self.exists(name)? {
             installer.hit(Point::BeforeStageCapture)?;
-            // Never unlink the shared staging name. Capture its current entry
-            // in the transaction's private cleanup slot, without replacement.
             self.staged
-                .rename_to(
-                    self.staged_name,
-                    self.staged,
-                    capture,
-                    RenameMode::NoReplace,
-                )
+                .rename_to(name, self.staged, &captured, RenameMode::NoReplace)
                 .map_err(|e| io_err("capture stage for cleanup", e))?;
-            moved = true;
         }
-        if self
-            .staged
-            .stat(capture)
-            .map_err(|e| io_err("inspect captured stage", e))?
-            .is_some()
-        {
-            installer.hit(Point::BeforeCapturedStageUnlink)?;
-            match self.observe(self.staged, capture) {
-                Ok(Some(found)) if Some(&found) == expected => {
-                    self.staged
-                        .unlink(capture)
-                        .map_err(|e| io_err("clean captured stage", e))?;
-                }
-                _ => {
-                    if moved {
-                        // Put a raced replacement back, but never overwrite a
-                        // new occupant. On conflict both names remain intact.
-                        self.staged
-                            .rename_to(
-                                capture,
-                                self.staged,
-                                self.staged_name,
-                                RenameMode::NoReplace,
-                            )
-                            .and_then(|()| self.staged.fsync())
-                            .map_err(|e| io_err("restore unidentified captured stage", e))?;
-                    }
-                    return Err(self.unidentified_stage());
-                }
+        if self.exists(&captured)? {
+            if !self.is_expected(&captured, expected) {
+                return self.return_to_stage(&captured, name);
             }
+            installer.hit(Point::BeforeCapturedStageUnlink)?;
+            self.staged
+                .rename_to(&captured, self.staged, &retired, RenameMode::NoReplace)
+                .map_err(|e| io_err("retire captured stage", e))?;
         }
-        self.check_cleanup(capture, None)?;
+        if self.exists(&retired)? {
+            if !self.is_expected(&retired, expected) {
+                return self.return_to_stage(&retired, name);
+            }
+            self.staged
+                .unlink(&retired)
+                .map_err(|e| io_err("clean retired stage", e))?;
+        }
+        self.check_cleanup(name, txn, None)?;
         // Absence may be from a crash after unlink but before fsync.
         self.staged
             .fsync()
             .map_err(|e| io_err("sync staging cleanup", e))
     }
 
-    fn unidentified_stage(&self) -> InstallError {
-        InstallError::Concurrent(format!(
-            "unidentified file in {}; retained",
-            self.staged_name
-        ))
+    /// Put an entry that is not ours back where it was found, never
+    /// overwriting a new occupant; on conflict every name stays intact.
+    fn return_to_stage(&self, from: &str, name: &str) -> R<()> {
+        self.staged
+            .rename_to(from, self.staged, name, RenameMode::NoReplace)
+            .and_then(|()| self.staged.fsync())
+            .map_err(|e| io_err("restore unidentified captured stage", e))?;
+        Err(Self::unidentified(name))
+    }
+
+    fn unidentified(name: &str) -> InstallError {
+        InstallError::Concurrent(format!("unidentified file in {name}; retained"))
     }
 
     /// False = original state, true = after swap. No inference from digest
@@ -714,7 +862,7 @@ fn validate_linux_staged(j: &JournalBody, staged: &LinuxStaged) -> R<()> {
 }
 
 fn verify_backup(ctx: &Ctx, name: &str, max: u64, old: &FileEvidence) -> R<()> {
-    if observe(&ctx.backup, name, ctx.owner, 0o600, max)?
+    if observe(ctx.backup()?, name, ctx.owner, 0o600, max)?
         .is_some_and(|file| file.sha256 == old.sha256 && file.size == old.size)
     {
         return Ok(());
