@@ -341,6 +341,13 @@ impl Dir {
 
     /// Create a new file (`O_EXCL`, no link following) with an exact mode.
     pub fn create_new(&self, name: &str, mode: u32, owner: Owner) -> io::Result<File> {
+        let file = self.create_exclusive(name)?;
+        Self::set_new_metadata(&file, mode, owner)?;
+        Ok(file)
+    }
+
+    /// A successful return means this call created the name, even if metadata setup fails later.
+    pub(super) fn create_exclusive(&self, name: &str) -> io::Result<File> {
         let c = component(name)?;
         // SAFETY: valid fd and name.
         let fd = check(unsafe {
@@ -352,8 +359,11 @@ impl Dir {
             )
         })?;
         // SAFETY: fd freshly opened.
-        let file = unsafe { File::from_raw_fd(fd) };
-        let st = fstat_file(&file)?;
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    pub(super) fn set_new_metadata(file: &File, mode: u32, owner: Owner) -> io::Result<()> {
+        let st = fstat_file(file)?;
         if st.uid != owner.uid || st.gid != owner.gid {
             // Created by us, but not as the required principal (e.g. group
             // inherited from the directory): fix it, or fail.
@@ -362,7 +372,7 @@ impl Dir {
         }
         // SAFETY: valid fd.
         check(unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) })?;
-        Ok(file)
+        Ok(())
     }
 
     /// Write `bytes` to a brand-new file, flush it, and close it.

@@ -34,6 +34,7 @@ use super::model::*;
 use super::probe::{VersionProbe, expected_line};
 
 mod linux;
+use linux::CreatedStaging;
 
 pub const LOCK_NAME: &str = "cli.install.lock";
 pub const RECEIPT_NAME: &str = "cli.receipt.json";
@@ -57,6 +58,11 @@ pub enum Point {
     BeforePhase(Phase),
     /// Immediately after the journal for this phase is durable.
     AfterPhase(Phase),
+    AfterJournalRename(Phase),
+    AfterStageCreate(&'static str),
+    PartialStageWrite(&'static str),
+    UnlinkStaging(&'static str),
+    SyncStagingCleanup(&'static str),
     StageWrite,
     BackupWrite,
     Swap,
@@ -110,9 +116,9 @@ pub struct Installer {
 }
 
 /// Open directories for one run.
-struct Ctx {
+struct Ctx<'a> {
     install: Dir,
-    deploy: Dir,
+    deploy: &'a Dir,
     staging: Dir,
     backup: Dir,
     owner: Owner,
@@ -228,33 +234,37 @@ impl Installer {
         // decompress and parse the same archive a second time.
         pkg.admitted = admit_inputs(store, inputs, self.target)?.1;
         approval.validate(inputs.operation, exec, self.clock.unix_now() as i64)?;
-        // If a Linux journal exists, validate its target before opening or
-        // creating staging. With pending state, missing directories are evidence.
+        enum Dirs<'a> {
+            Live(Dir),
+            All(Ctx<'a>),
+        }
+
         let journal = self.read_journal(&deploy)?;
-        let create = !self.target.is_linux()
-            || journal
-                .as_ref()
-                .is_none_or(|j| j.phase.is_terminal() && j.phase != Phase::RecoveryRequired);
-        let ctx = self.open_ctx(deploy, create).map_err(|e| {
-            if create {
-                e
+        let (recovered, cleanup, plan, dirs) = if self.target.is_linux() {
+            let orphaned = journal.is_none();
+            let (recovered, cleanup) = self.recover_linux_locked(&deploy, journal)?;
+            let install = self.open_install(Some(0o755))?;
+            let plan = self.plan(&install, &deploy, &pkg, approval)?;
+            let cleanup = if orphaned {
+                self.check_linux_orphans(&install, &deploy)
             } else {
-                InstallError::RecoveryRequired(e.to_string())
-            }
-        })?;
-        if self.target.is_linux() && journal.is_none() {
-            self.reject_orphaned_staging(&ctx)?;
-        }
-        let recovered = self.recover(&ctx, journal)?;
-        if !self.target.is_linux() {
+                cleanup
+            };
+            (recovered, cleanup, plan, Dirs::Live(install))
+        } else {
+            let ctx = self.open_ctx(&deploy, true)?;
+            let recovered = self.recover(&ctx, journal)?;
             self.clean_staging(&ctx)?;
-        }
-        match self.plan(&ctx, &pkg, approval)? {
+            let plan = self.plan(&ctx.install, &deploy, &pkg, approval)?;
+            (recovered, Ok(()), plan, Dirs::All(ctx))
+        };
+        match plan {
             Plan::NoOp(receipt) => Ok(InstallReport {
                 outcome: InstallOutcome::NoOp,
                 receipt,
                 execution: ExecutionObservation::NotObserved,
                 recovered,
+                staging_cleanup: cleanup.err().map(|e| e.to_string()),
             }),
             Plan::Go {
                 kind,
@@ -262,6 +272,11 @@ impl Installer {
                 receipt_raw,
                 adopted_from,
             } => {
+                cleanup?;
+                let ctx = match dirs {
+                    Dirs::All(ctx) => ctx,
+                    Dirs::Live(install) => self.open_work_dirs(install, &deploy, true)?,
+                };
                 let mut rep = self.run(
                     &ctx,
                     &pkg,
@@ -312,19 +327,32 @@ impl Installer {
             .ok_or(InstallError::LockTimeout)
     }
 
-    fn open_ctx(&self, deploy: Dir, create: bool) -> R<Ctx> {
-        let owner = self.roots.owner;
-        let install = Dir::open_absolute(&self.roots.install_dir, create.then_some(0o755), owner)
-            .map_err(|e| InstallError::UnsafeRoot(format!("install directory: {e}")))?;
+    fn open_install(&self, create: Option<u32>) -> R<Dir> {
+        let install = Dir::open_absolute(&self.roots.install_dir, create, self.roots.owner)
+            .map_err(install_dir_error)?;
+        self.check_install_dir(&install)?;
+        Ok(install)
+    }
+
+    fn check_install_dir(&self, install: &Dir) -> R<()> {
         let st = install
             .stat_self()
             .map_err(|e| io_err("stat install dir", e))?;
-        if st.uid != owner.uid || st.mode & 0o022 != 0 {
+        if st.uid != self.roots.owner.uid || st.mode & 0o022 != 0 {
             return Err(InstallError::UnsafeRoot(
                 "install directory must be owned by the installer principal and not group/world-writable"
                     .into(),
             ));
         }
+        Ok(())
+    }
+
+    fn open_ctx<'a>(&self, deploy: &'a Dir, create: bool) -> R<Ctx<'a>> {
+        self.open_work_dirs(self.open_install(create.then_some(0o755))?, deploy, create)
+    }
+
+    fn open_work_dirs<'a>(&self, install: Dir, deploy: &'a Dir, create: bool) -> R<Ctx<'a>> {
+        let owner = self.roots.owner;
         let staging = install
             .open_dir(STAGING_DIR, create.then_some(0o700), owner)
             .map_err(|e| InstallError::UnsafeRoot(format!("staging directory: {e}")))?;
@@ -344,9 +372,9 @@ impl Installer {
 
     // ----- observation -----------------------------------------------------
 
-    fn read_exe(&self, ctx: &Ctx) -> R<Exe> {
-        match ctx
-            .install
+    fn read_exe(&self, install: &Dir) -> R<Exe> {
+        let owner = self.roots.owner;
+        match install
             .stat(INSTALL_NAME)
             .map_err(|e| io_err("stat cli", e))?
         {
@@ -358,8 +386,7 @@ impl Installer {
                 "the install path is not a regular file".into(),
             )),
             Some(_) => {
-                let (bytes, stat) = ctx
-                    .install
+                let (bytes, stat) = install
                     .read_file(INSTALL_NAME, MAX_STREAM_BYTES)
                     .map_err(|e| io_err("read cli", e))?;
                 if stat.nlink != 1 {
@@ -367,7 +394,7 @@ impl Installer {
                         "the executable has other hard links".into(),
                     ));
                 }
-                if stat.uid != ctx.owner.uid || stat.gid != ctx.owner.gid {
+                if stat.uid != owner.uid || stat.gid != owner.gid {
                     return Err(InstallError::ForeignPath(format!(
                         "the executable is owned by {}:{}, not the installer principal",
                         stat.uid, stat.gid
@@ -384,9 +411,9 @@ impl Installer {
         }
     }
 
-    fn read_receipt(&self, ctx: &Ctx) -> R<RcptState> {
-        match ctx
-            .deploy
+    fn read_receipt(&self, deploy: &Dir) -> R<RcptState> {
+        let owner = self.roots.owner;
+        match deploy
             .stat(RECEIPT_NAME)
             .map_err(|e| io_err("stat receipt", e))?
         {
@@ -396,14 +423,14 @@ impl Installer {
             }
             Some(_) => {}
         }
-        let (raw, st) = match ctx.deploy.read_file(RECEIPT_NAME, MAX_STATE_FILE_BYTES) {
+        let (raw, st) = match deploy.read_file(RECEIPT_NAME, MAX_STATE_FILE_BYTES) {
             Ok(v) => v,
             Err(e) => return Ok(RcptState::Corrupt(format!("unreadable: {e}"))),
         };
-        if st.uid != ctx.owner.uid
+        if st.uid != owner.uid
             || st.mode & 0o077 != 0
             || st.nlink != 1
-            || (self.target.is_linux() && (st.gid != ctx.owner.gid || st.mode != 0o600))
+            || (self.target.is_linux() && (st.gid != owner.gid || st.mode != 0o600))
         {
             return Ok(RcptState::Corrupt(
                 "receipt is not a private file of the installer principal".into(),
@@ -415,9 +442,15 @@ impl Installer {
         }
     }
 
-    fn plan(&self, ctx: &Ctx, pkg: &VerifiedPackage, approval: &Approval) -> R<Plan> {
-        let exe = self.read_exe(ctx)?;
-        let receipt = self.read_receipt(ctx)?;
+    fn plan(
+        &self,
+        install: &Dir,
+        deploy: &Dir,
+        pkg: &VerifiedPackage,
+        approval: &Approval,
+    ) -> R<Plan> {
+        let exe = self.read_exe(install)?;
+        let receipt = self.read_receipt(deploy)?;
         match (exe, receipt) {
             (Exe::Missing, RcptState::Missing) => Ok(Plan::Go {
                 kind: InstallKind::Fresh,
@@ -521,8 +554,11 @@ impl Installer {
             .write_new(JOURNAL_TMP, &bytes, 0o600, ctx.owner)
             .map_err(|e| io_err("journal write", e))?;
         ctx.deploy
-            .rename_to(JOURNAL_TMP, &ctx.deploy, JOURNAL_NAME, RenameMode::Replace)
+            .rename_to(JOURNAL_TMP, ctx.deploy, JOURNAL_NAME, RenameMode::Replace)
             .map_err(|e| io_err("journal commit", e))?;
+        if self.target.is_linux() {
+            self.hit(Point::AfterJournalRename(j.phase))?;
+        }
         ctx.deploy.fsync().map_err(|e| io_err("journal sync", e))
     }
 
@@ -590,6 +626,9 @@ impl Installer {
         receipt_raw: Option<Vec<u8>>,
         adopted_from: Option<ExistingObservation>,
     ) -> R<InstallReport> {
+        if self.target.is_linux() {
+            self.check_linux_staging_absent(Some(&ctx.staging), ctx.deploy)?;
+        }
         let new_body = ReceiptBody {
             schema: RECEIPT_SCHEMA,
             identity: pkg.spec.artifact_identity.clone(),
@@ -641,19 +680,38 @@ impl Installer {
 
         // Before anything on the install path changes, any failure just
         // abandons the attempt.
-        if let Err(e) =
-            self.run_prepare(ctx, pkg, &mut j, existing.as_ref(), receipt_raw.as_deref())
-        {
-            return Err(self.abandon(ctx, &mut j, e));
+        let mut created = CreatedStaging::default();
+        if let Err(e) = self.run_prepare(
+            ctx,
+            pkg,
+            &mut j,
+            existing.as_ref(),
+            receipt_raw.as_deref(),
+            &mut created,
+        ) {
+            return Err(self.abandon(ctx, &mut j, created, e));
         }
 
         // Past this point the install path may have changed.
         let swapped = self.run_swap_and_commit(ctx, pkg, &mut j, existing.as_ref(), &new_body);
         match swapped {
             Ok(rep) => Ok(rep),
-            Err(Stop::Pre(e)) => Err(self.abandon(ctx, &mut j, e)),
+            Err(Stop::Pre(e)) => Err(self.abandon(ctx, &mut j, created, e)),
             Err(Stop::Frozen(e)) => Err(e),
             Err(Stop::Crash) => Err(InstallError::Interrupted),
+            Err(Stop::Failed(e)) if self.target.is_linux() => {
+                match self.rollback_and_clean_linux(ctx, &mut j, false) {
+                    Ok(cleanup) => {
+                        let cause = match cleanup {
+                            Ok(()) => e.to_string(),
+                            Err(cleanup) => format!("{e}; {cleanup}"),
+                        };
+                        Err(InstallError::RolledBack { cause })
+                    }
+                    Err(RollbackStop::Crash) => Err(InstallError::Interrupted),
+                    Err(RollbackStop::Failed(why)) => Err(self.freeze(ctx, &mut j, &why, &e)),
+                }
+            }
             Err(Stop::Failed(e)) => match self.rollback(ctx, &mut j) {
                 Ok(()) => Err(InstallError::RolledBack {
                     cause: e.to_string(),
@@ -671,6 +729,7 @@ impl Installer {
         j: &mut JournalBody,
         existing: Option<&(Stat, Vec<u8>, ArtifactSha256)>,
         receipt_raw: Option<&[u8]>,
+        created: &mut CreatedStaging,
     ) -> R<()> {
         self.persist(ctx, j, Phase::Prepared)?;
         if !self.target.is_linux() {
@@ -679,9 +738,19 @@ impl Installer {
 
         // Stage: write, flush, read back, and ask the staged copy for its version.
         self.hit(Point::StageWrite)?;
-        ctx.staging
-            .write_new(STAGED, &pkg.binary, INSTALL_MODE, ctx.owner)
-            .map_err(|e| io_err("stage executable", e))?;
+        if self.target.is_linux() {
+            self.write_linux_stage(
+                &ctx.staging,
+                STAGED,
+                &pkg.binary,
+                INSTALL_MODE,
+                &mut created.binary,
+            )?;
+        } else {
+            ctx.staging
+                .write_new(STAGED, &pkg.binary, INSTALL_MODE, ctx.owner)
+                .map_err(|e| io_err("stage executable", e))?;
+        }
         ctx.staging.fsync().map_err(|e| io_err("stage sync", e))?;
         let (staged, st) = ctx
             .staging
@@ -697,7 +766,7 @@ impl Installer {
             ));
         }
         if self.target.is_linux() {
-            self.prepare_linux_swap(ctx, j, st, receipt_raw)?;
+            self.prepare_linux_swap(ctx, j, st, receipt_raw, &mut created.receipt)?;
         } else {
             self.check_version(&self.staged_path(STAGED), pkg.version())?;
         }
@@ -743,26 +812,10 @@ impl Installer {
     }
 
     fn clean_staging(&self, ctx: &Ctx) -> R<()> {
-        if self.target.is_linux() {
-            ctx.deploy
-                .remove_if_exists(RECEIPT_TMP)
-                .and_then(|_| ctx.deploy.fsync())
-                .map_err(|e| io_err("clean receipt staging", e))?;
-        }
-        let names: &[&str] = if self.target.is_linux() {
-            &[STAGED]
-        } else {
-            &[STAGED, RESTORE, DISCARD]
-        };
-        for n in names {
+        for name in [STAGED, RESTORE, DISCARD] {
             ctx.staging
-                .remove_if_exists(n)
+                .remove_if_exists(name)
                 .map_err(|e| io_err("clean staging", e))?;
-        }
-        if self.target.is_linux() {
-            ctx.staging
-                .fsync()
-                .map_err(|e| io_err("sync staging cleanup", e))?;
         }
         Ok(())
     }
@@ -890,7 +943,7 @@ impl Installer {
         } else {
             self.write_receipt(ctx, &receipt).map_err(Stop::failed)?;
         }
-        match self.read_receipt(ctx).map_err(Stop::failed)? {
+        match self.read_receipt(ctx.deploy).map_err(Stop::failed)? {
             RcptState::Valid { receipt: back, .. } if back == receipt => {}
             _ => {
                 return Err(Stop::Failed(InstallError::Inconsistent(
@@ -902,11 +955,15 @@ impl Installer {
             .map_err(Stop::failed)?;
         self.persist(ctx, j, Phase::Committed)
             .map_err(Stop::failed)?;
-        if self.target.is_linux() {
-            self.clean_linux_terminal(ctx, j).map_err(Stop::Frozen)?;
+        let staging_cleanup = if self.target.is_linux() {
+            match self.clean_linux_terminal(Some(&ctx.staging), ctx.deploy, j) {
+                Err(InstallError::Interrupted) => return Err(Stop::Crash),
+                result => result.err().map(|e| e.to_string()),
+            }
         } else {
             let _ = self.clean_staging(ctx);
-        }
+            None
+        };
         Ok(InstallReport {
             outcome: match j.kind {
                 InstallKind::Fresh => InstallOutcome::Installed,
@@ -916,6 +973,7 @@ impl Installer {
             receipt,
             execution: ExecutionObservation::VersionObserved { line },
             recovered: None,
+            staging_cleanup,
         })
     }
 
@@ -927,7 +985,7 @@ impl Installer {
             .write_new(RECEIPT_TMP, &r.to_bytes(), 0o600, ctx.owner)
             .map_err(|e| io_err("receipt write", e))?;
         ctx.deploy
-            .rename_to(RECEIPT_TMP, &ctx.deploy, RECEIPT_NAME, RenameMode::Replace)
+            .rename_to(RECEIPT_TMP, ctx.deploy, RECEIPT_NAME, RenameMode::Replace)
             .map_err(|e| io_err("receipt commit", e))?;
         ctx.deploy.fsync().map_err(|e| io_err("receipt sync", e))
     }
@@ -962,20 +1020,32 @@ impl Installer {
     // ----- failure handling ------------------------------------------------
 
     /// Mark a pre-change failure and return it unchanged.
-    fn abandon(&self, ctx: &Ctx, j: &mut JournalBody, e: InstallError) -> InstallError {
+    fn abandon(
+        &self,
+        ctx: &Ctx,
+        j: &mut JournalBody,
+        created: CreatedStaging,
+        e: InstallError,
+    ) -> InstallError {
         if matches!(e, InstallError::Interrupted) {
             return e;
         }
         j.note = Some(e.to_string());
         if self.target.is_linux() {
-            match self.persist(ctx, j, Phase::Abandoned) {
-                Ok(()) => {
-                    if let Err(e) = self.clean_linux_terminal(ctx, j) {
-                        return e;
-                    }
-                }
-                Err(InstallError::Interrupted) => return InstallError::Interrupted,
-                Err(err) => return self.freeze(ctx, j, "cannot record abandonment", &err),
+            let result = (|| {
+                let Some(disk) = self
+                    .read_journal(ctx.deploy)?
+                    .filter(|disk| disk.txn_id == j.txn_id)
+                else {
+                    return Ok(());
+                };
+                // A failed Staged write may already have renamed the journal.
+                j.linux_swap = disk.linux_swap;
+                j.phase = disk.phase;
+                self.abandon_linux(ctx, j, created)?
+            })();
+            if matches!(result, Err(InstallError::Interrupted)) {
+                return InstallError::Interrupted;
             }
         } else {
             let _ = self.clean_staging(ctx);
@@ -1000,9 +1070,6 @@ impl Installer {
     }
 
     fn rollback(&self, ctx: &Ctx, j: &mut JournalBody) -> Result<(), RollbackStop> {
-        if self.target.is_linux() {
-            return self.rollback_linux(ctx, j);
-        }
         // Best effort: if the journal itself cannot be written we still restore.
         if let Err(InstallError::Interrupted) = self.persist(ctx, j, Phase::RollingBack) {
             return Err(RollbackStop::Crash);
@@ -1180,7 +1247,7 @@ impl Installer {
     fn restore_receipt(&self, ctx: &Ctx, j: &JournalBody) -> Result<(), RollbackStop> {
         let fail = |m: String| RollbackStop::Failed(m);
         let cur = self
-            .read_receipt(ctx)
+            .read_receipt(ctx.deploy)
             .map_err(|e| fail(format!("cannot inspect the receipt: {e}")))?;
         let ours = |r: &Receipt| r.body == j.new_receipt;
         let had = j.prev.as_ref().is_some_and(|p| p.had_receipt);
@@ -1220,7 +1287,7 @@ impl Installer {
             })
             .and_then(|_| {
                 ctx.deploy
-                    .rename_to(RECEIPT_TMP, &ctx.deploy, RECEIPT_NAME, RenameMode::Replace)
+                    .rename_to(RECEIPT_TMP, ctx.deploy, RECEIPT_NAME, RenameMode::Replace)
             })
             .map_err(|e| fail(format!("cannot restore the receipt: {e}")))
     }
@@ -1257,12 +1324,7 @@ impl Installer {
             return Ok(None);
         };
         match j.phase {
-            Phase::Committed | Phase::RolledBack | Phase::Abandoned => {
-                if self.target.is_linux() {
-                    self.clean_linux_terminal(ctx, &mut j)?;
-                }
-                return Ok(None);
-            }
+            Phase::Committed | Phase::RolledBack | Phase::Abandoned => return Ok(None),
             Phase::RecoveryRequired => {
                 return Err(InstallError::RecoveryRequired(format!(
                     "an earlier install is frozen: {}",
@@ -1276,11 +1338,7 @@ impl Installer {
             return Err(self.freeze(ctx, &mut j, "recovery attempts exhausted", &cause));
         }
         j.recovery_attempts += 1;
-        // Linux rollback records the attempt with RollingBack. The existing
-        // swap intent is already sufficient if the journal cannot be updated.
-        if !self.target.is_linux() || !j.phase.may_have_changed_install() {
-            self.write_journal(ctx, &j)?;
-        }
+        self.write_journal(ctx, &j)?;
 
         if j.phase == Phase::SwapBackRequired {
             return Err(self.freeze(
@@ -1289,15 +1347,6 @@ impl Installer {
                 "interrupted swap-back; foreign path retained in staging",
                 &cause,
             ));
-        }
-        if self.target.is_linux() && j.phase.may_have_changed_install() {
-            return match self.rollback(ctx, &mut j) {
-                Ok(()) => Ok(Some(
-                    "an interrupted Linux CLI transaction was rolled back".into(),
-                )),
-                Err(RollbackStop::Crash) => Err(InstallError::Interrupted),
-                Err(RollbackStop::Failed(why)) => Err(self.freeze(ctx, &mut j, &why, &cause)),
-            };
         }
         // Swapping is durable before the exchange, but a crash can precede
         // displaced-file validation. Never delete an unverified displaced path.
@@ -1325,14 +1374,9 @@ impl Installer {
             }
         }
         if !j.phase.may_have_changed_install() {
-            if !self.target.is_linux() {
-                self.clean_staging(ctx)?;
-            }
+            self.clean_staging(ctx)?;
             j.note = Some("interrupted before the install path was touched".into());
             self.persist(ctx, &mut j, Phase::Abandoned)?;
-            if self.target.is_linux() {
-                self.clean_linux_terminal(ctx, &mut j)?;
-            }
             return Ok(Some(
                 "an interrupted install that had not changed anything was abandoned".into(),
             ));
@@ -1356,7 +1400,7 @@ impl Installer {
             _ => false,
         };
         let is_new = matches!(&cur, Some((_, s)) if *s == new_sha);
-        let rcpt = self.read_receipt(ctx)?;
+        let rcpt = self.read_receipt(ctx.deploy)?;
         if is_prev && !is_new {
             if matches!(&rcpt, RcptState::Valid { receipt, .. } if receipt.body == j.new_receipt) {
                 return Err(self.freeze(
@@ -1474,6 +1518,10 @@ impl Stop {
 enum RollbackStop {
     Crash,
     Failed(String),
+}
+
+fn install_dir_error(e: std::io::Error) -> InstallError {
+    InstallError::UnsafeRoot(format!("install directory: {e}"))
 }
 
 fn require_private_dir(d: &Dir, owner: Owner, what: &str) -> R<()> {

@@ -311,6 +311,12 @@ fn fresh_update_verified_no_op_and_immutable_receipt() {
         "{installed:?}"
     );
     assert_eq!(installed.version.as_deref(), Some("1.0.0"));
+    assert!(
+        serde_json::to_value(installed)
+            .unwrap()
+            .get("staging_cleanup")
+            .is_none()
+    );
     let before = f.snapshot();
     assert_code(one.apply(&f.reopen()), "no_op");
     assert_eq!(f.snapshot(), before);

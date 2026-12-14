@@ -525,6 +525,10 @@ pub enum InstallError {
     RolledBack { cause: String },
     #[error("recovery required: {0}")]
     RecoveryRequired(String),
+    #[error("staging cleanup pending: {0}")]
+    StagingPending(String),
+    #[error("unattributable staging entry retained: {0}")]
+    StagingConflict(String),
     /// Only produced by a fault-injecting test harness.
     #[error("installer interrupted")]
     Interrupted,
@@ -535,6 +539,8 @@ impl InstallError {
         match self {
             InstallError::RolledBack { .. } => FailureClass::RolledBack,
             InstallError::RecoveryRequired(_)
+            | InstallError::StagingPending(_)
+            | InstallError::StagingConflict(_)
             | InstallError::ReceiptCorrupt(_)
             | InstallError::JournalCorrupt(_)
             | InstallError::Inconsistent(_) => FailureClass::RecoveryRequired,
@@ -565,6 +571,8 @@ impl InstallError {
             InstallError::Io { .. } => "io_error",
             InstallError::RolledBack { .. } => "rolled_back",
             InstallError::RecoveryRequired(_) => "recovery_required",
+            InstallError::StagingPending(_) => "staging_cleanup_pending",
+            InstallError::StagingConflict(_) => "staging_conflict",
             InstallError::Interrupted => "interrupted",
         }
     }
@@ -599,13 +607,16 @@ pub enum InstallOutcome {
 }
 
 /// A successful run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InstallReport {
     pub outcome: InstallOutcome,
     pub receipt: Receipt,
     pub execution: ExecutionObservation,
     /// Set when an interrupted earlier transaction was resolved first.
     pub recovered: Option<String>,
+    /// The live pair was verified, but staging still needs attention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staging_cleanup: Option<String>,
 }
 
 /// Narrow, serialisable result contract for this slice. `installed_verified`
@@ -621,6 +632,8 @@ pub struct ResultRecord {
     pub binary_sha256: Option<String>,
     pub execution: ExecutionObservation,
     pub recovered: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staging_cleanup: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -655,6 +668,7 @@ impl ResultRecord {
                 binary_sha256: Some(rep.receipt.body.binary_sha256.into()),
                 execution: rep.execution.clone(),
                 recovered: rep.recovered.clone(),
+                staging_cleanup: rep.staging_cleanup.clone(),
             },
             Err(e) => ResultRecord {
                 status: match e.class() {
@@ -669,6 +683,7 @@ impl ResultRecord {
                 binary_sha256: None,
                 execution: ExecutionObservation::NotObserved,
                 recovered: None,
+                staging_cleanup: None,
             },
         }
     }

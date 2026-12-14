@@ -1,6 +1,5 @@
-//! Transaction tests. Every test uses temporary roots owned by the invoking
-//! user and a fake `--version` adapter; the real filesystem primitives
-//! (`openat`, flagged renames, `flock`) run against those roots.
+//! Transaction tests use temporary roots owned by the invoking user, real
+//! filesystem primitives, and a fake probe except in native execution tests.
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -562,6 +561,12 @@ fn fresh_install_places_verified_cli_receipt_and_journal() {
     let rec = ResultRecord::from_result(&Ok(rep));
     assert_eq!(rec.status, ResultStatus::InstalledVerified);
     assert!(rec.installed_verified);
+    assert!(
+        serde_json::to_value(rec)
+            .unwrap()
+            .get("staging_cleanup")
+            .is_none()
+    );
 }
 
 #[test]
