@@ -1,0 +1,262 @@
+import hashlib
+import io
+import json
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import linux_cli_acceptance as acc  # noqa: E402
+
+
+def write_tarball(path: Path, entries: list[tuple[str, bytes, int, bytes]]) -> tuple[int, str]:
+    with tarfile.open(path, "w:gz") as archive:
+        for name, data, mode, kind in entries:
+            info = tarfile.TarInfo(name)
+            info.type = kind
+            info.mode = mode
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    raw = path.read_bytes()
+    return len(raw), hashlib.sha256(raw).hexdigest()
+
+
+def make_pin(tag: str, arch: str, asset_id: int, size: int, sha256: str) -> acc.ReleaseAssetPin:
+    version = tag.removeprefix("v")
+    target = acc.ARCH_TARGETS[arch]
+    asset_name = f"kanade-{target}.tar.gz"
+    return acc.ReleaseAssetPin(
+        tag=tag,
+        version=version,
+        arch=arch,
+        asset_name=asset_name,
+        url=f"https://github.com/kanadehq/kanade/releases/download/{tag}/{asset_name}",
+        asset_id=asset_id,
+        size=size,
+        sha256=sha256,
+    )
+
+
+def api_payload(pin: acc.ReleaseAssetPin, *, assets: list[dict] | None = None) -> dict:
+    if assets is None:
+        assets = [
+            {
+                "id": pin.asset_id,
+                "name": pin.asset_name,
+                "size": pin.size,
+                "digest": f"sha256:{pin.sha256}",
+                "browser_download_url": pin.url,
+                "state": "uploaded",
+            }
+        ]
+    return {"tag_name": pin.tag, "draft": False, "assets": assets}
+
+
+class LinuxCliAcceptanceTests(unittest.TestCase):
+    def test_default_legacy_pins_cover_both_arches_with_distinct_versions(self):
+        self.assertEqual(set(acc.DEFAULT_LEGACY_PINS.keys()), {"x86_64", "aarch64"})
+        for arch, (old_pin, new_pin) in acc.DEFAULT_LEGACY_PINS.items():
+            self.assertEqual(old_pin.arch, arch)
+            self.assertEqual(new_pin.arch, arch)
+            self.assertNotEqual(old_pin.version, new_pin.version)
+            self.assertNotEqual(old_pin.sha256, new_pin.sha256)
+            self.assertEqual(old_pin.tag, "v0.109.0")
+            self.assertEqual(new_pin.tag, "v0.109.1")
+
+    def test_verify_release_api_metadata_accepts_match_and_rejects_mismatches(self):
+        pin = acc.DEFAULT_LEGACY_PINS["x86_64"][0]
+        good = api_payload(pin)
+        self.assertEqual(acc.verify_release_api_metadata(pin, good)["id"], pin.asset_id)
+
+        # SBOM-only release (like v0.109.2..v0.112.2) must fail loudly.
+        sbom_only = api_payload(
+            pin,
+            assets=[{"id": 1, "name": "kanade.cdx.json", "size": 100, "state": "uploaded"}],
+        )
+        with self.assertRaisesRegex(ValueError, "no published"):
+            acc.verify_release_api_metadata(pin, sbom_only)
+
+        for field, bad_value in (
+            ("id", pin.asset_id + 1),
+            ("size", pin.size + 1),
+            ("digest", "sha256:" + "0" * 64),
+            ("browser_download_url", pin.url + ".tampered"),
+            ("state", "starter"),
+        ):
+            bad = api_payload(pin)
+            bad["assets"][0][field] = bad_value
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError):
+                    acc.verify_release_api_metadata(pin, bad)
+
+        draft = api_payload(pin)
+        draft["draft"] = True
+        with self.assertRaisesRegex(ValueError, "draft"):
+            acc.verify_release_api_metadata(pin, draft)
+
+    def test_compliant_pair_passes_strict_bare_kanade_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for arch in ("x86_64", "aarch64"):
+                old_path = root / f"v0.200.0-kanade-{acc.ARCH_TARGETS[arch]}.tar.gz"
+                new_path = root / f"v0.200.1-kanade-{acc.ARCH_TARGETS[arch]}.tar.gz"
+                old_sz, old_sha = write_tarball(old_path, [("kanade", b"old-elf", 0o755, tarfile.REGTYPE)])
+                new_sz, new_sha = write_tarball(new_path, [("kanade", b"new-elf", 0o755, tarfile.REGTYPE)])
+                old_pin = make_pin("v0.200.0", arch, 1001, old_sz, old_sha)
+                new_pin = make_pin("v0.200.1", arch, 1002, new_sz, new_sha)
+
+                old_info = acc.inspect_tarball(old_path, old_pin)
+                new_info = acc.inspect_tarball(new_path, new_pin)
+                self.assertTrue(old_info.compliant)
+                self.assertTrue(new_info.compliant)
+                self.assertEqual(acc.classify_pair(old_pin, new_pin, old_info, new_info), "lifecycle")
+
+    def test_legacy_suffixed_pair_is_classified_for_rejection_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for arch in ("x86_64", "aarch64"):
+                target = acc.ARCH_TARGETS[arch]
+                member = f"kanade-{target}"
+                old_path = root / f"v0.109.0-kanade-{target}.tar.gz"
+                new_path = root / f"v0.109.1-kanade-{target}.tar.gz"
+                old_sz, old_sha = write_tarball(old_path, [(member, b"old-elf", 0o755, tarfile.REGTYPE)])
+                new_sz, new_sha = write_tarball(new_path, [(member, b"new-elf", 0o755, tarfile.REGTYPE)])
+                old_pin = make_pin("v0.109.0", arch, 2001, old_sz, old_sha)
+                new_pin = make_pin("v0.109.1", arch, 2002, new_sz, new_sha)
+
+                old_info = acc.inspect_tarball(old_path, old_pin)
+                new_info = acc.inspect_tarball(new_path, new_pin)
+                self.assertFalse(old_info.compliant)
+                self.assertTrue(old_info.is_legacy_suffixed)
+                self.assertEqual(old_info.members, (member,))
+                self.assertEqual(
+                    acc.classify_pair(old_pin, new_pin, old_info, new_info),
+                    "legacy-rejection",
+                )
+
+                # Tampering with a single byte must fail digest verification before tar inspection.
+                tampered = bytearray(old_path.read_bytes())
+                tampered[-1] ^= 0xFF
+                old_path.write_bytes(bytes(tampered))
+                with self.assertRaisesRegex(ValueError, "sha256"):
+                    acc.inspect_tarball(old_path, old_pin)
+
+    def test_malformed_or_mixed_archives_and_same_versions_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1 = root / "bad.tar.gz"
+            sz, sha = write_tarball(
+                p1,
+                [
+                    ("kanade", b"a", 0o755, tarfile.REGTYPE),
+                    ("extra", b"b", 0o644, tarfile.REGTYPE),
+                ],
+            )
+            pin = make_pin("v0.200.0", "x86_64", 3001, sz, sha)
+            with self.assertRaisesRegex(ValueError, "non-compliant"):
+                acc.inspect_tarball(p1, pin)
+
+            pins_path = root / "pins.json"
+            same = {
+                "x86_64": [
+                    {
+                        "tag": "v0.200.0",
+                        "version": "0.200.0",
+                        "arch": "x86_64",
+                        "asset_name": "kanade-x86_64-unknown-linux-musl.tar.gz",
+                        "url": "https://example.invalid/a.tar.gz",
+                        "asset_id": 1,
+                        "size": 10,
+                        "sha256": "a" * 64,
+                    },
+                    {
+                        "tag": "v0.200.0",
+                        "version": "0.200.0",
+                        "arch": "x86_64",
+                        "asset_name": "kanade-x86_64-unknown-linux-musl.tar.gz",
+                        "url": "https://example.invalid/b.tar.gz",
+                        "asset_id": 2,
+                        "size": 10,
+                        "sha256": "b" * 64,
+                    },
+                ]
+            }
+            pins_path.write_text(json.dumps(same), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "distinct versions"):
+                acc.load_pins(pins_path)
+
+    def test_verify_pins_cli_with_offline_api_dir_reports_not_run_for_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            api_dir = root / "api"
+            cache.mkdir()
+            api_dir.mkdir()
+            pins = {}
+            for arch in ("x86_64", "aarch64"):
+                target = acc.ARCH_TARGETS[arch]
+                member = f"kanade-{target}"
+                pair = []
+                for idx, tag in enumerate(("v0.109.0", "v0.109.1"), start=1):
+                    tar_path = cache / f"{tag}-kanade-{target}.tar.gz"
+                    sz, sha = write_tarball(
+                        tar_path,
+                        [(member, f"bin-{arch}-{tag}".encode(), 0o755, tarfile.REGTYPE)],
+                    )
+                    pin = make_pin(tag, arch, 4000 + idx + (0 if arch == "x86_64" else 10), sz, sha)
+                    pair.append(
+                        {
+                            "tag": pin.tag,
+                            "version": pin.version,
+                            "arch": pin.arch,
+                            "asset_name": pin.asset_name,
+                            "url": pin.url,
+                            "asset_id": pin.asset_id,
+                            "size": pin.size,
+                            "sha256": pin.sha256,
+                        }
+                    )
+                    api_file = api_dir / f"{tag}.json"
+                    existing = json.loads(api_file.read_text(encoding="utf-8")) if api_file.exists() else None
+                    payload = api_payload(pin)
+                    if existing:
+                        existing["assets"].extend(payload["assets"])
+                        payload = existing
+                    api_file.write_text(json.dumps(payload), encoding="utf-8")
+                pins[arch] = pair
+
+            pins_file = root / "pins.json"
+            pins_file.write_text(json.dumps(pins), encoding="utf-8")
+
+            stdout = io.StringIO()
+            old_stdout = sys.stdout
+            try:
+                sys.stdout = stdout
+                rc = acc.main(
+                    [
+                        "verify-pins",
+                        "--pins-file",
+                        str(pins_file),
+                        "--cache-dir",
+                        str(cache),
+                        "--api-dir",
+                        str(api_dir),
+                    ]
+                )
+            finally:
+                sys.stdout = old_stdout
+            self.assertEqual(rc, 0)
+            result = json.loads(stdout.getvalue())
+            self.assertEqual(len(result), 2)
+            for row in result:
+                self.assertEqual(row["classification"], "legacy-rejection")
+                self.assertEqual(row["positive_lifecycle_status"], "not_run")
+
+
+if __name__ == "__main__":
+    unittest.main()
