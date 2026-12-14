@@ -2150,3 +2150,50 @@ fn a_journal_publication_whose_superseded_mark_fails_is_undone_not_left_ambiguou
         0o700
     );
 }
+
+#[test]
+fn a_record_rewritten_in_place_before_the_exchange_is_not_published() {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let target = CliTarget::LinuxX64;
+    let fx = Fx::new();
+    let a = build(&fx, target, "1.0.0").build();
+    let b = build(&fx, target, "2.0.0").build();
+    run(&fx, &inst(&fx, target), &a).unwrap();
+    let live_before = live_pair(&fx);
+    let shadow = fx.roots.deploy_dir.join("cli.journal.json.tmp");
+    let journal_path = fx.roots.deploy_dir.join(JOURNAL_NAME);
+    let armed = Arc::new(AtomicBool::new(false));
+    let failing = {
+        let (shadow, armed) = (shadow.clone(), armed.clone());
+        inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+            match p {
+                Point::StageReceipt => return Fault::Errno(ENOSPC),
+                Point::ClearCleanupEvidence => armed.store(true, Ordering::SeqCst),
+                // Same inode, same length, different bytes.
+                Point::BeforeJournalExchange if armed.load(Ordering::SeqCst) => {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&shadow)
+                        .unwrap();
+                    file.write_all_at(b"{\"tampered\":true}", 0).unwrap();
+                }
+                _ => {}
+            }
+            Fault::Pass
+        }))))
+    };
+    assert!(run(&fx, &failing, &b).is_err());
+    // The previous record is still authoritative and readable; the evidence
+    // it carries was not dropped by a publication that could not be verified.
+    let journal = fx.journal().unwrap();
+    assert_eq!(journal.phase, Phase::Abandoned);
+    assert!(journal.linux_staged.is_some());
+    assert!(JournalFile::parse(&std::fs::read(&journal_path).unwrap()).is_ok());
+    assert_eq!(live_pair(&fx), live_before);
+
+    // Restart finishes the cleanup and publishes a verified record.
+    assert_eq!(inst(&fx, target).recover_linux().unwrap(), None);
+    assert!(fx.journal().unwrap().linux_staged.is_none());
+    assert_eq!(live_pair(&fx), live_before);
+}

@@ -341,9 +341,14 @@ impl Installer {
             .deploy
             .stat(JOURNAL_NAME)
             .map_err(|e| io_err("stat journal", e))?;
+        // The inode must be the one written and still hold exactly what was
+        // written: a same-inode rewrite before the exchange is caught here.
         let ours = published.is_some_and(|p| {
             p.kind == Kind::Regular && [p.dev, p.ino] == [written.dev, written.ino]
-        });
+        }) && ctx
+            .deploy
+            .read_file(JOURNAL_NAME, MAX_STATE_FILE_BYTES)
+            .is_ok_and(|(raw, _)| raw == bytes);
         if !ours {
             // Something else was exchanged in. Put the previous record back and
             // keep whatever was found, untouched.
@@ -386,16 +391,24 @@ impl Installer {
     /// shadow was replaced meanwhile there is nothing of ours left to mark.
     #[cfg(target_os = "linux")]
     fn mark_superseded(&self, ctx: &Ctx, previous: Stat) -> R<()> {
-        let Ok((old, st)) = ctx.deploy.open_rw(JOURNAL_TMP) else {
-            return Ok(());
+        self.hit(Point::MarkSuperseded)?;
+        let (old, st) = match ctx.deploy.open_rw(JOURNAL_TMP) {
+            Ok(opened) => opened,
+            // Nothing is left under the shadow name to mark.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io_err("mark superseded journal record", e)),
         };
         if [st.dev, st.ino] != [previous.dev, previous.ino] {
             return Ok(());
         }
-        self.hit(Point::MarkSuperseded)?;
         old.set_permissions(std::fs::Permissions::from_mode(JOURNAL_SUPERSEDED_MODE))
             .map_err(|e| io_err("mark superseded journal record", e))?;
-        let _ = sync_fd(old.as_raw_fd());
+        if let Err(e) = sync_fd(old.as_raw_fd()) {
+            // The mark is not known to be durable; the caller undoes the
+            // exchange, so the record must be readable under the journal name.
+            let _ = old.set_permissions(std::fs::Permissions::from_mode(0o600));
+            return Err(io_err("mark superseded journal record", e));
+        }
         Ok(())
     }
 
