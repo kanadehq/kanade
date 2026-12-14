@@ -5,7 +5,10 @@
 use std::io::Read;
 use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
-use std::{io::Write, os::unix::fs::FileExt};
+use std::{
+    io::Write,
+    os::unix::fs::{FileExt, PermissionsExt},
+};
 
 use sha2::{Digest, Sha256};
 
@@ -182,11 +185,12 @@ impl Installer {
     }
 
     /// The journal name holds something unreadable. If the shadow holds a
-    /// complete, terminal record of this installation (the previous record,
-    /// after an exchange that was interrupted), exchange them back: that
-    /// record is authoritative again and the unreadable file is kept under the
-    /// shadow name. A non-terminal shadow is never adopted; the corruption is
-    /// reported and the live pair left alone.
+    /// complete record of this installation that is not marked superseded
+    /// (the previous record of an exchange whose publication was never
+    /// verified), exchange them back: that record is authoritative again and
+    /// the unreadable file is kept under the shadow name. A shadow marked
+    /// superseded belongs to a publication that did complete, so damage to the
+    /// journal after it is reported, never "repaired" into an older phase.
     pub(super) fn restore_journal_from_shadow(&self, deploy: &Dir) -> R<bool> {
         let Ok((file, st)) = deploy.open_read(JOURNAL_TMP) else {
             return Ok(false);
@@ -203,16 +207,8 @@ impl Installer {
         if Read::take(&file, MAX_STATE_FILE_BYTES + 1)
             .read_to_end(&mut raw)
             .is_err()
-            || !JournalFile::parse(&raw).is_ok_and(|record| {
-                // Only a terminal record is adopted: acting on one never
-                // touches the live pair, so a journal that was merely damaged
-                // after a commit can never be turned back into a rollback.
-                self.is_installation_record(&record.body)
-                    && matches!(
-                        record.body.phase,
-                        Phase::Committed | Phase::RolledBack | Phase::Abandoned
-                    )
-            })
+            || !JournalFile::parse(&raw)
+                .is_ok_and(|record| self.is_installation_record(&record.body))
         {
             return Ok(false);
         }
@@ -262,10 +258,14 @@ impl Installer {
                 ));
             }
             Some(_) => {
+                // Reused only if this installer marked it superseded after a
+                // verified publication. Any other file, however valid it looks
+                // (a saved copy, or the record an interrupted exchange left
+                // behind), is kept whole in quarantine.
                 if let Ok((file, st)) = ctx.deploy.open_rw(JOURNAL_TMP)
                     && st.uid == ctx.owner.uid
                     && st.gid == ctx.owner.gid
-                    && st.mode == 0o600
+                    && st.mode == JOURNAL_SUPERSEDED_MODE
                     && st.nlink == 1
                     && st.size <= MAX_STATE_FILE_BYTES
                 {
@@ -276,6 +276,9 @@ impl Installer {
                         && JournalFile::parse(&raw)
                             .is_ok_and(|record| self.is_installation_record(&record.body))
                     {
+                        // From here it is an unfinished record, not a superseded one.
+                        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                            .map_err(|e| io_err("journal write", e))?;
                         return Ok(file);
                     }
                 }
@@ -304,11 +307,11 @@ impl Installer {
             .and_then(|()| sync_fd(file.as_raw_fd()))
             .map_err(|e| io_err("journal write", e))?;
         let written = fstat_file(&file).map_err(|e| io_err("stat journal record", e))?;
-        let had_previous = ctx
+        let previous = ctx
             .deploy
             .stat(JOURNAL_NAME)
-            .map_err(|e| io_err("stat journal", e))?
-            .is_some();
+            .map_err(|e| io_err("stat journal", e))?;
+        let had_previous = previous.is_some();
         self.hit(Point::BeforeJournalPublish)?;
         let still_ours = ctx
             .deploy
@@ -357,6 +360,19 @@ impl Installer {
                  and the replacement was retained"
                     .into(),
             ));
+        }
+        // The publication is verified: mark the previous record, now under the
+        // shadow name, as superseded. Until this mark exists the shadow is the
+        // evidence of an unverified exchange (see `restore_journal_from_shadow`).
+        // Best effort: an unmarked shadow is merely kept in quarantine later.
+        if let Some(previous) = previous
+            && let Ok((old, st)) = ctx.deploy.open_rw(JOURNAL_TMP)
+            && [st.dev, st.ino] == [previous.dev, previous.ino]
+            && old
+                .set_permissions(std::fs::Permissions::from_mode(JOURNAL_SUPERSEDED_MODE))
+                .is_ok()
+        {
+            let _ = sync_fd(old.as_raw_fd());
         }
         ctx.deploy.fsync().map_err(|e| io_err("journal sync", e))
     }
@@ -728,6 +744,11 @@ impl Installer {
         })
     }
 }
+
+#[cfg(target_os = "linux")]
+/// Mode of the shadow journal file once the record it holds was verified to be
+/// superseded. A shadow in the ordinary private mode is unverified.
+const JOURNAL_SUPERSEDED_MODE: u32 = 0o700;
 
 /// Per-attempt name under which a receipt is written when it cannot be created
 /// unnamed. Distinct for every transaction, so residue of a failed attempt

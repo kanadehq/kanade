@@ -2016,3 +2016,97 @@ fn a_damaged_committed_journal_is_reported_and_never_turned_back_into_a_rollback
         assert_eq!(fx.exe().unwrap(), b.binary);
     }
 }
+
+#[test]
+fn an_interrupted_exchange_while_the_pair_is_mixed_recovers_from_the_unverified_shadow() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for target in TARGETS {
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        run(&fx, &inst(&fx, target), &a).unwrap();
+        let live_before = live_pair(&fx);
+        let shadow = fx.roots.deploy_dir.join("cli.journal.json.tmp");
+        let journal_path = fx.roots.deploy_dir.join(JOURNAL_NAME);
+        let foreign = b"foreign bytes that are not a journal record".to_vec();
+        let armed = Arc::new(AtomicBool::new(false));
+        let failing = {
+            let (shadow, foreign, armed) = (shadow.clone(), foreign.clone(), armed.clone());
+            inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+                match p {
+                    // The executable is already exchanged; the receipt is not.
+                    Point::BeforePhase(Phase::Swapped) => armed.store(true, Ordering::SeqCst),
+                    Point::BeforeJournalExchange if armed.load(Ordering::SeqCst) => {
+                        let other = shadow.with_extension("other");
+                        std::fs::write(&other, &foreign).unwrap();
+                        std::fs::rename(&other, &shadow).unwrap();
+                    }
+                    Point::AfterJournalExchange if armed.load(Ordering::SeqCst) => {
+                        return Fault::Crash;
+                    }
+                    _ => {}
+                }
+                Fault::Pass
+            }))))
+        };
+        assert_eq!(run(&fx, &failing, &b), Err(InstallError::Interrupted));
+        assert_eq!(std::fs::read(&journal_path).unwrap(), foreign);
+        // Mixed pair: new executable, old receipt.
+        let mixed = live_pair(&fx);
+        assert_eq!(mixed.exe.as_ref().unwrap().1, b.binary);
+        assert_eq!(mixed.receipt, live_before.receipt);
+
+        // Restart: the unverified shadow is the previous record; it is adopted
+        // and the interrupted transaction is rolled back to the old pair.
+        let fresh = inst(&fx, target);
+        assert!(fresh.recover_linux().unwrap().is_some());
+        assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
+        assert_eq!(live_pair(&fx), live_before);
+        let kept: Vec<_> = fx
+            .deploy_quarantine()
+            .into_iter()
+            .filter(|n| n.starts_with("cli.journal.json.tmp."))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            std::fs::read(fx.roots.deploy_dir.join(QUARANTINE_DIR).join(&kept[0])).unwrap(),
+            foreign
+        );
+        assert_eq!(
+            run(&fx, &fresh, &b).unwrap().outcome,
+            InstallOutcome::Updated
+        );
+    }
+}
+
+#[test]
+fn a_saved_journal_copy_of_the_same_installation_in_the_shadow_is_kept_not_reused() {
+    let target = CliTarget::LinuxX64;
+    let fx = Fx::new();
+    let a = build(&fx, target, "1.0.0").build();
+    let b = build(&fx, target, "2.0.0").build();
+    run(&fx, &inst(&fx, target), &a).unwrap();
+    let shadow = fx.roots.deploy_dir.join("cli.journal.json.tmp");
+    // A valid record of this very installation, saved by someone else under
+    // the shadow name with an ordinary private mode (a different inode).
+    let copy = std::fs::read(fx.roots.deploy_dir.join(JOURNAL_NAME)).unwrap();
+    let other = shadow.with_extension("saved");
+    std::fs::write(&other, &copy).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let saved_ino = ino(&other);
+    std::fs::rename(&other, &shadow).unwrap();
+
+    assert_eq!(
+        run(&fx, &inst(&fx, target), &b).unwrap().outcome,
+        InstallOutcome::Updated
+    );
+    let kept: Vec<_> = fx
+        .deploy_quarantine()
+        .into_iter()
+        .filter(|n| n.starts_with("cli.journal.json.tmp."))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    let kept = fx.roots.deploy_dir.join(QUARANTINE_DIR).join(&kept[0]);
+    assert_eq!(ino(&kept), saved_ino);
+    assert_eq!(std::fs::read(&kept).unwrap(), copy);
+}
