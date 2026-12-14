@@ -200,25 +200,71 @@ impl Installer {
 
     #[cfg(target_os = "linux")]
     fn write_linux_staged_receipt(&self, ctx: &Ctx, j: &mut JournalBody, bytes: &[u8]) -> R<Stat> {
-        let mut file = ctx
+        // Preferred: an unnamed file, so a failure before publication leaves
+        // no name behind. Filesystems without O_TMPFILE, and environments
+        // where neither procfs nor CAP_DAC_READ_SEARCH can name the
+        // descriptor, fall back to an exclusive named create below.
+        let unnamed = match ctx.deploy.create_unnamed(0o600, ctx.owner) {
+            Ok(file) => Some(file),
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL)
+                ) =>
+            {
+                None
+            }
+            Err(e) => return Err(io_err("stage receipt", e)),
+        };
+        if let Some(mut file) = unnamed {
+            self.hit(Point::StageReceipt)?;
+            file.write_all(bytes)
+                .and_then(|_| sync_fd(file.as_raw_fd()))
+                .map_err(|e| io_err("stage receipt", e))?;
+            let created = fstat_file(&file).map_err(|e| io_err("stat staged receipt", e))?;
+            // A failed write leaves no name to unlink. If publication succeeds
+            // but a later operation fails, recovery already knows this inode.
+            j.linux_staged
+                .as_mut()
+                .expect("binary evidence recorded")
+                .new_receipt = Some(FileEvidence::new(created, digest(bytes)));
+            self.write_journal(ctx, j)?;
+            match ctx.deploy.publish_unnamed(&file, RECEIPT_TMP) {
+                Ok(()) => {
+                    self.hit(Point::AfterStageReceiptPublish)?;
+                    ctx.deploy
+                        .fsync()
+                        .map_err(|e| io_err("sync staged receipt", e))?;
+                    return Ok(created);
+                }
+                // The descriptor cannot be named here; nothing was published.
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENOENT | libc::EPERM | libc::EACCES | libc::EINVAL)
+                    ) => {}
+                Err(e) => return Err(io_err("publish staged receipt", e)),
+            }
+        } else {
+            self.hit(Point::StageReceipt)?;
+        }
+        // Exclusive named create (never replaces an existing name). The
+        // content is complete before its identity is recorded, so recovery
+        // never matches a partial file; a crash in between leaves an
+        // unidentified file that is retained.
+        let created = ctx
             .deploy
-            .create_unnamed(0o600, ctx.owner)
+            .write_new_stat(RECEIPT_TMP, bytes, 0o600, ctx.owner)
             .map_err(|e| io_err("stage receipt", e))?;
-        self.hit(Point::StageReceipt)?;
-        file.write_all(bytes)
-            .and_then(|_| sync_fd(file.as_raw_fd()))
-            .map_err(|e| io_err("stage receipt", e))?;
-        let created = fstat_file(&file).map_err(|e| io_err("stat staged receipt", e))?;
-        // A failed write leaves no name to unlink. If publication succeeds
-        // but a later operation fails, recovery already knows this inode.
         j.linux_staged
             .as_mut()
             .expect("binary evidence recorded")
             .new_receipt = Some(FileEvidence::new(created, digest(bytes)));
-        self.write_journal(ctx, j)?;
-        ctx.deploy
-            .publish_unnamed(&file, RECEIPT_TMP)
-            .map_err(|e| io_err("publish staged receipt", e))?;
+        if let Err(e) = self.write_journal(ctx, j) {
+            // Still the file this call created: remove only that inode.
+            let _ = ctx.deploy.unlink_if_same(RECEIPT_TMP, &created);
+            return Err(e);
+        }
         self.hit(Point::AfterStageReceiptPublish)?;
         ctx.deploy
             .fsync()
