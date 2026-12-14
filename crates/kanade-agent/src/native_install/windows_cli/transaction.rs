@@ -964,6 +964,7 @@ pub(super) fn result_record(result: Result<Success, InstallError>) -> ResultReco
             binary_sha256: Some(success.receipt.binary.sha256.into()),
             execution: ExecutionObservation::VersionObserved { line: success.line },
             recovered: success.recovered,
+            staging_cleanup: None,
         },
         Err(error) => ResultRecord {
             status: match error.class() {
@@ -978,6 +979,7 @@ pub(super) fn result_record(result: Result<Success, InstallError>) -> ResultReco
             binary_sha256: None,
             execution: ExecutionObservation::NotObserved,
             recovered: None,
+            staging_cleanup: None,
         },
     }
 }

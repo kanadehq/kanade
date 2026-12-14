@@ -1,9 +1,111 @@
 use super::*;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const TARGETS: [CliTarget; 2] = [CliTarget::LinuxX64, CliTarget::LinuxArm64];
 const CODE: u64 = 176;
 const ADDR: u64 = 0x400000;
+const BIN_TMP: &str = "kanade.new";
+const RCPT_TMP: &str = "cli.receipt.json.tmp";
+
+fn stage_paths(fx: &Fx) -> [PathBuf; 2] {
+    [
+        fx.roots.install_dir.join(STAGING_DIR).join(BIN_TMP),
+        fx.roots.deploy_dir.join(RCPT_TMP),
+    ]
+}
+
+fn journal_bytes(fx: &Fx) -> Vec<u8> {
+    std::fs::read(fx.roots.deploy_dir.join(JOURNAL_NAME)).unwrap()
+}
+
+fn assert_clean(fx: &Fx) {
+    for path in stage_paths(fx) {
+        assert!(
+            matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+            "{path:?}"
+        );
+    }
+}
+
+fn operator_lock(fx: &Fx) -> FileLock {
+    let dir = Dir::open_absolute(&fx.roots.deploy_dir, None, fx.roots.owner).unwrap();
+    FileLock::acquire(&dir, LOCK_NAME, fx.roots.owner, Duration::ZERO)
+        .unwrap()
+        .unwrap()
+}
+
+fn faulted(
+    fx: &Fx,
+    target: CliTarget,
+    f: impl Fn(Point) -> Fault + Send + Sync + 'static,
+) -> Installer {
+    inst(fx, target).with_faults(Box::new(Hook(Box::new(f))))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Terminal {
+    Fresh,
+    Update,
+    RolledBack,
+    AbandonedStaged,
+    AbandonedPrepared,
+}
+
+impl Terminal {
+    const ALL: [Self; 5] = [
+        Self::Fresh,
+        Self::Update,
+        Self::RolledBack,
+        Self::AbandonedStaged,
+        Self::AbandonedPrepared,
+    ];
+
+    fn crash(self, fx: &Fx, a: &Pkg, b: &Pkg) {
+        let target = TARGETS[0];
+        if !matches!(self, Self::Fresh) {
+            run(fx, &inst(fx, target), a).unwrap();
+        }
+        let (fail, phase) = match self {
+            Self::Fresh | Self::Update => (None, Phase::Committed),
+            Self::RolledBack => (Some(Point::AfterReceiptSwap), Phase::RolledBack),
+            Self::AbandonedStaged => (Some(Point::BeforePhase(Phase::BackedUp)), Phase::Abandoned),
+            Self::AbandonedPrepared => (Some(Point::PartialStageWrite(RCPT_TMP)), Phase::Abandoned),
+        };
+        let installer = faulted(fx, target, move |p| {
+            if Some(p) == fail {
+                Fault::Errno(ENOSPC)
+            } else if p == Point::AfterPhase(phase) {
+                Fault::Crash
+            } else {
+                Fault::Pass
+            }
+        });
+        assert_eq!(
+            run(fx, &installer, b),
+            Err(InstallError::Interrupted),
+            "{self:?}"
+        );
+        let j = fx.journal().unwrap();
+        assert_eq!(j.phase, phase);
+        assert_eq!(
+            j.linux_swap.is_some(),
+            !matches!(self, Self::AbandonedPrepared)
+        );
+        let has_staging = matches!(
+            self,
+            Self::Update | Self::RolledBack | Self::AbandonedStaged
+        );
+        assert_eq!(stage_paths(fx).map(|path| path.exists()), [has_staging; 2]);
+    }
+
+    fn live<'a>(self, a: &'a Pkg, b: &'a Pkg) -> &'a Pkg {
+        match self {
+            Self::Fresh | Self::Update => b,
+            _ => a,
+        }
+    }
+}
 
 fn inst(fx: &Fx, target: CliTarget) -> Installer {
     Installer::for_target(fx.roots.clone(), Box::new(Shared(fx.probe.clone())), target)
@@ -360,18 +462,28 @@ fn committed_cleanup_retains_a_substituted_staging_inode() {
             }
         }))));
         assert_eq!(run(&fx, &interrupted, &b), Err(InstallError::Interrupted));
-        let staged = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
+        let [staged, receipt_tmp] = stage_paths(&fx);
+        let receipt_ino = ino(&receipt_tmp);
         let replacement = staged.with_extension("foreign");
-        std::fs::copy(&staged, &replacement).unwrap();
-        let id = ino(&replacement);
-        assert_ne!(id, ino(&staged));
-        std::fs::rename(&replacement, &staged).unwrap();
-        assert!(matches!(
-            run(&fx, &installer, &b),
-            Err(InstallError::RecoveryRequired(_))
-        ));
-        assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
+        let id = {
+            let _lock = operator_lock(&fx);
+            std::fs::copy(&staged, &replacement).unwrap();
+            let id = ino(&replacement);
+            assert_ne!(id, ino(&staged));
+            std::fs::rename(&replacement, &staged).unwrap();
+            id
+        };
+        let journal = journal_bytes(&fx);
+        assert_eq!(
+            inst(&fx, target).recover_linux(),
+            Err(InstallError::StagingConflict(BIN_TMP.into()))
+        );
+        let noop = run(&fx, &inst(&fx, target), &b).unwrap();
+        assert_eq!(noop.outcome, InstallOutcome::NoOp);
+        assert!(noop.staging_cleanup.unwrap().contains(BIN_TMP));
+        assert_eq!(journal_bytes(&fx), journal);
         assert_eq!(ino(&staged), id);
+        assert_eq!(ino(&receipt_tmp), receipt_ino);
         assert_eq!(fx.exe().unwrap(), b.binary);
         assert_eq!(
             fx.receipt().unwrap().body.identity.version().as_str(),
@@ -473,16 +585,13 @@ fn every_install_checkpoint_recovers_without_roll_forward() {
                 );
                 let probes = fx.probe.calls();
                 fx.trust(&[], &[&fx.publisher], 2);
+                inst(&fx, target).recover_linux().unwrap();
+                assert_clean(&fx);
                 if point == Point::BeforePhase(Phase::Staged) {
-                    let before = fx.snapshot();
-                    assert!(matches!(
-                        installer.recover_linux(),
-                        Err(InstallError::RecoveryRequired(_))
-                    ));
-                    assert_eq!(fx.snapshot(), before);
-                    assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
-                } else {
-                    installer.recover_linux().unwrap();
+                    let j = fx.journal().unwrap();
+                    assert_eq!(j.phase, Phase::Abandoned);
+                    assert_eq!(j.recovery_attempts, 0);
+                    assert!(j.linux_swap.is_none());
                 }
                 assert_eq!(fx.probe.calls(), probes, "{point:?}");
                 if point == Point::AfterPhase(Phase::Committed) {
@@ -498,14 +607,11 @@ fn every_install_checkpoint_recovers_without_roll_forward() {
                         assert_eq!(ino(&fx.exe_path()), id);
                     }
                 }
-                if point == Point::BeforePhase(Phase::Staged) {
-                    assert!(matches!(
-                        installer.recover_linux(),
-                        Err(InstallError::RecoveryRequired(_))
-                    ));
-                } else {
-                    assert_eq!(installer.recover_linux().unwrap(), None, "{point:?}");
-                }
+                assert_eq!(
+                    inst(&fx, target).recover_linux().unwrap(),
+                    None,
+                    "{point:?}"
+                );
             }
         }
     }
@@ -576,7 +682,7 @@ fn rollback_restores_live_pair_when_journal_cannot_be_written() {
             }))));
             assert!(matches!(
                 run(&fx, &failing, &b),
-                Err(InstallError::RecoveryRequired(_))
+                Err(InstallError::RolledBack { cause }) if cause.contains("staging cleanup pending")
             ));
             assert_eq!((ino(&fx.exe_path()), ino(&receipt), fx.receipt_raw()), old);
             assert_eq!(fx.journal().unwrap().phase, Phase::Swapped);
@@ -614,18 +720,31 @@ fn pre_swap_cleanup_retains_same_bytes_on_an_unidentified_inode() {
                 fx.roots.install_dir.join(STAGING_DIR).join("kanade.new")
             };
             let replacement = path.with_extension("foreign");
-            std::fs::copy(&path, &replacement).unwrap();
-            assert_ne!(ino(&path), ino(&replacement));
-            let id = ino(&replacement);
-            std::fs::rename(&replacement, &path).unwrap();
+            let id = {
+                let _lock = operator_lock(&fx);
+                std::fs::copy(&path, &replacement).unwrap();
+                assert_ne!(ino(&path), ino(&replacement));
+                let id = ino(&replacement);
+                std::fs::rename(&replacement, &path).unwrap();
+                id
+            };
             let before = fx.snapshot();
-            assert!(matches!(
-                installer.recover_linux(),
-                Err(InstallError::RecoveryRequired(_))
-            ));
+            let name = if receipt { RCPT_TMP } else { BIN_TMP };
+            assert_eq!(
+                inst(&fx, target).recover_linux(),
+                Err(InstallError::StagingConflict(name.into()))
+            );
+            let j = fx.journal().unwrap();
+            assert_eq!(j.phase, Phase::Abandoned);
+            assert_eq!(j.recovery_attempts, 0);
+            let journal = journal_bytes(&fx);
+            assert_eq!(
+                inst(&fx, target).recover_linux(),
+                Err(InstallError::StagingConflict(name.into()))
+            );
+            assert_eq!(journal_bytes(&fx), journal);
             assert_eq!(ino(&path), id);
             assert_eq!(fx.snapshot(), before);
-            assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
         }
     }
 }
@@ -887,8 +1006,622 @@ fn native_flock_blocks_install_and_recovery_and_posix_acls_are_refused() {
 }
 
 #[test]
-fn native_fixed_path_probe_executes_a_static_elf_on_this_host() {
+fn terminal_recovery_cleans_each_phase_without_changing_live_or_journal() {
+    for terminal in Terminal::ALL {
+        let fx = Fx::new();
+        let a = build(&fx, TARGETS[0], "1.0.0").build();
+        let b = build(&fx, TARGETS[0], "2.0.0").build();
+        terminal.crash(&fx, &a, &b);
+        let receipt = fx.roots.deploy_dir.join(RECEIPT_NAME);
+        let pair = (
+            fx.exe(),
+            fx.receipt_raw(),
+            ino(&fx.exe_path()),
+            ino(&receipt),
+        );
+        let journal = journal_bytes(&fx);
+        assert_eq!(pair.0.as_ref(), Some(&terminal.live(&a, &b).binary));
+        for _ in 0..2 {
+            assert_eq!(inst(&fx, TARGETS[0]).recover_linux(), Ok(None));
+            assert_clean(&fx);
+            assert_eq!(
+                (
+                    fx.exe(),
+                    fx.receipt_raw(),
+                    ino(&fx.exe_path()),
+                    ino(&receipt)
+                ),
+                pair
+            );
+            assert_eq!(journal_bytes(&fx), journal);
+        }
+    }
+}
+
+#[test]
+fn failed_partial_staging_or_metadata_can_be_recovered_by_prepared_intent() {
+    for (name, idx) in [(BIN_TMP, 0), (RCPT_TMP, 1)] {
+        for failure in [
+            Point::PartialStageWrite(name),
+            Point::AfterStageCreate(name),
+        ] {
+            let fx = Fx::new();
+            let pkg = build(&fx, TARGETS[0], "1.0.0").build();
+            let installer = faulted(&fx, TARGETS[0], move |p| {
+                if p == failure || p == Point::UnlinkStaging(name) {
+                    Fault::Errno(ENOSPC)
+                } else {
+                    Fault::Pass
+                }
+            });
+            let err = run(&fx, &installer, &pkg).unwrap_err();
+            assert!(matches!(err, InstallError::Io { step, .. } if step == format!("{failure:?}")));
+            let j = fx.journal().unwrap();
+            assert_eq!(j.phase, Phase::Prepared);
+            assert!(j.linux_swap.is_none());
+            let staged = stage_paths(&fx);
+            let metadata = staged[idx].metadata().unwrap();
+            assert_eq!(
+                metadata.len() > 0,
+                failure == Point::PartialStageWrite(name)
+            );
+            if failure == Point::AfterStageCreate(name) {
+                assert_eq!(metadata.mode() & 0o111, 0, "not chmod'd executable");
+            }
+            assert!(inst(&fx, TARGETS[0]).recover_linux().unwrap().is_some());
+            assert_eq!(fx.journal().unwrap().phase, Phase::Abandoned);
+            assert_clean(&fx);
+            assert_eq!(
+                run(&fx, &inst(&fx, TARGETS[0]), &pkg).unwrap().outcome,
+                InstallOutcome::Installed
+            );
+        }
+    }
+}
+
+#[test]
+fn commit_cleanup_failure_reports_success_and_retries_before_next_install() {
+    for point in [
+        Point::UnlinkStaging(BIN_TMP),
+        Point::UnlinkStaging(RCPT_TMP),
+        Point::SyncStagingCleanup(BIN_TMP),
+        Point::SyncStagingCleanup(RCPT_TMP),
+    ] {
+        let fx = Fx::new();
+        let a = build(&fx, TARGETS[0], "1.0.0").build();
+        let b = build(&fx, TARGETS[0], "2.0.0").build();
+        let c = build(&fx, TARGETS[0], "3.0.0").build();
+        run(&fx, &inst(&fx, TARGETS[0]), &a).unwrap();
+        let committed = AtomicBool::new(false);
+        let failing = faulted(&fx, TARGETS[0], move |p| {
+            if p == Point::AfterPhase(Phase::Committed) {
+                committed.store(true, Ordering::Relaxed);
+            }
+            if p == point && committed.load(Ordering::Relaxed) {
+                Fault::Errno(ENOSPC)
+            } else {
+                Fault::Pass
+            }
+        });
+        let result = run(&fx, &failing, &b);
+        let report = result.as_ref().unwrap();
+        assert_eq!(report.outcome, InstallOutcome::Updated);
+        assert!(
+            report
+                .staging_cleanup
+                .as_ref()
+                .unwrap()
+                .contains(&format!("{point:?}"))
+        );
+        let record = serde_json::to_value(ResultRecord::from_result(&result)).unwrap();
+        assert_eq!(
+            record["staging_cleanup"],
+            *report.staging_cleanup.as_ref().unwrap()
+        );
+        let journal = journal_bytes(&fx);
+        assert_eq!(fx.journal().unwrap().phase, Phase::Committed);
+
+        let retry_point = match point {
+            Point::UnlinkStaging(_) => point,
+            // Both names are already gone, but sync must still be retried.
+            _ => Point::SyncStagingCleanup(RCPT_TMP),
+        };
+        let retry_failure = || {
+            faulted(&fx, TARGETS[0], move |p| {
+                if p == retry_point {
+                    Fault::Errno(ENOSPC)
+                } else {
+                    Fault::Pass
+                }
+            })
+        };
+        assert!(matches!(
+            retry_failure().recover_linux(),
+            Err(InstallError::StagingPending(_))
+        ));
+        let report = run(&fx, &retry_failure(), &b).unwrap();
+        assert_eq!(report.outcome, InstallOutcome::NoOp);
+        assert!(report.staging_cleanup.is_some());
+        assert!(matches!(
+            run(&fx, &retry_failure(), &c),
+            Err(InstallError::StagingPending(_))
+        ));
+        assert_eq!(journal_bytes(&fx), journal);
+        assert_eq!(fx.exe().unwrap(), b.binary);
+        if matches!(point, Point::UnlinkStaging(_)) {
+            inst(&fx, TARGETS[0]).recover_linux().unwrap();
+            assert_clean(&fx);
+        }
+        assert_eq!(
+            run(&fx, &inst(&fx, TARGETS[0]), &c).unwrap().outcome,
+            InstallOutcome::Updated
+        );
+        assert_clean(&fx);
+    }
+}
+
+#[test]
+fn rollback_cleanup_failure_preserves_rollback_result_and_terminal_journal() {
+    for point in [
+        Point::UnlinkStaging(BIN_TMP),
+        Point::SyncStagingCleanup(RCPT_TMP),
+    ] {
+        let fx = Fx::new();
+        let a = build(&fx, TARGETS[0], "1.0.0").build();
+        let b = build(&fx, TARGETS[0], "2.0.0").build();
+        run(&fx, &inst(&fx, TARGETS[0]), &a).unwrap();
+        let old = (ino(&fx.exe_path()), fx.receipt_raw());
+        let rolled_back = AtomicBool::new(false);
+        let failing = faulted(&fx, TARGETS[0], move |p| {
+            if p == Point::AfterPhase(Phase::RolledBack) {
+                rolled_back.store(true, Ordering::Relaxed);
+            }
+            if p == Point::AfterReceiptSwap || (p == point && rolled_back.load(Ordering::Relaxed)) {
+                Fault::Errno(ENOSPC)
+            } else {
+                Fault::Pass
+            }
+        });
+        let err = run(&fx, &failing, &b).unwrap_err();
+        assert!(
+            matches!(&err, InstallError::RolledBack { cause }
+                if cause.contains("AfterReceiptSwap") && cause.contains(&format!("{point:?}"))),
+            "{err:?}"
+        );
+        assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
+        let journal = journal_bytes(&fx);
+        assert_eq!(inst(&fx, TARGETS[0]).recover_linux(), Ok(None));
+        assert_clean(&fx);
+        assert_eq!(journal_bytes(&fx), journal);
+        assert_eq!((ino(&fx.exe_path()), fx.receipt_raw()), old);
+    }
+}
+
+#[test]
+fn abandon_persist_retries_do_not_consume_recovery_attempts() {
+    for phase in [Phase::Prepared, Phase::Staged, Phase::BackedUp] {
+        let fx = Fx::new();
+        let a = build(&fx, TARGETS[0], "1.0.0").build();
+        let b = build(&fx, TARGETS[0], "2.0.0").build();
+        run(&fx, &inst(&fx, TARGETS[0]), &a).unwrap();
+        let interrupted = faulted(&fx, TARGETS[0], move |p| {
+            if p == Point::AfterPhase(phase) {
+                Fault::Crash
+            } else {
+                Fault::Pass
+            }
+        });
+        assert_eq!(run(&fx, &interrupted, &b), Err(InstallError::Interrupted));
+        let journal = journal_bytes(&fx);
+        for _ in 0..3 {
+            let failing = faulted(&fx, TARGETS[0], |p| {
+                if p == Point::BeforePhase(Phase::Abandoned) {
+                    Fault::Errno(ENOSPC)
+                } else {
+                    Fault::Pass
+                }
+            });
+            assert!(matches!(
+                failing.recover_linux(),
+                Err(InstallError::StagingPending(_))
+            ));
+            assert_eq!(journal_bytes(&fx), journal);
+            assert_eq!(fx.journal().unwrap().recovery_attempts, 0);
+        }
+        assert!(inst(&fx, TARGETS[0]).recover_linux().unwrap().is_some());
+        assert_eq!(fx.journal().unwrap().phase, Phase::Abandoned);
+        assert_clean(&fx);
+    }
+}
+
+#[test]
+fn terminal_conflicts_block_updates_but_not_verified_noop() {
+    for terminal in Terminal::ALL {
+        let fx = Fx::new();
+        let a = build(&fx, TARGETS[0], "1.0.0").build();
+        let b = build(&fx, TARGETS[0], "2.0.0").build();
+        terminal.crash(&fx, &a, &b);
+        inst(&fx, TARGETS[0]).recover_linux().unwrap();
+        let journal = journal_bytes(&fx);
+        let c = build(&fx, TARGETS[0], "3.0.0").build();
+        for (path, name) in stage_paths(&fx).into_iter().zip([BIN_TMP, RCPT_TMP]) {
+            for kind in ["file", "symlink", "directory"] {
+                {
+                    let _lock = operator_lock(&fx);
+                    match kind {
+                        "file" => std::fs::write(&path, b"operator data").unwrap(),
+                        "symlink" => symlink("elsewhere", &path).unwrap(),
+                        _ => std::fs::create_dir(&path).unwrap(),
+                    }
+                }
+                let inode = path.symlink_metadata().unwrap().ino();
+                let conflict = Err(InstallError::StagingConflict(name.into()));
+                assert_eq!(inst(&fx, TARGETS[0]).recover_linux(), conflict);
+                assert_eq!(
+                    run(&fx, &inst(&fx, TARGETS[0]), &c),
+                    Err(conflict.unwrap_err())
+                );
+                let result = run(&fx, &inst(&fx, TARGETS[0]), terminal.live(&a, &b)).unwrap();
+                assert_eq!(result.outcome, InstallOutcome::NoOp);
+                assert!(result.staging_cleanup.unwrap().contains(name));
+                assert_eq!(journal_bytes(&fx), journal);
+                assert_eq!(path.symlink_metadata().unwrap().ino(), inode);
+                let _lock = operator_lock(&fx);
+                match kind {
+                    "file" => assert_eq!(std::fs::read(&path).unwrap(), b"operator data"),
+                    "symlink" => {
+                        assert_eq!(std::fs::read_link(&path).unwrap(), Path::new("elsewhere"))
+                    }
+                    _ => {}
+                }
+                if kind == "directory" {
+                    std::fs::remove_dir(&path).unwrap();
+                } else {
+                    std::fs::remove_file(&path).unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            run(&fx, &inst(&fx, TARGETS[0]), &c).unwrap().outcome,
+            InstallOutcome::Updated
+        );
+    }
+}
+
+#[test]
+fn terminal_cleanup_does_not_need_backup_install_or_staging_directory() {
+    for missing in [None, Some(false), Some(true)] {
+        let fx = Fx::new();
+        let a = build(&fx, TARGETS[0], "1.0.0").build();
+        let b = build(&fx, TARGETS[0], "2.0.0").build();
+        Terminal::Update.crash(&fx, &a, &b);
+        let journal = journal_bytes(&fx);
+        let [_, receipt_tmp] = stage_paths(&fx);
+        {
+            let _lock = operator_lock(&fx);
+            std::fs::remove_dir_all(fx.roots.deploy_dir.join(BACKUP_DIR)).unwrap();
+            if let Some(install) = missing {
+                let dir = if install {
+                    fx.roots.install_dir.clone()
+                } else {
+                    fx.roots.install_dir.join(STAGING_DIR)
+                };
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+        assert!(receipt_tmp.exists());
+        assert_eq!(inst(&fx, TARGETS[0]).recover_linux(), Ok(None));
+        assert_clean(&fx);
+        assert_eq!(journal_bytes(&fx), journal);
+        assert!(!fx.roots.deploy_dir.join(BACKUP_DIR).exists());
+        if missing.is_some() {
+            assert!(!fx.roots.install_dir.join(STAGING_DIR).exists());
+        }
+        if missing != Some(true) {
+            assert_eq!(
+                run(&fx, &inst(&fx, TARGETS[0]), &b).unwrap().outcome,
+                InstallOutcome::NoOp
+            );
+            assert!(!fx.roots.deploy_dir.join(BACKUP_DIR).exists());
+        }
+    }
+}
+
+#[test]
+fn orphan_check_runs_after_plan_and_never_starts_prepared() {
     let fx = Fx::new();
+    let a = build(&fx, TARGETS[0], "1.0.0").build();
+    let b = build(&fx, TARGETS[0], "2.0.0").build();
+    run(&fx, &inst(&fx, TARGETS[0]), &a).unwrap();
+    let jpath = fx.roots.deploy_dir.join(JOURNAL_NAME);
+    let journal = journal_bytes(&fx);
+    let [staged, _] = stage_paths(&fx);
+    {
+        let _lock = operator_lock(&fx);
+        std::fs::remove_file(&jpath).unwrap();
+        std::fs::write(&staged, b"unattributable").unwrap();
+    }
+    let fault = || {
+        faulted(&fx, TARGETS[0], |p| {
+            assert_ne!(p, Point::BeforePhase(Phase::Prepared));
+            Fault::Pass
+        })
+    };
+    assert_eq!(
+        run(&fx, &fault(), &b),
+        Err(InstallError::StagingConflict(BIN_TMP.into()))
+    );
+    assert!(!jpath.exists());
+    let noop = run(&fx, &fault(), &a).unwrap();
+    assert_eq!(noop.outcome, InstallOutcome::NoOp);
+    assert!(noop.staging_cleanup.unwrap().contains(BIN_TMP));
+    assert_eq!(std::fs::read(&staged).unwrap(), b"unattributable");
+    {
+        let _lock = operator_lock(&fx);
+        std::fs::write(&jpath, &journal).unwrap();
+        std::fs::set_permissions(&jpath, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(
+        run(&fx, &fault(), &b),
+        Err(InstallError::StagingConflict(BIN_TMP.into()))
+    );
+    assert_eq!(journal_bytes(&fx), journal);
+}
+
+#[test]
+fn cleanup_restarts_after_each_unlink_boundary_including_reappearing_names() {
+    for (point, remaining) in [
+        (Point::UnlinkStaging(RCPT_TMP), [false, true]),
+        (Point::SyncStagingCleanup(BIN_TMP), [false, false]),
+    ] {
+        let fx = Fx::new();
+        let pkg = build(&fx, TARGETS[0], "1.0.0").build();
+        let staged = faulted(&fx, TARGETS[0], |p| {
+            if p == Point::BeforePhase(Phase::Staged) {
+                Fault::Crash
+            } else {
+                Fault::Pass
+            }
+        });
+        assert_eq!(run(&fx, &staged, &pkg), Err(InstallError::Interrupted));
+        let journal = journal_bytes(&fx);
+        let paths = stage_paths(&fx);
+        let contents = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+        let cleanup = faulted(&fx, TARGETS[0], move |p| {
+            if p == point {
+                Fault::Crash
+            } else {
+                Fault::Pass
+            }
+        });
+        assert_eq!(cleanup.recover_linux(), Err(InstallError::Interrupted));
+        assert_eq!(paths.each_ref().map(|path| path.exists()), remaining);
+        assert_eq!(journal_bytes(&fx), journal);
+        // Model a power loss that did not persist the unlinks. Prepared
+        // attribution deliberately does not depend on inode identity.
+        {
+            let _lock = operator_lock(&fx);
+            for ((path, bytes), survived) in paths.into_iter().zip(contents).zip(remaining) {
+                if !survived {
+                    std::fs::write(path, bytes).unwrap();
+                }
+            }
+        }
+        inst(&fx, TARGETS[0]).recover_linux().unwrap();
+        assert_eq!(fx.journal().unwrap().phase, Phase::Abandoned);
+        assert_clean(&fx);
+    }
+}
+
+#[test]
+fn journal_rename_failure_uses_the_visible_phase_for_staging_attribution() {
+    for (phase, failure) in [
+        (Phase::Prepared, Point::BeforePhase(Phase::Staged)),
+        (Phase::Staged, Point::AfterJournalRename(Phase::Staged)),
+    ] {
+        let fx = Fx::new();
+        let pkg = build(&fx, TARGETS[0], "1.0.0").build();
+        let installer = faulted(&fx, TARGETS[0], move |p| {
+            if p == failure || p == Point::AfterJournalRename(Phase::Abandoned) {
+                Fault::Errno(ENOSPC)
+            } else {
+                Fault::Pass
+            }
+        });
+        assert!(
+            matches!(run(&fx, &installer, &pkg), Err(InstallError::Io { step, .. }) if step == format!("{failure:?}"))
+        );
+        let terminal = fx.journal().unwrap();
+        assert_eq!(terminal.phase, Phase::Abandoned);
+        assert_eq!(terminal.linux_swap.is_some(), phase == Phase::Staged);
+        assert_eq!(
+            stage_paths(&fx).map(|path| path.exists()),
+            [phase == Phase::Staged; 2]
+        );
+        let journal = journal_bytes(&fx);
+        assert_eq!(inst(&fx, TARGETS[0]).recover_linux(), Ok(None));
+        assert_eq!(journal_bytes(&fx), journal);
+        assert_clean(&fx);
+        assert_eq!(
+            run(&fx, &inst(&fx, TARGETS[0]), &pkg).unwrap().outcome,
+            InstallOutcome::Installed
+        );
+    }
+}
+
+#[test]
+fn rollback_persist_failure_does_not_freeze_the_restored_pair() {
+    for point in [
+        Point::BeforePhase(Phase::RolledBack),
+        Point::AfterJournalRename(Phase::RolledBack),
+    ] {
+        let fx = Fx::new();
+        let a = build(&fx, TARGETS[0], "1.0.0").build();
+        let b = build(&fx, TARGETS[0], "2.0.0").build();
+        run(&fx, &inst(&fx, TARGETS[0]), &a).unwrap();
+        let pair = (ino(&fx.exe_path()), fx.receipt_raw());
+        let installer = faulted(&fx, TARGETS[0], move |p| {
+            if p == Point::AfterReceiptSwap || p == point {
+                Fault::Errno(ENOSPC)
+            } else {
+                Fault::Pass
+            }
+        });
+        assert!(
+            matches!(run(&fx, &installer, &b), Err(InstallError::RolledBack { cause }) if cause.contains(&format!("{point:?}")))
+        );
+        assert_eq!((ino(&fx.exe_path()), fx.receipt_raw()), pair);
+        assert_eq!(stage_paths(&fx).map(|path| path.exists()), [true; 2]);
+        let rolling_back = point == Point::BeforePhase(Phase::RolledBack);
+        assert_eq!(
+            fx.journal().unwrap().phase,
+            if rolling_back {
+                Phase::RollingBack
+            } else {
+                Phase::RolledBack
+            }
+        );
+        assert_eq!(
+            inst(&fx, TARGETS[0]).recover_linux().unwrap().is_some(),
+            rolling_back
+        );
+        assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
+        assert_eq!(
+            fx.journal().unwrap().recovery_attempts,
+            u32::from(rolling_back)
+        );
+        assert_eq!((ino(&fx.exe_path()), fx.receipt_raw()), pair);
+        assert_clean(&fx);
+    }
+}
+
+#[test]
+fn prepared_intent_refuses_symlink_or_directory_and_keeps_both_names() {
+    for (idx, name) in [(0, BIN_TMP), (1, RCPT_TMP)] {
+        for directory in [false, true] {
+            let fx = Fx::new();
+            let pkg = build(&fx, TARGETS[0], "1.0.0").build();
+            let installer = faulted(&fx, TARGETS[0], |p| {
+                if p == Point::BeforePhase(Phase::Staged) {
+                    Fault::Crash
+                } else {
+                    Fault::Pass
+                }
+            });
+            assert_eq!(run(&fx, &installer, &pkg), Err(InstallError::Interrupted));
+            let paths = stage_paths(&fx);
+            let other = ino(&paths[1 - idx]);
+            {
+                let _lock = operator_lock(&fx);
+                std::fs::remove_file(&paths[idx]).unwrap();
+                if directory {
+                    std::fs::create_dir(&paths[idx]).unwrap();
+                } else {
+                    symlink("elsewhere", &paths[idx]).unwrap();
+                }
+            }
+            let raw = journal_bytes(&fx);
+            let blocked = paths[idx].symlink_metadata().unwrap().ino();
+            assert_eq!(
+                inst(&fx, TARGETS[0]).recover_linux(),
+                Err(InstallError::StagingConflict(name.into()))
+            );
+            assert_eq!(journal_bytes(&fx), raw);
+            assert_eq!(paths[idx].symlink_metadata().unwrap().ino(), blocked);
+            assert_eq!(ino(&paths[1 - idx]), other);
+        }
+    }
+}
+
+#[test]
+fn staging_errors_have_recovery_result_codes_without_success_fields() {
+    for (error, code) in [
+        (
+            InstallError::StagingPending("unlink failed".into()),
+            "staging_cleanup_pending",
+        ),
+        (
+            InstallError::StagingConflict(BIN_TMP.into()),
+            "staging_conflict",
+        ),
+    ] {
+        assert_eq!(error.class(), FailureClass::RecoveryRequired);
+        let rec = ResultRecord::from_result(&Err(error));
+        assert_eq!(rec.code, code);
+        assert_eq!(rec.status, ResultStatus::RecoveryRequired);
+        assert!(
+            serde_json::to_value(rec)
+                .unwrap()
+                .get("staging_cleanup")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn journal_and_receipt_serialization_keep_pinned_main_wire_bytes() {
+    let sha256 = ArtifactSha256::from_bytes([0; 32]);
+    let body = ReceiptBody {
+        schema: 1,
+        identity: identity_for("1.0.0", CliTarget::LinuxX64),
+        package_id: "com.kanade.cli".into(),
+        artifact_sha256: sha256,
+        artifact_size_bytes: 42,
+        manifest_sha256: sha256,
+        publisher_key_id: "publisher".into(),
+        trust_set_id: "fleet".into(),
+        trust_sequence: 1,
+        binary_sha256: sha256,
+        binary_size_bytes: 21,
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        install_path: "/usr/local/bin/kanade".into(),
+        origin: Origin::Installed,
+        adopted_from: None,
+        plan_id: "plan".into(),
+        plan_digest: sha256,
+        job_id: "job".into(),
+        exec_id: "exec".into(),
+        installed_at_unix: T0 as i64,
+    };
+    let receipt = Receipt::new(body.clone());
+    let journal = JournalFile::new(JournalBody {
+        schema: 1,
+        txn_id: "txn".into(),
+        job_id: "job".into(),
+        exec_id: "exec".into(),
+        kind: InstallKind::Fresh,
+        phase: Phase::Committed,
+        recovery_attempts: 0,
+        new_receipt: body,
+        prev: None,
+        linux_swap: Some(LinuxSwap {
+            new_binary: FileEvidence {
+                id: [1, 2],
+                sha256,
+                size: 21,
+            },
+            old_receipt: None,
+            new_receipt: FileEvidence {
+                id: [3, 4],
+                sha256,
+                size: 500,
+            },
+        }),
+        note: None,
+    });
+    assert_eq!(
+        String::from(ArtifactSha256::of(&receipt.to_bytes())),
+        "f80c600c341b7a7c70027d9df87e914039ab5b443f8cdb2b5dccfcf31aa9dad9",
+    );
+    assert_eq!(
+        String::from(ArtifactSha256::of(&journal.to_bytes())),
+        "a260c488e3a85ac2273d71cdd2f4c7926af05f40c3ee44bd16771cdf33f1a508",
+    );
+}
+
+fn native_fixture(wait_for_stdin: bool) -> (CliTarget, Vec<u8>) {
     #[cfg(target_arch = "x86_64")]
     let (target, mut code) = (
         CliTarget::LinuxX64,
@@ -914,10 +1647,82 @@ fn native_fixed_path_probe_executes_a_static_elf_on_this_host() {
         .flat_map(u32::to_le_bytes)
         .collect::<Vec<_>>(),
     );
-    // Tiny write/exit program, generated for the test host; not a release binary.
-    code.extend(b"kanade 1.0.0\n");
+    // On request, read one byte (or EOF) before exiting. This keeps the
+    // executable mapped across an update without timing or procfs polling.
+    if wait_for_stdin {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let read = [
+                0x31, 0xc0, 0x31, 0xff, 0x48, 0x89, 0xe6, 0xba, 1, 0, 0, 0, 0x0f, 0x05,
+            ];
+            code[13] += read.len() as u8;
+            code.splice(24..24, read);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            code[4..8].copy_from_slice(&0x10000181u32.to_le_bytes());
+            code.splice(
+                20..20,
+                [
+                    0xd2800000u32,
+                    0x910003e1,
+                    0xd2800022,
+                    0xd28007e8,
+                    0xd4000001,
+                ]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+            );
+        }
+    }
+    code.extend(b"kanade 1.0.0\nVERSION=1.0.0;");
+    (target, elf(target, false, &code))
+}
+
+#[test]
+fn cleanup_unlinks_displaced_inode_while_old_native_cli_is_running() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let fx = Fx::new();
+    let (target, old_binary) = native_fixture(true);
+    let mut a = build(&fx, target, "1.0.0");
+    a.payload = Some(old_binary);
+    let b = build(&fx, target, "2.0.0").build();
+    run(&fx, &inst(&fx, target), &a.build()).unwrap();
+    let old = ino(&fx.exe_path());
+    let mut child = Command::new(fx.exe_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0; 13];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(&ready, b"kanade 1.0.0\n");
+    let update = run(&fx, &inst(&fx, target), &b);
+    let running = child.try_wait().unwrap().is_none();
+    let write = child.stdin.take().unwrap().write_all(b"q");
+    assert!(child.wait().unwrap().success());
+    write.unwrap();
+    assert!(running);
+    let report = update.unwrap();
+    assert_eq!(report.outcome, InstallOutcome::Updated);
+    assert_eq!(report.staging_cleanup, None);
+    assert_ne!(ino(&fx.exe_path()), old);
+    assert_clean(&fx);
+}
+
+#[test]
+fn native_fixed_path_probe_executes_a_static_elf_on_this_host() {
+    let fx = Fx::new();
+    let (target, binary) = native_fixture(false);
     let mut b = build(&fx, target, "1.0.0");
-    b.payload = Some(elf(target, false, &code));
+    b.payload = Some(binary);
     let installer = Installer::new_linux(fx.roots.clone()).with_clock(Box::new(Clock));
     let rep = run(&fx, &installer, &b.build()).unwrap();
     assert_eq!(
