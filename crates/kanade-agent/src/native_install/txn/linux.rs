@@ -120,22 +120,21 @@ impl Installer {
         let mut cleared = j.clone();
         cleared.linux_staged = None;
         self.hit(Point::ClearCleanupEvidence)?;
-        let bytes = JournalFile::new(cleared.clone()).to_bytes();
-        if ctx
-            .deploy
-            .stat(JOURNAL_TMP)
-            .map_err(|e| io_err("inspect journal temporary file", e))?
-            .is_some()
-        {
-            let ours = ctx
-                .deploy
-                .read_file(JOURNAL_TMP, MAX_STATE_FILE_BYTES)
-                .is_ok_and(|(found, _)| found == bytes);
-            if !ours {
-                return Ok(());
-            }
+        let bytes = JournalFile::new(cleared).to_bytes();
+        // Exclusive create: an existing journal temporary file is never
+        // removed or reused, whatever it contains, so there is no check
+        // between which a foreign file could appear. It simply defers the
+        // clearing; the evidence stays valid for this and the previous
+        // installer's recovery alike.
+        match ctx.deploy.write_new(JOURNAL_TMP, &bytes, 0o600, ctx.owner) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) => return Err(io_err("journal write", e)),
         }
-        self.write_journal(ctx, &cleared)
+        ctx.deploy
+            .rename_to(JOURNAL_TMP, &ctx.deploy, JOURNAL_NAME, RenameMode::Replace)
+            .map_err(|e| io_err("journal commit", e))?;
+        ctx.deploy.fsync().map_err(|e| io_err("journal sync", e))
     }
 
     fn clean_verified_linux_staging(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
@@ -279,6 +278,10 @@ impl Installer {
         };
         if let Some(mut file) = unnamed {
             self.hit(Point::StageReceipt)?;
+            let force_unpublishable = matches!(
+                self.faults.at(Point::PublishUnnamedReceipt),
+                Fault::Errno(_)
+            );
             file.write_all(bytes)
                 .and_then(|_| sync_fd(file.as_raw_fd()))
                 .map_err(|e| io_err("stage receipt", e))?;
@@ -290,7 +293,12 @@ impl Installer {
                 .expect("binary evidence recorded")
                 .new_receipt = Some(FileEvidence::new(created, digest(bytes)));
             self.write_journal(ctx, j)?;
-            match ctx.deploy.publish_unnamed(&file, RECEIPT_TMP) {
+            let published = if force_unpublishable {
+                Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+            } else {
+                ctx.deploy.publish_unnamed(&file, RECEIPT_TMP)
+            };
+            match published {
                 Ok(()) => {
                     self.hit(Point::AfterStageReceiptPublish)?;
                     ctx.deploy
@@ -298,12 +306,22 @@ impl Installer {
                         .map_err(|e| io_err("sync staged receipt", e))?;
                     return Ok(created);
                 }
-                // The descriptor cannot be named here; nothing was published.
+                // The descriptor cannot be named here; nothing was published
+                // and the unnamed inode vanishes when `file` drops. Forget its
+                // evidence before the named path records its own, so a stale
+                // identity can never be compared with a later residue.
                 Err(e)
                     if matches!(
                         e.raw_os_error(),
                         Some(libc::ENOENT | libc::EPERM | libc::EACCES | libc::EINVAL)
-                    ) => {}
+                    ) =>
+                {
+                    j.linux_staged
+                        .as_mut()
+                        .expect("binary evidence recorded")
+                        .new_receipt = None;
+                    self.write_journal(ctx, j)?;
+                }
                 Err(e) => return Err(io_err("publish staged receipt", e)),
             }
         } else {

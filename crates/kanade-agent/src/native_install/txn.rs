@@ -61,6 +61,8 @@ pub enum Point {
     StageReceipt,
     /// `Errno` forces the named receipt staging path (no unnamed file).
     ForceNamedReceipt,
+    /// `Errno` makes publishing the unnamed receipt fail as if unnamable.
+    PublishUnnamedReceipt,
     /// Between the two halves of a named receipt write.
     NamedReceiptWrite,
     /// Before a failed named receipt write is removed.

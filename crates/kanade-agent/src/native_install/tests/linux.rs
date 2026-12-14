@@ -1614,7 +1614,7 @@ fn terminal_cleanup_does_not_need_the_backup_directory_but_rollback_does() {
 #[test]
 fn cleanup_only_journal_evidence_is_dropped_only_after_cleanup_and_never_over_a_foreign_temp() {
     let target = CliTarget::LinuxX64;
-    for case in ["fault", "foreign_tmp"] {
+    for case in ["fault", "foreign_tmp", "identical_foreign_tmp"] {
         let fx = Fx::new();
         let a = build(&fx, target, "1.0.0").build();
         let b = build(&fx, target, "2.0.0").build();
@@ -1622,10 +1622,19 @@ fn cleanup_only_journal_evidence_is_dropped_only_after_cleanup_and_never_over_a_
         let live_before = live_pair(&fx);
         let tmp = fx.roots.deploy_dir.join("cli.journal.json.tmp");
         let tmp_hook = tmp.clone();
+        let journal_hook = fx.roots.deploy_dir.join(JOURNAL_NAME);
         let failing = inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
             match p {
                 Point::StageReceipt => return Fault::Errno(ENOSPC),
                 Point::ClearCleanupEvidence if case == "fault" => return Fault::Errno(libc::EIO),
+                Point::ClearCleanupEvidence if case == "identical_foreign_tmp" => {
+                    // Byte-for-byte what the cleared journal would contain.
+                    let mut body = JournalFile::parse(&std::fs::read(&journal_hook).unwrap())
+                        .unwrap()
+                        .body;
+                    body.linux_staged = None;
+                    std::fs::write(&tmp_hook, JournalFile::new(body).to_bytes()).unwrap();
+                }
                 Point::ClearCleanupEvidence => {
                     std::fs::write(&tmp_hook, b"unrelated journal temporary file").unwrap();
                 }
@@ -1642,13 +1651,13 @@ fn cleanup_only_journal_evidence_is_dropped_only_after_cleanup_and_never_over_a_
         assert_eq!(live_pair(&fx), live_before);
 
         let fresh = inst(&fx, target);
-        if case == "foreign_tmp" {
+        if case != "fault" {
+            let tmp_ino = ino(&tmp);
+            let tmp_bytes = std::fs::read(&tmp).unwrap();
             assert_eq!(fresh.recover_linux().unwrap(), None);
             assert!(fx.journal().unwrap().linux_staged.is_some());
-            assert_eq!(
-                std::fs::read(&tmp).unwrap(),
-                b"unrelated journal temporary file"
-            );
+            assert_eq!(ino(&tmp), tmp_ino);
+            assert_eq!(std::fs::read(&tmp).unwrap(), tmp_bytes);
             std::fs::remove_file(&tmp).unwrap();
         }
         assert_eq!(fresh.recover_linux().unwrap(), None);
@@ -1661,5 +1670,44 @@ fn cleanup_only_journal_evidence_is_dropped_only_after_cleanup_and_never_over_a_
             run(&fx, &fresh, &b).unwrap().outcome,
             InstallOutcome::Updated
         );
+    }
+}
+
+#[test]
+fn unpublishable_unnamed_receipt_does_not_leave_stale_evidence_that_blocks_the_named_fallback() {
+    for target in TARGETS {
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        run(&fx, &inst(&fx, target), &a).unwrap();
+        let live_before = live_pair(&fx);
+
+        // The unnamed receipt cannot be named, and the named fallback then
+        // fails part-way and cannot clean up after itself.
+        let failing = inst(&fx, target).with_faults(Box::new(Hook(Box::new(|p| match p {
+            Point::PublishUnnamedReceipt => Fault::Errno(libc::ENOENT),
+            Point::NamedReceiptWrite | Point::NamedReceiptCleanup => Fault::Errno(libc::EIO),
+            _ => Fault::Pass,
+        }))));
+        assert!(run(&fx, &failing, &b).is_err());
+        let journal = fx.journal().unwrap();
+        assert_eq!(journal.phase, Phase::Abandoned);
+        let residue = receipt_part(&fx, &journal.txn_id);
+        let residue_ino = ino(&residue);
+        // Cleanup completed despite the residue: the dead unnamed inode's
+        // evidence was dropped before the named attempt started.
+        assert!(journal.linux_staged.is_none());
+        assert!(fx.staging_entries().is_empty());
+        assert!(!receipt_tmp(&fx).exists());
+        assert_eq!(live_pair(&fx), live_before);
+
+        let fresh = inst(&fx, target);
+        assert_eq!(fresh.recover_linux().unwrap(), None);
+        assert_eq!(ino(&residue), residue_ino);
+        assert_eq!(
+            run(&fx, &fresh, &b).unwrap().outcome,
+            InstallOutcome::Updated
+        );
+        assert_eq!(ino(&residue), residue_ino);
     }
 }
