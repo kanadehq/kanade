@@ -207,15 +207,10 @@ impl Fx {
         v.retain(|n| n != QUARANTINE_DIR);
         v
     }
-    fn staging_quarantine(&self) -> Vec<String> {
-        names(
-            &self
-                .roots
-                .install_dir
-                .join(STAGING_DIR)
-                .join(QUARANTINE_DIR),
-        )
-    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn deploy_quarantine(&self) -> Vec<String> {
         names(&self.roots.deploy_dir.join(QUARANTINE_DIR))
     }

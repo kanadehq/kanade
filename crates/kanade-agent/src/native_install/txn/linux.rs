@@ -3,13 +3,15 @@
 //! exchange is itself restartable, even if both releases have identical bytes.
 
 use std::io::Read;
+use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
-use std::{io::Write, os::fd::AsRawFd, os::unix::fs::FileExt};
+use std::{io::Write, os::unix::fs::FileExt};
 
 use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "linux")]
-use super::super::fs::{fstat_file, sync_fd};
+use super::super::fs::fstat_file;
+use super::super::fs::sync_fd;
 use super::*;
 
 impl Installer {
@@ -153,6 +155,7 @@ impl Installer {
     }
 
     /// Move an unknown entry out of the way without replacing or deleting it.
+    #[cfg(target_os = "linux")]
     fn quarantine_unknown(&self, ctx: &Ctx, name: &str) -> R<()> {
         let qd = self
             .open_quarantine(&ctx.deploy, ctx.owner, true)?
