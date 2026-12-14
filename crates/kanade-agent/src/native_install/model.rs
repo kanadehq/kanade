@@ -413,6 +413,12 @@ pub struct JournalBody {
     pub recovery_attempts: u32,
     pub new_receipt: ReceiptBody,
     pub prev: Option<PrevState>,
+    // Omitted for the existing macOS journal digest/wire contract and once
+    // complete `linux_swap` evidence is recorded. Cleanup-only pre-swap Linux
+    // staging evidence; older builds with `deny_unknown_fields` reject journals
+    // carrying this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) linux_staged: Option<LinuxStaged>,
     // Omitted for the existing macOS journal digest/wire contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) linux_swap: Option<LinuxSwap>,
@@ -425,6 +431,14 @@ pub(super) struct FileEvidence {
     pub id: [u64; 2],
     pub sha256: ArtifactSha256,
     pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LinuxStaged {
+    pub new_binary: FileEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_receipt: Option<FileEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,5 +719,77 @@ mod tests {
             InstallError::ReceiptCorrupt("x".into()).class(),
             FailureClass::RecoveryRequired
         );
+    }
+
+    #[test]
+    fn journal_omits_optional_linux_staged_and_preserves_legacy_digest() {
+        let identity = ArtifactIdentity::new(
+            ArtifactRole::Cli,
+            "1.0.0".parse().unwrap(),
+            TargetOs::Linux,
+            TargetArch::X86_64,
+            DistroAbi::Musl,
+            PackageFormat::TarGz,
+        )
+        .unwrap();
+        let body = JournalBody {
+            schema: JOURNAL_SCHEMA,
+            txn_id: "txn-1".into(),
+            job_id: "job-1".into(),
+            exec_id: "exec-1".into(),
+            kind: InstallKind::Fresh,
+            phase: Phase::Prepared,
+            recovery_attempts: 0,
+            new_receipt: ReceiptBody {
+                schema: RECEIPT_SCHEMA,
+                identity,
+                package_id: "pkg-1".into(),
+                artifact_sha256: ArtifactSha256::of(b"artifact"),
+                artifact_size_bytes: 8,
+                manifest_sha256: ArtifactSha256::of(b"manifest"),
+                publisher_key_id: "key-1".into(),
+                trust_set_id: "fleet".into(),
+                trust_sequence: 1,
+                binary_sha256: ArtifactSha256::of(b"bin"),
+                binary_size_bytes: 3,
+                mode: INSTALL_MODE,
+                uid: 1000,
+                gid: 1000,
+                install_path: "/tmp/kanade".into(),
+                origin: Origin::Installed,
+                adopted_from: None,
+                plan_id: "plan-1".into(),
+                plan_digest: ArtifactSha256::of(b"plan"),
+                job_id: "job-1".into(),
+                exec_id: "exec-1".into(),
+                installed_at_unix: 1_800_000_000,
+            },
+            prev: None,
+            linux_staged: None,
+            linux_swap: None,
+            note: None,
+        };
+        let file = JournalFile::new(body.clone());
+        let bytes = file.to_bytes();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("linux_staged"));
+        assert!(!text.contains("linux_swap"));
+        assert_eq!(JournalFile::parse(&bytes).unwrap(), file);
+
+        let mut with_staged = body;
+        with_staged.linux_staged = Some(LinuxStaged {
+            new_binary: FileEvidence {
+                id: [1, 2],
+                sha256: ArtifactSha256::of(b"bin"),
+                size: 3,
+            },
+            new_receipt: None,
+        });
+        let staged_file = JournalFile::new(with_staged);
+        let staged_bytes = staged_file.to_bytes();
+        let staged_text = String::from_utf8(staged_bytes.clone()).unwrap();
+        assert!(staged_text.contains("linux_staged"));
+        assert!(!staged_text.contains("new_receipt\": null"));
+        assert_eq!(JournalFile::parse(&staged_bytes).unwrap(), staged_file);
     }
 }

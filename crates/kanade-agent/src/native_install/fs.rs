@@ -353,27 +353,73 @@ impl Dir {
         })?;
         // SAFETY: fd freshly opened.
         let file = unsafe { File::from_raw_fd(fd) };
-        let st = fstat_file(&file)?;
-        if st.uid != owner.uid || st.gid != owner.gid {
-            // Created by us, but not as the required principal (e.g. group
-            // inherited from the directory): fix it, or fail.
+        let setup = (|| -> io::Result<()> {
+            let st = fstat_file(&file)?;
+            if st.uid != owner.uid || st.gid != owner.gid {
+                // Created by us, but not as the required principal (e.g. group
+                // inherited from the directory): fix it, or fail.
+                // SAFETY: valid fd.
+                check(unsafe { libc::fchown(file.as_raw_fd(), owner.uid, owner.gid) })?;
+            }
             // SAFETY: valid fd.
-            check(unsafe { libc::fchown(file.as_raw_fd(), owner.uid, owner.gid) })?;
+            check(unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) })?;
+            Ok(())
+        })();
+        if let Err(err) = setup {
+            if let Ok(st) = fstat_identity(&file) {
+                let _ = self.unlink_if_same(name, &st);
+            }
+            return Err(err);
         }
-        // SAFETY: valid fd.
-        check(unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) })?;
         Ok(file)
+    }
+
+    /// Write `bytes` to a brand-new file, flush it, and return the `fstat` of
+    /// the created descriptor. On write/sync failure, removes `name` only while
+    /// the descriptor is still open and still refers to `name`.
+    pub fn write_new_stat(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        mode: u32,
+        owner: Owner,
+    ) -> io::Result<Stat> {
+        let mut f = self.create_new(name, mode, owner)?;
+        let res = f
+            .write_all(bytes)
+            .and_then(|_| sync_fd(f.as_raw_fd()))
+            .and_then(|_| fstat_file(&f));
+        if res.is_err()
+            && let Ok(st) = fstat_identity(&f)
+        {
+            let _ = self.unlink_if_same(name, &st);
+        }
+        res
     }
 
     /// Write `bytes` to a brand-new file, flush it, and close it.
     pub fn write_new(&self, name: &str, bytes: &[u8], mode: u32, owner: Owner) -> io::Result<()> {
-        let mut f = self.create_new(name, mode, owner)?;
-        let res = f.write_all(bytes).and_then(|_| sync_fd(f.as_raw_fd()));
-        if res.is_err() {
-            drop(f);
-            let _ = self.unlink(name);
+        self.write_new_stat(name, bytes, mode, owner).map(|_| ())
+    }
+
+    /// Unlink `name` only if `fstatat(AT_SYMLINK_NOFOLLOW)` still points to the
+    /// same regular file (`[dev, ino]`) as `expected`.
+    pub fn unlink_if_file_id(&self, name: &str, expected: [u64; 2]) -> io::Result<bool> {
+        let Some(at) = self.stat(name)? else {
+            return Ok(false);
+        };
+        if at.kind != Kind::Regular || [at.dev, at.ino] != expected {
+            return Ok(false);
         }
-        res
+        self.unlink(name)?;
+        Ok(true)
+    }
+
+    /// Unlink `name` only if `fstatat(AT_SYMLINK_NOFOLLOW)` still points to the
+    /// same regular file as `expected`. Call while the descriptor is still open
+    /// so its inode cannot be reused before the check.
+    pub fn unlink_if_same(&self, name: &str, expected: &Stat) -> io::Result<bool> {
+        self.unlink_if_file_id(name, [expected.dev, expected.ino])
     }
 
     pub fn unlink(&self, name: &str) -> io::Result<()> {
@@ -614,13 +660,17 @@ fn reject_extended_acl(_: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-pub fn fstat_file(f: &File) -> io::Result<Stat> {
-    reject_extended_acl(f.as_raw_fd())?;
+pub fn fstat_identity(f: &File) -> io::Result<Stat> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: valid fd and out-pointer.
     check(unsafe { libc::fstat(f.as_raw_fd(), st.as_mut_ptr()) })?;
     // SAFETY: initialised on success.
     Ok(Stat::from_raw(&unsafe { st.assume_init() }))
+}
+
+pub fn fstat_file(f: &File) -> io::Result<Stat> {
+    reject_extended_acl(f.as_raw_fd())?;
+    fstat_identity(f)
 }
 
 /// An exclusive advisory lock on a file in a private directory. Released when
@@ -824,6 +874,22 @@ mod tests {
             FileLock::acquire(&d, "lock", owner, std::time::Duration::from_millis(10)),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied
         ));
+    }
+
+    #[test]
+    fn unlink_if_same_preserves_substituted_inode_with_same_bytes() {
+        let (t, d) = tmp();
+        let owner = Owner::current();
+        let created = d.write_new_stat("stage", b"payload", 0o600, owner).unwrap();
+        let replacement = t.path().join("replacement");
+        std::fs::write(&replacement, b"payload").unwrap();
+        std::fs::rename(&replacement, t.path().join("stage")).unwrap();
+        let replaced = d.stat("stage").unwrap().unwrap();
+        assert!(!created.same_file(&replaced));
+        assert!(!d.unlink_if_same("stage", &created).unwrap());
+        assert_eq!(d.stat("stage").unwrap().unwrap(), replaced);
+        assert!(d.unlink_if_same("stage", &replaced).unwrap());
+        assert!(d.stat("stage").unwrap().is_none());
     }
 }
 

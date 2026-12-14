@@ -58,6 +58,7 @@ pub enum Point {
     /// Immediately after the journal for this phase is durable.
     AfterPhase(Phase),
     StageWrite,
+    StageReceipt,
     BackupWrite,
     Swap,
     SwapBack,
@@ -635,6 +636,7 @@ impl Installer {
             recovery_attempts: 0,
             new_receipt: new_body.clone(),
             prev,
+            linux_staged: None,
             linux_swap: None,
             note: None,
         };
@@ -679,26 +681,27 @@ impl Installer {
 
         // Stage: write, flush, read back, and ask the staged copy for its version.
         self.hit(Point::StageWrite)?;
-        ctx.staging
-            .write_new(STAGED, &pkg.binary, INSTALL_MODE, ctx.owner)
+        let created = ctx
+            .staging
+            .write_new_stat(STAGED, &pkg.binary, INSTALL_MODE, ctx.owner)
             .map_err(|e| io_err("stage executable", e))?;
         ctx.staging.fsync().map_err(|e| io_err("stage sync", e))?;
-        let (staged, st) = ctx
-            .staging
-            .read_file(STAGED, MAX_STREAM_BYTES)
-            .map_err(|e| io_err("stage verify", e))?;
-        if digest(&staged) != pkg.binary_sha256
-            || st.mode != INSTALL_MODE
-            || st.uid != ctx.owner.uid
-            || st.nlink != 1
-        {
-            return Err(InstallError::Inconsistent(
-                "the staged executable does not match the verified bytes".into(),
-            ));
-        }
         if self.target.is_linux() {
-            self.prepare_linux_swap(ctx, j, st, receipt_raw)?;
+            self.prepare_linux_swap(ctx, pkg, j, created, receipt_raw)?;
         } else {
+            let (staged, st) = ctx
+                .staging
+                .read_file(STAGED, MAX_STREAM_BYTES)
+                .map_err(|e| io_err("stage verify", e))?;
+            if digest(&staged) != pkg.binary_sha256
+                || st.mode != INSTALL_MODE
+                || st.uid != ctx.owner.uid
+                || st.nlink != 1
+            {
+                return Err(InstallError::Inconsistent(
+                    "the staged executable does not match the verified bytes".into(),
+                ));
+            }
             self.check_version(&self.staged_path(STAGED), pkg.version())?;
         }
         self.persist(ctx, j, Phase::Staged)?;
@@ -743,26 +746,11 @@ impl Installer {
     }
 
     fn clean_staging(&self, ctx: &Ctx) -> R<()> {
-        if self.target.is_linux() {
-            ctx.deploy
-                .remove_if_exists(RECEIPT_TMP)
-                .and_then(|_| ctx.deploy.fsync())
-                .map_err(|e| io_err("clean receipt staging", e))?;
-        }
-        let names: &[&str] = if self.target.is_linux() {
-            &[STAGED]
-        } else {
-            &[STAGED, RESTORE, DISCARD]
-        };
-        for n in names {
+        debug_assert!(!self.target.is_linux());
+        for n in [STAGED, RESTORE, DISCARD] {
             ctx.staging
                 .remove_if_exists(n)
                 .map_err(|e| io_err("clean staging", e))?;
-        }
-        if self.target.is_linux() {
-            ctx.staging
-                .fsync()
-                .map_err(|e| io_err("sync staging cleanup", e))?;
         }
         Ok(())
     }

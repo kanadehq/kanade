@@ -2,10 +2,12 @@
 //! original staging slot until the transaction is terminal. Reversing the
 //! exchange is itself restartable, even if both releases have identical bytes.
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 
 use sha2::{Digest, Sha256};
 
+use super::super::fs::{fstat_file, fstat_identity, sync_fd};
 use super::*;
 
 impl Installer {
@@ -48,10 +50,7 @@ impl Installer {
         };
         let _lock = self.lock(&deploy)?;
         let journal = self.read_journal(&deploy)?;
-        if journal
-            .as_ref()
-            .is_none_or(|j| j.phase.is_terminal() && j.phase != Phase::RecoveryRequired)
-        {
+        if journal.is_none() {
             return Ok(None);
         }
         let ctx = self
@@ -81,54 +80,153 @@ impl Installer {
     }
 
     pub(super) fn clean_linux_terminal(&self, ctx: &Ctx, j: &mut JournalBody) -> R<()> {
-        self.verify_linux_cleanup(ctx, j)
-            .and_then(|()| self.clean_staging(ctx))
+        self.clean_verified_linux_staging(ctx, j)
             .map_err(|e| self.freeze(ctx, j, "cannot safely clean up Linux staging", &e))
     }
 
-    fn verify_linux_cleanup(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
-        let committed = if j.phase == Phase::Committed {
-            Some(LinuxPairs::new(ctx, j)?)
-        } else {
-            None
-        };
-        let (bin, receipt) = match (&committed, &j.linux_swap) {
-            (Some(pairs), _) => (pairs.old_binary.as_ref(), pairs.old_receipt),
-            (None, Some(evidence)) => (Some(&evidence.new_binary), Some(&evidence.new_receipt)),
-            // A crash before Staged can leave files without recorded identity.
-            (None, None) => (None, None),
-        };
-        for (pair, expected) in [(Pair::binary(ctx), bin), (Pair::receipt(ctx), receipt)] {
-            if let Some(found) = pair.observe(pair.staged, pair.staged_name)?
-                && Some(&found) != expected
+    fn clean_verified_linux_staging(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
+        let verified = self.verify_linux_cleanup(ctx, j)?;
+        if let Some(id) = verified.receipt_id {
+            if !ctx
+                .deploy
+                .unlink_if_file_id(RECEIPT_TMP, id)
+                .map_err(|e| io_err("clean receipt staging", e))?
             {
                 return Err(InstallError::Concurrent(format!(
-                    "unidentified file in {}; retained",
-                    pair.staged_name
+                    "unidentified file in {RECEIPT_TMP}; retained"
                 )));
             }
+            ctx.deploy
+                .fsync()
+                .map_err(|e| io_err("sync receipt staging cleanup", e))?;
+        }
+        if let Some(id) = verified.binary_id {
+            if !ctx
+                .staging
+                .unlink_if_file_id(STAGED, id)
+                .map_err(|e| io_err("clean staging", e))?
+            {
+                return Err(InstallError::Concurrent(format!(
+                    "unidentified file in {STAGED}; retained"
+                )));
+            }
+            ctx.staging
+                .fsync()
+                .map_err(|e| io_err("sync staging cleanup", e))?;
         }
         Ok(())
+    }
+
+    fn verify_linux_cleanup(&self, ctx: &Ctx, j: &JournalBody) -> R<VerifiedCleanup> {
+        let (bin_expected, receipt_expected) = match j.phase {
+            Phase::Committed => {
+                let pairs = LinuxPairs::new(ctx, j)?;
+                (pairs.old_binary, pairs.old_receipt.cloned())
+            }
+            Phase::RolledBack => {
+                let pairs = LinuxPairs::new(ctx, j)?;
+                (
+                    Some(pairs.evidence.new_binary.clone()),
+                    Some(pairs.evidence.new_receipt.clone()),
+                )
+            }
+            Phase::Abandoned => match (&j.linux_swap, &j.linux_staged) {
+                (Some(_), Some(_)) => {
+                    return Err(InstallError::Inconsistent(
+                        "Linux journal contains conflicting swap and partial staging evidence"
+                            .into(),
+                    ));
+                }
+                (Some(_), None) => {
+                    let pairs = LinuxPairs::new(ctx, j)?;
+                    (
+                        Some(pairs.evidence.new_binary.clone()),
+                        Some(pairs.evidence.new_receipt.clone()),
+                    )
+                }
+                (None, Some(staged)) => {
+                    validate_linux_staged(j, staged)?;
+                    (Some(staged.new_binary.clone()), staged.new_receipt.clone())
+                }
+                // A crash or failure before binary staging was verified leaves
+                // no recorded identity; any leftover file is treated as unknown.
+                (None, None) => (None, None),
+            },
+            _ => {
+                return Err(InstallError::Inconsistent(format!(
+                    "cannot run Linux terminal cleanup in phase {:?}",
+                    j.phase
+                )));
+            }
+        };
+        let mut verified = [None, None];
+        for (slot, (pair, expected)) in [
+            (Pair::binary(ctx), bin_expected.as_ref()),
+            (Pair::receipt(ctx), receipt_expected.as_ref()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(found) = pair.observe(pair.staged, pair.staged_name)? {
+                if Some(&found) != expected {
+                    return Err(InstallError::Concurrent(format!(
+                        "unidentified file in {}; retained",
+                        pair.staged_name
+                    )));
+                }
+                verified[slot] = Some(found.id);
+            }
+        }
+        Ok(VerifiedCleanup {
+            binary_id: verified[0],
+            receipt_id: verified[1],
+        })
     }
 
     pub(super) fn prepare_linux_swap(
         &self,
         ctx: &Ctx,
+        pkg: &VerifiedPackage,
         j: &mut JournalBody,
-        staged: Stat,
+        created_binary: Stat,
         receipt_raw: Option<&[u8]>,
     ) -> R<()> {
+        let new_binary = Pair::binary(ctx)
+            .observe(&ctx.staging, STAGED)?
+            .filter(|b| {
+                b.id == [created_binary.dev, created_binary.ino]
+                    && b.sha256 == pkg.binary_sha256
+                    && b.size == pkg.binary.len() as u64
+            })
+            .ok_or_else(|| {
+                InstallError::Inconsistent(
+                    "the staged executable does not match the verified bytes".into(),
+                )
+            })?;
+        // Persist verified binary staging evidence before creating the staged
+        // receipt, so a transient receipt-staging failure can safely clean up
+        // the binary without freezing the installation.
+        j.linux_staged = Some(LinuxStaged {
+            new_binary: new_binary.clone(),
+            new_receipt: None,
+        });
+        self.write_journal(ctx, j)?;
+
         let new_raw = Receipt::new(j.new_receipt.clone()).to_bytes();
-        ctx.deploy
-            .write_new(RECEIPT_TMP, &new_raw, 0o600, ctx.owner)
-            .and_then(|_| ctx.deploy.fsync())
-            .map_err(|e| io_err("stage receipt", e))?;
+        let created_receipt = self.write_linux_staged_receipt(ctx, &new_raw)?;
         let new_receipt = Pair::receipt(ctx)
             .observe(&ctx.deploy, RECEIPT_TMP)?
-            .filter(|r| r.sha256 == digest(&new_raw))
+            .filter(|r| {
+                r.id == [created_receipt.dev, created_receipt.ino]
+                    && r.sha256 == digest(&new_raw)
+                    && r.size == new_raw.len() as u64
+            })
             .ok_or_else(|| {
                 InstallError::Inconsistent("staged receipt failed verification".into())
             })?;
+        if let Some(staged) = j.linux_staged.as_mut() {
+            staged.new_receipt = Some(new_receipt.clone());
+        }
         let old_receipt = Pair::receipt(ctx).observe(&ctx.deploy, RECEIPT_NAME)?;
         if old_receipt.as_ref().map(|r| r.sha256) != receipt_raw.map(digest) {
             return Err(InstallError::Concurrent(
@@ -136,11 +234,40 @@ impl Installer {
             ));
         }
         j.linux_swap = Some(LinuxSwap {
-            new_binary: FileEvidence::new(staged, j.new_receipt.binary_sha256),
+            new_binary,
             old_receipt,
             new_receipt,
         });
+        j.linux_staged = None;
         Ok(())
+    }
+
+    fn write_linux_staged_receipt(&self, ctx: &Ctx, bytes: &[u8]) -> R<Stat> {
+        let mut file = ctx
+            .deploy
+            .create_new(RECEIPT_TMP, 0o600, ctx.owner)
+            .map_err(|e| io_err("stage receipt", e))?;
+        let res = (|| -> R<Stat> {
+            self.hit(Point::StageReceipt)?;
+            file.write_all(bytes)
+                .and_then(|_| sync_fd(file.as_raw_fd()))
+                .and_then(|_| ctx.deploy.fsync())
+                .and_then(|_| fstat_file(&file))
+                .map_err(|e| io_err("stage receipt", e))
+        })();
+        if let Err(err) = res {
+            // Stop dead on Crash (no cleanup). On an I/O failure, only unlink
+            // RECEIPT_TMP if the directory entry still matches the open
+            // descriptor we exclusively created.
+            if !matches!(err, InstallError::Interrupted)
+                && let Ok(st) = fstat_identity(&file)
+                && ctx.deploy.unlink_if_same(RECEIPT_TMP, &st).unwrap_or(false)
+            {
+                let _ = ctx.deploy.fsync();
+            }
+            return Err(err);
+        }
+        res
     }
 
     pub(super) fn linux_before_swap(&self, ctx: &Ctx, j: &JournalBody) -> R<()> {
@@ -238,14 +365,18 @@ impl Installer {
                 .and_then(|_| ctx.deploy.fsync())
                 .map_err(|e| io_err("sync restored pair", e))?;
             self.persist(ctx, j, Phase::RolledBack)?;
-            self.verify_linux_cleanup(ctx, j)?;
-            self.clean_staging(ctx)
+            self.clean_verified_linux_staging(ctx, j)
         })();
         restore.map_err(|e| match e {
             InstallError::Interrupted => RollbackStop::Crash,
             e => RollbackStop::Failed(e.to_string()),
         })
     }
+}
+
+struct VerifiedCleanup {
+    binary_id: Option<[u64; 2]>,
+    receipt_id: Option<[u64; 2]>,
 }
 
 impl FileEvidence {
@@ -352,6 +483,9 @@ impl<'a> LinuxPairs<'a> {
     fn new(ctx: &'a Ctx, j: &'a JournalBody) -> R<Self> {
         let missing =
             || InstallError::Inconsistent("Linux swap evidence is missing or invalid".into());
+        if j.linux_staged.is_some() {
+            return Err(missing());
+        }
         let evidence = j.linux_swap.as_ref().ok_or_else(missing)?;
         let old_binary = match (j.kind, &j.prev, &evidence.old_receipt) {
             (InstallKind::Fresh, None, None) => None,
@@ -370,8 +504,12 @@ impl<'a> LinuxPairs<'a> {
             }
             _ => return Err(missing()),
         };
+        let new_receipt_raw = Receipt::new(j.new_receipt.clone()).to_bytes();
         if evidence.new_binary.sha256 != j.new_receipt.binary_sha256
             || evidence.new_binary.size != j.new_receipt.binary_size_bytes
+            || evidence.new_receipt.sha256 != digest(&new_receipt_raw)
+            || evidence.new_receipt.size != new_receipt_raw.len() as u64
+            || evidence.new_binary.id == evidence.new_receipt.id
         {
             return Err(missing());
         }
@@ -449,6 +587,27 @@ fn observe(dir: &Dir, name: &str, owner: Owner, mode: u32, max: u64) -> R<Option
         st,
         ArtifactSha256::from_bytes(hash.finalize().into()),
     )))
+}
+
+fn validate_linux_staged(j: &JournalBody, staged: &LinuxStaged) -> R<()> {
+    let invalid =
+        || InstallError::Inconsistent("Linux staging evidence is missing or invalid".into());
+    if staged.new_binary.sha256 != j.new_receipt.binary_sha256
+        || staged.new_binary.size != j.new_receipt.binary_size_bytes
+        || j.prev.as_ref().and_then(|p| p.file_id) == Some(staged.new_binary.id)
+    {
+        return Err(invalid());
+    }
+    if let Some(rcpt) = &staged.new_receipt {
+        let expected_raw = Receipt::new(j.new_receipt.clone()).to_bytes();
+        if rcpt.sha256 != digest(&expected_raw)
+            || rcpt.size != expected_raw.len() as u64
+            || rcpt.id == staged.new_binary.id
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 fn verify_backup(ctx: &Ctx, name: &str, max: u64, old: &FileEvidence) -> R<()> {

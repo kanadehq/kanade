@@ -504,6 +504,11 @@ fn every_install_checkpoint_recovers_without_roll_forward() {
                         Err(InstallError::RecoveryRequired(_))
                     ));
                 } else {
+                    assert!(fx.staging_entries().is_empty(), "{point:?}");
+                    assert!(
+                        !fx.roots.deploy_dir.join("cli.receipt.json.tmp").exists(),
+                        "{point:?}"
+                    );
                     assert_eq!(installer.recover_linux().unwrap(), None, "{point:?}");
                 }
             }
@@ -543,6 +548,11 @@ fn rollback_restarts_with_same_binary_digest_and_restores_both_inodes() {
             assert_eq!(
                 (ino(&fx.exe_path()), ino(&receipt), fx.receipt_raw()),
                 old,
+                "{checkpoint:?}"
+            );
+            assert!(fx.staging_entries().is_empty(), "{checkpoint:?}");
+            assert!(
+                !fx.roots.deploy_dir.join("cli.receipt.json.tmp").exists(),
                 "{checkpoint:?}"
             );
         }
@@ -926,4 +936,375 @@ fn native_fixed_path_probe_executes_a_static_elf_on_this_host() {
             line: "kanade 1.0.0".into()
         }
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LivePair {
+    exe: Option<(u64, Vec<u8>)>,
+    receipt: Option<(u64, Vec<u8>)>,
+}
+
+fn live_pair(fx: &Fx) -> LivePair {
+    let exe = fx.exe().map(|bytes| (ino(&fx.exe_path()), bytes));
+    let receipt_path = fx.roots.deploy_dir.join(RECEIPT_NAME);
+    let receipt = fx.receipt_raw().map(|bytes| (ino(&receipt_path), bytes));
+    LivePair { exe, receipt }
+}
+
+fn interrupt_at_terminal(fx: &Fx, target: CliTarget, phase: Phase) -> (Pkg, Pkg) {
+    let a = build(fx, target, "1.0.0").build();
+    let b = build(fx, target, "2.0.0").build();
+    run(fx, &inst(fx, target), &a).unwrap();
+    let interrupted =
+        inst(fx, target).with_faults(Box::new(Hook(Box::new(move |p| match phase {
+            Phase::Committed if p == Point::AfterPhase(Phase::Committed) => Fault::Crash,
+            Phase::RolledBack if p == Point::AfterReceiptSwap => Fault::Errno(ENOSPC),
+            Phase::RolledBack if p == Point::AfterPhase(Phase::RolledBack) => Fault::Crash,
+            Phase::Abandoned if p == Point::BackupWrite => Fault::Errno(ENOSPC),
+            Phase::Abandoned if p == Point::AfterPhase(Phase::Abandoned) => Fault::Crash,
+            _ => Fault::Pass,
+        }))));
+    assert_eq!(run(fx, &interrupted, &b), Err(InstallError::Interrupted));
+    assert_eq!(fx.journal().unwrap().phase, phase);
+    assert_eq!(fx.staging_entries(), vec!["kanade.new"]);
+    assert!(fx.roots.deploy_dir.join("cli.receipt.json.tmp").exists());
+    (a, b)
+}
+
+#[test]
+fn standalone_recovery_cleans_terminal_staging_after_interruption() {
+    for target in TARGETS {
+        for phase in [Phase::Committed, Phase::RolledBack, Phase::Abandoned] {
+            let fx = Fx::new();
+            let (_a, _b) = interrupt_at_terminal(&fx, target, phase);
+            let live_before = live_pair(&fx);
+            let probes = fx.probe.calls();
+            // Standalone recovery does not require active trust or re-approval.
+            fx.trust(&[], &[&fx.publisher], 2);
+
+            let fresh = inst(&fx, target);
+            assert_eq!(fresh.recover_linux().unwrap(), None, "{phase:?}");
+            assert_eq!(fx.journal().unwrap().phase, phase, "{phase:?}");
+            assert!(fx.staging_entries().is_empty(), "{phase:?}");
+            assert!(
+                !fx.roots.deploy_dir.join("cli.receipt.json.tmp").exists(),
+                "{phase:?}"
+            );
+            assert_eq!(live_pair(&fx), live_before, "{phase:?}");
+            assert_eq!(fx.probe.calls(), probes, "{phase:?}");
+            // Repeated standalone recovery is idempotent.
+            assert_eq!(fresh.recover_linux().unwrap(), None, "{phase:?}");
+            assert_eq!(live_pair(&fx), live_before, "{phase:?}");
+            assert_eq!(fx.probe.calls(), probes, "{phase:?}");
+        }
+    }
+}
+
+#[test]
+fn standalone_recovery_retains_substituted_terminal_staging_without_mutating_live_pair() {
+    for target in TARGETS {
+        for phase in [Phase::Committed, Phase::RolledBack, Phase::Abandoned] {
+            for substitute_receipt in [false, true] {
+                let fx = Fx::new();
+                let (_a, _b) = interrupt_at_terminal(&fx, target, phase);
+                let staged_bin = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
+                let staged_rcpt = fx.roots.deploy_dir.join("cli.receipt.json.tmp");
+                let (path, mode) = if substitute_receipt {
+                    (&staged_rcpt, 0o600)
+                } else {
+                    (&staged_bin, INSTALL_MODE)
+                };
+                let replacement = path.with_extension("foreign");
+                std::fs::copy(path, &replacement).unwrap();
+                std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+                let foreign_ino = ino(&replacement);
+                assert_ne!(foreign_ino, ino(path));
+                std::fs::rename(&replacement, path).unwrap();
+
+                let other = if substitute_receipt {
+                    &staged_bin
+                } else {
+                    &staged_rcpt
+                };
+                let other_ino = ino(other);
+                let live_before = live_pair(&fx);
+                let snapshot_before = fx.snapshot();
+                let probes = fx.probe.calls();
+
+                let fresh = inst(&fx, target);
+                for _ in 0..2 {
+                    assert!(
+                        matches!(
+                            fresh.recover_linux(),
+                            Err(InstallError::RecoveryRequired(_))
+                        ),
+                        "{phase:?} substitute_receipt={substitute_receipt}"
+                    );
+                    assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
+                    assert_eq!(ino(path), foreign_ino);
+                    assert_eq!(ino(other), other_ino);
+                    assert_eq!(live_pair(&fx), live_before);
+                    assert_eq!(fx.snapshot(), snapshot_before);
+                    assert_eq!(fx.probe.calls(), probes);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn receipt_staging_failure_recovers_and_allows_retry_from_fresh_installer() {
+    for target in TARGETS {
+        for update in [false, true] {
+            for journal_blocked in [false, true] {
+                let fx = Fx::new();
+                let a = build(&fx, target, "1.0.0").build();
+                let b = build(&fx, target, "2.0.0").build();
+                if update {
+                    run(&fx, &inst(&fx, target), &a).unwrap();
+                }
+                let live_before = live_pair(&fx);
+                let blocker = fx.roots.deploy_dir.join("cli.journal.json.tmp");
+                let tmp = blocker.clone();
+                let failing = inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+                    if p == Point::StageReceipt {
+                        if journal_blocked {
+                            std::fs::create_dir(&tmp).unwrap();
+                        }
+                        return Fault::Errno(ENOSPC);
+                    }
+                    Fault::Pass
+                }))));
+
+                let err = run(&fx, &failing, &b).unwrap_err();
+                assert_eq!(
+                    live_pair(&fx),
+                    live_before,
+                    "live pair must stay unchanged on failure"
+                );
+                assert!(
+                    !fx.roots.deploy_dir.join("cli.receipt.json.tmp").exists(),
+                    "failed staged receipt should be cleaned safely"
+                );
+
+                if journal_blocked {
+                    assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err}");
+                    let journal = fx.journal().unwrap();
+                    assert_eq!(journal.phase, Phase::Prepared);
+                    assert!(journal.linux_staged.is_some());
+                    assert!(journal.linux_swap.is_none());
+                    assert_eq!(fx.staging_entries(), vec!["kanade.new"]);
+                    std::fs::remove_dir(&blocker).unwrap();
+
+                    let probes = fx.probe.calls();
+                    let fresh = inst(&fx, target);
+                    assert!(
+                        fresh.recover_linux().unwrap().is_some(),
+                        "fresh installer should recover persisted Prepared state"
+                    );
+                    assert_eq!(fx.journal().unwrap().phase, Phase::Abandoned);
+                    assert!(fx.staging_entries().is_empty());
+                    assert!(!fx.roots.deploy_dir.join("cli.receipt.json.tmp").exists());
+                    assert_eq!(live_pair(&fx), live_before);
+                    assert_eq!(fx.probe.calls(), probes);
+                    assert_eq!(fresh.recover_linux().unwrap(), None);
+                } else {
+                    assert_eq!(err.class(), FailureClass::Rejected, "{err}");
+                    assert_eq!(fx.journal().unwrap().phase, Phase::Abandoned);
+                    assert!(fx.staging_entries().is_empty());
+                    assert!(!fx.roots.deploy_dir.join("cli.receipt.json.tmp").exists());
+
+                    let probes = fx.probe.calls();
+                    let fresh = inst(&fx, target);
+                    assert_eq!(fresh.recover_linux().unwrap(), None);
+                    assert_eq!(live_pair(&fx), live_before);
+                    assert_eq!(fx.probe.calls(), probes);
+                }
+
+                // Retry from a fresh installer instance succeeds and updates the live pair.
+                let retry = inst(&fx, target);
+                let rep = run(&fx, &retry, &b).unwrap();
+                assert_eq!(
+                    rep.outcome,
+                    if update {
+                        InstallOutcome::Updated
+                    } else {
+                        InstallOutcome::Installed
+                    }
+                );
+                assert_eq!(fx.exe().unwrap(), b.binary);
+                assert_eq!(
+                    fx.receipt().unwrap().body.identity.version().as_str(),
+                    "2.0.0"
+                );
+                if update {
+                    assert_ne!(live_pair(&fx).exe.unwrap().0, live_before.exe.unwrap().0);
+                    assert_ne!(
+                        live_pair(&fx).receipt.unwrap().0,
+                        live_before.receipt.unwrap().0
+                    );
+                }
+                assert!(fx.staging_entries().is_empty());
+                assert!(!fx.roots.deploy_dir.join("cli.receipt.json.tmp").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn receipt_staging_failure_retains_substituted_or_unproved_files() {
+    for target in TARGETS {
+        for case in ["sub_receipt", "sub_binary", "crash_receipt"] {
+            let fx = Fx::new();
+            let a = build(&fx, target, "1.0.0").build();
+            let b = build(&fx, target, "2.0.0").build();
+            run(&fx, &inst(&fx, target), &a).unwrap();
+            let live_before = live_pair(&fx);
+
+            let staged_bin = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
+            let staged_rcpt = fx.roots.deploy_dir.join("cli.receipt.json.tmp");
+            let journal_path = fx.roots.deploy_dir.join(JOURNAL_NAME);
+            let staged_bin_hook = staged_bin.clone();
+            let staged_rcpt_hook = staged_rcpt.clone();
+            let foreign_ino = Arc::new(Mutex::new(None::<u64>));
+            let foreign_ino_hook = foreign_ino.clone();
+            let new_bin_bytes = b.binary.clone();
+
+            let fault = inst(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+                if p == Point::StageReceipt {
+                    match case {
+                        "sub_receipt" => {
+                            let body = JournalFile::parse(&std::fs::read(&journal_path).unwrap())
+                                .unwrap()
+                                .body
+                                .new_receipt;
+                            let exact_receipt_bytes = Receipt::new(body).to_bytes();
+                            let replacement = staged_rcpt_hook.with_extension("foreign");
+                            std::fs::write(&replacement, &exact_receipt_bytes).unwrap();
+                            std::fs::set_permissions(
+                                &replacement,
+                                std::fs::Permissions::from_mode(0o600),
+                            )
+                            .unwrap();
+                            *foreign_ino_hook.lock().unwrap() = Some(ino(&replacement));
+                            std::fs::rename(&replacement, &staged_rcpt_hook).unwrap();
+                            return Fault::Errno(ENOSPC);
+                        }
+                        "sub_binary" => {
+                            let replacement = staged_bin_hook.with_extension("foreign");
+                            std::fs::write(&replacement, &new_bin_bytes).unwrap();
+                            std::fs::set_permissions(
+                                &replacement,
+                                std::fs::Permissions::from_mode(INSTALL_MODE),
+                            )
+                            .unwrap();
+                            *foreign_ino_hook.lock().unwrap() = Some(ino(&replacement));
+                            std::fs::rename(&replacement, &staged_bin_hook).unwrap();
+                            return Fault::Errno(ENOSPC);
+                        }
+                        "crash_receipt" => return Fault::Crash,
+                        _ => unreachable!(),
+                    }
+                }
+                Fault::Pass
+            }))));
+
+            let res = run(&fx, &fault, &b);
+            let probes = fx.probe.calls();
+            if case == "crash_receipt" {
+                assert_eq!(res, Err(InstallError::Interrupted));
+                assert!(staged_bin.exists());
+                assert!(staged_rcpt.exists());
+                let before = fx.snapshot();
+                assert!(matches!(
+                    inst(&fx, target).recover_linux(),
+                    Err(InstallError::RecoveryRequired(_))
+                ));
+                assert_eq!(fx.snapshot(), before);
+                assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
+            } else {
+                assert!(
+                    matches!(res, Err(InstallError::RecoveryRequired(_))),
+                    "{case}: {res:?}"
+                );
+                assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
+                let expected_ino = foreign_ino.lock().unwrap().unwrap();
+                if case == "sub_receipt" {
+                    assert_eq!(ino(&staged_rcpt), expected_ino);
+                    assert!(staged_bin.exists());
+                } else {
+                    assert_eq!(ino(&staged_bin), expected_ino);
+                    assert!(!staged_rcpt.exists());
+                }
+            }
+            assert_eq!(live_pair(&fx), live_before, "{case}");
+            assert_eq!(fx.probe.calls(), probes, "{case}");
+        }
+    }
+}
+
+#[test]
+fn receipt_verified_before_stage_failure_cleans_both_slots_on_abandon() {
+    for target in TARGETS {
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        run(&fx, &inst(&fx, target), &a).unwrap();
+        let live_before = live_pair(&fx);
+
+        let failing = inst(&fx, target).with_faults(Box::new(Hook(Box::new(|p| {
+            if p == Point::BeforePhase(Phase::Staged) {
+                Fault::Errno(ENOSPC)
+            } else {
+                Fault::Pass
+            }
+        }))));
+        let err = run(&fx, &failing, &b).unwrap_err();
+        assert_eq!(err.class(), FailureClass::Rejected, "{err}");
+        assert_eq!(fx.journal().unwrap().phase, Phase::Abandoned);
+        assert!(fx.staging_entries().is_empty());
+        assert!(!fx.roots.deploy_dir.join("cli.receipt.json.tmp").exists());
+        assert_eq!(live_pair(&fx), live_before);
+
+        let rep = run(&fx, &inst(&fx, target), &b).unwrap();
+        assert_eq!(rep.outcome, InstallOutcome::Updated);
+
+        // Also cover failure after new_receipt is verified via linux_staged
+        // (before linux_swap is constructed), e.g. concurrent live receipt edit.
+        let fx2 = Fx::new();
+        let a2 = build(&fx2, target, "1.0.0").build();
+        let b2 = build(&fx2, target, "2.0.0").build();
+        run(&fx2, &inst(&fx2, target), &a2).unwrap();
+        let receipt_path = fx2.roots.deploy_dir.join(RECEIPT_NAME);
+        let receipt_path_hook = receipt_path.clone();
+        let mutated = inst(&fx2, target).with_faults(Box::new(Hook(Box::new(move |p| {
+            if p == Point::StageReceipt {
+                let mut body = Receipt::parse(&std::fs::read(&receipt_path_hook).unwrap())
+                    .unwrap()
+                    .body;
+                body.exec_id = "concurrent-edit".into();
+                let updated = Receipt::new(body).to_bytes();
+                let tmp = receipt_path_hook.with_extension("concurrent");
+                std::fs::write(&tmp, &updated).unwrap();
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+                std::fs::rename(&tmp, &receipt_path_hook).unwrap();
+            }
+            Fault::Pass
+        }))));
+        let err = run(&fx2, &mutated, &b2).unwrap_err();
+        assert!(matches!(err, InstallError::Concurrent(_)), "{err}");
+        let journal = fx2.journal().unwrap();
+        assert_eq!(journal.phase, Phase::Abandoned);
+        assert!(journal.linux_swap.is_none());
+        assert!(
+            journal
+                .linux_staged
+                .as_ref()
+                .and_then(|s| s.new_receipt.as_ref())
+                .is_some()
+        );
+        assert!(fx2.staging_entries().is_empty());
+        assert!(!fx2.roots.deploy_dir.join("cli.receipt.json.tmp").exists());
+    }
 }
