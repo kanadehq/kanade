@@ -47,7 +47,9 @@ Offline unit tests (no network, cross-platform):
 python3 -m unittest -v scripts/ci/test_release_archive.py scripts/ci/test_linux_cli_acceptance.py
 ```
 
-Linux 上で全資産を取得し、API の照合と installer の拒否確認を実行する。資産取得・API 照合のみネット接続が必要で、Rust は事前に依存を用意した状態で `cargo test --offline --locked` を使う。
+Linux 上で全資産を取得し、API の照合と installer の拒否確認を実行する。`run-installer` では既定・カスタムの固定ピンともに `--fetch-api` が必須で、GitHub Releases API で照合してから Rust に進む。`verify-pins` は `--api-dir` の保存済みレスポンスや固定ピンだけでも照合できるが、結果の `release_integrity` はそれぞれ `cached_api_metadata`、`pins_only` となり、直接照合した `github_release_api` とは区別される。
+
+ネット接続が必要なのは資産取得と API 照合のみ。Rust は事前に依存を用意した状態で `cargo test --offline --locked` を使い、指定したテストが実際にちょうど 1 件実行され、成功した場合にだけその結果を記録する。
 
 ```sh
 python3 scripts/ci/linux_cli_acceptance.py run-installer \

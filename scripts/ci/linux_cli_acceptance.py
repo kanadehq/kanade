@@ -20,9 +20,11 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import tarfile
+from urllib.parse import quote
 import urllib.request
 
 HERE = Path(__file__).resolve().parent
@@ -241,7 +243,7 @@ def classify_pair(
 
 
 def fetch_release_api(tag: str) -> dict:
-    url = f"https://api.github.com/repos/{REPO}/releases/tags/{tag}"
+    url = f"https://api.github.com/repos/{REPO}/releases/tags/{quote(tag, safe='')}"
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "kanade-linux-cli-acceptance",
@@ -331,7 +333,8 @@ def run_rust_installer(
         test = "official_linux_cli_legacy_rejection"
         env["KANADE_ACCEPTANCE_REJECT_ARCH"] = arch
         env["KANADE_ACCEPTANCE_REJECT_VERSION"] = reject_version
-    subprocess.run(
+    test = f"native_install::linux_cli_acceptance::{test}"
+    result = subprocess.run(
         [
             "cargo",
             "test",
@@ -342,15 +345,30 @@ def run_rust_installer(
             "--bin",
             "kanade-agent",
             "--",
-            f"native_install::linux_cli_acceptance::{test}",
+            test,
             "--ignored",
             "--exact",
             "--nocapture",
         ],
         cwd=ROOT,
         env=env,
-        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
     )
+    print(result.stdout, file=sys.stderr, end="", flush=True)
+    result.check_returncode()
+    output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    running = re.findall(r"^running (\d+) tests?$", output, re.MULTILINE)
+    summaries = re.findall(r"^test result: (.*)$", output, re.MULTILINE)
+    if (
+        running != ["1"]
+        or len(summaries) != 1
+        or not summaries[0].startswith("ok. 1 passed; 0 failed; 0 ignored;")
+        or f"test {test} ... ok" not in output.splitlines()
+    ):
+        raise ValueError(f"expected exactly one passing test: {test}")
 
 
 def linux_execution_host() -> str:
@@ -375,10 +393,13 @@ def build_parser() -> argparse.ArgumentParser:
         )
         cmd.add_argument("--cache-dir", type=Path, required=True)
         cmd.add_argument("--download", action="store_true")
-        api_group = cmd.add_mutually_exclusive_group()
-        api_group.add_argument("--fetch-api", action="store_true")
-        api_group.add_argument("--api-dir", type=Path, default=None)
-        if name == "run-installer":
+        if name == "verify-pins":
+            api_group = cmd.add_mutually_exclusive_group()
+            api_group.add_argument("--fetch-api", action="store_true")
+            api_group.add_argument("--api-dir", type=Path)
+        else:
+            cmd.add_argument("--fetch-api", action="store_true", required=True)
+            cmd.set_defaults(api_dir=None)
             cmd.add_argument(
                 "--mode",
                 choices=("auto", "lifecycle", "legacy-rejection"),
@@ -391,6 +412,13 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     pins_by_arch = load_pins(args.pins_file)
     arches = list(pins_by_arch.keys()) if args.arch == "all" else [args.arch]
+
+    if args.fetch_api:
+        release_integrity = "github_release_api"
+    elif args.api_dir is not None:
+        release_integrity = "cached_api_metadata"
+    else:
+        release_integrity = "pins_only"
 
     summary = []
     for arch in arches:
@@ -425,7 +453,8 @@ def main(argv: list[str] | None = None) -> int:
                 "members": list(new_info.members),
             },
             "classification": classification,
-            "positive_lifecycle_status": "ready" if classification == "lifecycle" else "not_run",
+            "release_integrity": release_integrity,
+            "positive_lifecycle_status": "not_run",
         }
         if args.command == "run-installer":
             if args.mode == "lifecycle" and classification != "lifecycle":
@@ -450,7 +479,6 @@ def main(argv: list[str] | None = None) -> int:
                 record["legacy_rejection_execution"] = (
                     host if host_linux_arch() == arch else f"cross_host_inspection_on_{host}"
                 )
-                record["positive_lifecycle_status"] = "not_run"
         summary.append(record)
 
     print(json.dumps(summary, indent=2))

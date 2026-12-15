@@ -1,11 +1,14 @@
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -197,6 +200,39 @@ class LinuxCliAcceptanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "distinct versions"):
                 acc.load_pins(pins_path)
 
+    def test_installer_requires_one_success_from_the_selected_test(self):
+        prefix = "native_install::linux_cli_acceptance::"
+        for version, name in (
+            (None, "official_linux_cli_release_lifecycle"),
+            ("0.109.0", "official_linux_cli_legacy_rejection"),
+        ):
+            test_line = f"test {prefix}{name} ... ok"
+            summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 42 filtered out"
+            passing = f"running 1 test\n{test_line}\n{summary}\n"
+            with (
+                patch.object(acc, "host_linux_arch", return_value="x86_64"),
+                patch.object(acc.subprocess, "run") as cargo,
+                redirect_stderr(io.StringIO()),
+            ):
+                for output in (
+                    f"echo {prefix}{name} --ignored --exact\n",
+                    "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored;\n",
+                    passing.replace("... ok", "... ignored").replace(
+                        "1 passed; 0 failed; 0 ignored", "0 passed; 0 failed; 1 ignored"
+                    ),
+                    passing.replace(name, "wrong_test"),
+                    passing.replace("running 1 test", "running 2 tests"),
+                    passing + passing,
+                ):
+                    with self.subTest(name=name, output=output):
+                        cargo.return_value = subprocess.CompletedProcess("cargo", 0, stdout=output)
+                        with self.assertRaisesRegex(ValueError, "exactly one passing test"):
+                            acc.run_rust_installer(
+                                "x86_64", Path("pins"), Path("cache"), reject_version=version
+                            )
+                cargo.return_value = subprocess.CompletedProcess("cargo", 0, stdout=passing)
+                acc.run_rust_installer("x86_64", Path("pins"), Path("cache"), reject_version=version)
+
     def test_verify_pins_cli_with_offline_api_dir_reports_not_run_for_legacy(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -241,9 +277,7 @@ class LinuxCliAcceptanceTests(unittest.TestCase):
             pins_file.write_text(json.dumps(pins), encoding="utf-8")
 
             stdout = io.StringIO()
-            old_stdout = sys.stdout
-            try:
-                sys.stdout = stdout
+            with redirect_stdout(stdout):
                 rc = acc.main(
                     [
                         "verify-pins",
@@ -255,14 +289,42 @@ class LinuxCliAcceptanceTests(unittest.TestCase):
                         str(api_dir),
                     ]
                 )
-            finally:
-                sys.stdout = old_stdout
             self.assertEqual(rc, 0)
             result = json.loads(stdout.getvalue())
             self.assertEqual(len(result), 2)
             for row in result:
                 self.assertEqual(row["classification"], "legacy-rejection")
                 self.assertEqual(row["positive_lifecycle_status"], "not_run")
+                self.assertEqual(row["release_integrity"], "cached_api_metadata")
+
+            installer_args = [
+                "run-installer", "--arch", "x86_64", "--pins-file", str(pins_file),
+                "--cache-dir", str(cache),
+            ]
+            with patch.object(acc, "run_rust_installer") as installer:
+                for evidence in ([], ["--api-dir", str(api_dir)]):
+                    with self.subTest(evidence=evidence), redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as error:
+                            acc.main(installer_args + evidence)
+                        self.assertEqual(error.exception.code, 2)
+                with patch.object(acc, "fetch_release_api", return_value={"tag_name": "other"}):
+                    with self.assertRaisesRegex(ValueError, "release API tag_name"):
+                        acc.main(installer_args + ["--fetch-api"])
+                installer.assert_not_called()
+
+            stdout = io.StringIO()
+            payloads = {
+                path.stem: json.loads(path.read_text(encoding="utf-8"))
+                for path in api_dir.glob("*.json")
+            }
+            with (
+                redirect_stdout(stdout),
+                patch.object(acc, "fetch_release_api", side_effect=payloads.__getitem__),
+                patch.object(acc, "run_rust_installer") as installer,
+            ):
+                self.assertEqual(acc.main(installer_args + ["--fetch-api"]), 0)
+                self.assertEqual(installer.call_count, 2)
+            self.assertEqual(json.loads(stdout.getvalue())[0]["release_integrity"], "github_release_api")
 
 
 if __name__ == "__main__":
