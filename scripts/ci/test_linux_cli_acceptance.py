@@ -59,8 +59,9 @@ def api_payload(pin: acc.ReleaseAssetPin, *, assets: list[dict] | None = None) -
 
 class LinuxCliAcceptanceTests(unittest.TestCase):
     def test_default_legacy_pins_cover_both_arches_with_distinct_versions(self):
-        self.assertEqual(set(acc.DEFAULT_LEGACY_PINS.keys()), {"x86_64", "aarch64"})
-        for arch, (old_pin, new_pin) in acc.DEFAULT_LEGACY_PINS.items():
+        pins = acc.load_pins(acc.DEFAULT_PINS_FILE)
+        self.assertEqual(set(pins), {"x86_64", "aarch64"})
+        for arch, (old_pin, new_pin) in pins.items():
             self.assertEqual(old_pin.arch, arch)
             self.assertEqual(new_pin.arch, arch)
             self.assertNotEqual(old_pin.version, new_pin.version)
@@ -69,7 +70,7 @@ class LinuxCliAcceptanceTests(unittest.TestCase):
             self.assertEqual(new_pin.tag, "v0.109.1")
 
     def test_verify_release_api_metadata_accepts_match_and_rejects_mismatches(self):
-        pin = acc.DEFAULT_LEGACY_PINS["x86_64"][0]
+        pin = acc.load_pins(acc.DEFAULT_PINS_FILE)["x86_64"][0]
         good = api_payload(pin)
         self.assertEqual(acc.verify_release_api_metadata(pin, good)["id"], pin.asset_id)
 
@@ -87,12 +88,18 @@ class LinuxCliAcceptanceTests(unittest.TestCase):
             ("digest", "sha256:" + "0" * 64),
             ("browser_download_url", pin.url + ".tampered"),
             ("state", "starter"),
+            ("state", None),
         ):
             bad = api_payload(pin)
             bad["assets"][0][field] = bad_value
             with self.subTest(field=field):
                 with self.assertRaises(ValueError):
                     acc.verify_release_api_metadata(pin, bad)
+
+        missing_state = api_payload(pin)
+        del missing_state["assets"][0]["state"]
+        with self.assertRaisesRegex(ValueError, "not uploaded"):
+            acc.verify_release_api_metadata(pin, missing_state)
 
         draft = api_payload(pin)
         draft["draft"] = True

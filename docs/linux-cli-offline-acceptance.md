@@ -5,8 +5,8 @@ This record tracks the independent offline acceptance slice for the Linux `x86_6
 ## Scope and Trust Boundaries
 
 - **Offline disposable roots only:** Production paths (`/usr/local/bin/kanade`, `/var/lib/kanade-agent/deploy/cli/`, `/run/kanade/deploy.lock`), existing hosts, capability advertising, `kanade deploy apply`, and existing deploy scripts are not modified or exercised.
-- **Test-only trust fixture:** Official Kanade signed `package.manifest.json` artifacts are not published yet. The Rust harness (`crates/kanade-agent/src/native_install/linux_cli_acceptance.rs`) signs the **unchanged** archive bytes with an isolated, test-only Ed25519 key pair (`trust_set_id = "test-only-linux-cli-acceptance"`). Passing tests with this fixture verifies offline installer mechanics only — **not** official publisher trust or production rollout acceptance.
-- **Integrity evidence boundary:** Downloaded release bytes are verified against pinned metadata and live GitHub Releases API asset metadata (`id`, `size`, `digest: sha256:...`, `browser_download_url`). While separate from local hashing, this metadata comes from the same GitHub distribution origin and is **not** an official Kanade publisher signature or build-provenance proof.
+- **試験専用の信頼設定:** 対象リリースに公式署名付き `package.manifest.json` はない。Rust は無改変のアーカイブを隔離した試験鍵で署名する（拒否試験は既存の installer 用 fixture、正のライフサイクル試験は `test-only-linux-cli-acceptance`）。公式 publisher trust や本番ロールアウトを検証するものではない。
+- **完全性の照合範囲:** GitHub Releases API のタグ、資産名、`id`、`size`、`digest`（SHA-256）、`browser_download_url` と `state=uploaded` を照合した。Python と Rust は同じ固定ピンを読み、両方がアーカイブのサイズと SHA-256 を照合する。API はローカルでのハッシュ計算とは独立しているが、配布元と同じ GitHub の情報であり、公式署名やビルド来歴の証明ではない。
 - **Interruption boundary:** Interrupted-update recovery uses deterministic `Fault::Crash` injection at `Point::AfterPhase(Phase::ReceiptWritten)` (after both executable and receipt swap, before commit). That verifies transaction interruption recovery, **not** real `SIGKILL` or power-loss behavior.
 - **Strict archive contract preserved:** Published tarballs are never repackaged, archive admission is never relaxed, and unpublished GitHub Actions build artifacts are never substituted for published official releases.
 
@@ -20,33 +20,24 @@ This record tracks the independent offline acceptance slice for the Linux `x86_6
   - Both `v0.109.0` and `v0.109.1` predate `c7433d7e` (`#1750`, bare archive members) and `d9fa6aad` (`#1752`, strict bare-member validation). Their tarballs contain legacy target-suffixed members (`kanade-x86_64-unknown-linux-musl` / `kanade-aarch64-unknown-linux-musl`), not the bare `kanade` member required by `scripts/ci/release_archive.py` and `crates/kanade-agent/src/native_install/archive.rs`.
   - Consequently, **zero** published official GitHub Releases currently satisfy the bare `kanade` contract. `v0.109.0` and `v0.109.1` are used strictly as unmodified legacy rejection evidence, and positive lifecycle acceptance remains `not_run` on both architectures until two compliant official releases publish.
 
-## Pinned Official Release Assets
+## 固定した公式リリース資産
 
-| Tag | Arch | Asset ID | Size (bytes) | SHA-256 (verified vs GitHub Releases API `digest`) | Observed tar member | `release_archive.py` (`kanade`) |
-| --- | --- | ---: | ---: | --- | --- | --- |
-| `v0.109.0` | `x86_64` | `805995881` | `8242799` | `c8856da17ba60bf758b4d8737500d75dc544f982651f682e07020e9b4afc96f3` | `kanade-x86_64-unknown-linux-musl` | Rejected (member mismatch) |
-| `v0.109.1` | `x86_64` | `815655551` | `8242557` | `0f07eff5bc8425da75a2cd947690bceeb86e92f18638c05b32c71a35d8b78abd` | `kanade-x86_64-unknown-linux-musl` | Rejected (member mismatch) |
-| `v0.109.0` | `aarch64` | `805995892` | `7859111` | `ff2916f37fbe63b7b1a9f26a153ad32b5e42cad11c7757ef4503a791507ba0e4` | `kanade-aarch64-unknown-linux-musl` | Rejected (member mismatch) |
-| `v0.109.1` | `aarch64` | `815655555` | `7859445` | `b1b002c5ef7ef0d9c00fc2e7a3ae0f4c9ffc8d7563262b05d4c280ba2ca530df` | `kanade-aarch64-unknown-linux-musl` | Rejected (member mismatch) |
+[共通の固定ピン JSON](../scripts/ci/linux_cli_acceptance_pins.json) に、`v0.109.0` と `v0.109.1` の両 musl アーキテクチャについて、配布 URL・資産 ID・バイト数・SHA-256 を記録している。
 
-Pinned source URLs:
-
-- `https://github.com/kanadehq/kanade/releases/download/v0.109.0/kanade-x86_64-unknown-linux-musl.tar.gz`
-- `https://github.com/kanadehq/kanade/releases/download/v0.109.1/kanade-x86_64-unknown-linux-musl.tar.gz`
-- `https://github.com/kanadehq/kanade/releases/download/v0.109.0/kanade-aarch64-unknown-linux-musl.tar.gz`
-- `https://github.com/kanadehq/kanade/releases/download/v0.109.1/kanade-aarch64-unknown-linux-musl.tar.gz`
-
-## Per-Architecture Execution Summary
+## アーキテクチャ別の実行結果
 
 | Scenario | `x86_64-unknown-linux-musl` | `aarch64-unknown-linux-musl` |
 | --- | --- | --- |
-| Release pin + GitHub Releases API metadata + `release_archive.py` strict check (`v0.109.0`, `v0.109.1`) | `native` (Linux x86_64): **passed** (bytes match API `id`/`size`/`digest`/`url`; both classified `legacy-rejection`) | Verified on Linux x86_64 (API/archive inspection only; native aarch64 runner `not_run`): bytes match API `id`/`size`/`digest`/`url`; both classified `legacy-rejection` |
-| Offline installer rejection of unmodified legacy tarballs (`v0.109.0`, `v0.109.1`; test-only trust fixture) | `native` (Linux x86_64, `Installer::new_linux`): **passed** (`UnexpectedMember("kanade-x86_64-unknown-linux-musl")`; no executable, receipt, or deploy dir created) | Native aarch64 runner: **`not_run`**. Cross-host inspection on Linux x86_64 (`Installer::for_target(..., LinuxArm64)`): rejected with `UnexpectedMember("kanade-aarch64-unknown-linux-musl")`; no writes |
+| ローカル WSL2 x86_64 での API・アーカイブ照合（`v0.109.0`、`v0.109.1`） | 両方 `legacy-rejection` | 両方 `legacy-rejection` |
+| ローカル WSL2 x86_64 での無改変資産のオフライン拒否 | 両方 `UnexpectedMember`。配置先・状態ディレクトリの作成なし、probe 呼び出しなし | 両方 `UnexpectedMember`。x86_64 上で aarch64 を対象に拒否のみを確認。配置先・状態ディレクトリの作成なし、probe 呼び出しなし |
+| native Linux runner | **`not_run`** | **`not_run`** |
 | Positive lifecycle: fresh install + real `--version` (`RealProbe` + direct invocation) | **`not_run`** — no two compliant published official releases exist | **`not_run`** — no two compliant published official releases exist; no native aarch64 runner executed |
 | Positive lifecycle: same-version no-op (executable, receipt, and inodes unchanged) | **`not_run`** — blocked by missing compliant published releases | **`not_run`** — blocked by missing compliant published releases and native aarch64 leg |
 | Positive lifecycle: update while old CLI stays running (`kanade job validate <fifo>`, `KANADE_NO_AUTOUPDATE=1`, `/proc/<pid>/exe` inode check, clean exit after swap) | **`not_run`** — blocked by missing compliant published releases | **`not_run`** — blocked by missing compliant published releases and native aarch64 leg |
 | Positive lifecycle: interrupted update (`Fault::Crash` after receipt swap before commit) + recovery back to prior executable/receipt bytes & inodes + old `--version` + re-recovery no-op | **`not_run`** — blocked by missing compliant published releases | **`not_run`** — blocked by missing compliant published releases and native aarch64 leg |
 | Emulated legs (`qemu-user`, etc.) | **`not_run`** (not substituted for native runners) | **`not_run`** (not substituted for native runners) |
+
+ローカルの WSL2 は仮想化環境であり、native Linux runner での検証には数えない。aarch64 バイナリもエミュレータも起動していない。
 
 ## Repeatable Commands
 
@@ -56,11 +47,11 @@ Offline unit tests (no network, cross-platform):
 python3 -m unittest -v scripts/ci/test_release_archive.py scripts/ci/test_linux_cli_acceptance.py
 ```
 
-Verify pinned legacy official tarballs against GitHub Releases API and run the offline Linux installer rejection check (on a Linux host):
+Linux 上で全資産を取得し、API の照合と installer の拒否確認を実行する。資産取得・API 照合のみネット接続が必要で、Rust は事前に依存を用意した状態で `cargo test --offline --locked` を使う。
 
 ```sh
 python3 scripts/ci/linux_cli_acceptance.py run-installer \
-  --arch x86_64 \
+  --arch all \
   --cache-dir /tmp/kanade-release-cache \
   --download \
   --fetch-api

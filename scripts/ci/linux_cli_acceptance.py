@@ -4,7 +4,7 @@
 Reuses `release_archive.read_binary` to enforce the strict bare `kanade` archive
 contract without repackaging or relaxing admission rules. Downloaded artifact bytes
 are checked against pinned metadata and GitHub Releases API asset metadata (`id`,
-`size`, `digest`, `browser_download_url`). That API check is independent of local
+`size`, `digest`, `browser_download_url`, and `state=uploaded`). That API check is independent of local
 hashing, but shares GitHub as the distribution origin and is neither an official
 Kanade publisher signature nor a build-provenance proof.
 
@@ -33,6 +33,7 @@ if str(HERE) not in sys.path:
 from release_archive import read_binary  # noqa: E402
 
 REPO = "kanadehq/kanade"
+DEFAULT_PINS_FILE = HERE / "linux_cli_acceptance_pins.json"
 ARCH_TARGETS = {
     "x86_64": "x86_64-unknown-linux-musl",
     "aarch64": "aarch64-unknown-linux-musl",
@@ -102,59 +103,6 @@ class ArchiveInspection:
         )
 
 
-# Most recent actually published official Linux musl CLI tarballs on GitHub Releases
-# (v0.109.2 through v0.112.2 published only .cdx.json SBOM assets because the Windows
-# matrix leg of release.yml failed and skipped the `github release` job).
-# Both v0.109.0 and v0.109.1 predate commit c7433d7e (#1750) and pack legacy suffixed
-# members (`kanade-<target>`), so they provide unmodified rejection evidence only.
-DEFAULT_LEGACY_PINS: dict[str, tuple[ReleaseAssetPin, ReleaseAssetPin]] = {
-    "x86_64": (
-        ReleaseAssetPin(
-            tag="v0.109.0",
-            version="0.109.0",
-            arch="x86_64",
-            asset_name="kanade-x86_64-unknown-linux-musl.tar.gz",
-            url="https://github.com/kanadehq/kanade/releases/download/v0.109.0/kanade-x86_64-unknown-linux-musl.tar.gz",
-            asset_id=805995881,
-            size=8242799,
-            sha256="c8856da17ba60bf758b4d8737500d75dc544f982651f682e07020e9b4afc96f3",
-        ),
-        ReleaseAssetPin(
-            tag="v0.109.1",
-            version="0.109.1",
-            arch="x86_64",
-            asset_name="kanade-x86_64-unknown-linux-musl.tar.gz",
-            url="https://github.com/kanadehq/kanade/releases/download/v0.109.1/kanade-x86_64-unknown-linux-musl.tar.gz",
-            asset_id=815655551,
-            size=8242557,
-            sha256="0f07eff5bc8425da75a2cd947690bceeb86e92f18638c05b32c71a35d8b78abd",
-        ),
-    ),
-    "aarch64": (
-        ReleaseAssetPin(
-            tag="v0.109.0",
-            version="0.109.0",
-            arch="aarch64",
-            asset_name="kanade-aarch64-unknown-linux-musl.tar.gz",
-            url="https://github.com/kanadehq/kanade/releases/download/v0.109.0/kanade-aarch64-unknown-linux-musl.tar.gz",
-            asset_id=805995892,
-            size=7859111,
-            sha256="ff2916f37fbe63b7b1a9f26a153ad32b5e42cad11c7757ef4503a791507ba0e4",
-        ),
-        ReleaseAssetPin(
-            tag="v0.109.1",
-            version="0.109.1",
-            arch="aarch64",
-            asset_name="kanade-aarch64-unknown-linux-musl.tar.gz",
-            url="https://github.com/kanadehq/kanade/releases/download/v0.109.1/kanade-aarch64-unknown-linux-musl.tar.gz",
-            asset_id=815655555,
-            size=7859445,
-            sha256="b1b002c5ef7ef0d9c00fc2e7a3ae0f4c9ffc8d7563262b05d4c280ba2ca530df",
-        ),
-    ),
-}
-
-
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -169,9 +117,7 @@ def sha256_file(path: Path) -> tuple[int, str]:
     return total, hasher.hexdigest()
 
 
-def load_pins(pins_file: Path | None) -> dict[str, tuple[ReleaseAssetPin, ReleaseAssetPin]]:
-    if pins_file is None:
-        return DEFAULT_LEGACY_PINS
+def load_pins(pins_file: Path) -> dict[str, tuple[ReleaseAssetPin, ReleaseAssetPin]]:
     raw = json.loads(pins_file.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("pins file must be a JSON object keyed by architecture")
@@ -215,7 +161,7 @@ def verify_release_api_metadata(pin: ReleaseAssetPin, release_json: dict) -> dic
     if len(matches) != 1:
         raise ValueError(f"release {pin.tag} has duplicate {pin.asset_name!r} assets")
     asset = matches[0]
-    if asset.get("state") not in (None, "uploaded"):
+    if asset.get("state") != "uploaded":
         raise ValueError(f"asset {pin.asset_name} state is {asset.get('state')!r}, not uploaded")
     if asset.get("id") != pin.asset_id:
         raise ValueError(f"asset id {asset.get('id')!r} != pinned {pin.asset_id!r}")
@@ -346,7 +292,7 @@ def verify_pair_files(
     allow_download: bool,
     fetch_api: bool,
     api_dir: Path | None,
-) -> tuple[Path, Path, ArchiveInspection, ArchiveInspection, str]:
+) -> tuple[ArchiveInspection, ArchiveInspection, str]:
     api_cache: dict[str, dict] = {}
     for pin in (old_pin, new_pin):
         if api_dir is not None:
@@ -361,75 +307,55 @@ def verify_pair_files(
     old_info = inspect_tarball(old_path, old_pin)
     new_info = inspect_tarball(new_path, new_pin)
     classification = classify_pair(old_pin, new_pin, old_info, new_info)
-    return old_path, new_path, old_info, new_info, classification
+    return old_info, new_info, classification
 
 
-def run_rust_lifecycle(
-    old_pin: ReleaseAssetPin,
-    old_path: Path,
-    new_pin: ReleaseAssetPin,
-    new_path: Path,
+def run_rust_installer(
+    arch: str, pins_file: Path, cache_dir: Path, *, reject_version: str | None = None
 ) -> None:
     host_arch = host_linux_arch()
-    if host_arch != old_pin.arch:
-        raise ValueError(
-            f"positive lifecycle requires a native Linux {old_pin.arch} host "
-            f"(current host: {sys.platform}/{platform.machine()})"
-        )
+    if host_arch is None:
+        raise ValueError(f"installer check requires Linux (current host: {sys.platform})")
+    if reject_version is None and host_arch != arch:
+        raise ValueError(f"positive lifecycle requires Linux {arch} (current arch: {host_arch})")
     env = os.environ.copy()
     env.update(
         {
-            "KANADE_ACCEPTANCE_OLD_ARCHIVE": str(old_path.resolve()),
-            "KANADE_ACCEPTANCE_OLD_VERSION": old_pin.version,
-            "KANADE_ACCEPTANCE_OLD_SHA256": old_pin.sha256,
-            "KANADE_ACCEPTANCE_NEW_ARCHIVE": str(new_path.resolve()),
-            "KANADE_ACCEPTANCE_NEW_VERSION": new_pin.version,
-            "KANADE_ACCEPTANCE_NEW_SHA256": new_pin.sha256,
+            "KANADE_ACCEPTANCE_PINS_FILE": str(pins_file.resolve()),
+            "KANADE_ACCEPTANCE_CACHE_DIR": str(cache_dir.resolve()),
         }
     )
-    cmd = [
-        "cargo",
-        "test",
-        "-p",
-        "kanade-agent",
-        "--bins",
-        "--",
-        "native_install::linux_cli_acceptance::official_linux_cli_release_lifecycle",
-        "--ignored",
-        "--exact",
-        "--nocapture",
-    ]
-    subprocess.run(cmd, cwd=ROOT, env=env, check=True)
-
-
-def run_rust_legacy_rejection(pin: ReleaseAssetPin, path: Path) -> None:
-    if sys.platform != "linux":
-        raise ValueError(
-            f"Linux installer rejection test requires Linux (current host: {sys.platform})"
-        )
-    env = os.environ.copy()
-    env.update(
-        {
-            "KANADE_ACCEPTANCE_REJECT_ARCHIVE": str(path.resolve()),
-            "KANADE_ACCEPTANCE_REJECT_VERSION": pin.version,
-            "KANADE_ACCEPTANCE_REJECT_ARCH": pin.arch,
-            "KANADE_ACCEPTANCE_REJECT_SHA256": pin.sha256,
-            "KANADE_ACCEPTANCE_REJECT_EXPECTED_MEMBER": pin.legacy_member,
-        }
+    if reject_version is None:
+        test = "official_linux_cli_release_lifecycle"
+    else:
+        test = "official_linux_cli_legacy_rejection"
+        env["KANADE_ACCEPTANCE_REJECT_ARCH"] = arch
+        env["KANADE_ACCEPTANCE_REJECT_VERSION"] = reject_version
+    subprocess.run(
+        [
+            "cargo",
+            "test",
+            "--offline",
+            "--locked",
+            "-p",
+            "kanade-agent",
+            "--bin",
+            "kanade-agent",
+            "--",
+            f"native_install::linux_cli_acceptance::{test}",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+        ],
+        cwd=ROOT,
+        env=env,
+        check=True,
     )
-    cmd = [
-        "cargo",
-        "test",
-        "-p",
-        "kanade-agent",
-        "--bins",
-        "--",
-        "native_install::linux_cli_acceptance::official_linux_cli_legacy_rejection",
-        "--ignored",
-        "--exact",
-        "--nocapture",
-    ]
-    subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+
+
+def linux_execution_host() -> str:
+    kind = "wsl2" if "wsl2" in platform.release().lower() else "linux"
+    return f"{kind}_{host_linux_arch()}"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -440,7 +366,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     for name in ("verify-pins", "run-installer"):
         cmd = sub.add_parser(name)
-        cmd.add_argument("--pins-file", type=Path, default=None)
+        cmd.add_argument("--pins-file", type=Path, default=DEFAULT_PINS_FILE)
         cmd.add_argument(
             "--arch",
             choices=("x86_64", "aarch64", "all"),
@@ -471,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
         if arch not in pins_by_arch:
             raise ValueError(f"no pins configured for architecture {arch!r}")
         old_pin, new_pin = pins_by_arch[arch]
-        old_path, new_path, old_info, new_info, classification = verify_pair_files(
+        old_info, new_info, classification = verify_pair_files(
             old_pin,
             new_pin,
             args.cache_dir,
@@ -512,15 +438,17 @@ def main(argv: list[str] | None = None) -> int:
                     f"{arch}: legacy-rejection requested, but pinned releases are {classification}"
                 )
             if classification == "lifecycle":
-                run_rust_lifecycle(old_pin, old_path, new_pin, new_path)
-                record["execution"] = "native"
+                run_rust_installer(arch, args.pins_file, args.cache_dir)
+                record["execution"] = linux_execution_host()
                 record["positive_lifecycle_status"] = "passed_test_only_trust"
             else:
-                run_rust_legacy_rejection(old_pin, old_path)
-                run_rust_legacy_rejection(new_pin, new_path)
-                host_arch = host_linux_arch()
+                for pin in (old_pin, new_pin):
+                    run_rust_installer(
+                        arch, args.pins_file, args.cache_dir, reject_version=pin.version
+                    )
+                host = linux_execution_host()
                 record["legacy_rejection_execution"] = (
-                    "native" if host_arch == arch else f"cross_host_inspection_on_{host_arch}"
+                    host if host_linux_arch() == arch else f"cross_host_inspection_on_{host}"
                 )
                 record["positive_lifecycle_status"] = "not_run"
         summary.append(record)

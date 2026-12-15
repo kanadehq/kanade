@@ -34,7 +34,7 @@ use super::txn::*;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-mod linux;
+pub(super) mod linux;
 
 const T0: u64 = 1_800_000_000;
 const DAY: u64 = 86_400;

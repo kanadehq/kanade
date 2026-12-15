@@ -5,11 +5,12 @@
 //! `#[ignore]` acceptance entrypoints.
 //!
 //! Trust boundary: official Kanade signed `package.manifest.json` artifacts are not
-//! yet published. This harness signs the **unchanged** archive bytes with an isolated,
-//! test-only Ed25519 trust fixture (`TRUST_SET_ID = "test-only-linux-cli-acceptance"`).
+//! yet published. Both checks sign the **unchanged** archive bytes under isolated
+//! test trust; the lifecycle uses `TRUST_SET_ID = "test-only-linux-cli-acceptance"`.
 //! Passing these checks verifies offline installer mechanics only — never official
 //! publisher trust or production rollout acceptance.
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{File, Permissions};
 use std::io::{ErrorKind, Write};
@@ -40,13 +41,13 @@ use kanade_shared::wire::{
 };
 
 use super::admit::InstallInputs;
-use super::archive::{self, ArchiveError};
+use super::archive;
 use super::fs::Owner;
 use super::model::{
     Approval, CliTarget, ExecContext, ExecutionObservation, HostInfo, INSTALL_NAME, InstallError,
     InstallOutcome, JournalBody, JournalFile, Phase, Receipt, Roots,
 };
-use super::probe::RealProbe;
+use super::tests::linux::verify_legacy_archive_rejection;
 use super::txn::{Fault, Faults, Installer, JOURNAL_NAME, Point, RECEIPT_NAME, STAGING_DIR};
 
 const T0: u64 = 1_800_000_000;
@@ -385,15 +386,6 @@ impl AcceptanceFx {
         Installer::new_linux(self.roots.clone()).with_clock(Box::new(FixedClock))
     }
 
-    fn installer_for_target(&self, target: CliTarget) -> Installer {
-        if target == host_target() {
-            self.native_installer()
-        } else {
-            Installer::for_target(self.roots.clone(), Box::new(RealProbe::default()), target)
-                .with_clock(Box::new(FixedClock))
-        }
-    }
-
     fn exe_path(&self) -> PathBuf {
         self.roots.install_dir.join(INSTALL_NAME)
     }
@@ -543,47 +535,6 @@ fn wait_for_child_success(mut child: Child) {
         "old CLI exited with {status}; stdout={}, stderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn verify_legacy_archive_rejection(
-    target: CliTarget,
-    version: &str,
-    archive_bytes: Vec<u8>,
-    expected_member: &str,
-) {
-    let fx = AcceptanceFx::new();
-    let pkg = fx.sign_unchanged_archive(
-        target,
-        version,
-        archive_bytes,
-        "plan-legacy-reject",
-        "exec-legacy-reject",
-    );
-    let installer = fx.installer_for_target(target);
-    let err = installer
-        .install(
-            &fx.store,
-            &pkg.inputs(&fx.host),
-            &pkg.approval(),
-            &pkg.exec(),
-        )
-        .expect_err("legacy target-suffixed tarball must be rejected");
-    assert_eq!(
-        err,
-        InstallError::Archive(ArchiveError::UnexpectedMember(expected_member.into()))
-    );
-    assert!(
-        !fx.exe_path().exists(),
-        "rejected tarball must not create installed executable"
-    );
-    assert!(
-        !fx.receipt_path().exists(),
-        "rejected tarball must not create receipt"
-    );
-    assert!(
-        !fx.roots.deploy_dir.exists(),
-        "rejected tarball must not create deploy directory"
     );
 }
 
@@ -863,20 +814,49 @@ fn verify_offline_lifecycle(
     assert_eq!(dev_ino(&recovery_fx.receipt_path()), prior_receipt_id);
 }
 
-fn read_verified_archive_env(path_var: &str, sha_var: &str) -> Vec<u8> {
-    let path = std::env::var_os(path_var)
-        .unwrap_or_else(|| panic!("set {path_var} to the unmodified official tarball path"));
-    let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("read {path_var}={}: {e}", Path::new(&path).display()));
-    if let Ok(expected_sha) = std::env::var(sha_var) {
-        let actual_sha = String::from(ArtifactSha256::of(&bytes));
+#[derive(serde::Deserialize)]
+struct ArchivePin {
+    tag: String,
+    version: String,
+    arch: String,
+    asset_name: String,
+    size: u64,
+    sha256: String,
+}
+
+impl ArchivePin {
+    fn read_verified(&self, cache: &Path) -> Vec<u8> {
+        let path = cache.join(format!("{}-{}", self.tag, self.asset_name));
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         assert_eq!(
-            actual_sha,
-            expected_sha.to_ascii_lowercase(),
-            "{path_var} SHA-256 mismatch against {sha_var}"
+            bytes.len() as u64,
+            self.size,
+            "{}: pinned size",
+            path.display()
         );
+        assert_eq!(
+            String::from(ArtifactSha256::of(&bytes)),
+            self.sha256.to_ascii_lowercase(),
+            "{}: pinned SHA-256",
+            path.display()
+        );
+        bytes
     }
-    bytes
+}
+
+fn archive_inputs(arch: &str) -> ([ArchivePin; 2], PathBuf) {
+    let pins_json = std::env::var_os("KANADE_ACCEPTANCE_PINS_FILE")
+        .map(|path| std::fs::read_to_string(path).expect("read KANADE_ACCEPTANCE_PINS_FILE"));
+    let mut pins: BTreeMap<String, [ArchivePin; 2]> =
+        serde_json::from_str(pins_json.as_deref().unwrap_or(include_str!(
+            "../../../../scripts/ci/linux_cli_acceptance_pins.json"
+        )))
+        .expect("parse release pins");
+    let pair = pins.remove(arch).expect("release pins for selected arch");
+    assert!(pair.iter().all(|pin| pin.arch == arch), "pin arch mismatch");
+    let cache = std::env::var_os("KANADE_ACCEPTANCE_CACHE_DIR")
+        .expect("set KANADE_ACCEPTANCE_CACHE_DIR to the tarball cache");
+    (pair, PathBuf::from(cache))
 }
 
 #[test]
@@ -887,7 +867,7 @@ fn acceptance_job_manifest_yaml_validates_offline() {
 }
 
 #[test]
-fn legacy_suffixed_member_fixture_is_rejected_without_writes() {
+fn legacy_suffixed_member_fixture_is_rejected_without_writes_or_probe() {
     for (target, member) in [
         (CliTarget::LinuxX64, "kanade-x86_64-unknown-linux-musl"),
         (CliTarget::LinuxArm64, "kanade-aarch64-unknown-linux-musl"),
@@ -901,19 +881,13 @@ fn legacy_suffixed_member_fixture_is_rejected_without_writes() {
 #[test]
 #[ignore = "opt-in offline Linux admin CLI acceptance requiring two compliant published official tarballs"]
 fn official_linux_cli_release_lifecycle() {
-    let old_version =
-        std::env::var("KANADE_ACCEPTANCE_OLD_VERSION").expect("set KANADE_ACCEPTANCE_OLD_VERSION");
-    let new_version =
-        std::env::var("KANADE_ACCEPTANCE_NEW_VERSION").expect("set KANADE_ACCEPTANCE_NEW_VERSION");
-    let old_archive = read_verified_archive_env(
-        "KANADE_ACCEPTANCE_OLD_ARCHIVE",
-        "KANADE_ACCEPTANCE_OLD_SHA256",
+    let ([old, new], cache) = archive_inputs(std::env::consts::ARCH);
+    verify_offline_lifecycle(
+        &old.version,
+        old.read_verified(&cache),
+        &new.version,
+        new.read_verified(&cache),
     );
-    let new_archive = read_verified_archive_env(
-        "KANADE_ACCEPTANCE_NEW_ARCHIVE",
-        "KANADE_ACCEPTANCE_NEW_SHA256",
-    );
-    verify_offline_lifecycle(&old_version, old_archive, &new_version, new_archive);
 }
 
 #[test]
@@ -923,11 +897,16 @@ fn official_linux_cli_legacy_rejection() {
         .expect("set KANADE_ACCEPTANCE_REJECT_VERSION");
     let arch =
         std::env::var("KANADE_ACCEPTANCE_REJECT_ARCH").expect("set KANADE_ACCEPTANCE_REJECT_ARCH");
-    let expected_member = std::env::var("KANADE_ACCEPTANCE_REJECT_EXPECTED_MEMBER")
-        .expect("set KANADE_ACCEPTANCE_REJECT_EXPECTED_MEMBER");
-    let archive = read_verified_archive_env(
-        "KANADE_ACCEPTANCE_REJECT_ARCHIVE",
-        "KANADE_ACCEPTANCE_REJECT_SHA256",
+    let (pair, cache) = archive_inputs(&arch);
+    let pin = pair
+        .iter()
+        .find(|pin| pin.version == version)
+        .expect("release pin for selected version");
+    let expected_member = format!("kanade-{arch}-unknown-linux-musl");
+    verify_legacy_archive_rejection(
+        parse_target(&arch),
+        &version,
+        pin.read_verified(&cache),
+        &expected_member,
     );
-    verify_legacy_archive_rejection(parse_target(&arch), &version, archive, &expected_member);
 }
