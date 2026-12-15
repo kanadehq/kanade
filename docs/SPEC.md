@@ -3396,7 +3396,7 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
     - I2: `kanade.new` と `cli.receipt.json.tmp` は両方の帰属を確認してから削除する。`linux_swap` の記録後は dev・inode・サイズ・SHA-256 を照合する（`Committed` は旧ペア、それ以外は新ペア）。ディスク上で `Prepared` の間だけ、installer 所有・単一リンク・上限以内の通常ファイルを、リンクをたどらず意図で帰属させる。同一の実行では `O_EXCL` で作成した名前に限る。帰属できない名前は残す。
     - I5/I6: staging 整理の I/O 障害や衝突で終端 journal を書き換えない。`linux_swap` のない `Abandoned` は削除と同期が済んでいることを示すため、残る名前は帰属不能とする。成功と検証済みの No-op は未完了を `staging_cleanup` で報告する。新規のトランザクションは `staging_cleanup_pending` または `staging_conflict` で停止し、障害解消・衝突の処置後に再試行できる。
     - 作業前に `flock /var/lib/kanade-agent/deploy/cli/cli.install.lock <shell>` で installer と同じ lock を取る。lock ファイルがなければ `umask 077` 下で取得する（0644 は `unsafe_root`）。journal を確認し、非終端なら予約名にファイルを置かない。特に `Prepared` では手順に反して置いたファイルも意図による帰属で削除されうる。不明な entry は lock 下で確認・移動し、lock を解放してから再試行する。将来 `/run/kanade/deploy.lock` に移行しても、混在期間は旧 lock も取得する。
-    - **未配線**: production dispatch、capability 広告、`deploy apply`、スクリプト廃止、実ホストの配置・更新は含まない。合成 fixture と一時 root 上の native Linux 試験は、両 arch の公式 tarball による実機受入とは別の証跡とする。
+    - **未配線**: production dispatch、capability 広告、`deploy apply`、スクリプト廃止、実ホストの配置・更新は含まない。合成 fixture と一時 root 上の native Linux 試験は、両 arch の公式 tarball による実機受入とは別の証跡とする。公開 Release 資産の照合・拒否証跡・未実施の正の受入状態は [オフライン Linux Admin CLI 受入記録](linux-cli-offline-acceptance.md) を参照。
   - Linux の残り: Backend 用 x86_64・aarch64 tar.gz 展開・receipt・atomic swap・固定 systemd unit、Client 用 apt/dpkg の独立 handler を実装
   - 排他ロック、管理プロセスのみの停止、配置/稼働別の成功検証、ジャーナル、有界リトライを実装
   - Backend の整合 DB snapshot・maintenance/readiness gate・DB/binary 組復元・5経路の静止 checkpoint / consumer 再作成 / replay readiness・boot sentinel 協調を独立した小変更で実装後、handler に結合

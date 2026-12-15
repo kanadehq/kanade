@@ -170,6 +170,27 @@ fn elf(target: CliTarget, pie: bool, body: &[u8]) -> Vec<u8> {
     data
 }
 
+pub(in crate::native_install) fn verify_legacy_archive_rejection(
+    target: CliTarget,
+    version: &str,
+    archive_bytes: Vec<u8>,
+    expected_member: &str,
+) {
+    let fx = Fx::new();
+    let mut package = B::new(&fx, version).archive(archive_bytes);
+    package.target = target;
+    package.payload = Some(Vec::new());
+    assert_eq!(
+        run(&fx, &inst(&fx, target), &package.build()),
+        Err(InstallError::Archive(
+            archive::ArchiveError::UnexpectedMember(expected_member.into())
+        ))
+    );
+    assert!(!fx.roots.install_dir.try_exists().unwrap());
+    assert!(!fx.roots.deploy_dir.try_exists().unwrap());
+    assert!(fx.probe.calls().is_empty());
+}
+
 fn ino(path: &Path) -> u64 {
     std::fs::metadata(path).unwrap().ino()
 }
