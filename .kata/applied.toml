@@ -1,19 +1,19 @@
 preset = "github.com/yukimemi/pj-presets:rust-workspace"
-applied_at = "2026-12-13T17:52:48.783413077Z"
+applied_at = "2026-12-18T09:42:52.079697824Z"
 
 [[templates]]
 source = "github.com/yukimemi/pj-base"
-rev = "2bfeb32ed9befa8f3c410ed29a3954ee286d19e8"
+rev = "4fc461379b7539f24276364805781838b92258a2"
 version = "0.18.0"
 
 [[templates]]
 source = "github.com/yukimemi/pj-rust"
-rev = "50ca981b2d86619488d9eedd7e91da82d4b4819c"
+rev = "6f494b09e03cc8c952ee445cd3ea57da33078d32"
 version = "0.8.1"
 
 [[templates]]
 source = "github.com/yukimemi/pj-rust-workspace"
-rev = "c83ca9b377b8c990e23855f9750dc8f2e4a4c163"
+rev = "bc3d3681abc832de16f7f005ad7aa1bdae0f4a0b"
 version = "0.4.0"
 
 [files.".agents/skills/renri/SKILL.md"]
@@ -33,19 +33,19 @@ content_hash = "486c974de88903113ed99b4e643432b7050e88f1031276f5263e8da7b43fe11e
 content_hash = "6d380d1ecc2f882c2011429d548a6f3c774b74f0c757d884453e4667172acc2a"
 
 [files.".github/workflows/apm-bump.yml"]
-content_hash = "0ac5ed2847ab6e1041e34209dcc2396a582722ea9537d03bd950e1db1851a4b7"
+content_hash = "4605e381077b4537521e404e9d76c8bd337b2f2b8ac0a601e11b656009b9386f"
 
 [files.".github/workflows/auto-tag.yml"]
 content_hash = "4e2735f40c2ae61014810159a2458da2edc1646589f5f65d9f2f3d099366c9a8"
 
 [files.".github/workflows/ci.yml"]
-content_hash = "4aae1c2f39d146003164245b2da6e1d75a8668dc227f1851db6082481ebe515a"
+content_hash = "6bf6b758117b284cc03d95fe48a7d8261093268f64ef6e3c5c805a3dbc6ae883"
 
 [files.".github/workflows/kata-apply.yml"]
 content_hash = "bdb83929c3c6a898dcdcfb3d6fa96e6477e4bef47b2c37db34e8a991a3979db2"
 
 [files.".github/workflows/release.yml"]
-content_hash = "d54d234795757494110dac5070563271a6eb1b9efe101454936cb444231dc45b"
+content_hash = "9da9b3002a82b8ca54bfa58325fdf2410eb1311da2cc1b223561bc7be46e95e2"
 
 [files.".gitignore"]
 content_hash = "4bebd1c3417c33f9d1c51f011694f6d82b098bbb1a5a102ba56e97ab01a866ef"
@@ -55,7 +55,7 @@ content_hash = "8cc3225f71bba076eaee1a4f5b26cef72348dfe37e539e94a95f3544a4cea4b6
 once_applied = true
 
 [files."AGENTS.md"]
-content_hash = "c2f73f32b7904f2a209e44d4f7272a2772821da03cea73c89f8948880131c836"
+content_hash = "14f889adb1935871db2e655c92ffad343ed4f1d912a44d9d62ca13ff436309a8"
 
 [files."CLAUDE.md"]
 content_hash = "a76b3af252969b8120128d7ce44f2b6cfdcf88c7420ee00675732f542d047529"
