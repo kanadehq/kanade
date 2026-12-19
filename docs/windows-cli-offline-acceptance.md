@@ -8,7 +8,9 @@ The pinned main snapshot `eccfd510e849d209f108ca6fc7f4bb1d6c8143f4` contains the
 | --- | --- |
 | Official release preflight | Windows `10.0.26300`, native AMD64 workstation; both original ZIPs matched the live GitHub Releases API and local full-size/SHA-256 pins. Both contain a single regular, canonical `kanade.exe` with an AMD64 PE32+ header. No released executable was run on this workstation. |
 | Existing installer fixtures and pipe handshake | 45 focused Rust tests passed on the workstation, including the metadata-open/read distinction. The official-release lifecycle test was ignored in this run. |
-| Offline installer lifecycle | **`not_run`** — no authorized disposable native AMD64 Windows environment was available. The hosted verification job is PR-triggered; the owner must publish a non-landing verification PR for this candidate. No acceptance run, job or artifact URL exists yet. |
+| Offline installer lifecycle | **`not_run`** — no authorized disposable native AMD64 Windows runner was available for a direct run. The hosted workflow runs only on `pull_request`, and the candidate had no published branch or verification PR at handoff. No acceptance run, job or artifact URL exists. |
++
++**Operator handoff:** Publish a non-landing verification PR from local branch `magi/31fa/A`, containing acceptance harness commit `713e0d9b31b0472177aeaf3f7f1e8e32c588147a`, against `main`. Leave the PR unmerged. The PR triggers **Offline CLI lifecycle (Windows x86_64)** on `windows-latest`; there is no manual dispatch trigger. Once the job finishes, record its actual outcome, tested checkout SHA, and run/job/artifact URLs below. The handoff itself does not count as acceptance.
 
 The [ZIP pins](../scripts/ci/windows_cli_acceptance_pins.json) record the official download URLs, IDs, byte lengths and SHA-256 digests. The release runs for [v0.112.4](https://github.com/kanadehq/kanade/actions/runs/50456453359) and [v0.112.5](https://github.com/kanadehq/kanade/actions/runs/50458437769) are publication evidence, not acceptance jobs. The preflight also measured these member hashes:
 
