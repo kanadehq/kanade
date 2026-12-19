@@ -621,7 +621,9 @@ fn verify_offline_lifecycle(
         ArtifactSha256::of(&expected_old_bin)
     );
     fx.assert_staging_clean();
+    println!("KANADE_ACCEPTANCE_PASS fresh_install");
     run_installed_version(&fx.exe_path(), old_version);
+    println!("KANADE_ACCEPTANCE_PASS real_version");
 
     // Same-version no-op: executable, receipt, and inodes remain unchanged.
     let before_noop = fx.snapshot();
@@ -645,6 +647,7 @@ fn verify_offline_lifecycle(
         std::fs::read(fx.receipt_path()).expect("read receipt after no-op"),
         old_receipt_raw
     );
+    println!("KANADE_ACCEPTANCE_PASS same_version_noop");
 
     // Update while old CLI stays running offline (`job validate <fifo>` with auto-update off).
     let cli_runtime = tempfile::tempdir().expect("create isolated CLI runtime dir");
@@ -722,6 +725,7 @@ fn verify_offline_lifecycle(
         .expect("write valid job YAML to FIFO");
     drop(fifo_writer);
     wait_for_child_success(old_cli.take());
+    println!("KANADE_ACCEPTANCE_PASS update_running_old_cli");
 
     // ---- Disposable root 2: interrupted update (Fault::Crash) + recovery ----
     // Note: deterministic transaction interruption via Fault::Crash, not real SIGKILL/power loss.
@@ -756,6 +760,18 @@ fn verify_offline_lifecycle(
     let prior_exe_bytes = std::fs::read(recovery_fx.exe_path()).expect("read prior exe");
     let prior_receipt_bytes =
         std::fs::read(recovery_fx.receipt_path()).expect("read prior receipt");
+    let prior_receipt = Receipt::parse(&prior_receipt_bytes).expect("parse prior receipt");
+    assert_eq!(prior_exe_bytes, expected_old_bin);
+    assert_eq!(prior_receipt.body.identity, old_receipt.body.identity);
+    assert_eq!(prior_receipt.body.trust_set_id, TRUST_SET_ID);
+    assert_eq!(
+        prior_receipt.body.artifact_sha256,
+        old_receipt.body.artifact_sha256
+    );
+    assert_eq!(
+        prior_receipt.body.binary_sha256,
+        old_receipt.body.binary_sha256
+    );
     let prior_exe_id = dev_ino(&recovery_fx.exe_path());
     let prior_receipt_id = dev_ino(&recovery_fx.receipt_path());
 
@@ -778,6 +794,26 @@ fn verify_offline_lifecycle(
         Err(InstallError::Interrupted)
     );
     assert_eq!(recovery_fx.journal().phase, Phase::ReceiptWritten);
+    assert_ne!(dev_ino(&recovery_fx.exe_path()), prior_exe_id);
+    assert_ne!(dev_ino(&recovery_fx.receipt_path()), prior_receipt_id);
+    assert_eq!(
+        std::fs::read(recovery_fx.exe_path()).expect("read swapped exe before recovery"),
+        expected_new_bin
+    );
+    let swapped_receipt = Receipt::parse(
+        &std::fs::read(recovery_fx.receipt_path()).expect("read swapped receipt before recovery"),
+    )
+    .expect("parse swapped receipt before recovery");
+    assert_eq!(swapped_receipt.body.identity, new_receipt.body.identity);
+    assert_eq!(swapped_receipt.body.trust_set_id, TRUST_SET_ID);
+    assert_eq!(
+        swapped_receipt.body.artifact_sha256,
+        new_receipt.body.artifact_sha256
+    );
+    assert_eq!(
+        swapped_receipt.body.binary_sha256,
+        new_receipt.body.binary_sha256
+    );
 
     // Revoke the test-only publisher key before recovery to prove restoration
     // does not require renewed approval or active publisher trust.
@@ -812,6 +848,15 @@ fn verify_offline_lifecycle(
     );
     assert_eq!(dev_ino(&recovery_fx.exe_path()), prior_exe_id);
     assert_eq!(dev_ino(&recovery_fx.receipt_path()), prior_receipt_id);
+    assert_eq!(
+        std::fs::read(recovery_fx.exe_path()).expect("read exe after second recovery"),
+        prior_exe_bytes
+    );
+    assert_eq!(
+        std::fs::read(recovery_fx.receipt_path()).expect("read receipt after second recovery"),
+        prior_receipt_bytes
+    );
+    println!("KANADE_ACCEPTANCE_PASS receipt_swap_interruption_recovery");
 }
 
 #[derive(serde::Deserialize)]

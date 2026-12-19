@@ -40,6 +40,13 @@ ARCH_TARGETS = {
     "x86_64": "x86_64-unknown-linux-musl",
     "aarch64": "aarch64-unknown-linux-musl",
 }
+LIFECYCLE_MARKERS = (
+    "fresh_install",
+    "real_version",
+    "same_version_noop",
+    "update_running_old_cli",
+    "receipt_swap_interruption_recovery",
+)
 
 
 @dataclass(frozen=True)
@@ -314,13 +321,15 @@ def verify_pair_files(
 
 def run_rust_installer(
     arch: str, pins_file: Path, cache_dir: Path, *, reject_version: str | None = None
-) -> None:
+) -> list[str]:
     host_arch = host_linux_arch()
     if host_arch is None:
         raise ValueError(f"installer check requires Linux (current host: {sys.platform})")
     if reject_version is None and host_arch != arch:
         raise ValueError(f"positive lifecycle requires Linux {arch} (current arch: {host_arch})")
     env = os.environ.copy()
+    env.pop("GH_TOKEN", None)
+    env.pop("GITHUB_TOKEN", None)
     env.update(
         {
             "KANADE_ACCEPTANCE_PINS_FILE": str(pins_file.resolve()),
@@ -348,7 +357,7 @@ def run_rust_installer(
             test,
             "--ignored",
             "--exact",
-            "--nocapture",
+            "--show-output",
         ],
         cwd=ROOT,
         env=env,
@@ -369,6 +378,12 @@ def run_rust_installer(
         or f"test {test} ... ok" not in output.splitlines()
     ):
         raise ValueError(f"expected exactly one passing test: {test}")
+    if reject_version is not None:
+        return []
+    markers = re.findall(r"^KANADE_ACCEPTANCE_PASS (.*)$", output, re.MULTILINE)
+    if tuple(markers) != LIFECYCLE_MARKERS:
+        raise ValueError(f"expected all lifecycle markers {LIFECYCLE_MARKERS!r}, got {markers!r}")
+    return markers
 
 
 def linux_execution_host() -> str:
@@ -467,7 +482,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"{arch}: legacy-rejection requested, but pinned releases are {classification}"
                 )
             if classification == "lifecycle":
-                run_rust_installer(arch, args.pins_file, args.cache_dir)
+                record["lifecycle_markers"] = run_rust_installer(
+                    arch, args.pins_file, args.cache_dir
+                )
                 record["execution"] = linux_execution_host()
                 record["positive_lifecycle_status"] = "passed_test_only_trust"
             else:

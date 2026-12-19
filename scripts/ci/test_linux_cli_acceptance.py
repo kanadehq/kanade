@@ -208,7 +208,17 @@ class LinuxCliAcceptanceTests(unittest.TestCase):
         ):
             test_line = f"test {prefix}{name} ... ok"
             summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 42 filtered out"
-            passing = f"running 1 test\n{test_line}\n{summary}\n"
+            markers = []
+            if version is None:
+                markers = [
+                    "fresh_install",
+                    "real_version",
+                    "same_version_noop",
+                    "update_running_old_cli",
+                    "receipt_swap_interruption_recovery",
+                ]
+            evidence = [f"KANADE_ACCEPTANCE_PASS {marker}" for marker in markers]
+            passing = "\n".join(["running 1 test", test_line, *evidence, summary, ""])
             with (
                 patch.object(acc, "host_linux_arch", return_value="x86_64"),
                 patch.object(acc.subprocess, "run") as cargo,
@@ -230,8 +240,26 @@ class LinuxCliAcceptanceTests(unittest.TestCase):
                             acc.run_rust_installer(
                                 "x86_64", Path("pins"), Path("cache"), reject_version=version
                             )
+                for missing in evidence:
+                    cargo.return_value = subprocess.CompletedProcess(
+                        "cargo", 0, stdout=passing.replace(f"{missing}\n", "")
+                    )
+                    with self.subTest(missing=missing):
+                        with self.assertRaisesRegex(ValueError, "all lifecycle markers"):
+                            acc.run_rust_installer("x86_64", Path("pins"), Path("cache"))
+                if evidence:
+                    cargo.return_value = subprocess.CompletedProcess(
+                        "cargo", 0, stdout=passing + evidence[-1] + "\n"
+                    )
+                    with self.assertRaisesRegex(ValueError, "all lifecycle markers"):
+                        acc.run_rust_installer("x86_64", Path("pins"), Path("cache"))
                 cargo.return_value = subprocess.CompletedProcess("cargo", 0, stdout=passing)
-                acc.run_rust_installer("x86_64", Path("pins"), Path("cache"), reject_version=version)
+                self.assertEqual(
+                    acc.run_rust_installer(
+                        "x86_64", Path("pins"), Path("cache"), reject_version=version
+                    ),
+                    markers,
+                )
 
     def test_verify_pins_cli_with_offline_api_dir_reports_not_run_for_legacy(self):
         with tempfile.TemporaryDirectory() as tmp:

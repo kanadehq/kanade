@@ -1,0 +1,83 @@
+name: Offline Linux admin CLI acceptance
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/linux-cli-offline-acceptance.yml
+      - crates/kanade-agent/src/native_install/linux_cli_acceptance.rs
+      - scripts/ci/linux_cli_acceptance.py
+      - scripts/ci/linux_cli_acceptance_lifecycle_pins.json
+      - scripts/ci/release_archive.py
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    name: Offline CLI lifecycle (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record and confirm runner architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          JOB_ID: ${{ job.check_run_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/cli-evidence"
+          os=$(uname -s)
+          arch=$(uname -m)
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          jq -n --arg os "$os" --arg arch "$arch" --arg expected "$EXPECTED_ARCH" \
+            --arg runner "$RUNNER_LABEL" --arg sha "$(git rev-parse HEAD)" --arg head "$PR_HEAD_SHA" \
+            --arg run "$run_url" --arg attempt "$GITHUB_RUN_ATTEMPT" --arg job "$run_url/job/$JOB_ID" \
+            '{os: $os, measured_arch: $arch, expected_arch: $expected, runner_label: $runner,
+              tested_sha: $sha, pr_head_sha: $head, run_url: $run, run_attempt: $attempt, job_url: $job}' \
+            | tee "$RUNNER_TEMP/cli-evidence/runner.json"
+          [[ "$os" == Linux && "$arch" == "$EXPECTED_ARCH" ]]
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch locked dependencies for offline Cargo
+        run: cargo fetch --locked
+      - name: Exercise unmodified official releases under test-only trust
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The installer checks ACLs on every ancestor. Keep its disposable
+          # roots outside the runner workspace ancestry; only evidence goes there.
+          scratch=$(mktemp -d /tmp/kanade-cli-acceptance.XXXXXX)
+          trap 'rm -rf -- "$scratch"' EXIT
+          export TMPDIR="$scratch"
+          evidence="$RUNNER_TEMP/cli-evidence"
+          status=0
+          python3 scripts/ci/linux_cli_acceptance.py run-installer \
+            --pins-file scripts/ci/linux_cli_acceptance_lifecycle_pins.json \
+            --arch "$EXPECTED_ARCH" --mode lifecycle --cache-dir "$scratch/cache" \
+            --download --fetch-api > "$scratch/lifecycle.json" 2> "$evidence/installer.log" \
+            || status=$?
+          cat "$evidence/installer.log" >&2
+          if ((status)); then exit "$status"; fi
+          mv "$scratch/lifecycle.json" "$evidence/lifecycle.json"
+          cat "$evidence/lifecycle.json"
+      - name: Upload acceptance evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: linux-cli-acceptance-${{ matrix.arch }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cli-evidence/
+          if-no-files-found: error
