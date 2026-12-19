@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::Instant;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, bail};
 use serde::Deserialize;
 use windows::Win32::Foundation::{
     ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, HANDLE,
@@ -137,7 +137,11 @@ fn reopen(root: &Path, clock: Arc<Clock>, os: &str) -> Installer {
 #[test]
 #[ignore = "requires pinned release ZIPs and an authorized disposable native Windows AMD64 runner"]
 fn official_windows_cli_release_lifecycle() {
-    assert!(cfg!(target_arch = "x86_64"));
+    assert_eq!(
+        env::consts::ARCH,
+        "x86_64",
+        "Windows CLI acceptance requires an x86_64 test binary"
+    );
     let root = PathBuf::from(env::var_os("KANADE_WINDOWS_CLI_ACCEPTANCE_ROOT").unwrap());
     let cache = PathBuf::from(env::var_os("KANADE_WINDOWS_CLI_ACCEPTANCE_CACHE").unwrap());
     let os = env::var("KANADE_WINDOWS_CLI_ACCEPTANCE_OS").unwrap();
