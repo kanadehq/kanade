@@ -58,7 +58,9 @@ jobs:
           EXPECTED_ARCH: ${{ matrix.arch }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          scratch=$(mktemp -d "$RUNNER_TEMP/cli-acceptance.XXXXXX")
+          # The installer checks ACLs on every ancestor. Keep its disposable
+          # roots outside the runner workspace ancestry; only evidence goes there.
+          scratch=$(mktemp -d /tmp/kanade-cli-acceptance.XXXXXX)
           trap 'rm -rf -- "$scratch"' EXIT
           export TMPDIR="$scratch"
           evidence="$RUNNER_TEMP/cli-evidence"

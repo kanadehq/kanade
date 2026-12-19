@@ -43,12 +43,14 @@ This record tracks the independent offline acceptance slice for the Linux `x86_6
 
 | Target | Matching GitHub-hosted Linux VM | Result | Tested SHA / run / job / measured arch / JSON |
 | --- | --- | --- | --- |
-| `x86_64-unknown-linux-musl` | `ubuntu-latest` | **`blocker`** — no PR-triggered run | None; installer and all five lifecycle stages `not_run` |
-| `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` | **`blocker`** — no PR-triggered run | None; installer and all five lifecycle stages `not_run` |
+| `x86_64-unknown-linux-musl` | `ubuntu-latest` (`uname -m`: `x86_64`) | **`fail`** — fresh install rejected the deploy path ACL; real version, no-op, live update, and interruption/recovery not reached | [Job](https://github.com/kanadehq/kanade/actions/runs/50465420312/job/155719388523) · [Evidence artifact](https://github.com/kanadehq/kanade/actions/runs/50465420312/artifacts/17301397572) (`runner.json`, `installer.log`; no `lifecycle.json`) |
+| `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` (`uname -m`: `aarch64`) | **`fail`** — fresh install rejected the deploy path ACL; real version, no-op, live update, and interruption/recovery not reached | [Job](https://github.com/kanadehq/kanade/actions/runs/50465420312/job/155719388801) · [Evidence artifact](https://github.com/kanadehq/kanade/actions/runs/50465420312/artifacts/17301815836) (`runner.json`, `installer.log`; no `lifecycle.json`) |
+
+Both rows are from [PR #1773, run attempt 2](https://github.com/kanadehq/kanade/actions/runs/50465420312/attempts/2): tested merge SHA `ea97ee884e5a3261531ee6e86104bd7faf4e12f2`, PR head `c2c8fcde25378ca9726cf6ec3c6d72f41592f993`. The API and archive checks reached the selected Rust test, which stopped before emitting any success marker with `UnsafeRoot("deploy directory: unsafe POSIX access or default ACL on the install path")`. The initial workflow put the disposable roots under `RUNNER_TEMP`; the installer checks ACLs on the entire path, not just the leaf's mode. The workflow now uses a private directory directly under `/tmp` for the test roots, without changing installer admission or modifying runner ACLs. The corrected workflow still needs observed results on both architectures.
 
 Archive preflight only: `verify-pins --arch all --download --fetch-api` on Windows matched all four unmodified downloads to the live Releases API, pinned sizes and SHA-256 values, and admitted each single bare `kanade` member. Its JSON reported `classification: lifecycle`, `release_integrity: github_release_api`, and `positive_lifecycle_status: not_run` for both architectures. This did not run Rust or either CLI.
 
-The [path-filtered PR workflow](../.github/workflows/linux-cli-offline-acceptance.yml) provides the pre-merge run path. PR creation and monitoring are outside the candidate seat's authority. Do not count queueing or a successful release-build job as acceptance. Once run, record each leg independently: link the run, job and evidence artifact and copy the tested SHA and measured `uname -m` from `runner.json`. A passing leg also has `lifecycle.json`; for a failed leg, cite the failing step or assertion and distinguish it from stages not reached (`installer.log` retains Cargo output when the installer step ran).
+The [path-filtered PR workflow](../.github/workflows/linux-cli-offline-acceptance.yml) provides the pre-merge run path. Do not count queueing or a successful release-build job as acceptance. For each new run, record each leg independently: link the run, job and evidence artifact and copy the tested SHA and measured `uname -m` from `runner.json`. A passing leg also has `lifecycle.json`; for a failed leg, cite the failing step or assertion and distinguish it from stages not reached (`installer.log` retains Cargo output when the installer step ran).
 
 These are matching-architecture Linux VMs, not bare metal, WSL2 or CPU emulation. No WSL2 or emulated positive leg was substituted. The positive result is `passed_test_only_trust` only when the selected Rust test passes exactly once and reports these five markers in order:
 
@@ -80,11 +82,11 @@ python3 scripts/ci/linux_cli_acceptance.py run-installer \
   --fetch-api
 ```
 
-On each matching Linux architecture, use the positive pins explicitly. Downloaded bytes are checked with the existing strict archive reader before the Rust harness runs. Use a disposable cache:
+On each matching Linux architecture, use the positive pins explicitly. Downloaded bytes are checked with the existing strict archive reader before the Rust harness runs. Use a private temporary directory under `/tmp` with no extended access or default ACLs in its ancestry:
 
 ```sh
 cargo fetch --locked
-scratch=$(mktemp -d)
+scratch=$(mktemp -d /tmp/kanade-cli-acceptance.XXXXXX)
 trap 'rm -rf -- "$scratch"' EXIT
 TMPDIR="$scratch" python3 scripts/ci/linux_cli_acceptance.py run-installer \
   --pins-file scripts/ci/linux_cli_acceptance_lifecycle_pins.json \
