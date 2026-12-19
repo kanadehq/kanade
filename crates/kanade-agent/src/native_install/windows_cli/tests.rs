@@ -20,6 +20,8 @@ use super::fs::failed_write_for_test;
 use super::transaction::{EXE, JOURNAL, MAX_RETIRED_BINARIES, Phase, RECEIPT};
 use super::*;
 
+mod acceptance;
+
 const NOW: u64 = 1_800_000_000;
 const PC: &str = "windows-pc";
 
@@ -52,6 +54,7 @@ struct Fixture {
     clock: Arc<Clock>,
     root: PublisherSigningKey,
     publisher: PublisherSigningKey,
+    trust_set: &'static str,
     temp: tempfile::TempDir,
 }
 
@@ -63,25 +66,56 @@ impl Fixture {
     }
 
     fn open_layout(layout: Layout, clock: Arc<Clock>) -> Installer {
+        Self::open_with_probe(layout, clock, Box::new(MarkerProbe), "10.0.26300".into())
+    }
+
+    fn open_with_probe(
+        layout: Layout,
+        clock: Arc<Clock>,
+        probe: Box<dyn VersionProbe>,
+        os_version: String,
+    ) -> Installer {
         Installer::open(
             layout,
             PC.into(),
             HostInfo {
-                os_version: "10.0.26300".into(),
+                os_version,
                 capabilities: vec![],
             },
             clock,
-            Box::new(MarkerProbe),
+            probe,
         )
         .unwrap()
     }
 
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::with_probe(
+            tempfile::tempdir().unwrap(),
+            Box::new(MarkerProbe),
+            "10.0.26300".into(),
+            "windows-fleet",
+            [1; 32],
+            [2; 32],
+        )
+    }
+
+    fn with_probe(
+        temp: tempfile::TempDir,
+        probe: Box<dyn VersionProbe>,
+        os_version: String,
+        trust_set: &'static str,
+        root_seed: [u8; 32],
+        publisher_seed: [u8; 32],
+    ) -> Self {
         let clock = Arc::new(Clock::default());
-        let installer = Self::open(temp.path(), clock.clone());
-        let root = PublisherSigningKey::from_seed([1; 32]);
-        let publisher = PublisherSigningKey::from_seed([2; 32]);
+        let installer = Self::open_with_probe(
+            Layout::isolated(temp.path()).unwrap(),
+            clock.clone(),
+            probe,
+            os_version,
+        );
+        let root = PublisherSigningKey::from_seed(root_seed);
+        let publisher = PublisherSigningKey::from_seed(publisher_seed);
         installer
             .pin_root(&TrustRoot::from_signing_key(&root).to_root_json())
             .unwrap();
@@ -91,6 +125,7 @@ impl Fixture {
             clock,
             root,
             publisher,
+            trust_set,
         };
         this.installer
             .apply_trust(&this.signed_state(1, false, NOW + 7200))
@@ -110,15 +145,9 @@ impl Fixture {
                 vec![],
             )
         };
-        let claims = TrustStateClaims::new(
-            "windows-fleet".into(),
-            seq,
-            NOW,
-            expiry,
-            publishers,
-            revoked,
-        )
-        .unwrap();
+        let claims =
+            TrustStateClaims::new(self.trust_set.into(), seq, NOW, expiry, publishers, revoked)
+                .unwrap();
         sign_trust_state(&claims, &self.root)
     }
 
@@ -127,10 +156,7 @@ impl Fixture {
     }
 
     fn snapshot(&self) -> Snapshot {
-        (
-            self.installer.layout.install.read(EXE, 160 << 20).unwrap(),
-            self.installer.layout.state.read(RECEIPT, 64 << 10).unwrap(),
-        )
+        snapshot(&self.installer)
     }
 
     fn pkg(&self, version: &str) -> Pkg {
@@ -140,6 +166,13 @@ impl Fixture {
             zip(&amd64(format!("VERSION={version}").as_bytes())),
         )
     }
+}
+
+fn snapshot(installer: &Installer) -> Snapshot {
+    (
+        installer.layout.install.read(EXE, 160 << 20).unwrap(),
+        installer.layout.state.read(RECEIPT, 64 << 10).unwrap(),
+    )
 }
 
 struct Pkg {
