@@ -41,14 +41,25 @@ This record tracks the independent offline acceptance slice for the Linux `x86_6
 
 ## Positive lifecycle: v0.112.4 → v0.112.5
 
-| Target | Matching GitHub-hosted Linux VM | Result | Tested SHA / run / job / measured arch / JSON |
+[PR #1773, successful run attempt 1](https://github.com/kanadehq/kanade/actions/runs/50475547711/attempts/1) tested merge SHA `9d57501a53ac555c3805ff0de03da8d27a2120d7` (PR head `fd0e1e80c695ca0c8022a03b22a8050980c0a324`). Both jobs verified the unmodified archives against the live Releases API and the pinned sizes and SHA-256 digests. Each selected Rust test finished with `1 passed; 0 failed; 0 ignored` and reported all five markers below.
+
+| Target | Matching GitHub-hosted Linux VM | Result | Job and evidence |
+| --- | --- | --- | --- |
+| `x86_64-unknown-linux-musl` | `ubuntu-latest` (`uname -m`: `x86_64`) | **`pass`** — `passed_test_only_trust` | [Job](https://github.com/kanadehq/kanade/actions/runs/50475547711/job/155746031764) · [Evidence artifact](https://github.com/kanadehq/kanade/actions/runs/50475547711/artifacts/17304199031) (`runner.json`, `lifecycle.json`, `installer.log`) |
+| `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` (`uname -m`: `aarch64`) | **`pass`** — `passed_test_only_trust` | [Job](https://github.com/kanadehq/kanade/actions/runs/50475547711/job/155746031469) · [Evidence artifact](https://github.com/kanadehq/kanade/actions/runs/50475547711/artifacts/17304911415) (`runner.json`, `lifecycle.json`, `installer.log`) |
+
+### Earlier failed attempt
+
+| Target | Matching GitHub-hosted Linux VM | Result | Job and evidence |
 | --- | --- | --- | --- |
 | `x86_64-unknown-linux-musl` | `ubuntu-latest` (`uname -m`: `x86_64`) | **`fail`** — fresh install rejected the deploy path ACL; real version, no-op, live update, and interruption/recovery not reached | [Job](https://github.com/kanadehq/kanade/actions/runs/50465420312/job/155719388523) · [Evidence artifact](https://github.com/kanadehq/kanade/actions/runs/50465420312/artifacts/17301397572) (`runner.json`, `installer.log`; no `lifecycle.json`) |
 | `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` (`uname -m`: `aarch64`) | **`fail`** — fresh install rejected the deploy path ACL; real version, no-op, live update, and interruption/recovery not reached | [Job](https://github.com/kanadehq/kanade/actions/runs/50465420312/job/155719388801) · [Evidence artifact](https://github.com/kanadehq/kanade/actions/runs/50465420312/artifacts/17301815836) (`runner.json`, `installer.log`; no `lifecycle.json`) |
 
-Both rows are from [PR #1773, run attempt 2](https://github.com/kanadehq/kanade/actions/runs/50465420312/attempts/2): tested merge SHA `ea97ee884e5a3261531ee6e86104bd7faf4e12f2`, PR head `c2c8fcde25378ca9726cf6ec3c6d72f41592f993`. The API and archive checks reached the selected Rust test, which stopped before emitting any success marker with `UnsafeRoot("deploy directory: unsafe POSIX access or default ACL on the install path")`. The initial workflow put the disposable roots under `RUNNER_TEMP`; the installer checks ACLs on the entire path, not just the leaf's mode. The workflow now uses a private directory directly under `/tmp` for the test roots, without changing installer admission or modifying runner ACLs. The corrected workflow still needs observed results on both architectures.
+Both failures are from [PR #1773, earlier run attempt 2](https://github.com/kanadehq/kanade/actions/runs/50465420312/attempts/2): tested merge SHA `ea97ee884e5a3261531ee6e86104bd7faf4e12f2`, PR head `c2c8fcde25378ca9726cf6ec3c6d72f41592f993`. Both Rust tests stopped before emitting any success marker with `UnsafeRoot("deploy directory: unsafe POSIX access or default ACL on the install path")`. The initial workflow used `RUNNER_TEMP` for the test roots; the passing run used a private directory directly under `/tmp`, without changing installer admission or runner ACLs.
 
-Archive preflight only: `verify-pins --arch all --download --fetch-api` on Windows matched all four unmodified downloads to the live Releases API, pinned sizes and SHA-256 values, and admitted each single bare `kanade` member. Its JSON reported `classification: lifecycle`, `release_integrity: github_release_api`, and `positive_lifecycle_status: not_run` for both architectures. This did not run Rust or either CLI.
+### Evidence interpretation
+
+Before the hosted runs, `verify-pins --arch all --download --fetch-api` on Windows matched all four unmodified downloads to the live Releases API and admitted each single bare `kanade` member. That preflight reported `positive_lifecycle_status: not_run`; it did not run Rust or either CLI.
 
 The [path-filtered PR workflow](../.github/workflows/linux-cli-offline-acceptance.yml) provides the pre-merge run path. Do not count queueing or a successful release-build job as acceptance. For each new run, record each leg independently: link the run, job and evidence artifact and copy the tested SHA and measured `uname -m` from `runner.json`. A passing leg also has `lifecycle.json`; for a failed leg, cite the failing step or assertion and distinguish it from stages not reached (`installer.log` retains Cargo output when the installer step ran).
 
