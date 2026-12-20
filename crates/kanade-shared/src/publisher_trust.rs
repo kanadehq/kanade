@@ -947,11 +947,14 @@ impl PublisherTrustStore {
             let _process_lock = self.storage.lock(false)?;
             // Re-read under the lock so a concurrent apply is not clobbered.
             let again = self.load(&root)?.ok_or(TrustError::NoState)?;
+            let now = self.checked_now(again.high_water)?;
             if now > again.high_water {
                 self.persist(&again.state, now).map_err(|e| {
                     TrustError::ClockUncertain(format!("high-water mark not persisted: {e}"))
                 })?;
             }
+            // A state applied while taking the lock may have revoked this key.
+            return again.state.authorize(key_id, now);
         }
         loaded.state.authorize(key_id, now)
     }

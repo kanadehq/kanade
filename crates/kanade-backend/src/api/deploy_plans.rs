@@ -1042,19 +1042,19 @@ pub(crate) mod test_support {
         artifact: &PlanArtifact,
         nuid: &str,
     ) -> async_nats::jetstream::object_store::ObjectInfo {
-        let publication = crate::api::app_artifacts::Publication {
-            identity: artifact.identity.clone(),
-            integrity: artifact.integrity.clone(),
-        };
+        let record = serde_json::json!({
+            "identity": artifact.identity,
+            "integrity": artifact.integrity,
+        });
         serde_json::from_value(serde_json::json!({
-            "name": publication.identity.app_package_key().unwrap(),
+            "name": artifact.identity.app_package_key().unwrap(),
             "bucket": kanade_shared::kv::OBJECT_APP_PACKAGES,
             "nuid": nuid,
-            "size": publication.integrity.size_bytes,
+            "size": artifact.integrity.size_bytes,
             "chunks": 1,
-            "digest": publication.integrity.sha256.to_object_store_digest(),
+            "digest": artifact.integrity.sha256.to_object_store_digest(),
             "metadata": {
-                "kanade.artifact.v1": serde_json::to_string(&publication).unwrap(),
+                "kanade.artifact.v1": record.to_string(),
             }
         }))
         .unwrap()

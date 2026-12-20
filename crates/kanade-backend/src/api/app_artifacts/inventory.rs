@@ -161,6 +161,7 @@ mod tests {
             identity: ArtifactIdentity::from_app_package_key("cli/1.2.3/linux-x86_64-musl.tar_gz")
                 .unwrap(),
             integrity: ArtifactIntegrity::of(b"payload"),
+            signed: None,
         };
         let info = serde_json::from_value(serde_json::json!({
             "name": p.identity.app_package_key().unwrap(),
