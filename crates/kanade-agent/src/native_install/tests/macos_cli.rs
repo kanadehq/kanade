@@ -24,14 +24,14 @@ struct Pin {
     tag: String,
     asset_name: String,
     size: u64,
-    sha256: String,
+    sha256: ArtifactSha256,
 }
 
 fn package(fx: &Fx, cache: &Path, pin: &Pin) -> Pkg {
     let archive = std::fs::read(cache.join(format!("{}-{}", pin.tag, pin.asset_name)))
         .expect("read preflighted official tarball");
     assert_eq!(archive.len() as u64, pin.size);
-    assert_eq!(ArtifactSha256::of(&archive).to_string(), pin.sha256);
+    assert_eq!(ArtifactSha256::of(&archive), pin.sha256);
     let binary = archive::extract_cli_member(&archive).expect("canonical executable member");
     let mut builder = B::new(fx, pin.tag.strip_prefix('v').expect("release tag")).archive(archive);
     builder.payload = Some(binary);
