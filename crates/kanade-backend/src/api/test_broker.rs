@@ -1,0 +1,137 @@
+use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use tokio::sync::Mutex;
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+pub(super) struct TestBroker {
+    child: Child,
+    dir: tempfile::TempDir,
+}
+
+impl TestBroker {
+    pub(super) async fn start() -> (async_nats::Client, Self) {
+        // A burst of child launches from libtest threads can starve the
+        // brokers during startup. Serialize startup, not the live tests.
+        static STARTING: Mutex<()> = Mutex::const_new(());
+        let _startup = STARTING.lock().await;
+        let dir = tempfile::tempdir().expect("broker tempdir");
+        let log_path = dir.path().join("nats.log");
+        let log = File::create(&log_path).expect("create broker log");
+        // NATS must bind the socket itself: picking a port and dropping the
+        // listener before spawn leaves it available to another process.
+        let child = Command::new("nats-server")
+            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
+            .arg(dir.path().join("jetstream"))
+            .arg("--ports_file_dir")
+            .arg(dir.path())
+            .stdout(log.try_clone().expect("clone broker log handle"))
+            .stderr(log)
+            .spawn()
+            .expect("spawn nats-server (is it in PATH?)");
+        let mut broker = Self { child, dir };
+        let pid = broker.child.id();
+        let port_suffix = format!("_{pid}.ports");
+        let ready = tokio::time::timeout(STARTUP_TIMEOUT, async {
+            tokio::select! {
+                result = connect(broker.dir.path(), &port_suffix) => result,
+                result = wait_for_exit(&mut broker.child) => {
+                    bail!("broker exited before ready: {}", result.context("poll broker exit status")?)
+                }
+            }
+        })
+        .await;
+        let failure = match ready {
+            Ok(Ok(client)) => return (client, broker),
+            Ok(Err(err)) => format!("{err:#}"),
+            Err(_) => "broker did not start in 5s".into(),
+        };
+        let exit = broker.stop();
+        let log = fs::read_to_string(log_path)
+            .unwrap_or_else(|err| format!("could not read broker log: {err}"));
+        panic!("nats-server startup failed: {failure}; child status: {exit:?}\n{log}");
+    }
+
+    pub(super) fn stop(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.child.try_wait()? {
+            return Ok(status);
+        }
+        self.child.kill()?;
+        self.child.wait()
+    }
+}
+
+impl Drop for TestBroker {
+    fn drop(&mut self) {
+        // Reap the child before TempDir removes files the broker still holds.
+        let _ = self.stop();
+    }
+}
+
+async fn wait_for_exit(child: &mut Child) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn connect(dir: &Path, suffix: &str) -> anyhow::Result<async_nats::Client> {
+    let port = loop {
+        if let Some(port) = announced_port(dir, suffix) {
+            break port;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    };
+    async_nats::connect(format!("nats://127.0.0.1:{port}"))
+        .await
+        .context("connect to the broker's announced port")
+}
+
+fn announced_port(dir: &Path, suffix: &str) -> Option<u16> {
+    #[derive(serde::Deserialize)]
+    struct Ports {
+        nats: Vec<String>,
+    }
+
+    fs::read_dir(dir).ok()?.find_map(|entry| {
+        let entry = entry.ok()?;
+        // The executable basename can include .exe. Only this child's
+        // announcement counts, and it may be visible before the write ends.
+        if !entry.file_name().to_str()?.ends_with(suffix) {
+            return None;
+        }
+        let ports: Ports = serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
+        ports
+            .nats
+            .first()?
+            .parse::<hyper::Uri>()
+            .ok()?
+            .port_u16()
+            .filter(|port| *port != 0)
+    })
+}
+
+#[test]
+fn announced_port_requires_the_child_pid_and_a_complete_nonzero_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = br#"{"nats":["nats://127.0.0.1:41351"]}"#;
+    let suffix = "_42.ports";
+    fs::write(dir.path().join("nats-server_142.ports"), ports).unwrap();
+    assert_eq!(announced_port(dir.path(), suffix), None);
+
+    let path = dir.path().join("nats-server.exe_42.ports");
+    fs::write(&path, br#"{"nats":["nats://127.0.0.1:41351"]"#).unwrap();
+    assert_eq!(announced_port(dir.path(), suffix), None);
+    fs::write(&path, br#"{"nats":["nats://127.0.0.1:0"]}"#).unwrap();
+    assert_eq!(announced_port(dir.path(), suffix), None);
+    fs::write(path, ports).unwrap();
+    assert_eq!(announced_port(dir.path(), suffix), Some(41351));
+}

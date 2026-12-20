@@ -49,6 +49,9 @@ pub mod view_sql;
 pub mod views;
 pub mod yaml_body;
 
+#[cfg(test)]
+mod test_broker;
+
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRef, State};
 use axum::http::StatusCode;

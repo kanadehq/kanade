@@ -691,30 +691,10 @@ mod tests {
     async fn passkey_settings_live_persistence_generations_and_ceremonies() {
         use kanade_shared::kv::{BUCKET_SERVER_SETTINGS, KEY_SERVER_SETTINGS};
         use serde_json::json;
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .map(|addr| addr.port())
-            .unwrap();
-        let storage = tempfile::TempDir::new().unwrap();
-        let mut broker = tokio::process::Command::new("nats-server")
-            .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string(), "-sd"])
-            .arg(storage.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("nats-server");
-        let mut connected = None;
-        for _ in 0..50 {
-            match async_nats::connect(format!("nats://127.0.0.1:{port}")).await {
-                Ok(client) => {
-                    connected = Some(client);
-                    break;
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
-        }
-        let nats = connected.expect("broker ready");
+
+        use crate::api::test_broker::TestBroker;
+
+        let (nats, mut broker) = TestBroker::start().await;
         let js = async_nats::jetstream::new(nats.clone());
         let kv = js
             .create_key_value(async_nats::jetstream::kv::Config {
@@ -990,8 +970,7 @@ mod tests {
                 .0,
             StatusCode::SERVICE_UNAVAILABLE
         );
-        broker.kill().await.unwrap();
-        broker.wait().await.unwrap();
+        broker.stop().unwrap();
     }
 
     #[tokio::test]
