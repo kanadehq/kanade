@@ -550,7 +550,7 @@ async fn signed_lost_ack_reconciliation_distinguishes_own_commit_from_replay() {
     }
 
     impl Backing for RevokeAfterSend<'_> {
-        async fn create(&self, info: &ObjectInfo) -> Result<(), Error> {
+        async fn create(&self, info: &ObjectInfo) -> Result<(), CreateError> {
             let result = self.inner.create(info).await;
             self.trust.apply(2, true);
             result
@@ -619,6 +619,165 @@ async fn signed_lost_ack_reconciliation_distinguishes_own_commit_from_replay() {
         assert_eq!(state.stage_metadata, hide_commit);
         assert_eq!(state.chunks, !competing);
     }
+}
+
+#[tokio::test]
+async fn signed_retry_reports_the_authorization_of_the_winning_send() {
+    struct AdvanceTrustOnMiss<'a> {
+        inner: FakeBacking,
+        trust: &'a TrustFixture,
+        first_wins: bool,
+        delayed: std::sync::Mutex<Option<ObjectInfo>>,
+    }
+
+    impl Backing for AdvanceTrustOnMiss<'_> {
+        async fn create(&self, info: &ObjectInfo) -> Result<(), CreateError> {
+            {
+                let mut state = self.inner.0.lock().unwrap();
+                if self.first_wins {
+                    let mut delayed = self.delayed.lock().unwrap();
+                    if state.creates == 0 {
+                        *delayed = Some(info.clone());
+                    } else {
+                        state.committed = delayed.take();
+                    }
+                }
+            }
+            self.inner.create(info).await
+        }
+
+        async fn read_info(&self, key: &str) -> Result<Option<ObjectInfo>, Error> {
+            let info = self.inner.read_info(key).await?;
+            if info.is_none() {
+                self.trust.apply(2, false);
+            }
+            Ok(info)
+        }
+
+        async fn discard(&self, stage: &str) {
+            self.inner.discard(stage).await;
+        }
+
+        async fn forget(&self, stage: &str) {
+            self.inner.forget(stage).await;
+        }
+    }
+
+    for (first_wins, lose_retry_ack, reject_retry, expected_sequence) in [
+        (true, false, false, 1),
+        (false, false, false, 2),
+        (false, true, false, 2),
+        (true, false, true, 1),
+    ] {
+        let trust = TrustFixture::new();
+        trust.pin();
+        trust.apply(1, false);
+        let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
+        let manifest = trust.manifest(&p);
+        let p = trust.attach(p, manifest).await;
+        let backing = AdvanceTrustOnMiss {
+            inner: FakeBacking::new(1, lose_retry_ack),
+            trust: &trust,
+            first_wins,
+            delayed: Default::default(),
+        };
+        if reject_retry {
+            backing.inner.0.lock().unwrap().too_large_at = Some(2);
+        }
+        let (accepted, publisher) = commit_backed(
+            &backing,
+            "stage",
+            fake_info(&p, "ours"),
+            &p,
+            Some(&trust.store),
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted, p);
+        let publisher = publisher.unwrap();
+        assert_eq!(publisher.trust_set_id(), "test");
+        assert_eq!(publisher.trust_sequence(), expected_sequence);
+        let state = backing.inner.0.lock().unwrap();
+        assert_eq!(state.creates, 2);
+        assert!(!state.stage_metadata && state.chunks);
+    }
+}
+
+#[tokio::test]
+async fn signed_reconciliation_fails_closed_without_a_known_winning_send() {
+    let trust = TrustFixture::new();
+    trust.pin();
+    trust.apply(1, false);
+    let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
+    let manifest = trust.manifest(&p);
+    let p = trust.attach(p, manifest).await;
+    for marker in [None, Some("invalid"), Some("2")] {
+        let backing = FakeBacking::new(0, false);
+        let mut existing = fake_info(&p, "ours");
+        if let Some(marker) = marker {
+            existing
+                .metadata
+                .insert(COMMIT_ATTEMPT.into(), marker.into());
+        }
+        backing.0.lock().unwrap().committed = Some(existing);
+        let error = commit_backed(
+            &backing,
+            "stage",
+            fake_info(&p, "ours"),
+            &p,
+            Some(&trust.store),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        let state = backing.0.lock().unwrap();
+        assert_eq!(state.creates, 1);
+        assert!(state.stage_metadata && state.chunks);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable nats-server and backend-exclusive opt-in"]
+async fn signed_http_commit_size_rejection_reclaims_staged_chunks() {
+    let trust = TrustFixture::new();
+    let app = trust.app().await;
+    trust.pin();
+    trust.apply(1, false);
+    let mut stream = app
+        .js
+        .get_stream(format!("OBJ_{OBJECT_APP_PACKAGES}"))
+        .await
+        .unwrap();
+    let mut config = stream.info().await.unwrap().config.clone();
+    // A tiny payload and the unsigned staging record fit; the signed
+    // canonical record, which contains the manifest and key, does not.
+    config.max_message_size = 512;
+    app.js.update_stream(config).await.unwrap();
+
+    let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
+    let manifest = trust.manifest(&p);
+    let response = post(&app, &p, &manifest, PAYLOAD).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let message = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        message.as_ref(),
+        b"artifact commit metadata exceeds the broker message size limit"
+    );
+    assert_eq!(
+        get(&app, &p, "/metadata").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let state = &stream.info().await.unwrap().state;
+    // Only the staging tombstone remains; neither the chunks nor a
+    // canonical record are present in this fresh bucket.
+    assert_eq!(state.messages, 1);
+    let sequence = state.last_sequence;
+    let tombstone = stream.get_raw_message(sequence).await.unwrap();
+    let info: ObjectInfo = serde_json::from_slice(&tombstone.payload).unwrap();
+    assert!(info.name.starts_with("__uploads/app/"));
+    assert!(info.deleted);
 }
 
 #[tokio::test]

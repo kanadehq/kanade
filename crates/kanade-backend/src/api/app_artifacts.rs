@@ -1,7 +1,8 @@
 //! Immutable app artifacts. One conditional ObjectInfo publication commits
 //! the bytes, identity and optional verified manifest together.
 use async_nats::jetstream::{
-    Context,
+    Context, ErrorCode,
+    context::PublishErrorKind,
     object_store::{ObjectInfo, ObjectStore},
 };
 use axum::{
@@ -32,6 +33,8 @@ use crate::audit::{self, Caller};
 
 type Error = (StatusCode, String);
 const RECORD: &str = "kanade.artifact.v1";
+const COMMIT_ATTEMPT: &str = "kanade.artifact.commit-attempt";
+const ATTEMPTS: [&str; 2] = ["1", "2"];
 const ENABLE: &str = "KANADE_APP_ARTIFACT_PUBLICATION";
 pub(crate) const TRUST_DIR: &str = "KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR";
 const MANIFEST_LIMIT: usize = 8192;
@@ -415,9 +418,15 @@ async fn forget_stage(js: &Context, stage: &str) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CreateError {
+    TooLarge,
+    Uncertain,
+}
+
 // 保存の条件付き確定と照会を分離し、不明な応答を障害注入できるようにする。
 trait Backing: Sync {
-    fn create(&self, info: &ObjectInfo) -> impl Future<Output = Result<(), Error>> + Send;
+    fn create(&self, info: &ObjectInfo) -> impl Future<Output = Result<(), CreateError>> + Send;
     fn read_info(
         &self,
         key: &str,
@@ -432,20 +441,31 @@ struct NatsBacking<'a> {
 }
 
 impl Backing for NatsBacking<'_> {
-    async fn create(&self, info: &ObjectInfo) -> Result<(), Error> {
+    async fn create(&self, info: &ObjectInfo) -> Result<(), CreateError> {
+        use std::error::Error as _;
+
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
-        self.js
-            .publish_with_headers(
-                subject(&info.name),
-                headers,
-                serde_json::to_vec(info).map_err(internal)?.into(),
-            )
+        let payload = serde_json::to_vec(info).map_err(|_| CreateError::Uncertain)?;
+        let ack = self
+            .js
+            .publish_with_headers(subject(&info.name), headers, payload.into())
             .await
-            .map_err(internal)?
-            .await
-            .map_err(internal)?;
-        Ok(())
+            .map_err(|error| match error.kind() {
+                PublishErrorKind::MaxPayloadExceeded => CreateError::TooLarge,
+                _ => CreateError::Uncertain,
+            })?;
+        ack.await.map(|_| ()).map_err(|error| {
+            match error
+                .source()
+                .and_then(|source| source.downcast_ref::<async_nats::jetstream::Error>())
+            {
+                Some(error) if error.error_code() == ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM => {
+                    CreateError::TooLarge
+                }
+                _ => CreateError::Uncertain,
+            }
+        })
     }
 
     async fn read_info(&self, key: &str) -> Result<Option<ObjectInfo>, Error> {
@@ -505,7 +525,12 @@ async fn commit_backed(
         RECORD.into(),
         serde_json::to_string(publication).map_err(internal)?,
     );
-    for attempt in 0..2 {
+    // Signed authorizations for sends that could have committed without an ACK.
+    let mut pending = [None, None];
+    for (attempt, marker) in ATTEMPTS.into_iter().enumerate() {
+        if publication.signed.is_some() {
+            info.metadata.insert(COMMIT_ATTEMPT.into(), marker.into());
+        }
         let publisher = match publication.reauthorize(trust).await {
             Ok(publisher) => publisher,
             Err(error) => {
@@ -517,20 +542,49 @@ async fn commit_backed(
                 return Err(error);
             }
         };
-        if backing.create(&info).await.is_ok() {
-            backing.forget(stage).await;
-            return Ok((publication.clone(), publisher));
+        match backing.create(&info).await {
+            Ok(()) => {
+                backing.forget(stage).await;
+                return Ok((publication.clone(), publisher));
+            }
+            Err(CreateError::TooLarge) if attempt == 0 => {
+                backing.discard(stage).await;
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "artifact commit metadata exceeds the broker message size limit".into(),
+                ));
+            }
+            Err(CreateError::TooLarge) => {
+                // This send did not commit, but the first still might.
+            }
+            Err(CreateError::Uncertain) => pending[attempt] = publisher,
         }
-        // 応答喪失と競合を照会で解決する。未確定なら同じ内容で一度だけ再試行する。
-        // 照会失敗や継続的不明では、遅れて確定する可能性があるため bytes を残す。
+        // Only a verified winner resolves uncertainty; an empty lookup still
+        // permits a delayed CAS to commit after the lookup.
         if let Some(existing) = backing.read_info(&info.name).await? {
-            // 不正なレコードは参照を信用できないため回収しない。
+            if existing.name != info.name {
+                return Err(internal(
+                    "artifact metadata does not match the requested key",
+                ));
+            }
             let accepted = committed_publication(&existing)?;
             if existing.nuid == info.nuid {
+                let accepted = matching_publication(accepted, publication)?;
+                let publisher = if publication.signed.is_some() {
+                    let winner = existing
+                        .metadata
+                        .get(COMMIT_ATTEMPT)
+                        .and_then(|marker| ATTEMPTS.iter().position(|&attempt| attempt == marker))
+                        .and_then(|index| pending[index].take())
+                        .ok_or_else(|| {
+                            internal("artifact commit authorization unknown; staging retained")
+                        })?;
+                    Some(winner)
+                } else {
+                    None
+                };
                 backing.forget(stage).await;
-                // Confirm our already-sent CAS using its original authorization,
-                // just as if its acknowledgement had arrived.
-                return Ok((matching_publication(accepted, publication)?, publisher));
+                return Ok((accepted, publisher));
             }
             backing.discard(stage).await;
             let accepted = matching_publication(accepted, publication)?;
@@ -866,6 +920,7 @@ mod tests {
     struct FakeState {
         committed: Option<ObjectInfo>,
         unapplied: usize,
+        too_large_at: Option<usize>,
         lose_ack: bool,
         fail_lookup: bool,
         creates: usize,
@@ -878,6 +933,7 @@ mod tests {
             Self(std::sync::Mutex::new(FakeState {
                 committed: None,
                 unapplied,
+                too_large_at: None,
                 lose_ack,
                 fail_lookup: false,
                 creates: 0,
@@ -888,19 +944,22 @@ mod tests {
     }
 
     impl Backing for FakeBacking {
-        async fn create(&self, info: &ObjectInfo) -> Result<(), Error> {
+        async fn create(&self, info: &ObjectInfo) -> Result<(), CreateError> {
             let mut state = self.0.lock().unwrap();
             state.creates += 1;
+            if state.too_large_at == Some(state.creates) {
+                return Err(CreateError::TooLarge);
+            }
             if state.unapplied > 0 {
                 state.unapplied -= 1;
-                return Err(internal("injected unapplied commit"));
+                return Err(CreateError::Uncertain);
             }
             if state.committed.is_some() {
-                return Err(internal("CAS conflict"));
+                return Err(CreateError::Uncertain);
             }
             state.committed = Some(info.clone());
             if state.lose_ack {
-                return Err(internal("injected lost acknowledgement"));
+                return Err(CreateError::Uncertain);
             }
             Ok(())
         }
@@ -998,6 +1057,28 @@ mod tests {
                 .0,
             p
         );
+    }
+
+    #[tokio::test]
+    async fn size_rejection_reclaims_staging_only_without_an_uncertain_send() {
+        for (unapplied, expected) in [
+            (0, StatusCode::PAYLOAD_TOO_LARGE),
+            (1, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let backing = FakeBacking::new(unapplied, false);
+            backing.0.lock().unwrap().too_large_at = Some(unapplied + 1);
+            let p = publication("linux-x86_64-musl.tar_gz", b"payload");
+            let error = commit_backed(&backing, "stage", fake_info(&p, "ours"), &p, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, expected);
+            assert_eq!(error.1.contains("retry"), unapplied > 0);
+            let state = backing.0.lock().unwrap();
+            assert_eq!(state.creates, unapplied + 1);
+            assert!(state.committed.is_none());
+            assert_eq!(state.stage_metadata, unapplied > 0);
+            assert_eq!(state.chunks, unapplied > 0);
+        }
     }
 
     #[tokio::test]
