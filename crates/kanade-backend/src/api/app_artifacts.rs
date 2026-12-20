@@ -1152,6 +1152,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconciliation_retains_staging_if_lookup_returns_a_different_key() {
+        let p = publication("linux-x86_64-musl.tar_gz", b"payload");
+        let other = publication("linux-aarch64-musl.tar_gz", b"payload");
+        let backing = FakeBacking::new(0, false);
+        backing.0.lock().unwrap().committed = Some(fake_info(&other, "theirs"));
+
+        let error = commit_backed(&backing, "stage", fake_info(&p, "ours"), &p, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        let state = backing.0.lock().unwrap();
+        assert!(state.stage_metadata && state.chunks);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires nats-server in PATH"]
+    async fn client_max_payload_rejection_reclaims_staged_chunks() {
+        let app = fixture::app().await;
+        let p = publication("linux-x86_64-musl.tar_gz", b"payload");
+        let (name, mut info) = stage(&app.js, &p, b"payload").await;
+        let store = store(&app.js).await.unwrap();
+        // Exceed the negotiated limit only in the canonical message, after staging.
+        info.description = Some("x".repeat(app.nats.max_payload()));
+
+        let error = commit(&app.js, &store, &name, info, &p).await.unwrap_err();
+        assert_eq!(error.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(store.info(&name).await.unwrap().deleted);
+        let key = p.identity.app_package_key().unwrap();
+        assert!(read_object_info(&app.js, &key).await.unwrap().is_none());
+        let mut stream = app
+            .js
+            .get_stream(format!("OBJ_{OBJECT_APP_PACKAGES}"))
+            .await
+            .unwrap();
+        // Only the staging tombstone remains.
+        assert_eq!(stream.info().await.unwrap().state.messages, 1);
+    }
+
+    #[tokio::test]
     async fn existing_publication_checks_body_without_creating_or_cleaning_objects() {
         let backing = FakeBacking::new(0, false);
         let p = publication("linux-x86_64-musl.tar_gz", b"payload");
