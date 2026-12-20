@@ -1191,6 +1191,42 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires nats-server in PATH"]
+    async fn client_ack_backpressure_retains_staged_chunks_for_retry() {
+        let app = fixture::app().await;
+        let p = publication("linux-x86_64-musl.tar_gz", b"payload");
+        let (name, info) = stage(&app.js, &p, b"payload").await;
+        let store = store(&app.js).await.unwrap();
+        let js = async_nats::jetstream::ContextBuilder::new()
+            .max_ack_inflight(1)
+            .backpressure_on_inflight(false)
+            .build(app.nats.clone());
+        // The unconsumed ack owns the sole publish permit, regardless of
+        // when the broker replies.
+        let ack = js
+            .publish(
+                format!("$O.{OBJECT_APP_PACKAGES}.C.backpressure-probe"),
+                b"probe".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        let error = commit(&js, &store, &name, info.clone(), &p)
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        verify(&mut store.get(&name).await.unwrap(), &p.integrity)
+            .await
+            .unwrap();
+        let key = p.identity.app_package_key().unwrap();
+        assert!(read_object_info(&app.js, &key).await.unwrap().is_none());
+
+        ack.await.unwrap();
+        commit(&js, &store, &name, info, &p).await.unwrap();
+        let mut object = store.get(&key).await.unwrap();
+        verify(&mut object, &p.integrity).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn existing_publication_checks_body_without_creating_or_cleaning_objects() {
         let backing = FakeBacking::new(0, false);
         let p = publication("linux-x86_64-musl.tar_gz", b"payload");
