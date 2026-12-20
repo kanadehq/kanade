@@ -98,7 +98,11 @@ Exact replay requires the same body, metadata, and manifest presence and raw byt
 request without another Object Store write. A conflicting valid publication
 returns 409. Malformed multipart, invalid signatures, or size/digest mismatches
 return 400. A revoked, unknown, or out-of-window publisher returns 403. Unusable
-trust or storage returns 503. No force overwrite or delete API exists.
+trust or storage returns 503. If the broker definitively rejects the commit
+message as oversized, the backend still checks for a concurrent winner. If the
+lookup finds no winner or fails, and no earlier send remains unresolved, the API
+returns 413. Do not retry unchanged unless the broker's message-size limit has
+been corrected. No force overwrite or delete API exists.
 
 `GET /api/app-artifacts/{role}/{version}/{package}/metadata` reads the committed
 record directly. All reads check canonical identity, Object Store digest, size,
@@ -122,27 +126,35 @@ The backend compares Object Store's streamed size/digest with the declaration an
 reads the staged bytes back through a SHA-256/size verifier. It then publishes one
 standard Object Store `ObjectInfo`, embedding the accepted metadata in
 `metadata["kanade.artifact.v1"]`, to the canonical metadata subject using
-`Nats-Expected-Last-Subject-Sequence: 0`. That single acknowledged message is the
-only discovery/commit point. Its nuid references only that upload's chunks.
+`Nats-Expected-Last-Subject-Sequence: 0`. The first accepted message is the
+only discovery/commit point, even if its acknowledgement is lost. Its nuid
+references only that upload's chunks.
 For signed uploads the record includes the original manifest, its digest, and
 the public key used to verify it. Authorization and signature checks run before
 staging and again before each CAS send. Trust updates are not atomic with
 JetStream: a revocation cannot undo a CAS already sent. After a lost
 acknowledgement, a lookup that confirms the same upload and publication recovers
-success and audits the original authorization. A matching record committed by
-a different upload still requires current authorization.
+success. For signed records, the audit uses the authorization of the attempt
+identified by the committed record, not the retry's authorization. If that
+attempt cannot be identified, the API returns 503 and retains staging and chunks.
+A matching record committed by a different upload still requires current
+authorization.
 Standard Object Store get/list and the metadata projector remain compatible.
 Readers cannot discover an unfinished upload through the identity API.
 
 Concurrent losers reconcile against the winning record: identical publications
 succeed and conflicting publications fail. Only a loser's known unreferenced
 chunks are deleted. Success purges only the private staging metadata, never its
-now-committed chunks. A lost/uncertain commit acknowledgement triggers direct
-reconciliation; unresolved outcomes retain staging/chunks and return an error.
-照会で未確定と分かった場合、同じ ObjectInfo の条件付き確定を一度だけ再試行する。
-応答喪失が続く場合や照会に失敗した場合はステージングと chunks を保持して 503 を返す。
-Retry the entire request with the same metadata/bytes: a committed result becomes
-an idempotent success. Validation failures clean up staged objects best effort.
+now-committed chunks. A lost or uncertain commit acknowledgement triggers a
+lookup. If no commit is visible after an uncertain send, the backend retries the
+conditional write once with the same publication and chunks. A definitive
+message-size rejection with no earlier unresolved send allows best-effort cleanup
+of unreferenced staging and chunks, even if the winner lookup fails. If an
+earlier send remains unresolved, neither a size rejection on the retry nor an
+empty or failed lookup proves the first send failed. Unresolved outcomes retain
+staging and chunks and return 503. Retry the entire request with the same metadata
+and bytes: a committed result becomes an idempotent success after reauthorization.
+Validation failures clean up staged objects best effort.
 Cancellation/crash during upload can leave chunks without metadata; cancellation
 at commit can leave staging metadata sharing chunks with a committed object.
 
