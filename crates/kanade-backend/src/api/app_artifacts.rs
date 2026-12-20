@@ -542,25 +542,19 @@ async fn commit_backed(
                 return Err(error);
             }
         };
-        match backing.create(&info).await {
+        let too_large = match backing.create(&info).await {
             Ok(()) => {
                 backing.forget(stage).await;
                 return Ok((publication.clone(), publisher));
             }
-            Err(CreateError::TooLarge) if attempt == 0 => {
-                backing.discard(stage).await;
-                return Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "artifact commit metadata exceeds the broker message size limit".into(),
-                ));
+            Err(CreateError::TooLarge) => true,
+            Err(CreateError::Uncertain) => {
+                pending[attempt] = publisher;
+                false
             }
-            Err(CreateError::TooLarge) => {
-                // This send did not commit, but the first still might.
-            }
-            Err(CreateError::Uncertain) => pending[attempt] = publisher,
-        }
-        // Only a verified winner resolves uncertainty; an empty lookup still
-        // permits a delayed CAS to commit after the lookup.
+        };
+        // A size rejection can precede the CAS check. Look for a concurrent
+        // winner before deciding the response, even on the first send.
         if let Some(existing) = backing.read_info(&info.name).await? {
             if existing.name != info.name {
                 return Err(internal(
@@ -589,6 +583,14 @@ async fn commit_backed(
             backing.discard(stage).await;
             let accepted = matching_publication(accepted, publication)?;
             return Ok((accepted, publication.reauthorize(trust).await?));
+        }
+        // An empty lookup does not rule out a prior uncertain send.
+        if too_large && attempt == 0 {
+            backing.discard(stage).await;
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "artifact commit metadata exceeds the broker message size limit".into(),
+            ));
         }
     }
     Err(internal(
@@ -1111,11 +1113,20 @@ mod tests {
     #[tokio::test]
     async fn competing_record_cleans_only_loser_for_identical_and_conflicting_publications() {
         let ours = publication("linux-x86_64-musl.tar_gz", b"ours");
-        for bytes in [b"ours".as_slice(), b"theirs"] {
+        for (bytes, too_large_at) in [
+            (b"ours".as_slice(), None),
+            (b"theirs".as_slice(), None),
+            (b"ours".as_slice(), Some(1)),
+            (b"theirs".as_slice(), Some(1)),
+        ] {
             let theirs = publication("linux-x86_64-musl.tar_gz", bytes);
             let backing = FakeBacking::new(0, false);
             let winner = fake_info(&theirs, "theirs");
-            backing.0.lock().unwrap().committed = Some(winner.clone());
+            {
+                let mut state = backing.0.lock().unwrap();
+                state.committed = Some(winner.clone());
+                state.too_large_at = too_large_at;
+            }
             let result =
                 commit_backed(&backing, "stage", fake_info(&ours, "ours"), &ours, None).await;
             if theirs == ours {

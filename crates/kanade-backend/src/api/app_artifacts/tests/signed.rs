@@ -573,7 +573,12 @@ async fn signed_lost_ack_reconciliation_distinguishes_own_commit_from_replay() {
         }
     }
 
-    for (hide_commit, competing) in [(false, false), (true, false), (false, true)] {
+    for (hide_commit, competing, too_large_at) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (false, true, Some(1)),
+    ] {
         let trust = TrustFixture::new();
         trust.pin();
         trust.apply(1, false);
@@ -587,7 +592,9 @@ async fn signed_lost_ack_reconciliation_distinguishes_own_commit_from_replay() {
         };
         let winner = if competing { "theirs" } else { "ours" };
         if competing {
-            backing.inner.0.lock().unwrap().committed = Some(fake_info(&p, winner));
+            let mut state = backing.inner.0.lock().unwrap();
+            state.committed = Some(fake_info(&p, winner));
+            state.too_large_at = too_large_at;
         }
         let result = commit_backed(
             &backing,
