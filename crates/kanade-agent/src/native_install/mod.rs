@@ -51,3 +51,13 @@ mod tests;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod linux_cli_acceptance;
+
+// Keep the opt-in entry point outside the ordinary native installer test filter.
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod macos_cli_acceptance {
+    #[test]
+    #[ignore = "requires an authorized disposable native arm64 macOS runner and pinned releases"]
+    fn official_macos_cli_release_lifecycle() {
+        super::tests::macos_cli::run();
+    }
+}
