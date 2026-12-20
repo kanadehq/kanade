@@ -528,9 +528,11 @@ async fn commit_backed(
             let accepted = committed_publication(&existing)?;
             if existing.nuid == info.nuid {
                 backing.forget(stage).await;
-            } else {
-                backing.discard(stage).await;
+                // Confirm our already-sent CAS using its original authorization,
+                // just as if its acknowledgement had arrived.
+                return Ok((matching_publication(accepted, publication)?, publisher));
             }
+            backing.discard(stage).await;
             let accepted = matching_publication(accepted, publication)?;
             return Ok((accepted, publication.reauthorize(trust).await?));
         }

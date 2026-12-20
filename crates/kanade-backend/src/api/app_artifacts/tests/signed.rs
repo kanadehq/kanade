@@ -542,22 +542,26 @@ async fn signed_admission_rejects_publisher_outside_window() {
 }
 
 #[tokio::test]
-async fn signed_reauthorization_failure_after_unknown_cas_keeps_staging() {
-    struct DelayedCommit<'a> {
+async fn signed_lost_ack_reconciliation_distinguishes_own_commit_from_replay() {
+    struct RevokeAfterSend<'a> {
         inner: FakeBacking,
         trust: &'a TrustFixture,
+        hide_commit: bool,
     }
 
-    impl Backing for DelayedCommit<'_> {
+    impl Backing for RevokeAfterSend<'_> {
         async fn create(&self, info: &ObjectInfo) -> Result<(), Error> {
             let result = self.inner.create(info).await;
             self.trust.apply(2, true);
             result
         }
 
-        async fn read_info(&self, _: &str) -> Result<Option<ObjectInfo>, Error> {
-            // The lookup cannot see the CAS yet, but it can still take effect.
-            Ok(None)
+        async fn read_info(&self, key: &str) -> Result<Option<ObjectInfo>, Error> {
+            if self.hide_commit {
+                // The lookup cannot see the CAS yet, but it can still take effect.
+                return Ok(None);
+            }
+            self.inner.read_info(key).await
         }
 
         async fn discard(&self, stage: &str) {
@@ -569,35 +573,52 @@ async fn signed_reauthorization_failure_after_unknown_cas_keeps_staging() {
         }
     }
 
-    let trust = TrustFixture::new();
-    trust.pin();
-    trust.apply(1, false);
-    let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
-    let manifest = trust.manifest(&p);
-    let p = trust.attach(p, manifest).await;
-    let backing = DelayedCommit {
-        inner: FakeBacking::new(0, true),
-        trust: &trust,
-    };
-    assert_eq!(
-        commit_backed(
+    for (hide_commit, competing) in [(false, false), (true, false), (false, true)] {
+        let trust = TrustFixture::new();
+        trust.pin();
+        trust.apply(1, false);
+        let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
+        let manifest = trust.manifest(&p);
+        let p = trust.attach(p, manifest).await;
+        let backing = RevokeAfterSend {
+            inner: FakeBacking::new(0, true),
+            trust: &trust,
+            hide_commit,
+        };
+        let winner = if competing { "theirs" } else { "ours" };
+        if competing {
+            backing.inner.0.lock().unwrap().committed = Some(fake_info(&p, winner));
+        }
+        let result = commit_backed(
             &backing,
             "stage",
             fake_info(&p, "ours"),
             &p,
-            Some(&trust.store)
+            Some(&trust.store),
         )
-        .await
-        .unwrap_err(),
-        (
-            StatusCode::FORBIDDEN,
-            TrustError::PublisherRevoked.to_string()
-        )
-    );
-    let state = backing.inner.0.lock().unwrap();
-    assert_eq!(state.creates, 1);
-    assert_eq!(state.committed.as_ref().unwrap().nuid, "ours");
-    assert!(state.stage_metadata && state.chunks);
+        .await;
+        if !hide_commit && !competing {
+            let (accepted, original_publisher) = result.unwrap();
+            assert_eq!(accepted, p);
+            let original_publisher = original_publisher.unwrap();
+            assert_eq!(original_publisher.trust_set_id(), "test");
+            assert_eq!(original_publisher.trust_sequence(), 1);
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                (
+                    StatusCode::FORBIDDEN,
+                    TrustError::PublisherRevoked.to_string()
+                )
+            );
+        }
+
+        let state = backing.inner.0.lock().unwrap();
+        assert_eq!(state.creates, 1);
+        assert_eq!(state.committed.as_ref().unwrap().nuid, winner);
+        assert_eq!(state.stage_metadata, hide_commit);
+        assert_eq!(state.chunks, !competing);
+    }
 }
 
 #[tokio::test]

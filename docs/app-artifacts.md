@@ -127,7 +127,10 @@ only discovery/commit point. Its nuid references only that upload's chunks.
 For signed uploads the record includes the original manifest, its digest, and
 the public key used to verify it. Authorization and signature checks run before
 staging and again before each CAS send. Trust updates are not atomic with
-JetStream: a revocation cannot undo a CAS already sent.
+JetStream: a revocation cannot undo a CAS already sent. After a lost
+acknowledgement, a lookup that confirms the same upload and publication recovers
+success and audits the original authorization. A matching record committed by
+a different upload still requires current authorization.
 Standard Object Store get/list and the metadata projector remain compatible.
 Readers cannot discover an unfinished upload through the identity API.
 
