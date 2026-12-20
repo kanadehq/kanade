@@ -525,18 +525,17 @@ pub(in crate::api) mod tests {
     use axum::http::Request;
     use kanade_shared::agent_metadata::fixtures::{elf_x86_64, macho_arm64, meta, pe_x86_64};
     use kanade_shared::kv::OBJECT_APP_PACKAGES;
-    use std::process::Stdio;
-    use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tower::ServiceExt;
+
+    use crate::api::test_broker::TestBroker;
 
     pub(in crate::api) struct App {
         pub(in crate::api) router: Router,
         pub(in crate::api) pool: sqlx::SqlitePool,
         pub(in crate::api) js: async_nats::jetstream::Context,
         pub(in crate::api) nats: async_nats::Client,
-        _server: tokio::process::Child,
-        _storage: tempfile::TempDir,
+        _broker: TestBroker,
     }
 
     pub(in crate::api) fn mint(sub: &str) -> String {
@@ -565,31 +564,7 @@ pub(in crate::api) mod tests {
             std::sync::Arc<kanade_shared::publisher_trust::PublisherTrustStore>,
         >,
     ) -> App {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .map(|addr| addr.port())
-            .expect("pick port");
-        let storage = tempfile::TempDir::new().expect("storage tempdir");
-        let server = tokio::process::Command::new("nats-server")
-            .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string(), "-sd"])
-            .arg(storage.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn nats-server (is it in PATH?)");
-        let url = format!("nats://127.0.0.1:{port}");
-        let mut client = None;
-        for _ in 0..50 {
-            match async_nats::connect(&url).await {
-                Ok(c) => {
-                    client = Some(c);
-                    break;
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
-        }
-        let nats = client.expect("nats-server did not come up in 5s");
+        let (nats, broker) = TestBroker::start().await;
         let js = async_nats::jetstream::new(nats.clone());
         for bucket in [OBJECT_AGENT_RELEASES, OBJECT_APP_PACKAGES] {
             js.create_object_store(async_nats::jetstream::object_store::Config {
@@ -637,8 +612,7 @@ pub(in crate::api) mod tests {
             pool,
             js,
             nats,
-            _server: server,
-            _storage: storage,
+            _broker: broker,
         }
     }
 

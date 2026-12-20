@@ -116,14 +116,17 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
-      - name: Publication, deployment and passkey settings coverage (backend HTTP, real NATS)
+      - name: Backend API coverage (real NATS)
         if: runner.os == 'Linux'
         # The default coverage job skips these NATS-dependent ignored tests.
-        # Measure publication, typed exec refusal and persisted passkey settings
-        # tests, including cross-instance ceremony invalidation, and merge into Codecov.
         env:
           KANADE_APP_ARTIFACT_PUBLICATION: backend-exclusive
-        run: cargo llvm-cov --locked -p kanade-backend --bin kanade-backend --lcov --output-path agent-admission-lcov.info -- api::agent_releases api::app_artifacts api::exec::typed_gate_e2e api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies --ignored
+        run: >-
+          cargo llvm-cov --locked -p kanade-backend --bin kanade-backend
+          --lcov --output-path agent-admission-lcov.info --
+          api::agent_releases api::app_artifacts api::exec::typed_gate_e2e
+          api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies
+          api::agent_config api::agent_meta api::test_broker --ignored
 
       - uses: codecov/codecov-action@v5
         if: runner.os == 'Linux'
