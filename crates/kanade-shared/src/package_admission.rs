@@ -32,10 +32,10 @@ use sha2::{Digest, Sha256};
 
 use crate::artifact::{ArtifactIdentity, ArtifactIntegrity, TargetArch, TargetOs};
 use crate::package_manifest::{
-    ManifestClaims, ManifestError, PublisherKeyId, claimed_key_id, validate_min_os_version,
-    verify_offline,
+    ManifestClaims, ManifestError, OfflineVerified, PublisherKeyId, claimed_key_id,
+    validate_min_os_version, verify_offline,
 };
-use crate::publisher_trust::{PublisherTrustStore, TrustError};
+use crate::publisher_trust::{AuthorizedPublisher, PublisherTrustStore, TrustError};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AdmissionError {
@@ -157,6 +157,27 @@ impl AdmittedPackage {
     }
 }
 
+/// Verify the manifest's signature and artifact binding using the current managed
+/// publisher trust. Returns the verified claims and the trust decision that
+/// authorized the signature, not a host compatibility or deployment decision.
+pub fn authorize_manifest(
+    store: &PublisherTrustStore,
+    manifest_bytes: &[u8],
+    expected_identity: &ArtifactIdentity,
+    observed_integrity: &ArtifactIntegrity,
+) -> Result<(OfflineVerified, AuthorizedPublisher), AdmissionError> {
+    // The claimed id only selects a managed key; it grants nothing.
+    let claimed = claimed_key_id(manifest_bytes)?;
+    let publisher = store.authorize(&claimed)?;
+    let verified = verify_offline(
+        manifest_bytes,
+        publisher.key(),
+        expected_identity,
+        observed_integrity,
+    )?;
+    Ok((verified, publisher))
+}
+
 /// Fails closed: any error means "do not admit this package". Unrelated
 /// agent operation never calls this and is unaffected.
 pub fn admit_package(
@@ -170,15 +191,8 @@ pub fn admit_package(
     if observed.sha256 != req.expected_integrity.sha256 {
         return Err(ManifestError::DigestMismatch.into());
     }
-    // The claimed id only *selects* a managed key; it grants nothing.
-    let claimed = claimed_key_id(req.manifest_bytes)?;
-    let authorized = store.authorize(&claimed)?;
-    let ok = verify_offline(
-        req.manifest_bytes,
-        authorized.key(),
-        req.expected_identity,
-        &observed,
-    )?;
+    let (ok, authorized) =
+        authorize_manifest(store, req.manifest_bytes, req.expected_identity, &observed)?;
     if ok.claims().package_id() != req.expected_package_id {
         return Err(AdmissionError::PackageIdMismatch);
     }

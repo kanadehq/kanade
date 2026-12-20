@@ -203,13 +203,17 @@ sequence を上げた state を再署名・適用。⑤ rotation／失効は上�
   state は root 署名自体で認証されるため将来 NATS 等で運んでも信頼は増減しないが、
   Agent 常駐処理への組込み・自動 apply・heartbeat 報告は別タスク。
 * 特権配備、typed command 配送、job 実行、install／update、Agent self-update、
-  CI 署名秘密、app artifact の publication は変更しない。既存の artifact
-  publication は既定無効のまま。
-* 署名付き publication は未統合。署名 metadata を artifact と同じ不可分な公開点で
-  確定し、冪等／衝突比較にも含める限定的な統合が必要である。可変 sidecar の追加や
-  確定済み unsigned record の書換えでは代用できない。既存 unsigned record の移行と
-  鍵 rotation 時の再署名の不変性、OS ごとの最低版の意味、package ID／capability
-  registry、初回鍵の生成・保管方法は明示的な判断が必要。
+  CI 署名秘密は変更しない。artifact publication は既定無効のまま。
+* 署名付き publication（Stage 2c）は既存の backend-exclusive な
+  [`/api/app-artifacts`](app-artifacts.md) に統合済み。`metadata → manifest → file`
+  の multipart を、`KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR` で明示指定した
+  ローカルの検証済み trust で認可する。マニフェスト原文は単一の条件付き
+  `ObjectInfo` 書込みで成果物と同時に確定し、完全再送と競合の判定にも含める。
+  可変 sidecar の追加や確定済み unsigned record の書換えは行わない。
+  trust 配送、Windows の汎用 trust 永続化、CLI の署名付き公開・取得、plan の
+  `manifest_sha256` 照合、Agent 実行統合は対象外。既存 unsigned record の移行、
+  OS ごとの最低版の意味、package ID／capability registry、初回鍵の生成・保管方法は
+  別途判断が必要。
 
 ## SPEC §2.13 のオフライン受入範囲（#1723）
 

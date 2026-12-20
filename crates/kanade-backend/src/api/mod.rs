@@ -149,6 +149,9 @@ pub struct AppState {
     pub nats_url: String,
     /// #1191: in-memory rate limiting + lockout for the public login route.
     pub login_throttle: std::sync::Arc<crate::login_throttle::LoginThrottle>,
+    /// Local managed publisher trust for signed app-artifact admission only.
+    pub app_artifact_publisher_trust:
+        Option<std::sync::Arc<kanade_shared::publisher_trust::PublisherTrustStore>>,
 }
 
 impl FromRef<AppState> for SqlitePool {
@@ -479,6 +482,10 @@ pub fn router(state: AppState) -> Router {
             "/api/app-artifacts/{role}/{version}/{package}/metadata",
             get(app_artifacts::metadata),
         )
+        .route(
+            "/api/app-artifacts/{role}/{version}/{package}/manifest",
+            get(app_artifacts::manifest),
+        )
         .route("/api/app-packages", get(app_packages::list_packages))
         .route(
             "/api/app-packages/{name}/{version}",
@@ -497,6 +504,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/collect/bundles/{*key}", get(collect::download_bundle));
 
     // Fleet mutations — operator+ only.
+    let publish_artifact =
+        post(app_artifacts::publish).layer(DefaultBodyLimit::max(APP_PACKAGE_BODY_LIMIT));
     let operator = Router::new()
         .route("/api/agents/install-attempts", get(install_attempts::list))
         .route(
@@ -615,10 +624,7 @@ pub fn router(state: AppState) -> Router {
             "/api/agents/publish",
             post(agent_releases::publish).layer(DefaultBodyLimit::max(PUBLISH_BODY_LIMIT)),
         )
-        .route(
-            "/api/app-artifacts",
-            post(app_artifacts::publish).layer(DefaultBodyLimit::max(APP_PACKAGE_BODY_LIMIT)),
-        )
+        .route("/api/app-artifacts", publish_artifact)
         // Generic app-package distribution (kanade-client today;
         // third-party installers like Webex / Teams next). Distinct
         // from `agent_releases` so the lifecycles + audit channels
@@ -855,6 +861,7 @@ pub fn feature_for_path(path: &str) -> Option<Feature> {
         "/api/app-artifacts"
         | "/api/app-artifacts/{role}/{version}/{package}"
         | "/api/app-artifacts/{role}/{version}/{package}/metadata"
+        | "/api/app-artifacts/{role}/{version}/{package}/manifest"
         | "/api/app-packages"
         | "/api/app-packages/{name}/{version}"
         | "/api/script-objects"

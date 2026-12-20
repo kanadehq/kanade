@@ -525,6 +525,7 @@ mod tests {
             public_url: None,
             nats_url: String::new(),
             login_throttle: Default::default(),
+            app_artifact_publisher_trust: None,
             passkeys: std::sync::Arc::new(crate::passkey::PasskeyRuntime::for_test(
                 kanade_shared::wire::ServerSettings {
                     passkeys: passkeys_enabled
