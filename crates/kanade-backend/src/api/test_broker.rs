@@ -17,6 +17,12 @@ pub(super) struct TestBroker {
 
 impl TestBroker {
     pub(super) async fn start() -> (async_nats::Client, Self) {
+        Self::start_with(Command::new("nats-server"))
+            .await
+            .unwrap_or_else(|err| panic!("{err:#}"))
+    }
+
+    async fn start_with(mut command: Command) -> anyhow::Result<(async_nats::Client, Self)> {
         // A burst of child launches from libtest threads can starve the
         // brokers during startup. Serialize startup, not the live tests.
         static STARTING: Mutex<()> = Mutex::const_new(());
@@ -26,7 +32,7 @@ impl TestBroker {
         let log = File::create(&log_path).expect("create broker log");
         // NATS must bind the socket itself: picking a port and dropping the
         // listener before spawn leaves it available to another process.
-        let child = Command::new("nats-server")
+        let child = command
             .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
             .arg(dir.path().join("jetstream"))
             .arg("--ports_file_dir")
@@ -48,14 +54,14 @@ impl TestBroker {
         })
         .await;
         let failure = match ready {
-            Ok(Ok(client)) => return (client, broker),
+            Ok(Ok(client)) => return Ok((client, broker)),
             Ok(Err(err)) => format!("{err:#}"),
             Err(_) => "broker did not start in 5s".into(),
         };
         let exit = broker.stop();
         let log = fs::read_to_string(log_path)
             .unwrap_or_else(|err| format!("could not read broker log: {err}"));
-        panic!("nats-server startup failed: {failure}; child status: {exit:?}\n{log}");
+        bail!("nats-server startup failed: {failure}; child status: {exit:?}\n{log}");
     }
 
     pub(super) fn stop(&mut self) -> io::Result<ExitStatus> {
@@ -134,4 +140,24 @@ fn announced_port_requires_the_child_pid_and_a_complete_nonzero_port() {
     assert_eq!(announced_port(dir.path(), suffix), None);
     fs::write(path, ports).unwrap();
     assert_eq!(announced_port(dir.path(), suffix), Some(41351));
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn startup_failure_reports_broker_exit_and_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = Command::new("nats-server");
+    command
+        .arg("-c")
+        .arg(dir.path().join("missing-broker.conf"));
+
+    let Err(error) = TestBroker::start_with(command).await else {
+        panic!("broker accepted a missing configuration file");
+    };
+    let diagnostic = error.to_string();
+    assert!(
+        diagnostic.contains("broker exited before ready"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("missing-broker.conf"), "{diagnostic}");
 }

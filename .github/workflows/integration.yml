@@ -126,7 +126,7 @@ jobs:
           --lcov --output-path agent-admission-lcov.info --
           api::agent_releases api::app_artifacts api::exec::typed_gate_e2e
           api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies
-          api::agent_config api::agent_meta --ignored
+          api::agent_config api::agent_meta api::test_broker --ignored
 
       - uses: codecov/codecov-action@v5
         if: runner.os == 'Linux'
