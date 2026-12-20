@@ -99,9 +99,9 @@ request without another Object Store write. A conflicting valid publication
 returns 409. Malformed multipart, invalid signatures, or size/digest mismatches
 return 400. A revoked, unknown, or out-of-window publisher returns 403. Unusable
 trust or storage returns 503. If the broker definitively rejects the commit
-message as oversized, the backend still checks for a concurrent winner. The API
-returns 413 only if the lookup finds no winner and no earlier send remains
-unresolved. Do not retry unchanged unless the broker's message-size limit has
+message as oversized, the backend still checks for a concurrent winner. If the
+lookup finds no winner or fails, and no earlier send remains unresolved, the API
+returns 413. Do not retry unchanged unless the broker's message-size limit has
 been corrected. No force overwrite or delete API exists.
 
 `GET /api/app-artifacts/{role}/{version}/{package}/metadata` reads the committed
@@ -148,13 +148,13 @@ chunks are deleted. Success purges only the private staging metadata, never its
 now-committed chunks. A lost or uncertain commit acknowledgement triggers a
 lookup. If no commit is visible after an uncertain send, the backend retries the
 conditional write once with the same publication and chunks. A definitive
-message-size rejection with no visible winner or earlier unresolved send cleans
-up unreferenced staging and chunks best effort. If an earlier send remains
-unresolved, neither a size rejection on the retry nor an empty lookup proves
-the first send failed. Unresolved outcomes
-retain staging and chunks and return 503. Retry the entire request with the same
-metadata and bytes: a committed result becomes an idempotent success after
-reauthorization. Validation failures clean up staged objects best effort.
+message-size rejection with no earlier unresolved send allows best-effort cleanup
+of unreferenced staging and chunks, even if the winner lookup fails. If an
+earlier send remains unresolved, neither a size rejection on the retry nor an
+empty or failed lookup proves the first send failed. Unresolved outcomes retain
+staging and chunks and return 503. Retry the entire request with the same metadata
+and bytes: a committed result becomes an idempotent success after reauthorization.
+Validation failures clean up staged objects best effort.
 Cancellation/crash during upload can leave chunks without metadata; cancellation
 at commit can leave staging metadata sharing chunks with a committed object.
 

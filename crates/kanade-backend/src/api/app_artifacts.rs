@@ -542,12 +542,12 @@ async fn commit_backed(
                 return Err(error);
             }
         };
-        let too_large = match backing.create(&info).await {
+        let rejected_without_pending_send = match backing.create(&info).await {
             Ok(()) => {
                 backing.forget(stage).await;
                 return Ok((publication.clone(), publisher));
             }
-            Err(CreateError::TooLarge) => true,
+            Err(CreateError::TooLarge) => attempt == 0,
             Err(CreateError::Uncertain) => {
                 pending[attempt] = publisher;
                 false
@@ -555,7 +555,13 @@ async fn commit_backed(
         };
         // A size rejection can precede the CAS check. Look for a concurrent
         // winner before deciding the response, even on the first send.
-        if let Some(existing) = backing.read_info(&info.name).await? {
+        let existing = match backing.read_info(&info.name).await {
+            // A failed lookup cannot make a definitively rejected first send
+            // reference our staging. Fall through to cleanup and 413.
+            Err(_) if rejected_without_pending_send => None,
+            result => result?,
+        };
+        if let Some(existing) = existing {
             if existing.name != info.name {
                 return Err(internal(
                     "artifact metadata does not match the requested key",
@@ -585,7 +591,7 @@ async fn commit_backed(
             return Ok((accepted, publication.reauthorize(trust).await?));
         }
         // An empty lookup does not rule out a prior uncertain send.
-        if too_large && attempt == 0 {
+        if rejected_without_pending_send {
             backing.discard(stage).await;
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -1063,12 +1069,17 @@ mod tests {
 
     #[tokio::test]
     async fn size_rejection_reclaims_staging_only_without_an_uncertain_send() {
-        for (unapplied, expected) in [
-            (0, StatusCode::PAYLOAD_TOO_LARGE),
-            (1, StatusCode::SERVICE_UNAVAILABLE),
+        for (unapplied, fail_lookup, expected) in [
+            (0, false, StatusCode::PAYLOAD_TOO_LARGE),
+            (0, true, StatusCode::PAYLOAD_TOO_LARGE),
+            (1, false, StatusCode::SERVICE_UNAVAILABLE),
         ] {
             let backing = FakeBacking::new(unapplied, false);
-            backing.0.lock().unwrap().too_large_at = Some(unapplied + 1);
+            {
+                let mut state = backing.0.lock().unwrap();
+                state.too_large_at = Some(unapplied + 1);
+                state.fail_lookup = fail_lookup;
+            }
             let p = publication("linux-x86_64-musl.tar_gz", b"payload");
             let error = commit_backed(&backing, "stage", fake_info(&p, "ours"), &p, None)
                 .await
