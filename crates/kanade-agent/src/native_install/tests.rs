@@ -36,6 +36,9 @@ use super::txn::*;
 ))]
 pub(super) mod linux;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) mod macos_cli;
+
 const T0: u64 = 1_800_000_000;
 const DAY: u64 = 86_400;
 const ENOSPC: i32 = 28;
@@ -117,8 +120,12 @@ struct Fx {
 impl Fx {
     fn new() -> Self {
         let t = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self::new_in(t, "14.5", "fleet")
+    }
+
+    fn new_in(t: tempfile::TempDir, os_version: &str, trust_set_id: &str) -> Self {
         let base = t.path().canonicalize().unwrap();
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
         let store = PublisherTrustStore::open(base.join("trust"), Arc::new(Clock));
         let root = key(1);
         let publisher = key(2);
@@ -137,16 +144,26 @@ impl Fx {
             publisher,
             root,
             host: HostInfo {
-                os_version: "14.5".into(),
+                os_version: os_version.into(),
                 capabilities: vec![],
             },
             probe: Arc::new(FakeProbe::default()),
         };
-        fx.trust(&[&fx.publisher], &[], 1);
+        fx.trust_with_set(trust_set_id, &[&fx.publisher], &[], 1);
         fx
     }
 
     fn trust(&self, active: &[&PublisherSigningKey], revoked: &[&PublisherSigningKey], seq: u64) {
+        self.trust_with_set("fleet", active, revoked, seq);
+    }
+
+    fn trust_with_set(
+        &self,
+        trust_set_id: &str,
+        active: &[&PublisherSigningKey],
+        revoked: &[&PublisherSigningKey],
+        seq: u64,
+    ) {
         let mut pubs: Vec<_> = active
             .iter()
             .map(|k| PublisherEntry::new(k.trusted_key(), T0 - DAY, T0 + 20 * DAY).unwrap())
@@ -157,7 +174,8 @@ impl Fx {
             .map(|k| k.trusted_key().key_id().as_str().to_owned())
             .collect();
         rev.sort();
-        let c = TrustStateClaims::new("fleet".into(), seq, T0, T0 + 30 * DAY, pubs, rev).unwrap();
+        let c =
+            TrustStateClaims::new(trust_set_id.into(), seq, T0, T0 + 30 * DAY, pubs, rev).unwrap();
         self.store.apply(&sign_trust_state(&c, &self.root)).unwrap();
     }
 

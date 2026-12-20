@@ -1,0 +1,18 @@
+[
+  {
+    "tag": "v0.112.4",
+    "asset_name": "kanade-aarch64-apple-darwin.tar.gz",
+    "url": "https://github.com/kanadehq/kanade/releases/download/v0.112.4/kanade-aarch64-apple-darwin.tar.gz",
+    "asset_id": 904843648,
+    "size": 7409149,
+    "sha256": "93ae7de00a1b77ae4e61a2bcf43a6b23b30e2d03599259773e56d27f83816ea3"
+  },
+  {
+    "tag": "v0.112.5",
+    "asset_name": "kanade-aarch64-apple-darwin.tar.gz",
+    "url": "https://github.com/kanadehq/kanade/releases/download/v0.112.5/kanade-aarch64-apple-darwin.tar.gz",
+    "asset_id": 904908074,
+    "size": 7408926,
+    "sha256": "c1a060431b0def622c66cf6182ff4d1f4db5c1274e4070a9824605bcce836246"
+  }
+]
