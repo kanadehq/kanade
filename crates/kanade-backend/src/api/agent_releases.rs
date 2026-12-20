@@ -534,6 +534,7 @@ pub(in crate::api) mod tests {
         pub(in crate::api) router: Router,
         pub(in crate::api) pool: sqlx::SqlitePool,
         pub(in crate::api) js: async_nats::jetstream::Context,
+        pub(in crate::api) nats: async_nats::Client,
         _server: tokio::process::Child,
         _storage: tempfile::TempDir,
     }
@@ -556,6 +557,14 @@ pub(in crate::api) mod tests {
     }
 
     pub(in crate::api) async fn app() -> App {
+        app_with_publisher_trust(None).await
+    }
+
+    pub(in crate::api) async fn app_with_publisher_trust(
+        app_artifact_publisher_trust: Option<
+            std::sync::Arc<kanade_shared::publisher_trust::PublisherTrustStore>,
+        >,
+    ) -> App {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
             .map(|addr| addr.port())
@@ -608,7 +617,7 @@ pub(in crate::api) mod tests {
                 nats.clone(),
                 None,
             )),
-            nats,
+            nats: nats.clone(),
             jetstream: js.clone(),
             explode_spec_cache: Default::default(),
             sql_view_cache: crate::api::view_sql::new_cache(),
@@ -617,6 +626,7 @@ pub(in crate::api) mod tests {
             public_url: None,
             nats_url: String::new(),
             login_throttle: Default::default(),
+            app_artifact_publisher_trust,
         };
         let router = crate::api::router(state).layer(axum::middleware::from_fn_with_state(
             pool.clone(),
@@ -626,6 +636,7 @@ pub(in crate::api) mod tests {
             router,
             pool,
             js,
+            nats,
             _server: server,
             _storage: storage,
         }

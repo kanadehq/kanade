@@ -1753,6 +1753,13 @@ async fn run_backend_inner(
         public_url: cfg.server.public_url.clone(),
         nats_url: cfg.nats.url.clone(),
         login_throttle: std::sync::Arc::new(login_throttle::LoginThrottle::default()),
+        app_artifact_publisher_trust: std::env::var_os(api::app_artifacts::TRUST_DIR)
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| {
+                std::sync::Arc::new(
+                    kanade_shared::publisher_trust::PublisherTrustStore::open_system(dir),
+                )
+            }),
     };
 
     // Scheduler runs alongside the projectors; if it can't init (no

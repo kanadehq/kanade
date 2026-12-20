@@ -5,7 +5,7 @@ use async_nats::jetstream::{
     object_store::{ObjectInfo, ObjectStore},
 };
 use axum::{
-    Extension, Json,
+    Json,
     body::Body,
     extract::{Multipart, Path, State, multipart::Field},
     http::{StatusCode, header},
@@ -17,8 +17,9 @@ use kanade_shared::{
     artifact::{ArtifactIdentity, ArtifactIntegrity, ArtifactSha256},
     deploy_plan::PlanArtifact,
     kv::OBJECT_APP_PACKAGES,
-    package_manifest::{TrustedPublisherKey, claimed_key_id, verify_offline},
-    publisher_trust::{PublisherTrustStore, TrustError},
+    package_admission::{AdmissionError, authorize_manifest},
+    package_manifest::{TrustedPublisherKey, verify_offline},
+    publisher_trust::{AuthorizedPublisher, PublisherTrustStore, TrustError},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,14 +33,9 @@ use crate::audit::{self, Caller};
 type Error = (StatusCode, String);
 const RECORD: &str = "kanade.artifact.v1";
 const ENABLE: &str = "KANADE_APP_ARTIFACT_PUBLICATION";
-const TRUST_DIR: &str = "KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR";
+pub(crate) const TRUST_DIR: &str = "KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR";
 const MANIFEST_LIMIT: usize = 8192;
 
-pub(super) fn configured_trust() -> Option<Arc<PublisherTrustStore>> {
-    std::env::var_os(TRUST_DIR)
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| Arc::new(PublisherTrustStore::open_system(dir)))
-}
 mod inventory;
 pub(crate) use inventory::observe;
 
@@ -125,43 +121,50 @@ impl Publication {
         }
     }
 
-    async fn reauthorize(&self, trust: Option<&Arc<PublisherTrustStore>>) -> Result<(), Error> {
-        if let Some(signed) = &self.signed {
-            let key = authorized_key(trust, &signed.publisher_key_id).await?;
-            verify_offline(
-                signed.manifest.as_bytes(),
-                &key,
-                &self.identity,
-                &self.integrity,
-            )
-            .map_err(invalid)?;
-        }
-        Ok(())
+    async fn reauthorize(
+        &self,
+        trust: Option<&Arc<PublisherTrustStore>>,
+    ) -> Result<Option<AuthorizedPublisher>, Error> {
+        let Some(signed) = &self.signed else {
+            return Ok(None);
+        };
+        authorize_upload(
+            trust,
+            signed.manifest.as_bytes().to_vec(),
+            &self.identity,
+            &self.integrity,
+        )
+        .await
+        .map(|(_, publisher)| Some(publisher))
     }
 }
 
-async fn authorized_key(
+async fn authorize_upload(
     trust: Option<&Arc<PublisherTrustStore>>,
-    key_id: &str,
-) -> Result<TrustedPublisherKey, Error> {
+    manifest: Vec<u8>,
+    identity: &ArtifactIdentity,
+    integrity: &ArtifactIntegrity,
+) -> Result<(Vec<u8>, AuthorizedPublisher), Error> {
     let trust =
         Arc::clone(trust.ok_or_else(|| internal("artifact publisher trust is not configured"))?);
-    let key_id = key_id.to_owned();
+    let (identity, integrity) = (identity.clone(), integrity.clone());
     tokio::task::spawn_blocking(move || {
-        trust
-            .authorize(&key_id)
-            .map(|publisher| publisher.key().clone())
+        let (_, publisher) = authorize_manifest(&trust, &manifest, &identity, &integrity)?;
+        Ok((manifest, publisher))
     })
     .await
     .map_err(internal)?
     .map_err(|error| match error {
-        TrustError::UnknownPublisher
-        | TrustError::PublisherRevoked
-        | TrustError::PublisherOutsideWindow => (StatusCode::FORBIDDEN, error.to_string()),
-        _ => {
+        AdmissionError::Trust(
+            error @ (TrustError::UnknownPublisher
+            | TrustError::PublisherRevoked
+            | TrustError::PublisherOutsideWindow),
+        ) => (StatusCode::FORBIDDEN, error.to_string()),
+        AdmissionError::Trust(error) => {
             tracing::warn!(%error, "artifact publisher trust unavailable");
             internal("artifact publisher trust unavailable")
         }
+        error => invalid(error),
     })
 }
 
@@ -170,13 +173,13 @@ async fn signed_publication(
     metadata: &UploadMetadata,
     manifest: Vec<u8>,
 ) -> Result<SignedPublication, Error> {
-    let publisher_key_id = claimed_key_id(&manifest).map_err(invalid)?;
-    let key = authorized_key(trust, &publisher_key_id).await?;
-    verify_offline(&manifest, &key, &metadata.identity, &metadata.integrity).map_err(invalid)?;
+    let (manifest, publisher) =
+        authorize_upload(trust, manifest, &metadata.identity, &metadata.integrity).await?;
+    let key = publisher.key();
     Ok(SignedPublication {
         manifest_sha256: ArtifactSha256::of(&manifest),
         manifest: String::from_utf8(manifest).map_err(invalid)?,
-        publisher_key_id,
+        publisher_key_id: key.key_id().as_str().to_owned(),
         publisher_key: String::from_utf8(key.to_trust_json()).map_err(internal)?,
     })
 }
@@ -496,24 +499,27 @@ async fn commit_backed(
     mut info: ObjectInfo,
     publication: &Publication,
     trust: Option<&Arc<PublisherTrustStore>>,
-) -> Result<Publication, Error> {
+) -> Result<(Publication, Option<AuthorizedPublisher>), Error> {
     info.name = publication.identity.app_package_key().map_err(invalid)?;
     info.metadata.insert(
         RECORD.into(),
         serde_json::to_string(publication).map_err(internal)?,
     );
     for attempt in 0..2 {
-        if let Err(error) = publication.reauthorize(trust).await {
-            // After sending a CAS, even an empty lookup cannot rule out
-            // a delayed commit. Never delete possibly committed chunks.
-            if attempt == 0 {
-                backing.discard(stage).await;
+        let publisher = match publication.reauthorize(trust).await {
+            Ok(publisher) => publisher,
+            Err(error) => {
+                // After sending a CAS, even an empty lookup cannot rule out
+                // a delayed commit. Never delete possibly committed chunks.
+                if attempt == 0 {
+                    backing.discard(stage).await;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         if backing.create(&info).await.is_ok() {
             backing.forget(stage).await;
-            return Ok(publication.clone());
+            return Ok((publication.clone(), publisher));
         }
         // 応答喪失と競合を照会で解決する。未確定なら同じ内容で一度だけ再試行する。
         // 照会失敗や継続的不明では、遅れて確定する可能性があるため bytes を残す。
@@ -526,8 +532,7 @@ async fn commit_backed(
                 backing.discard(stage).await;
             }
             let accepted = matching_publication(accepted, publication)?;
-            publication.reauthorize(trust).await?;
-            return Ok(accepted);
+            return Ok((accepted, publication.reauthorize(trust).await?));
         }
     }
     Err(internal(
@@ -543,7 +548,9 @@ async fn commit(
     info: ObjectInfo,
     publication: &Publication,
 ) -> Result<Publication, Error> {
-    commit_backed(&NatsBacking { js, store }, stage, info, publication, None).await
+    commit_backed(&NatsBacking { js, store }, stage, info, publication, None)
+        .await
+        .map(|(accepted, _)| accepted)
 }
 
 // The parser permits only one live field at a time. Returning from this
@@ -575,7 +582,6 @@ async fn read_field(mut field: Field<'_>, name: &str, limit: usize) -> Result<Ve
 pub async fn publish(
     State(state): State<AppState>,
     caller: Caller,
-    trust: Option<Extension<Arc<PublisherTrustStore>>>,
     mut multipart: Multipart,
 ) -> Result<Response, Error> {
     if std::env::var(ENABLE).as_deref() != Ok("backend-exclusive") {
@@ -591,7 +597,7 @@ pub async fn publish(
     {
         return Err(invalid("artifact size outside upload limit"));
     }
-    let trust = trust.as_ref().map(|extension| &extension.0);
+    let trust = state.app_artifact_publisher_trust.as_ref();
     let mut field = multipart
         .next_field()
         .await
@@ -666,14 +672,18 @@ pub async fn publish(
             .err()
             .unwrap_or_else(|| invalid("unexpected extra multipart field")));
     }
-    let accepted = match staged {
+    let (accepted, publisher) = match staged {
         Some(info) => commit_backed(&backing, &stage, info, &publication, trust).await?,
-        None => {
-            publication.reauthorize(trust).await?;
-            existing.expect("既存成果物の本文検証済み")
-        }
+        None => (
+            existing.expect("既存成果物の本文検証済み"),
+            publication.reauthorize(trust).await?,
+        ),
     };
-    let metadata = serde_json::to_value(accepted.public_metadata()).map_err(internal)?;
+    let mut metadata = serde_json::to_value(accepted.public_metadata()).map_err(internal)?;
+    if let Some(publisher) = publisher {
+        metadata["trust_set_id"] = publisher.trust_set_id().into();
+        metadata["trust_sequence"] = publisher.trust_sequence().into();
+    }
     audit::record(
         &state.nats,
         "operator",
@@ -929,7 +939,8 @@ mod tests {
         assert_eq!(
             commit_backed(&backing, "stage", fake_info(&p, "ours"), &p, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             p
         );
         let state = backing.0.lock().unwrap();
@@ -949,7 +960,8 @@ mod tests {
         assert_eq!(
             commit_backed(&backing, "stage", fake_info(&p, "ours"), &p, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             p
         );
         let state = backing.0.lock().unwrap();
@@ -980,7 +992,8 @@ mod tests {
         assert_eq!(
             commit_backed(&backing, "stage", info, &p, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             p
         );
     }
@@ -1005,7 +1018,8 @@ mod tests {
         assert_eq!(
             commit_backed(&backing, "stage", info, &p, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             p
         );
         assert!(backing.0.lock().unwrap().chunks);
@@ -1022,7 +1036,7 @@ mod tests {
             let result =
                 commit_backed(&backing, "stage", fake_info(&ours, "ours"), &ours, None).await;
             if theirs == ours {
-                assert_eq!(result.unwrap(), ours);
+                assert_eq!(result.unwrap().0, ours);
             } else {
                 assert_eq!(result.unwrap_err().0, StatusCode::CONFLICT);
             }

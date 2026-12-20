@@ -149,6 +149,9 @@ pub struct AppState {
     pub nats_url: String,
     /// #1191: in-memory rate limiting + lockout for the public login route.
     pub login_throttle: std::sync::Arc<crate::login_throttle::LoginThrottle>,
+    /// Local managed publisher trust for signed app-artifact admission only.
+    pub app_artifact_publisher_trust:
+        Option<std::sync::Arc<kanade_shared::publisher_trust::PublisherTrustStore>>,
 }
 
 impl FromRef<AppState> for SqlitePool {
@@ -501,11 +504,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/collect/bundles/{*key}", get(collect::download_bundle));
 
     // Fleet mutations — operator+ only.
-    let mut publish_artifact =
+    let publish_artifact =
         post(app_artifacts::publish).layer(DefaultBodyLimit::max(APP_PACKAGE_BODY_LIMIT));
-    if let Some(trust) = app_artifacts::configured_trust() {
-        publish_artifact = publish_artifact.layer(axum::Extension(trust));
-    }
     let operator = Router::new()
         .route("/api/agents/install-attempts", get(install_attempts::list))
         .route(

@@ -1,6 +1,6 @@
 use super::*;
 use kanade_shared::{
-    package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest},
+    package_manifest::{ManifestClaims, PublisherSigningKey, claimed_key_id, sign_manifest},
     publisher_trust::{PublisherEntry, TrustRoot, TrustStateClaims, WallClock, sign_trust_state},
 };
 use std::{
@@ -91,6 +91,11 @@ impl TrustFixture {
                 vec![],
             )
         };
+        self.apply_entries(seq, publishers, revoked);
+    }
+
+    fn apply_entries(&self, seq: u64, mut publishers: Vec<PublisherEntry>, revoked: Vec<String>) {
+        publishers.sort_by(|a, b| a.key().key_id().as_str().cmp(b.key().key_id().as_str()));
         let claims =
             TrustStateClaims::new("test".into(), seq, NOW, NOW + TTL, publishers, revoked).unwrap();
         self.store
@@ -103,15 +108,23 @@ impl TrustFixture {
     }
 
     fn sign(&self, p: &Publication, key: &PublisherSigningKey) -> Vec<u8> {
+        self.sign_package(p, key, "cli.test")
+    }
+
+    fn sign_package(&self, p: &Publication, key: &PublisherSigningKey, package: &str) -> Vec<u8> {
         let claims = ManifestClaims::new(
             p.identity.clone(),
-            "cli.test".into(),
+            package.into(),
             "14".into(),
             vec![],
             p.integrity.clone(),
         )
         .unwrap();
         sign_manifest(claims, key).to_canonical_bytes()
+    }
+
+    async fn app(&self) -> fixture::App {
+        fixture::app_with_publisher_trust(Some(Arc::clone(&self.store))).await
     }
 
     async fn attach(&self, mut p: Publication, manifest: Vec<u8>) -> Publication {
@@ -128,17 +141,10 @@ impl TrustFixture {
     }
 }
 
-async fn post(
-    app: &fixture::App,
-    trust: Option<&Arc<PublisherTrustStore>>,
-    p: &Publication,
-    manifest: &[u8],
-    bytes: &[u8],
-) -> Response {
+async fn post(app: &fixture::App, p: &Publication, manifest: &[u8], bytes: &[u8]) -> Response {
     let metadata = serde_json::to_vec(&p.public_metadata()).unwrap();
     post_fields(
         app,
-        trust,
         &[
             ("metadata", None, &metadata),
             ("manifest", Some("package.manifest.json"), manifest),
@@ -148,26 +154,17 @@ async fn post(
     .await
 }
 
-async fn post_fields(
-    app: &fixture::App,
-    trust: Option<&Arc<PublisherTrustStore>>,
-    fields: &[(&str, Option<&str>, &[u8])],
-) -> Response {
+async fn post_fields(app: &fixture::App, fields: &[(&str, Option<&str>, &[u8])]) -> Response {
     let (ct, body) = fixture::multipart(fields);
-    let mut request = Request::post("/api/app-artifacts")
-        .header(header::CONTENT_TYPE, ct)
-        .header(
-            header::AUTHORIZATION,
-            format!("Bearer {}", fixture::mint("op")),
-        );
-    if let Some(trust) = trust {
-        request = request.extension(Arc::clone(trust));
-    }
-    app.router
-        .clone()
-        .oneshot(request.body(Body::from(body)).unwrap())
-        .await
-        .unwrap()
+    request(
+        app,
+        Method::POST,
+        "/api/app-artifacts",
+        Some("op"),
+        &ct,
+        body,
+    )
+    .await
 }
 
 async fn get(app: &fixture::App, p: &Publication, suffix: &str) -> Response {
@@ -222,18 +219,41 @@ async fn assert_readback(
     metadata
 }
 
+async fn assert_audit(subscriber: &mut async_nats::Subscriber, expected_sequence: u64) {
+    use futures::StreamExt;
+
+    let event = tokio::time::timeout(Duration::from_secs(3), subscriber.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_slice(&event.payload).unwrap();
+    assert_eq!(event["payload"]["trust_set_id"], "test");
+    assert_eq!(event["payload"]["trust_sequence"], expected_sequence);
+}
+
 #[tokio::test]
 #[ignore = "requires disposable nats-server and backend-exclusive opt-in"]
 async fn signed_publication_readback_exact_replay_and_legacy_no_promotion() {
-    let app = fixture::app().await;
     let trust = TrustFixture::new();
+    let app = trust.app().await;
     trust.pin();
-    trust.apply(1, false);
+    let second_publisher = PublisherSigningKey::from_seed([9; 32]);
+    let publishers = [&trust.publisher, &second_publisher]
+        .map(|p| PublisherEntry::new(p.trusted_key(), NOW, NOW + TTL).unwrap());
+    trust.apply_entries(1, publishers.to_vec(), vec![]);
     let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
     let manifest = trust.manifest(&p);
-    let result = post(&app, Some(&trust.store), &p, &manifest, PAYLOAD).await;
+    let key = p.identity.app_package_key().unwrap();
+    let mut audit = app
+        .nats
+        .subscribe(format!("audit.operator.app_artifact_publish.{key}"))
+        .await
+        .unwrap();
+    app.nats.flush().await.unwrap();
+    let result = post(&app, &p, &manifest, PAYLOAD).await;
     let accepted: serde_json::Value = serde_json::from_slice(&body(result).await).unwrap();
     assert_eq!(accepted, assert_readback(&app, &p, &manifest).await);
+    assert_audit(&mut audit, 1).await;
     sqlx::query("INSERT INTO users (username, password_hash, role, allowed_features) VALUES ('apps', 'x', 'viewer', '[\"apps\"]'), ('restricted', 'x', 'viewer', '[]')")
         .execute(&app.pool).await.unwrap();
     let path = format!(
@@ -253,7 +273,15 @@ async fn signed_publication_readback_exact_replay_and_legacy_no_promotion() {
         );
     }
 
-    let key = p.identity.app_package_key().unwrap();
+    for method in [Method::POST, Method::PUT, Method::DELETE] {
+        assert_eq!(
+            request(&app, method, &path, Some("op"), "", vec![])
+                .await
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
     let store = store(&app.js).await.unwrap();
     let committed = store.info(&key).await.unwrap();
     let mut stream = app
@@ -262,32 +290,35 @@ async fn signed_publication_readback_exact_replay_and_legacy_no_promotion() {
         .await
         .unwrap();
     let before = stream.info().await.unwrap().state.last_sequence;
-    trust.apply(2, false);
-    assert_eq!(
-        post(&app, Some(&trust.store), &p, &manifest, PAYLOAD)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    let without_newline = manifest.strip_suffix(b"\n").unwrap();
-    assert_eq!(
-        post(&app, Some(&trust.store), &p, without_newline, PAYLOAD)
-            .await
-            .status(),
-        StatusCode::CONFLICT
-    );
+    trust.apply_entries(2, publishers.into(), vec![]);
+    let replay: serde_json::Value =
+        serde_json::from_slice(&body(post(&app, &p, &manifest, PAYLOAD).await).await).unwrap();
+    assert_eq!(replay, accepted);
+    assert_audit(&mut audit, 2).await;
+
+    let other_signer = trust.sign(&p, &second_publisher);
+    let other_claims = trust.sign_package(&p, &trust.publisher, "cli.other");
+    for candidate in [
+        manifest.strip_suffix(b"\n").unwrap(),
+        other_signer.as_slice(),
+        other_claims.as_slice(),
+    ] {
+        assert_eq!(
+            post(&app, &p, candidate, PAYLOAD).await.status(),
+            StatusCode::CONFLICT
+        );
+    }
     assert_eq!(
         http_publish(&app, &p, PAYLOAD).await.status(),
         StatusCode::CONFLICT
     );
     assert_eq!(
-        post(&app, Some(&trust.store), &p, &manifest, b"package evil!")
-            .await
-            .status(),
+        post(&app, &p, &manifest, b"package evil!").await.status(),
         StatusCode::BAD_REQUEST
     );
     assert_eq!(stream.info().await.unwrap().state.last_sequence, before);
     assert_eq!(store.info(&key).await.unwrap(), committed);
+    assert_eq!(assert_readback(&app, &p, &manifest).await, accepted);
 
     let legacy = publication("windows-x86_64-msvc.zip", PAYLOAD);
     assert_eq!(
@@ -304,15 +335,9 @@ async fn signed_publication_readback_exact_replay_and_legacy_no_promotion() {
     );
     assert_eq!(&body(get(&app, &legacy, "").await).await[..], PAYLOAD);
     assert_eq!(
-        post(
-            &app,
-            Some(&trust.store),
-            &legacy,
-            &trust.manifest(&legacy),
-            PAYLOAD
-        )
-        .await
-        .status(),
+        post(&app, &legacy, &trust.manifest(&legacy), PAYLOAD)
+            .await
+            .status(),
         StatusCode::CONFLICT
     );
     assert_eq!(
@@ -324,8 +349,8 @@ async fn signed_publication_readback_exact_replay_and_legacy_no_promotion() {
 #[tokio::test]
 #[ignore = "requires disposable nats-server and backend-exclusive opt-in"]
 async fn signed_publication_rejects_cross_artifact_multipart_and_body_mismatch() {
-    let app = fixture::app().await;
     let trust = TrustFixture::new();
+    let app = trust.app().await;
     trust.pin();
     trust.apply(1, false);
     let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
@@ -347,9 +372,7 @@ async fn signed_publication_rejects_cross_artifact_multipart_and_body_mismatch()
         (manifest.clone(), b"package bytes!"),
     ] {
         assert_eq!(
-            post(&app, Some(&trust.store), &p, &candidate, bytes)
-                .await
-                .status(),
+            post(&app, &p, &candidate, bytes).await.status(),
             StatusCode::BAD_REQUEST
         );
     }
@@ -369,9 +392,7 @@ async fn signed_publication_rejects_cross_artifact_multipart_and_body_mismatch()
         vec![("metadata", None, &inline_signed), file],
     ] {
         assert_eq!(
-            post_fields(&app, Some(&trust.store), &fields)
-                .await
-                .status(),
+            post_fields(&app, &fields).await.status(),
             StatusCode::BAD_REQUEST
         );
     }
@@ -385,23 +406,24 @@ async fn signed_publication_rejects_cross_artifact_multipart_and_body_mismatch()
 #[tokio::test]
 #[ignore = "requires disposable nats-server and backend-exclusive opt-in"]
 async fn signed_publication_trust_fails_closed_but_readback_is_historical() {
-    let app = fixture::app().await;
     let trust = TrustFixture::new();
     let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
     let other = publication("linux-aarch64-musl.tar_gz", PAYLOAD);
     let manifest = trust.manifest(&p);
-    assert_eq!(
-        post(&app, None, &p, &manifest, PAYLOAD).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    {
+        let app = fixture::app().await;
+        assert_eq!(
+            post(&app, &p, &manifest, PAYLOAD).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    let app = trust.app().await;
     for pin in [false, true] {
         if pin {
             trust.pin();
         }
         assert_eq!(
-            post(&app, Some(&trust.store), &p, &manifest, PAYLOAD)
-                .await
-                .status(),
+            post(&app, &p, &manifest, PAYLOAD).await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
@@ -410,25 +432,38 @@ async fn signed_publication_trust_fails_closed_but_readback_is_historical() {
         let unsupported = Arc::new(PublisherTrustStore::open_system(
             trust.dir.path().join("trust"),
         ));
+        let app = fixture::app_with_publisher_trust(Some(unsupported)).await;
         assert_eq!(
-            post(&app, Some(&unsupported), &p, &manifest, PAYLOAD)
-                .await
-                .status(),
+            post(&app, &p, &manifest, PAYLOAD).await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
-    trust.apply(1, false);
+    trust.apply_entries(
+        1,
+        vec![PublisherEntry::new(trust.publisher.trusted_key(), NOW + 1, NOW + TTL).unwrap()],
+        vec![],
+    );
+    let response = post(&app, &p, &manifest, PAYLOAD).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap(),
+        TrustError::PublisherOutsideWindow.to_string()
+    );
+    assert_eq!(
+        get(&app, &p, "/manifest").await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    trust.clock.0.store(1, Ordering::Relaxed);
     let unknown = trust.sign(&p, &PublisherSigningKey::from_seed([9; 32]));
     assert_eq!(
-        post(&app, Some(&trust.store), &p, &unknown, PAYLOAD)
-            .await
-            .status(),
+        post(&app, &p, &unknown, PAYLOAD).await.status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        post(&app, Some(&trust.store), &p, &manifest, PAYLOAD)
-            .await
-            .status(),
+        post(&app, &p, &manifest, PAYLOAD).await.status(),
         StatusCode::OK
     );
     let other_manifest = trust.manifest(&other);
@@ -450,31 +485,23 @@ async fn signed_publication_trust_fails_closed_but_readback_is_historical() {
     );
     assert!(store.info(&name).await.unwrap().deleted);
     assert_eq!(
-        post(&app, Some(&trust.store), &other, &other_manifest, PAYLOAD)
-            .await
-            .status(),
+        post(&app, &other, &other_manifest, PAYLOAD).await.status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        post(&app, Some(&trust.store), &p, &manifest, PAYLOAD)
-            .await
-            .status(),
+        post(&app, &p, &manifest, PAYLOAD).await.status(),
         StatusCode::FORBIDDEN
     );
     assert_readback(&app, &p, &manifest).await;
 
     trust.clock.0.store(TTL, Ordering::Relaxed);
     assert_eq!(
-        post(&app, Some(&trust.store), &other, &other_manifest, PAYLOAD)
-            .await
-            .status(),
+        post(&app, &other, &other_manifest, PAYLOAD).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     std::fs::write(trust.dir.path().join("trust/state.json"), b"broken").unwrap();
     assert_eq!(
-        post(&app, Some(&trust.store), &other, &other_manifest, PAYLOAD)
-            .await
-            .status(),
+        post(&app, &other, &other_manifest, PAYLOAD).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(
@@ -485,10 +512,99 @@ async fn signed_publication_trust_fails_closed_but_readback_is_historical() {
 }
 
 #[tokio::test]
+async fn signed_admission_rejects_publisher_outside_window() {
+    let trust = TrustFixture::new();
+    trust.pin();
+    trust.apply_entries(
+        1,
+        vec![PublisherEntry::new(trust.publisher.trusted_key(), NOW + 1, NOW + 2).unwrap()],
+        vec![],
+    );
+    let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
+    let metadata = UploadMetadata {
+        identity: p.identity.clone(),
+        integrity: p.integrity.clone(),
+    };
+    let admit = || signed_publication(Some(&trust.store), &metadata, trust.manifest(&p));
+    let expected = (
+        StatusCode::FORBIDDEN,
+        TrustError::PublisherOutsideWindow.to_string(),
+    );
+    assert_eq!(admit().await.unwrap_err(), expected);
+    trust.clock.0.store(1, Ordering::Relaxed);
+    let admitted = admit().await.unwrap();
+    assert_eq!(
+        admitted.publisher_key_id,
+        trust.publisher.trusted_key().key_id().as_str()
+    );
+    trust.clock.0.store(2, Ordering::Relaxed);
+    assert_eq!(admit().await.unwrap_err(), expected);
+}
+
+#[tokio::test]
+async fn signed_reauthorization_failure_after_unknown_cas_keeps_staging() {
+    struct DelayedCommit<'a> {
+        inner: FakeBacking,
+        trust: &'a TrustFixture,
+    }
+
+    impl Backing for DelayedCommit<'_> {
+        async fn create(&self, info: &ObjectInfo) -> Result<(), Error> {
+            let result = self.inner.create(info).await;
+            self.trust.apply(2, true);
+            result
+        }
+
+        async fn read_info(&self, _: &str) -> Result<Option<ObjectInfo>, Error> {
+            // The lookup cannot see the CAS yet, but it can still take effect.
+            Ok(None)
+        }
+
+        async fn discard(&self, stage: &str) {
+            self.inner.discard(stage).await;
+        }
+
+        async fn forget(&self, stage: &str) {
+            self.inner.forget(stage).await;
+        }
+    }
+
+    let trust = TrustFixture::new();
+    trust.pin();
+    trust.apply(1, false);
+    let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
+    let manifest = trust.manifest(&p);
+    let p = trust.attach(p, manifest).await;
+    let backing = DelayedCommit {
+        inner: FakeBacking::new(0, true),
+        trust: &trust,
+    };
+    assert_eq!(
+        commit_backed(
+            &backing,
+            "stage",
+            fake_info(&p, "ours"),
+            &p,
+            Some(&trust.store)
+        )
+        .await
+        .unwrap_err(),
+        (
+            StatusCode::FORBIDDEN,
+            TrustError::PublisherRevoked.to_string()
+        )
+    );
+    let state = backing.inner.0.lock().unwrap();
+    assert_eq!(state.creates, 1);
+    assert_eq!(state.committed.as_ref().unwrap().nuid, "ours");
+    assert!(state.stage_metadata && state.chunks);
+}
+
+#[tokio::test]
 #[ignore = "requires disposable nats-server and backend-exclusive opt-in"]
 async fn signed_publication_compare_and_set_races_keep_first_winner() {
-    let app = fixture::app().await;
     let trust = TrustFixture::new();
+    let app = trust.app().await;
     trust.pin();
     trust.apply(1, false);
     let store = store(&app.js).await.unwrap();
@@ -542,7 +658,7 @@ async fn signed_publication_compare_and_set_races_keep_first_winner() {
         let winner = committed_publication(&info).unwrap();
         for (candidate, (stage, upload), result) in [(&first, left, a), (&second, right, b)] {
             if &winner == candidate {
-                assert_eq!(result.unwrap(), winner);
+                assert_eq!(result.unwrap().0, winner);
             } else {
                 assert_eq!(result.unwrap_err().0, StatusCode::CONFLICT);
                 assert_ne!(info.nuid, upload.nuid);
@@ -569,16 +685,14 @@ async fn signed_publication_compare_and_set_races_keep_first_winner() {
 #[tokio::test]
 #[ignore = "requires disposable nats-server and backend-exclusive opt-in"]
 async fn signed_readback_rejects_inconsistent_committed_records() {
-    let app = fixture::app().await;
     let trust = TrustFixture::new();
+    let app = trust.app().await;
     trust.pin();
     trust.apply(1, false);
     let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
     let manifest = trust.manifest(&p);
     assert_eq!(
-        post(&app, Some(&trust.store), &p, &manifest, PAYLOAD)
-            .await
-            .status(),
+        post(&app, &p, &manifest, PAYLOAD).await.status(),
         StatusCode::OK
     );
     let key = p.identity.app_package_key().unwrap();
