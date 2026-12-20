@@ -1,0 +1,72 @@
+# 管理された publisher trust の配送設計（#1723、Stage 2d）
+
+**設計のみ。未実装・未配備。** [SPEC §2.13.4.3](SPEC.md#21343-署名付きマニフェスト-packagemanifestjson) と [ローカル trust 契約](package-manifest.md#stage-2b-管理された-publisher-信頼と-admission) を前提とする。初回実装の成功条件は、明示 opt-in の Unix Backend が、管理者が適用済みの署名付き state を、Linux/macOS Agent の既存ローカルストアまで届けて永続化すること。Agent の常駐 admission、plan の `manifest_sha256` 束縛、capability 広告、typed dispatch、`deploy apply`、署名付き CLI producer、Windows の汎用ストアは含まない。
+
+## main との照合
+
+固定ベース `103aaa77` には #1780 (`b1f3066e`) と #1783 (`7bf8fda9`) が入っている。[既存の app artifact API](app-artifacts.md) は、正確な manifest 原文・digest・検証鍵を条件付き `ObjectInfo` で成果物と一緒に確定する。応答喪失時は勝った試行の認可を特定し、確定が不明な chunks を回収しない。読み戻しは現在の trust を参照しない履歴証拠。これらの規則と回帰試験は変更しない。将来の Agent 利用認可は履歴証拠や配送完了とは別の境界である。
+
+## 配送方式の選択
+
+| 候補 | 評価 |
+| --- | --- |
+| **専用 JetStream KV** | 採用。最新の小さな値を Backend 停止中にも取得できる。既存 broker、ファイル永続化、キー単位の取得と revision CAS を再利用し、設定 KV と権限・保持・障害を分離できる。 |
+| `fleet_config` / `agent_config` に追加 | 既存 Agent ロールの読み取りや watch と権限を共有する。設定の変更・障害・復旧を trust と分けられない。 |
+| Backend HTTP または NATS request-reply | 読み取りを限定できるが、再接続した Agent の取得にも Backend が必要。新しい endpoint、認可面、稼働依存が増える。 |
+| Object Store | 既存技術だが、この一値には分割転送も metadata/chunk 用の取得権限も過剰。成果物側の immutable commit とも分離する。 |
+
+`publisher_trust` (`KV_publisher_trust`) の `current` のみ。単一 trust set、履歴 1、file storage、値は最大 64 KiB（broker/client 両方。broker の全体上限にはヘッダー分の余裕も必要）。broker TTL（個別 TTL を含む）なし、容量不足で現行値を追い出さない。専用ストリームの収容 subject は `$KV.publisher_trust.current` のみとし、source/mirror/republish は設定しない。既存 bucket の無条件 bootstrap / 必須リソース一覧には足さない。Backend は opt-in 時に構成を検証し、不適合を自動修復・置換しない。`sets.*`、watch、履歴 API、root 用 key は設けない。
+
+### 認証と権限
+
+* Backend ミラーと Agent 同期は独立に既定無効。Backend の opt-in は users モードと broker ACL を管理者が確認したという明示の宣言であり、環境変数やクライアント名は broker の認証証明ではない。対象 broker の `backend` / `agent` ロール資格情報を使用する。既存接続には users/token の移行用 fallback があるため、配送処理だけは既存接続ヘルパーを使ったロール専用接続（共有 token を渡さない）で分離する。接続・再接続でユーザー認証に失敗したら配送しない。既存 Agent/Backend の接続・認証選択は変えない。
+* Agent publish 許可の差分は `$JS.API.STREAM.INFO.KV_publisher_trust` と `$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.current` の完全一致だけ。既存の reply inbox を使い、追加 subscribe は不要。direct GET を有効にした構成を確認し、取得はキーを subject に含む形式のみ。`STREAM.MSG.GET` への fallback、キーを本文で選ぶ stream 単位の direct GET、別キー、`$KV.publisher_trust.>` の subscribe、watch/consumer および書込・削除・管理は許可しない。breakglass に権限を足さない。ロールは共有なのでこの公開情報の読み取りはホスト単位の機密境界ではない。カナリアの限定はローカル opt-in で行う。
+* 既存の Backend ロールは広い `$KV.>` / `$JS.API.>` 権限を持つ。追加 grant は不要。この bucket への write を Backend サービス主体と信頼済み broker 管理者以外に認める構成は対象外。ミラー自身の通常操作は `current` の取得と条件付き更新だけ。broker/Backend は配送の可用性には影響するが、署名や root pin の信頼元ではない。
+
+## 管理者の入力とミラー
+
+1. root 秘密鍵をオフラインに置き、publisher 鍵・command 署名鍵と分ける。管理者が期待する root fingerprint を確認し、NATS・成果物・command 配送とは独立した認証済み管理経路から、Backend と対象 Agent に `trust-store-provision` で pin する。初回は既存 `root.json` / `state.json` を同じ保護ディレクトリで使うが、同期経路は root を読み取るだけで、作成・置換・削除しない。これは更新経路の分離であり、OS 上の書込権限の物理分離ではない。別配置と移行は後続。
+2. 管理者は既存 `trust-state-sign` と `trust-store-apply` で、明示指定した Backend の配送専用ストアへ state を適用する。署名付き artifact API の `KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR` とストアを共用しない。同じ署名済み state を使う場合も別々の保護ディレクトリに適用し、pin・レコード・ロックを共用しない。API 側にもパスが設定されている場合、ミラーは配送用ストアを書き込む前に、検査して開いた両ディレクトリの実体を Unix の device / inode で照合する。同じパスや別名が同じ実体を指す場合、または分離を確認できない場合は配送だけ停止する。ストアを開き直した際も確認し、既存 API の設定・起動・認可は変更しない。カナリアを含む初回対象には、期待する trust set の有効な基準 state も独立経路で事前適用し、root ID / trust set / sequence / digest を記録する。root だけでは未期限切れの古い正規署名を初回取得時に見分けられないため、このスライスの同期は基準 state のないストアに初期投入しない。欠落・破損は管理者が復旧する。
+3. ミラーは `PublisherTrustStore` に検証済みの公開スナップショットを切り出す操作を追加する。CLI と同じ `write.lock` 内で pin と state を再読込・再検証し、下記の時計チェックポイントを更新したうえで、対象レコードの耐久性を確認する。公開候補のファイルと親ディレクトリを同じロック内で fsync する（今回の原子的チェックポイント保存で同期済みなら重ねない）。CLI の rename 後のディレクトリ fsync エラーで見えている値は、ここで同期に成功して初めて候補にできる。同期失敗時は候補を返さず broker に送らない。再起動直後と各 CAS の直前も同じ操作を経る。ロックは通信中保持しないため、後続の CLI 更新と CAS は単一トランザクションではない。
+   * 単一の長寿命ストアで既存の wall/monotonic 比較と永続 high-water の検査を使う。broker 切断中もローカルの周期検査は止めない。通常は既存 `authorize` と同じ 1 時間間隔で high-water を進め、信頼できる時計で当該 state の期限到達を初めて観測したら、間隔を待たず観測時刻を保存してから期限切れを報告する。どちらも配送専用の `write.lock` と `state.json` の原子的置換を使い、署名済み bytes・sequence は変えない。artifact API 用ストアの high-water には触れない。チェックポイントの保存が失敗した周期は公開せず、障害を報告する。
+   * 送信可否は再起動後も永続 high-water を読み直して判定する。許容幅を超える後退は時計不確実、許容幅内でも `max(検査済み wall, 永続 high-water) >= not_after` の候補は配送しない。期限到達の耐久記録が残れば壁時計を戻しても同じ state を再公開しない。保存に失敗して電源断で失われた観測や、停止中の時計経過は復元できない。既存の `apply` / `authorize` の判定は変更しない。
+   * 未設定、未対応 OS、欠落、破損、時計不確実、期限切れなら公開しない。署名・時刻検査・後継判定の共有ロジックを再利用する。公開するのは保存された正規の署名付き state bytes のみ（再署名せず、`root.json` やローカルの保存用 envelope/high-water は送らない）。既存 `apply` が末尾 LF の有無を正規化するので、CLI 入力のバイト列の完全保全は約束しない。比較と観測に使う digest は既存 `VerifiedTrustState::digest_hex` と同じ正規 bytes の SHA-256。成果物 manifest 原文の readback 契約とは別である。
+4. Backend は正確な `current` の値と revision を読み、同じ pin で署名を再検証し、既存の `check_successor` を共有して比較する。比較元は期限切れでも有効な署名なら sequence・発行時刻・累積失効の下限として残す。候補は送信前に健全なソースから再取得する。正規内容一致なら書かず、降格・同 sequence 競合・別 trust set・失効取消しは拒否。更新は `$KV.publisher_trust.current` に観測した revision を期待 subject sequence とする CAS（例: `update`）。CAS 競合・応答喪失では、現行値の再取得・検証からやり直す。応答喪失後に同じ内容が確認できれば「現行値一致」とし、どの送信が勝ったかは主張しない。別の有効な値が勝ったら、新しい比較元に対して再判定する。結果不明のまま成功・無条件書込に進まない。
+5. 初回投入の revision 0 は、管理者が初期化を明示し、構成適合・書込履歴のない空のストリームと有効なローカル基準 state を確認したときだけ許す。通常のミラーでは、bucket/key 欠落、tombstone、取得失敗、署名不正・構成不一致を別々に報告して停止または再読込し、いずれからも自動初期化しない。tombstone に対して再作成する KV `create` の挙動には依存しない。削除・broker 再作成後は自動復旧を止め、管理者が退避した署名済み state と対象ホストの sequence/digest を照合してから再投入を判断する。broker の revision は書き込み競合の検出にしか使わない。
+
+## Agent 同期、保存、復旧
+
+* ローカル設定の opt-in とストア指定を起点に、専用ワーカーを一つ立てる。書込可能なプラットフォーム・pin・基準 state の確認を取得より先に行い、未設定なら保存先も作成しない。この基準の有無は保護ストアのロック内でも確認し、確認後の消失を `apply` の初回投入に変えない。基準は期限を過ぎても署名が有効なら更新比較に使うため、オフライン中に期限切れとなったホストも有効な後継で復帰できる。正常時は起動・再接続時と周期（初期値 30 秒 ± 5 秒）に取得する。NATS 接続 callback からは起床通知だけを送り、取得は全体 5 秒で打ち切る。失敗時はジッター付きで再試行間隔を伸ばす（上限 60 秒、再接続で解除）。取得・ローカル確定は一度に一件、同期 I/O は通信タスクを塞がず、キャンセル後に重複した書込みを始めない。Backend ミラーも起動・再接続時と同じ有界周期で再照合する。
+* broker の応答は `current` の PUT だけを候補とし、サイズ上限を検証前に確認する。署名、trust set、sequence、発行時刻、累積失効、時計と `not_after` は既存の `apply` 規則で扱う。既存 `Unchanged` は時刻検査前の同一判定なので、別にローカル健全性を確認する。再受信・再接続・broker timestamp で有効期限や high-water を延ばさない。欠落・削除・通信失敗・不正候補でローカル確定値を消さない。
+* **Linux / macOS**: 管理 CLI と同じ `PublisherTrustStore` と `write.lock` (`flock`) を使い、競合時はロック内で現在値を再検証する。既存の所有者・祖先・mode・通常ファイル・リンク数・no-follow 検査（macOS の extended ACL 検査を含む）を緩めない。署名済み state（sequence を含む）と high-water を単一 `state.json` にし、同一ディレクトリの private temp を fsync → 原子的 rename → ディレクトリ fsync。rename 後の同期失敗は未確定として報告し、見えている新値を旧版で上書きしない。次回同値やプロセス再起動時も、耐久性が確認できるまでは read-back だけで成功にせず、ロック内で検証・必要なディレクトリ同期を行う。確認済み同値の再取得では state を再書込しない。
+* **Windows**: 初回は未対応。opt-in でも trust の取得、保存先作成、書込を一切行わない。Stage 5c の `native_install/windows_cli` は保護ハンドルと同一ボリューム置換の先例だが、installer 専用ストアと短命な deployment lease は常駐同期に流用しない。解除条件は実 NTFS 上で、サービス所有者／DACL・祖先・reparse point・リンクをハンドルベースで検証し、CLI と共有する専用プロセス間排他、およびファイル同期・同一ボリュームの原子的置換とメタデータの耐久性を確認すること。共有違反、置換前後の異常終了、再起動後の旧／新の完全な一レコードを実機で試す。手動 ACL や単一プロセスでの試験は代替にしない。
+* 切断中やオフライン再起動後も前回確定値を保持し、利用時は既存ストアから再検証する。欠落・期限切れ・時計不確実・破損では既存の**新規 package 認可**のみ fail closed。既存 Agent の起動・接続・通常ジョブは継続し、このスライスでは常駐の認可呼び出しを増やさない。既存 high-water の更新は既存ストア操作の責務のまま。管理者によるローカルストア全体の巻戻しは対象外。
+* publisher rotation は新旧鍵を重ねた state を配り、対象ホストの確定 sequence/digest と健全性を確認してから、旧鍵を恒久失効させた後継を配る。未接続のホストに即時失効は保証できない（そのホストの確定済み state と既存の期限が効く）。
+
+### root 交代時の管理切替
+
+root rotation/侵害対応は自動配送外の管理作業。古い `current` を残したまま pin を替えると署名検証で停止し、キーの削除だけでは revision 0 の初期化条件を満たさない。切替は次の順序で行い、途中で確認できなければ配送停止を維持する。
+
+1. Agent 同期と旧ミラーをすべて停止し、旧 writer からの新規書込を遮断する。送信済み CAS は確定・拒否を照合するか、broker 側で処理を終え、遅延送信が新ストリームに届かないことを確認する。停止要求や ACK timeout だけを完了とみなさない。書込停止後に旧 `current` と各ストアを退避し、照合できた trust set、最大 sequence / `issued_at`、digest、累積失効の和集合を独立した管理記録に残す。
+2. 同じ trust set、観測済み最大値より大きな sequence、後退しない `issued_at`、全観測済み失効を含む基準 state を新 root で署名する。認証済み独立経路で Backend と対象 Agent に新 root を pin した保護ストアを準備し、基準 state を耐久確定して一致を確認する。旧 pin は配送で置換しない。確認できないホストは対象外とし、独立経路で再登録するまで同期を再開させない。
+3. broker 管理者は旧ストリームを退役させ、同名・同じ完全一致 ACL で、書込履歴のない適合ストリームを新設する。明示的な初期化でだけ新 root の基準を revision 0 CAS で投入し、読戻しで root ID / trust set / sequence / digest がローカルの基準と一致することを確認する。初期化を解除して通常のミラーと準備済み Agent を再開し、新 root の後継が非ゼロ revision の CAS で公開され、Agent に耐久確定することを拡大前に確認する。失敗しても旧 root に戻したり、古い state や失効済み鍵を復活させたりしない。
+
+## 受入マトリクスと段階ゲート
+
+以下は**後続実装の合格条件**であり、既存試験の結果ではない。観測はローカルの構造化ログと既存 CLI から行う。root ID、trust set、sequence、正規 digest、`not_after`、結果分類を出すが、payload、資格情報、秘密鍵は出さない。heartbeat/wire 変更なし。Backend の公開確認と Agent の永続化確認を区別する。
+
+| ゲート | 試験境界 | 合格条件 |
+| --- | --- | --- |
+| 1: 無効時の互換性 | 起動 fixture：未設定、旧 Agent、Windows、users 認証拒否・共有 token のみ、pin または基準 state なし。 | 無効時は bucket 作成・新規配送接続・ファイル変更なし。未対応/未準備 Agent は GET も作成もなし。既存設定・起動・通常ジョブ、#1780/#1783 の API 契約は不変。 |
+| 1: 署名付き公開との分離 | 配送用と API 用の別ストアに同じ state を適用し、high-water は期限 30 分前とする。upload なしでミラーだけが期限到達を記録した後、壁時計を 10 分戻して Backend を再起動し、他の条件を満たす署名付き upload を行う。配送無効を対照にし、同じ実体を直指定・別名指定した場合も試す。 | ミラーは期限到達を記録した旧 state の公開を拒否する。API 用 high-water は upload 前まで不変で、upload は配送無効時と同じく成功する。ストアが同一実体か分離を確認できない構成ではミラーだけが停止し、API 用レコードに書き込まない。 |
+| 2: broker 権限 | `nats_role_conformance` で既存 users 設定の opt-in 差分、固定版 broker（ベースは 2.14.3）と実 `async-nats`（0.50）を使用。 | Agent の STREAM.INFO と完全一致 GET が成功し、別キー、本文で key/revision を指定する読み取り、watch/consumer 作成、生 KV subscribe、PUT/delete/purge、stream 管理と breakglass は拒否。Backend のみの通常書込経路を確認。broker の権限拒否を確認し、単なる timeout やテスト 0 件を合格にしない。 |
+| 2: ミラー整合性 | 実 broker と障害注入：初回 CAS、並行 winner、適用直前/送信直後の切断、ACK 喪失、現行期限切れ、不正署名、欠落と tombstone、サイズ／構成違反。 | 同値なら revision 不変。競合後は検証済み現行値からだけ更新し、降格・取り消しなし。応答不明時は再読込、無断再初期化なし。期限切れの正規現行値でも下限を保持。不健全なソースからは公開せず、既存値を消さない。 |
+| 2: ミラーの公開前耐久性 | CLI が sequence 2 を rename した直後の dir fsync を失敗させる。2 が読み取れるままミラー側の同期も失敗させ、異常停止で 1 に戻る場合と、再同期で 2 を耐久確定できる場合を試す。 | 同期に成功するまでは KV と Agent は 1 のまま。1 に戻った再起動でも KV/Agent が先行しない。再同期で確定できた場合だけ 2 を公開し、直後の再起動でも Backend に 2 が残る。 |
+| 2: ミラーの時計 | broker 切断中、通常チェックポイントの間隔未満で期限を越える。期限を観測した後、元の high-water より後だが期限前に壁時計を戻して再起動し、broker を復旧する。許容幅の内外とチェックポイント保存失敗も注入する。 | 期限観測は broker なしで即時に耐久記録される。後退が許容幅外なら時計不確実、許容幅内でも期限切れとして旧 state を公開しない。保存失敗時はその周期の送信なし。時計復旧後に、有効な後継で公開を再開できる。 |
+| 3: Unix カナリア | Linux/macOS の実 filesystem と実 broker。基準を事前適用し、次の sequence の公開、Backend 停止中の取得、Agent 再接続を観測。 | 正常接続済みなら公開確認時点から、切断していたホストは公開済みの値への再接続時点から、それぞれ 120 秒以内に durable read-back まで成功。root ID / trust set / sequence / digest 一致。繰り返し GET は無書込。不正署名・別 root/set・旧 sequence・同 sequence 異内容・未来・期限切れ・過大の候補で確定値不変。 |
+| 4: 保存・オフライン | CLI と同期を並行実行。temp 書込・fsync・rename 前後・dir sync 失敗と再起動、切断、時計後退、破損／権限不備を注入。 | 確定したファイルは旧か新の完全な一件。成功報告済みの書込は再起動で保持。未確定の同値を検証なしに成功にしない。後から適用した CLI state を上書きしない。オフラインでも既存処理は継続し、既存の package 認可は期限・時計・破損で拒否。 |
+| 4: rotation と失効 | 新旧鍵の重複 → 確定確認 → 旧鍵失効 → 再接続・再起動。失効取消し候補を投入。 | 既存のローカル認可 fixture で重複期間・失効後の拒否を確認し、累積失効を保持。オフラインの未反映を成功に数えず、heartbeat 一回分を保証にしない。root pin と typed の状態は不変。 |
+| 4: root 交代 | 旧 `current` 残存、キー削除だけ、旧 CAS の応答喪失を試した後、管理切替で旧送信を解消し、適合した新ストリームへ新 root の基準を投入。 | 旧値残存・キー削除だけでは通常ミラーは再開せず、旧 CAS 未解決の間は切替を止める。交代後も観測済み下限と累積失効を維持し、旧署名を拒否する。新 root の基準の一致と、その後の通常 CAS および Agent の耐久確定を確認する。 |
+| 後続: Windows | 実 NTFS における保護ハンドル検査、CLI 排他、耐久性、再起動と共有違反試験。 | 上記 Windows 条件を満たすまでは取得・書込とも無効。Unix 合格を代用しない。 |
+
+後続の実装順は、共有ストアの検証済みスナップショットと同期適用境界 → Backend ミラーと専用リソース → Agent ワーカーと users ACL → 集中試験。ゲートは順に通す。最初の正常観測を含め欠落、期限接近（残り 24 時間未満）、sequence/digest 不一致、保存未確定、または 120 秒超過があれば拡大しない。配送だけを停止できることを確認し、停止しても確定値と root pin は保持する。本変更はこれらを実行する配備手順ではなく、検証対象と停止条件を定める設計である。

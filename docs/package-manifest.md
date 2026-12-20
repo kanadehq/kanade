@@ -197,11 +197,11 @@ sequence を上げた state を再署名・適用。⑤ rotation／失効は上�
 
 ### 実装境界と残る判断
 
-* **配送は blocked**: 既存の管理経路（command 鍵 provisioning と NATS KV）には、
-  pin 済み root とは独立に認証された trust state の配送口が無い。本変更は暗黙の
-  bootstrap を作らず、ローカルの provision／apply／status と検証境界のみを実装した。
-  state は root 署名自体で認証されるため将来 NATS 等で運んでも信頼は増減しないが、
-  Agent 常駐処理への組込み・自動 apply・heartbeat 報告は別タスク。
+* **管理配送は未実装**: 現在はローカルの provision／apply／status と検証のみ。
+  [Stage 2d の設計と受入マトリクス](publisher-trust-delivery.md) は、専用 KV が
+  Linux/macOS Agent に署名済み state だけを届ける範囲を定める。root pin と
+  初期基準 state は独立経路の管理操作のまま。既存 CLI の使い方は変わらず、
+  Windows の配送、常駐 admission、heartbeat 報告や typed dispatch は接続しない。
 * 特権配備、typed command 配送、job 実行、install／update、Agent self-update、
   CI 署名秘密は変更しない。artifact publication は既定無効のまま。
 * 署名付き publication（Stage 2c）は既存の backend-exclusive な
