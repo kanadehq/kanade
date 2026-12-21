@@ -1,6 +1,6 @@
 # 管理された publisher trust の配送設計（#1723、Stage 2d）
 
-**設計のみ。未実装・未配備。** [SPEC §2.13.4.3](SPEC.md#21343-署名付きマニフェスト-packagemanifestjson) と [ローカル trust 契約](package-manifest.md#stage-2b-管理された-publisher-信頼と-admission) を前提とする。初回実装の成功条件は、明示 opt-in の Unix Backend が、管理者が適用済みの署名付き state を、Linux/macOS Agent の既存ローカルストアまで届けて永続化すること。Agent の常駐 admission、plan の `manifest_sha256` 束縛、capability 広告、typed dispatch、`deploy apply`、署名付き CLI producer、Windows の汎用ストアは含まない。
+**Unix のローカルストア境界のみ実装。配送は未接続・未配備。** [SPEC §2.13.4.3](SPEC.md#21343-署名付きマニフェスト-packagemanifestjson) と [ローカル trust 契約](package-manifest.md#stage-2b-管理された-publisher-信頼と-admission) を前提とする。初回実装の成功条件は、明示 opt-in の Unix Backend が、管理者が適用済みの署名付き state を、Linux/macOS Agent の既存ローカルストアまで届けて永続化すること。Agent の常駐 admission、plan の `manifest_sha256` 束縛、capability 広告、typed dispatch、`deploy apply`、署名付き CLI producer、Windows の汎用ストアは含まない。
 
 ## main との照合
 
@@ -22,6 +22,14 @@
 * Backend ミラーと Agent 同期は独立に既定無効。Backend の opt-in は users モードと broker ACL を管理者が確認したという明示の宣言であり、環境変数やクライアント名は broker の認証証明ではない。対象 broker の `backend` / `agent` ロール資格情報を使用する。既存接続には users/token の移行用 fallback があるため、配送処理だけは既存接続ヘルパーを使ったロール専用接続（共有 token を渡さない）で分離する。接続・再接続でユーザー認証に失敗したら配送しない。既存 Agent/Backend の接続・認証選択は変えない。
 * Agent publish 許可の差分は `$JS.API.STREAM.INFO.KV_publisher_trust` と `$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.current` の完全一致だけ。既存の reply inbox を使い、追加 subscribe は不要。direct GET を有効にした構成を確認し、取得はキーを subject に含む形式のみ。`STREAM.MSG.GET` への fallback、キーを本文で選ぶ stream 単位の direct GET、別キー、`$KV.publisher_trust.>` の subscribe、watch/consumer および書込・削除・管理は許可しない。breakglass に権限を足さない。ロールは共有なのでこの公開情報の読み取りはホスト単位の機密境界ではない。カナリアの限定はローカル opt-in で行う。
 * 既存の Backend ロールは広い `$KV.>` / `$JS.API.>` 権限を持つ。追加 grant は不要。この bucket への write を Backend サービス主体と信頼済み broker 管理者以外に認める構成は対象外。ミラー自身の通常操作は `current` の取得と条件付き更新だけ。broker/Backend は配送の可用性には影響するが、署名や root pin の信頼元ではない。
+
+## 実装済みのローカル境界
+
+`PublisherTrustStore::publication_snapshot` と `PublisherTrustStore::apply_synchronized` は Unix の保護ストアでのみ動作する。どちらも既存の pin と基準 state が必要で、同期適用が新しい値を rename した後にディレクトリ同期に失敗した場合は未確定として扱う。再受信時は同じ値を再検証・同期し、旧値に戻さない。既存の CLI と artifact API はこれらの操作を呼ばない。
+
+公開スナップショットは同期完了後もロック内で時計を確認し、同期中に初めて観測した期限到達も保存して公開を拒否する。配送のローカル I/O は対象ストアの `write.lock` で直列化し、別ストアの artifact 認可が使うプロセス内ロックは取得しない。
+
+ミラーを接続する際は、下記の別ストア検査を**公開スナップショットの初回呼び出し前**とストアを開き直すたびに行う。スナップショットも時計チェックポイントを書き込むため、分離を確認できなければ配送のみ停止する。
 
 ## 管理者の入力とミラー
 
