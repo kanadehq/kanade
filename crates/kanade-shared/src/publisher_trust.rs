@@ -1789,6 +1789,28 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn delivery_reports_an_unusable_store_path_as_a_storage_error() {
+        let env = Env::new();
+        let s = env.provisioned();
+        let baseline = env.sign(&claims(1, T0, vec![], &[]));
+        s.apply(&baseline).unwrap();
+
+        // A regular file in the directory path is ENOTDIR, not a missing pin.
+        let state_path = env.path.join(STATE_FILE);
+        let wrong_path = PublisherTrustStore::open(&state_path, env.clock.clone());
+        assert!(matches!(
+            wrong_path.publication_snapshot(),
+            Err(TrustError::Storage(_))
+        ));
+        assert!(matches!(
+            wrong_path.apply_synchronized(&baseline),
+            Err(TrustError::Storage(_))
+        ));
+        assert_eq!(s.publication_snapshot().unwrap().canonical_bytes, baseline);
+    }
+
+    #[cfg(unix)]
     fn race_delivery<T: Send>(
         env: &Env,
         delivery: impl FnOnce(PublisherTrustStore) -> T + Send,
@@ -2032,6 +2054,29 @@ mod tests {
                 TrustError::Expired
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_refuses_future_state_even_when_high_water_does_not() {
+        let env = Env::new();
+        let s = env.provisioned();
+        let issued_at = T0 + CLOCK_TOLERANCE_SECS + 1;
+        let state = env.sign(&claims(1, issued_at, vec![], &[]));
+        let verified = verify_trust_state(&state, &s.load_root().unwrap()).unwrap();
+        // The signed issue time must be checked even if the unsigned local
+        // clock record is inconsistent with it.
+        s.persist(&verified, T0).unwrap();
+        let path = env.path.join(STATE_FILE);
+        let record = std::fs::read(&path).unwrap();
+
+        assert!(matches!(
+            s.publication_snapshot(),
+            Err(TrustError::NotYetValid(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), record);
+        env.clock.advance(1);
+        assert_eq!(s.publication_snapshot().unwrap().canonical_bytes, state);
     }
 
     #[cfg(unix)]
