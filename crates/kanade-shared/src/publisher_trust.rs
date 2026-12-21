@@ -758,6 +758,9 @@ thread_local! {
     #[cfg(unix)]
     static BEFORE_DELIVERY_FLOCK: std::cell::RefCell<Option<Arc<std::sync::Barrier>>> =
         const { std::cell::RefCell::new(None) };
+    #[cfg(unix)]
+    static AFTER_DIRECTORY_SYNC: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Directory-backed managed publisher trust. Holds no secrets; every call
@@ -983,7 +986,6 @@ impl PublisherTrustStore {
     ) -> Result<T, TrustError> {
         let root_path = dir.join(ROOT_FILE);
         let state_path = dir.join(STATE_FILE);
-        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         // A missing pin or baseline must not create even a lock file.
         for (path, missing) in [
             (&root_path, TrustError::NoRoot),
@@ -999,6 +1001,8 @@ impl PublisherTrustStore {
         if let Some(barrier) = BEFORE_DELIVERY_FLOCK.with(|hook| hook.take()) {
             barrier.wait();
         }
+        // The per-directory flock also serializes separate opens in this
+        // process. Do not hold the CLI/admission mutex across delivery I/O.
         let _process_lock = lock_directory(dir)?;
         let root = self.load_root()?;
         let mut file = open_private(&state_path)?.ok_or(TrustError::NoState)?;
@@ -1019,18 +1023,23 @@ impl PublisherTrustStore {
                 Err(TrustError::Expired) => true,
                 Err(e) => return Err(e),
             };
-            if now.saturating_sub(high_water) >= HIGH_WATER_PERSIST_SECS
+            let high_water = if now.saturating_sub(high_water) >= HIGH_WATER_PERSIST_SECS
                 || (expired && high_water < state.claims.not_after)
             {
                 self.persist(&state, now)?;
+                now
             } else {
                 // A visible record, including an expiry checkpoint, may be
                 // left over from a rename whose directory sync failed.
                 sync_visible_record(&file, path)?;
+                high_water
+            };
+            // Both sync paths can take long enough to cross the expiry.
+            let now = self.checked_now(high_water)?;
+            if now >= state.claims.not_after && high_water < state.claims.not_after {
+                self.persist(&state, now)?;
             }
-            if expired {
-                return Err(TrustError::Expired);
-            }
+            check_state_time(&state, now, high_water)?;
             let digest = state.digest_hex();
             Ok(TrustPublicationSnapshot {
                 canonical_bytes: state.bytes,
@@ -1279,8 +1288,8 @@ fn check_trust_directory(dir: &Path) -> Result<(), TrustError> {
     Ok(())
 }
 
-/// The descriptor owns the advisory lock until drop. All state writers use it,
-/// including admission's high-water update; the existing Mutex covers threads.
+/// The descriptor owns the advisory lock until drop. Separate opens of the
+/// same lock file contend even within one process. All Unix writers use it.
 #[cfg(unix)]
 fn lock_directory(dir: &Path) -> Result<std::fs::File, TrustError> {
     use std::os::fd::AsRawFd;
@@ -1449,6 +1458,10 @@ fn sync_dir(path: &Path) -> Result<(), TrustError> {
         std::fs::File::open(parent)
             .and_then(|d| d.sync_all())
             .map_err(|e| storage("sync directory", e))?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_DIRECTORY_SYNC.with(|hook| hook.take()) {
+            hook();
+        }
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -1838,6 +1851,45 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn blocked_mirror_does_not_block_admission_checkpoint_on_a_separate_store() {
+        let mirror = Env::new();
+        mirror
+            .provisioned()
+            .apply(&mirror.sign(&claims(1, T0, vec![], &[])))
+            .unwrap();
+
+        let api = Env::new();
+        let admission = api.provisioned();
+        let publisher = random_key();
+        admission
+            .apply(&api.sign(&claims(1, T0, vec![entry(&publisher, T0, T0 + DAY)], &[])))
+            .unwrap();
+        api.clock.advance(HIGH_WATER_PERSIST_SECS);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut result = None;
+        std::thread::scope(|scope| {
+            race_delivery(
+                &mirror,
+                |store| store.publication_snapshot(),
+                || {
+                    scope.spawn(move || {
+                        tx.send(admission.authorize(&kid(&publisher))).unwrap();
+                    });
+                    result = Some(rx.recv_timeout(Duration::from_secs(5)));
+                },
+            )
+            .unwrap();
+        });
+        // The receive must have finished before releasing the mirror flock.
+        assert_eq!(result.unwrap().unwrap().unwrap().trust_sequence(), 1);
+        let bytes = std::fs::read(api.path.join(STATE_FILE)).unwrap();
+        let saved: Record = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved.high_water, T0 + HIGH_WATER_PERSIST_SECS);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn synchronization_rejects_invalid_input_and_can_replace_an_expired_baseline() {
         let env = Env::new();
         let s = env.provisioned();
@@ -1943,6 +1995,60 @@ mod tests {
         assert!(matches!(
             restarted.apply_synchronized(&old),
             Err(TrustError::Rollback(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_records_expiry_crossed_during_either_durability_path() {
+        for elapsed in [HIGH_WATER_PERSIST_SECS - 2, HIGH_WATER_PERSIST_SECS] {
+            let env = Env::new();
+            let s = env.provisioned();
+            let expiry = T0 + elapsed + 1;
+            let claims =
+                TrustStateClaims::new("fleet".into(), 1, T0, expiry, vec![], vec![]).unwrap();
+            let state = env.sign(&claims);
+            if elapsed < HIGH_WATER_PERSIST_SECS {
+                // Reconcile a record left visible by a failed directory sync.
+                INTERRUPT_STORAGE.with(|c| c.set(2));
+                let result = s.apply(&state);
+                INTERRUPT_STORAGE.with(|c| c.set(0));
+                assert!(matches!(result, Err(TrustError::Storage(_))));
+            } else {
+                s.apply(&state).unwrap();
+            }
+            env.clock.advance(elapsed);
+            let clock = env.clock.clone();
+            AFTER_DIRECTORY_SYNC.with(|hook| hook.set(Some(Box::new(move || clock.advance(2)))));
+
+            assert_eq!(s.publication_snapshot().unwrap_err(), TrustError::Expired);
+            let bytes = std::fs::read(env.path.join(STATE_FILE)).unwrap();
+            let saved: Record = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(saved.high_water, expiry + 1);
+            assert_eq!(STANDARD.decode(saved.state).unwrap(), state);
+            let restarted = PublisherTrustStore::open(&env.path, TestClock::new(expiry - 1));
+            assert_eq!(
+                restarted.publication_snapshot().unwrap_err(),
+                TrustError::Expired
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_refuses_clock_uncertainty_observed_after_sync() {
+        let env = Env::new();
+        let s = env.provisioned();
+        s.apply(&env.sign(&claims(1, T0, vec![], &[]))).unwrap();
+        let clock = env.clock.clone();
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                clock.set_wall(T0 - CLOCK_TOLERANCE_SECS - 1);
+            })));
+        });
+        assert!(matches!(
+            s.publication_snapshot(),
+            Err(TrustError::ClockUncertain(_))
         ));
     }
 
