@@ -1022,6 +1022,19 @@ impl PublisherTrustStore {
         check_state_time(state, now, high_water)
     }
 
+    fn sync_visible_delivery_record(
+        &self,
+        file: &std::fs::File,
+        path: &Path,
+        state: &VerifiedTrustState,
+        high_water: u64,
+    ) -> Result<(), TrustError> {
+        // A visible record, including an expiry checkpoint, may be
+        // left over from a rename whose directory sync failed.
+        sync_visible_record(file, path)?;
+        self.check_delivery_time_after_sync(state, high_water)
+    }
+
     /// Take a fresh snapshot for publication using a long-lived Unix store.
     /// The mirror must use a separate store from artifact publication: the
     /// mirror records expiry even when no artifact is being authorized.
@@ -1035,18 +1048,14 @@ impl PublisherTrustStore {
                 Err(TrustError::Expired) => true,
                 Err(e) => return Err(e),
             };
-            let high_water = if now.saturating_sub(high_water) >= HIGH_WATER_PERSIST_SECS
+            if now.saturating_sub(high_water) >= HIGH_WATER_PERSIST_SECS
                 || (expired && high_water < state.claims.not_after)
             {
                 self.persist(&state, now)?;
-                now
+                self.check_delivery_time_after_sync(&state, now)?;
             } else {
-                // A visible record, including an expiry checkpoint, may be
-                // left over from a rename whose directory sync failed.
-                sync_visible_record(&file, path)?;
-                high_water
-            };
-            self.check_delivery_time_after_sync(&state, high_water)?;
+                self.sync_visible_delivery_record(&file, path, &state, high_water)?;
+            }
             let digest = state.digest_hex();
             Ok(TrustPublicationSnapshot {
                 canonical_bytes: state.bytes,
@@ -1062,10 +1071,13 @@ impl PublisherTrustStore {
     /// Apply a received state to a pre-provisioned Unix store. A valid but
     /// expired baseline still protects against rollback. On a storage error
     /// after rename the new value may be visible but is not confirmed durable.
-    /// Retrying an identical value syncs it without rewriting healthy state
-    /// and rechecks the clock under the writer lock. If expiry is first
-    /// observed during sync, the observation is persisted and the retry
-    /// returns an error without rolling back the state or root pin.
+    /// An identical value that is already expired without a checkpoint is
+    /// rejected without writing one. Otherwise, identical retries sync the
+    /// visible record without rewriting it and recheck the clock under the
+    /// writer lock. An existing expiry checkpoint must be confirmed durable
+    /// before returning `Expired`; sync failures return `Storage`. Expiry
+    /// first reached during sync is persisted without replacing the signed
+    /// state or root pin.
     pub fn apply_synchronized(&self, state_bytes: &[u8]) -> Result<ApplyOutcome, TrustError> {
         let dir = self.delivery_dir()?;
         if state_bytes.len() > MAX_DELIVERY_STATE_BYTES {
@@ -1075,14 +1087,23 @@ impl PublisherTrustStore {
             let new = verify_trust_state(state_bytes, &root)?;
             let outcome = check_successor(Some(&loaded.state), &new)?;
             let now = self.checked_now(loaded.high_water)?;
-            check_state_time(&new, now, loaded.high_water)?;
+            match check_state_time(&new, now, loaded.high_water) {
+                Err(TrustError::Expired)
+                    if outcome == ApplyOutcome::Unchanged
+                        && loaded.high_water >= new.claims.not_after => {}
+                result => result?,
+            }
             match outcome {
                 ApplyOutcome::Advanced => {
                     self.persist(&new, loaded.high_water.max(now).max(new.claims.issued_at))?;
                 }
                 ApplyOutcome::Unchanged => {
-                    sync_visible_record(&file, path)?;
-                    self.check_delivery_time_after_sync(&loaded.state, loaded.high_water)?;
+                    self.sync_visible_delivery_record(
+                        &file,
+                        path,
+                        &loaded.state,
+                        loaded.high_water,
+                    )?;
                 }
             }
             Ok(outcome)
@@ -1967,10 +1988,10 @@ mod tests {
             s.apply_synchronized(&future),
             Err(TrustError::NotYetValid(_))
         ));
-        assert_eq!(
-            s.apply_synchronized(&baseline).unwrap_err(),
-            TrustError::Expired
-        );
+        INTERRUPT_STORAGE.with(|c| c.set(2));
+        let retry = s.apply_synchronized(&baseline);
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+        assert_eq!(retry.unwrap_err(), TrustError::Expired);
         assert_eq!(std::fs::read(&state_path).unwrap(), record);
         assert_eq!(std::fs::read(&pin_path).unwrap(), pin);
 
@@ -2094,6 +2115,92 @@ mod tests {
             successor
         );
         assert_eq!(std::fs::read(pin_path).unwrap(), pin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronized_retry_confirms_visible_expiry_checkpoint_durability() {
+        use std::os::unix::fs::MetadataExt;
+
+        let env = Env::new();
+        let s = env.provisioned();
+        let old = env.sign(&claims(1, T0, vec![], &[]));
+        let expiry = T0 + 2;
+        let state = env
+            .sign(&TrustStateClaims::new("fleet".into(), 2, T0, expiry, vec![], vec![]).unwrap());
+        s.apply(&old).unwrap();
+        s.apply_synchronized(&state).unwrap();
+        let state_path = env.path.join(STATE_FILE);
+        let pin_path = env.path.join(ROOT_FILE);
+        let pin = std::fs::read(&pin_path).unwrap();
+        let pin_inode = std::fs::metadata(&pin_path).unwrap().ino();
+
+        env.clock.advance(1);
+        let clock = env.clock.clone();
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                clock.advance(1);
+                INTERRUPT_STORAGE.with(|c| c.set(2));
+            })));
+        });
+        let first = s.apply_synchronized(&state);
+        AFTER_DIRECTORY_SYNC.with(|hook| hook.take());
+        let visible = std::fs::read(&state_path);
+        let metadata = std::fs::metadata(&state_path);
+        let still_unconfirmed = s.apply_synchronized(&state);
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+
+        assert!(matches!(first, Err(TrustError::Storage(_))), "{first:?}");
+        let visible = visible.unwrap();
+        let saved: Record = serde_json::from_slice(&visible).unwrap();
+        assert_eq!(saved.high_water, expiry);
+        assert_eq!(STANDARD.decode(saved.state).unwrap(), state);
+        let inode = metadata.unwrap().ino();
+        assert!(
+            matches!(still_unconfirmed, Err(TrustError::Storage(_))),
+            "{still_unconfirmed:?}"
+        );
+
+        // The hook is consumed only after the parent directory sync succeeds.
+        AFTER_DIRECTORY_SYNC.with(|hook| hook.set(Some(Box::new(|| {}))));
+        let retry = s.apply_synchronized(&state);
+        let synced = AFTER_DIRECTORY_SYNC.with(|hook| hook.take().is_none());
+        assert!(synced);
+        assert_eq!(retry.unwrap_err(), TrustError::Expired);
+        assert_eq!(std::fs::read(&state_path).unwrap(), visible);
+        assert_eq!(std::fs::metadata(&state_path).unwrap().ino(), inode);
+        assert_eq!(std::fs::read(&pin_path).unwrap(), pin);
+        assert_eq!(std::fs::metadata(&pin_path).unwrap().ino(), pin_inode);
+
+        let clock = env.clock.clone();
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                clock.set_wall(expiry + CLOCK_TOLERANCE_SECS + 1);
+            })));
+        });
+        let retry = s.apply_synchronized(&state);
+        AFTER_DIRECTORY_SYNC.with(|hook| hook.take());
+        assert!(matches!(retry, Err(TrustError::ClockUncertain(_))));
+        drop(s);
+
+        let restarted = PublisherTrustStore::open(&env.path, TestClock::new(expiry - 1));
+        assert_eq!(
+            restarted.apply_synchronized(&state).unwrap_err(),
+            TrustError::Expired
+        );
+        assert!(matches!(
+            restarted.apply_synchronized(&old),
+            Err(TrustError::Rollback(_))
+        ));
+        assert_eq!(std::fs::read(&state_path).unwrap(), visible);
+        assert_eq!(std::fs::metadata(&state_path).unwrap().ino(), inode);
+        let successor = env.sign(&claims(3, expiry - 1, vec![], &[]));
+        assert_eq!(
+            restarted.apply_synchronized(&successor).unwrap(),
+            ApplyOutcome::Advanced
+        );
+        assert_eq!(std::fs::read(&pin_path).unwrap(), pin);
+        assert_eq!(std::fs::metadata(&pin_path).unwrap().ino(), pin_inode);
     }
 
     #[cfg(unix)]
