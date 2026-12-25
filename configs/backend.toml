@@ -31,6 +31,13 @@ url = 'nats://127.0.0.1:4222'
 # logs the outage once rather than once a minute.
 # monitor_url = 'http://127.0.0.1:8222'
 
+# Unix only, off by default. This must be a separate, already-provisioned
+# store, not KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR. See
+# docs/publisher-trust-delivery.md for the broker and initialization contract.
+# [publisher_trust_mirror]
+# enabled = false
+# store_dir = '/var/lib/kanade/publisher-trust-delivery'
+
 [db]
 sqlite_path = '{{ vars.base }}/backend.db'
 

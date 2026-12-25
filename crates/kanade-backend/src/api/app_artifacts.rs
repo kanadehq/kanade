@@ -37,6 +37,12 @@ const COMMIT_ATTEMPT: &str = "kanade.artifact.commit-attempt";
 const ATTEMPTS: [&str; 2] = ["1", "2"];
 const ENABLE: &str = "KANADE_APP_ARTIFACT_PUBLICATION";
 pub(crate) const TRUST_DIR: &str = "KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR";
+
+pub(crate) fn publisher_trust_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os(TRUST_DIR)
+        .filter(|dir| !dir.is_empty())
+        .map(Into::into)
+}
 const MANIFEST_LIMIT: usize = 8192;
 
 mod inventory;

@@ -1019,6 +1019,15 @@ impl CredentialProbe {
         }
     }
 
+    #[cfg(all(unix, feature = "test-util"))]
+    pub fn for_test_role(role: NatsRole, credentials: &NatsCredentials) -> Self {
+        Self {
+            token: credentials.token.clone(),
+            user: credentials.user.as_ref().map(|u| u.name.clone()),
+            live: Some(live_for(role)),
+        }
+    }
+
     /// Build a probe around an explicitly-supplied token.
     ///
     /// The production path is [`Self::for_role`]; this exists so callers can
@@ -1174,6 +1183,97 @@ where
     Fut: std::future::Future<Output = ()> + Send + Sync + 'static,
 {
     connect_inner(role, url, None, Some(cb), creds, Arc::new(Live::default())).await
+}
+
+/// Open a dedicated role-user connection. The owner reconnects with a fresh
+/// client, so queued requests cannot carry over a disconnect. This does not
+/// participate in the migration probe, role audit decision, or exit watchdog.
+#[cfg(unix)]
+pub async fn connect_role_user_once<F, Fut>(
+    role: NatsRole,
+    url: &str,
+    cb: F,
+) -> Result<async_nats::Client>
+where
+    F: Fn(async_nats::Event) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + Sync + 'static,
+{
+    let user = resolve_user(role)?.context("NATS role user credentials are required")?;
+    connect_user_once(role, url, user, cb).await
+}
+
+#[cfg(all(unix, feature = "test-util"))]
+pub async fn connect_role_user_once_for_test<F, Fut>(
+    role: NatsRole,
+    url: &str,
+    creds: NatsCredentials,
+    cb: F,
+) -> Result<async_nats::Client>
+where
+    F: Fn(async_nats::Event) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + Sync + 'static,
+{
+    let user = creds
+        .user
+        .context("NATS role user credentials are required")?;
+    connect_user_once(role, url, user, cb).await
+}
+
+#[cfg(unix)]
+async fn connect_user_once<F, Fut>(
+    role: NatsRole,
+    url: &str,
+    user: UserCredential,
+    cb: F,
+) -> Result<async_nats::Client>
+where
+    F: Fn(async_nats::Event) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + Sync + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let addr: async_nats::ServerAddr = url.parse().context("invalid NATS server address")?;
+    anyhow::ensure!(
+        addr.username().is_none() && addr.password().is_none(),
+        "publisher trust delivery does not accept NATS URL credentials"
+    );
+    anyhow::ensure!(
+        !user.name.is_empty() && !user.password.is_empty(),
+        "NATS role user credentials must not be empty"
+    );
+    install_crypto_provider();
+    let attempted = AtomicBool::new(false);
+    let client = async_nats::ConnectOptions::with_auth_callback(move |_| {
+        // async-nats resets its reconnect counter on success. Refuse any
+        // second CONNECT on this client, even if that counter permits one.
+        let auth = if attempted.swap(true, Ordering::Relaxed) {
+            Err(async_nats::AuthError::new(
+                "dedicated NATS client cannot reconnect",
+            ))
+        } else {
+            let mut auth = async_nats::Auth::new();
+            auth.username = Some(user.name.clone());
+            auth.password = Some(user.password.clone());
+            Ok(auth)
+        };
+        std::future::ready(auth)
+    })
+    .name(client_name(role, None))
+    .ignore_discovered_servers()
+    .max_reconnects(1)
+    .connection_timeout(HEALTH_TIMEOUT)
+    .ping_interval(PING_INTERVAL)
+    .event_callback(cb)
+    .connect(addr)
+    .await
+    .map_err(|error| anyhow::anyhow!("dedicated NATS user connection failed: {}", error.kind()))?;
+    anyhow::ensure!(
+        client
+            .try_server_info()
+            .is_some_and(|info| info.auth_required),
+        "publisher trust delivery requires an authenticated NATS broker"
+    );
+    Ok(client)
 }
 
 async fn connect_inner<F, Fut>(

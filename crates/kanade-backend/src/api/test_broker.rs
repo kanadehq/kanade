@@ -10,13 +10,13 @@ use tokio::sync::Mutex;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-pub(super) struct TestBroker {
+pub(crate) struct TestBroker {
     child: Child,
     dir: tempfile::TempDir,
 }
 
 impl TestBroker {
-    pub(super) async fn start() -> (async_nats::Client, Self) {
+    pub(crate) async fn start() -> (async_nats::Client, Self) {
         Self::start_with(Command::new("nats-server"))
             .await
             .unwrap_or_else(|err| panic!("{err:#}"))

@@ -2906,7 +2906,7 @@ admission も fail closed とする。手動 ACL 設定や管理操作の直列�
     - **失効との境界**: ローカル trust 更新と JetStream CAS は単一トランザクションではない。送信済み CAS を失効で取り消すことはできない。応答喪失後に自分の NUID と同じ公開内容の確定を確認できた場合は、確定レコードが示す試行の認可で成功・監査に復旧する。その試行の認可を特定できなければステージを保持して 503 を返す。別の書き込みとの同一内容の再送は現在の trust で再認可する。
     - **確定拒否と回収**: 初回送信前の認可拒否ではステージを捨てる。確定メッセージがサイズ上限で確実に拒否されても、照会で別の確定レコードを確認した場合は通常どおり冪等性と競合を判定する。照会で確定レコードが見つからないか照会に失敗し、未解決の先行送信もなければ、未参照のステージと chunks をベストエフォートで回収して 413 を返す。先行送信の結果が不明なら、再試行のサイズ拒否や照会の空振り・失敗だけでは回収せず、確定を確認できなければ 503 を返す。
     - **読み戻し**: `/metadata` は署名付きの場合のみ `signed.manifest_sha256` と `signed.publisher_key_id` を返す。`/manifest` は確定した原文を返し、未署名または不在は 404。署名付きレコードは全読み取りで確定済みの鍵・署名・digest・identity / integrity の束縛を再検証し、不整合は 503 とする。本文 GET は従来どおり実 bytes を事前・転送中に検証する。履歴の整合性確認であり、現在の publisher 認可・配備許可ではないため、読み戻しは現在の trust に依存しない。
-  - **Stage 2d (#1723、設計のみ・未実装)**: [管理配送の設計と受入マトリクス](publisher-trust-delivery.md)。明示 opt-in の Unix Backend から専用 JetStream KV `publisher_trust/current` を経て Linux/macOS Agent の保護済みローカルストアに署名済み state だけを配送する。root pin と初期基準 state は独立した管理経路で用意する。Windows 配送と常駐 admission への接続は含まない。Stage 2c の確定・読み戻し、trust 規則、plan 束縛、capability、typed dispatch、`deploy apply` は変更しない。
+  - **Stage 2d (#1723、Unix Backend ミラーまで実装)**: [管理配送の設計と受入マトリクス](publisher-trust-delivery.md)。明示 opt-in の Unix Backend が、分離された保護ストアから専用 JetStream KV `publisher_trust/current` に署名済み state だけを反映する。初回投入は適合する未使用ストリームに対する管理者の明示操作のみ。root pin と初期基準 state は独立経路で用意する。Linux/macOS Agent の取得・永続化と ACL は未接続で、Backend の読み戻しは Agent への配送完了を意味しない。Windows 配送、Stage 2c の確定・読み戻し、trust 規則、plan 束縛、capability、typed dispatch、`deploy apply` は変更しない。
   - **未決事項（製品判断）**: (1) `min_os_version` の identity 別の意味と互換性判定方針。(2) `package_id` の正規 registry と role / identity との対応。(3) capability 名の registry と上限。(4) 初回 publisher 鍵の生成・保管手段（本 Stage は生成コマンドを持たない）。
 - **ハッシュ単体認証の禁止**: 単なる SHA-256 ハッシュの一致は完全性（破損していないこと）を証明するに過ぎず、発行元（Publisher）の正当性を証明しない。マニフェストには信頼された発行元鍵による電子署名を付与し、Agent は実行前に署名を検証する。
 
@@ -3377,7 +3377,7 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
   - [x] Stage 2a: `package.manifest.json` のスキーマ定義、決定的署名 bytes、`kanade app sign-artifact` / `verify-artifact` / `publisher-trust` のオフライン実装（§2.13.4.3）
   - [x] Stage 2b: 管理者 pin の trust root、署名付き trust state（active/revoked/rotation/freshness/anti-rollback）、原子的永続化、Agent 側 admission 検証（§2.13.4.3）
   - [x] Stage 2c (#1723): backend-exclusive HTTP publication / readback に署名 manifest を原子的に結合し、未署名互換・再送・失効・競合を検証（§2.13.4.3）。既存 CLI producer、fleet scripts、typed dispatch・capability・`deploy apply` は変更しない。
-  - [ ] Stage 2d (#1723): Linux/macOS Agent への managed trust state 配送（[設計と未実行の受入マトリクス](publisher-trust-delivery.md)）。
+  - [ ] Stage 2d (#1723): Unix Backend ミラーまで実装。Linux/macOS Agent への配送と実機受入は未完了（[設計と受入マトリクス](publisher-trust-delivery.md)）。
   - 残り (#1723): Windows 全体の trust 永続化と配送（Stage 5c の隔離ストアのみ実装）、producer の署名付き API 利用、plan の `manifest_sha256` 照合、Agent の成果物取得・現在の利用認可と typed handler 接続、実機受入。ローカル fixture の合格のみで Task 2 を完了扱いしない。
 - [ ] **Task 3: Command Wire Protocol 拡張 & Typed Native Operations 定義 (Shared)**
   - [x] Stage 3: typed job / command の schema・検証・変換、Manifest.execute 互換 union、v2 envelope 内の署名・旧 Agent 拒否、全 manifest 読込・CLI・backend・Agent の入口での typed 明示拒否（§2.13.6.2。配送・実行は無効のまま。plan 承認・capability・handler・trust 配送は Task 4 以降）

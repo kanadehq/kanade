@@ -49,6 +49,15 @@ pub struct BackendConfig {
     pub nats: NatsSection,
     pub db: DbSection,
     pub log: LogSection,
+    #[serde(default)]
+    pub publisher_trust_mirror: PublisherTrustMirrorSection,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct PublisherTrustMirrorSection {
+    pub enabled: bool,
+    pub store_dir: Option<PathBuf>,
 }
 
 /// Non-secret SMTP connection settings. Lives here (rather than in `wire`)
@@ -215,6 +224,42 @@ pub fn load_backend_config(path: &Path) -> Result<BackendConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publisher_trust_mirror_requires_explicit_opt_in() {
+        let original = r#"
+            [server]
+            bind = "localhost:8080"
+            [nats]
+            url = "nats://localhost"
+            [db]
+            sqlite_path = "backend.db"
+            [log]
+            path = "logs"
+            level = "info"
+        "#;
+        for (section, enabled, dir) in [
+            ("", false, None),
+            (
+                "[publisher_trust_mirror]\nstore_dir = '/example/trust'",
+                false,
+                Some("/example/trust"),
+            ),
+            ("[publisher_trust_mirror]\nenabled = true", true, None),
+            (
+                "[publisher_trust_mirror]\nenabled = true\nstore_dir = '/example/trust'",
+                true,
+                Some("/example/trust"),
+            ),
+        ] {
+            let config: BackendConfig = toml::from_str(&format!("{original}\n{section}")).unwrap();
+            assert_eq!(config.publisher_trust_mirror.enabled, enabled);
+            assert_eq!(
+                config.publisher_trust_mirror.store_dir.as_deref(),
+                dir.map(Path::new)
+            );
+        }
+    }
 
     fn nats(url: &str, monitor: Option<&str>) -> NatsSection {
         NatsSection {

@@ -50,7 +50,7 @@ pub mod views;
 pub mod yaml_body;
 
 #[cfg(test)]
-mod test_broker;
+pub(crate) mod test_broker;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRef, State};

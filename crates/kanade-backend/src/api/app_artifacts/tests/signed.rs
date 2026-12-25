@@ -403,6 +403,92 @@ async fn signed_publication_rejects_cross_artifact_multipart_and_body_mismatch()
     assert_eq!(get(&app, &p, "").await.status(), StatusCode::NOT_FOUND);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires disposable nats-server and backend-exclusive opt-in"]
+async fn publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback() {
+    let artifact = TrustFixture::new();
+    artifact.pin();
+    artifact.apply(1, false);
+    let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
+    let manifest = artifact.manifest(&p);
+    let app = artifact.app().await;
+    assert!(
+        post(&app, &p, &manifest, PAYLOAD)
+            .await
+            .status()
+            .is_success()
+    );
+    let original = assert_readback(&app, &p, &manifest).await;
+
+    let delivery = TrustFixture::new();
+    delivery.pin();
+    delivery.apply(1, false);
+    let dir = |f: &TrustFixture| f.dir.path().canonicalize().unwrap().join("trust");
+    let artifact_state = dir(&artifact).join("state.json");
+    let untouched = std::fs::read(&artifact_state).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // This endpoint can accept TCP but never sends NATS INFO.
+    let worker = crate::publisher_trust_mirror::start_offline_for_test(
+        dir(&delivery),
+        dir(&artifact),
+        delivery.clock.clone(),
+        format!("nats://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    delivery.clock.0.store(TTL, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir(&delivery).join("state.json")).unwrap())
+                    .unwrap();
+            if record["high_water"].as_u64() == Some(NOW + TTL) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expiry must be recorded without a broker");
+    worker.stop().await.unwrap();
+    assert_eq!(std::fs::read(&artifact_state).unwrap(), untouched);
+
+    delivery.clock.0.store(TTL - 600, Ordering::Relaxed);
+    let reopened = PublisherTrustStore::open_for_publication(
+        dir(&delivery),
+        Some(dir(&artifact)),
+        delivery.clock.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        reopened.publication_snapshot_with_pin(),
+        Err(TrustError::ClockUncertain(_))
+    ));
+    delivery.clock.0.store(TTL - 240, Ordering::Relaxed);
+    let reopened = PublisherTrustStore::open_for_publication(
+        dir(&delivery),
+        Some(dir(&artifact)),
+        delivery.clock.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        reopened.publication_snapshot_with_pin(),
+        Err(TrustError::Expired)
+    ));
+
+    artifact.clock.0.store(TTL - 600, Ordering::Relaxed);
+    let next = publication("linux-aarch64-musl.tar_gz", PAYLOAD);
+    let next_manifest = artifact.manifest(&next);
+    assert!(
+        post(&app, &next, &next_manifest, PAYLOAD)
+            .await
+            .status()
+            .is_success()
+    );
+    assert_readback(&app, &next, &next_manifest).await;
+    assert_eq!(assert_readback(&app, &p, &manifest).await, original);
+}
+
 #[tokio::test]
 #[ignore = "requires disposable nats-server and backend-exclusive opt-in"]
 async fn signed_publication_trust_fails_closed_but_readback_is_historical() {

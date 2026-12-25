@@ -12,6 +12,8 @@ mod mail;
 mod mfa;
 mod passkey;
 mod projector;
+#[cfg(unix)]
+mod publisher_trust_mirror;
 mod scheduler;
 mod shutdown;
 mod support_unlock_config;
@@ -167,6 +169,9 @@ enum Command {
     /// re-deriving the path with a divergent default that silently
     /// misses a templated / non-default (e.g. `E:\…`) location.
     ResolveDbPath,
+    /// Initialize the publisher trust current value in a pristine, admin-created stream.
+    #[cfg(unix)]
+    PublisherTrustInit,
     /// #582 Phase 4: exit non-zero if `version` is quarantined by the
     /// boot sentinel (it crash-looped on a prior boot and was rolled
     /// back). The backend deploy script calls this BEFORE swapping a
@@ -243,6 +248,10 @@ fn main() -> Result<()> {
     if let Some(cmd) = &cli.command {
         return match cmd {
             Command::ResolveDbPath => print_resolved_db_path(cli.config.as_deref()),
+            #[cfg(unix)]
+            Command::PublisherTrustInit => {
+                publisher_trust_mirror::initialize(cli.config.as_deref())
+            }
             Command::CheckQuarantine { version } => check_quarantine(version),
             Command::ArmForSwap {
                 new_version,
@@ -1263,6 +1272,13 @@ async fn run_backend_inner(
         "starting kanade-backend",
     );
 
+    let artifact_trust_dir = api::app_artifacts::publisher_trust_dir();
+    #[cfg(unix)]
+    {
+        resources.publisher_trust_mirror =
+            publisher_trust_mirror::start(cfg, artifact_trust_dir.as_deref());
+    }
+
     // SQLite open + migrate. Ensure the parent directory exists so
     // `create_if_missing(true)` actually has a folder to drop the file
     // into when `db.sqlite_path` points at a fresh install-layout
@@ -1753,13 +1769,11 @@ async fn run_backend_inner(
         public_url: cfg.server.public_url.clone(),
         nats_url: cfg.nats.url.clone(),
         login_throttle: std::sync::Arc::new(login_throttle::LoginThrottle::default()),
-        app_artifact_publisher_trust: std::env::var_os(api::app_artifacts::TRUST_DIR)
-            .filter(|dir| !dir.is_empty())
-            .map(|dir| {
-                std::sync::Arc::new(
-                    kanade_shared::publisher_trust::PublisherTrustStore::open_system(dir),
-                )
-            }),
+        app_artifact_publisher_trust: artifact_trust_dir.map(|dir| {
+            std::sync::Arc::new(
+                kanade_shared::publisher_trust::PublisherTrustStore::open_system(dir),
+            )
+        }),
     };
 
     // Scheduler runs alongside the projectors; if it can't init (no
