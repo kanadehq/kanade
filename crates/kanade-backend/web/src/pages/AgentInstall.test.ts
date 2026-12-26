@@ -165,7 +165,10 @@ describe('oneLiner', () => {
       const decoder = new TextDecoder();
       let output = '';
       const child = Bun.spawn(
-        ['bash', '--noprofile', '--norc', '-ic', `set -e; export SHELLOPTS; sudo() { "$@"; }; export -f sudo; ${command}`],
+        [
+          'bash', '--noprofile', '--norc', '-ic',
+          `set -e; export SHELLOPTS; tty() { command tty | tee /dev/stderr; return "\${PIPESTATUS[0]}"; }; ps() { command ps "$@" | tee /dev/stderr; return "\${PIPESTATUS[0]}"; }; sudo() { "$@"; }; export -f tty ps sudo; ${command}`,
+        ],
         {
           terminal: {
             data(_terminal, chunk) {
