@@ -127,15 +127,15 @@
   "oneLiner": {
     "label": {
       "windows": "…or paste this one-liner in PowerShell on the target PC",
-      "linux": "…or run this one-liner in a shell on the target host",
-      "macos": "…or run this one-liner in Terminal on the target Mac"
+      "linux": "…or paste this one-liner into the terminal on the target host",
+      "macos": "…or paste this one-liner into Terminal on the target Mac"
     },
     "hint": {
-      "windows": "No admin rights needed to start it — UAC prompts only for the install step.",
-      "linux": "Runs under sudo — the script detects the host architecture and installs the systemd service.",
-      "macos": "Runs under sudo — the script checks the Mac is Apple Silicon and installs the launchd daemon."
+      "windows": "No admin rights needed to start. Approve the UAC prompt, then check the result in the original PowerShell window before pressing Enter.",
+      "linux": "Uses sudo to install the systemd service. Check the result in the terminal before pressing Enter.",
+      "macos": "Uses sudo to install the launchd daemon on Apple Silicon. Check the result in the terminal before pressing Enter."
     },
-    "tokenWarning": "The command embeds your session token: it expires with your session, so run it soon — and anyone holding it can download the installer while it's valid. Treat it like a password.",
+    "tokenWarning": "This command contains your session token. Run it soon, with shell tracing and session recording off. Treat it like a password.",
     "copyTitle": "Copy command to clipboard",
     "copied": "Copied to clipboard",
     "copyFailed": "Couldn't copy — select the command and copy it manually"

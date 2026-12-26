@@ -66,17 +66,41 @@ export function installerUrl(os: InstallerOs, arch: InstallerArch): string {
 // so the shape is unit-testable.
 export function oneLiner(os: InstallerOs, origin: string, token: string): string {
   if (os !== 'windows') {
-    // printf (a shell builtin — never a /proc cmdline entry) feeds curl a
-    // config on stdin, so the token never appears in any process's argv:
-    // /proc/<pid>/cmdline is world-readable on Linux, and `ps` shows every
-    // user's argv on macOS. Two escaping layers:
-    // `\`/`"` for the double-quoted curl-config value (unreachable with
-    // today's JWT charset, pinned for future token formats), then `'` →
-    // `'\''` for the single-quoted printf argument.
-    const quoted = token.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/'/g, `'\\''`);
-    return `printf 'header = "Authorization: Bearer %s"\\n' '${quoted}' | curl -fsSL -K - ${origin}/api/agents/installer.sh | sudo bash`;
+    // Encode the characters that could leave or expand the quoted argument
+    // when the shell evaluates the two-command pipeline writer. Curl also
+    // needs escaped literal quotes and backslashes in the config value.
+    const quoted = token.replace(/[\\'"$`!]/g, c =>
+      `${c === '\\' || c === '"' ? '\\0134' : ''}\\0${c.charCodeAt(0).toString(8)}`,
+    );
+    // A close-delimited HTTP response can end early without curl failing.
+    // Require the final line added by the installer endpoint before invoking sudo.
+    const install = [
+      'set +x +a; unset script; IFS= read -r input_tty;',
+      'if script=$(curl -fsSL -K - "$1") && [[ "$script" == *"$(printf "\\n# kanade-installer-complete")" ]]; then',
+      'code=0; printf "%s\\n" "$script" | sudo bash || code=$?;',
+      'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2 || :; fi;',
+      'else code=$?; printf "FAILED: Could not download the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code %s).\\n" "$code" >&2 || :; fi;',
+      'if [[ "$input_tty" == /dev/* ]] && read -r terminal state < <(ps -o tty= -o stat= -p "$$") && [[ "$state" == *+* && "$input_tty" == "/dev/$terminal" ]] && { printf "Press Enter to finish: " >/dev/tty; } 2>/dev/null; then { IFS= read -r _ </dev/tty; } 2>/dev/null || :; fi;',
+      'exit "$code"',
+    ].join(' ');
+    // The eval builtin groups the writer in all three shells. Supply the
+    // delimiting newline explicitly: some tty implementations omit it.
+    return `eval 'tty || true; printf "\\nheader = \\"Authorization: Bearer %b\\"\\n" "${quoted}"' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
   }
-  return `irm -Headers @{Authorization='Bearer ${token}'} ${origin}/api/agents/installer.ps1 | iex`;
+  const quoted = token.replace(/'/g, "''");
+  const errorAction = '-ErrorAction Ignore';
+  return [
+    `& { [CmdletBinding()] param(); $result = @{ExitCode = 1}; $unattended = [Environment]::GetCommandLineArgs() -match '^[-/]noni'; try { $script = [string](irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1');`,
+    // The final marker confirms the download supports reporting status without exiting
+    // this session. A child scope still inherits the caller's web cmdlet defaults.
+    "if (-not $script.TrimEnd().EndsWith(\"`n# kanade-installer-result-v1\", [StringComparison]::Ordinal)) { throw 'Incomplete or incompatible installer script' }; & ([ScriptBlock]::Create($script)) -KanadeResult $result }",
+    "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red }",
+    // Console input can be attached even in -NonInteractive mode. Other hosts
+    // can also reject Read-Host, so a refused pause must not mask the result.
+    "finally { $global:LASTEXITCODE = $result.ExitCode; Set-Variable -Scope 1 -Name LASTEXITCODE -Value $result.ExitCode; if (-not $unattended -and -not [Console]::IsInputRedirected) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch {} } };",
+    // Mark $? false without raising a terminating native error in the caller.
+    `if ($result.ExitCode -ne 0) { $PSCmdlet.WriteError([System.Management.Automation.ErrorRecord]::new([Exception]::new('Kanade agent installer failed.'), 'KanadeInstallerFailed', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)) } } ${errorAction}`,
+  ].join(' ');
 }
 
 // First-time agent install for END USERS (the download-only account): no
@@ -332,6 +356,7 @@ export function AgentInstall() {
           {token && (
             <div className="space-y-1.5">
               <p className="text-sm font-medium">{t(`oneLiner.label.${os}`)}</p>
+              <p className="text-xs text-amber">{t('oneLiner.tokenWarning')}</p>
               <div className="flex items-center gap-2">
                 <code className="flex-1 overflow-x-auto whitespace-nowrap rounded-md border border-border bg-bg px-3 py-2 text-xs">
                   {command}
@@ -346,7 +371,6 @@ export function AgentInstall() {
                 </Button>
               </div>
               <p className="text-xs text-muted">{t(`oneLiner.hint.${os}`)}</p>
-              <p className="text-xs text-amber">{t('oneLiner.tokenWarning')}</p>
             </div>
           )}
           {/* #1260 status: whether this backend signs commands decides
