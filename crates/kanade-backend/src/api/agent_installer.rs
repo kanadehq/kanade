@@ -756,8 +756,8 @@ fn track_installer_ps1(base: &str, id: &str, key: &str, script: String) -> Strin
         .replace("    throw \"$($_.Exception.Message)$hint\"", "    Write-Host $hint\r\n    if ($KanadeResult) { $KanadeResult.ExitCode = $code; return }\r\n    exit $code")
         .replace("        & $installScript\r\n        $code = $LASTEXITCODE", "        $proc = Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',\"`\"$installScript`\"\" -PassThru\r\n        Wait-Install $proc\r\n        $code = $proc.ExitCode")
         .replace(" -Wait -PassThru\r\n        $code = $proc.ExitCode", " -PassThru\r\n        $installReport.stage = 'install'\r\n        Report-Install progress 0\r\n        Wait-Install $proc\r\n        $code = $proc.ExitCode")
-        .replace("    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue", "    if (!$installReport.uploadFailed) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue } else {\r\n        $log = Join-Path $tmp 'progress.jsonl'\r\n        if (Test-Path -LiteralPath $log -PathType Leaf -ErrorAction SilentlyContinue) { Write-Host \"Safe local events: $log\" } else { Write-Host \"Installer files kept at $tmp.\" }\r\n    }\r\n    if ($KanadeResult) { $KanadeResult.ExitCode = 0 }")
-        .replace("$log = Join-Path $tmp 'install.log'", "$log = if ($tmp) { Join-Path $tmp 'progress.jsonl' } else { $null }")
+        .replace("    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue", "    if (!$installReport.uploadFailed) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue } else {\r\n        if ($installReport.localLogged) { Write-Host \"Safe local events: $(Join-Path $tmp 'progress.jsonl')\" } else { Write-Host \"Installer files kept at $tmp.\" }\r\n    }\r\n    if ($KanadeResult) { $KanadeResult.ExitCode = 0 }")
+        .replace("$log = Join-Path $tmp 'install.log'", "$log = if ($installReport.localLogged) { Join-Path $tmp 'progress.jsonl' } else { $null }")
 }
 
 /// The latest key (by `modified`, desc) belonging to the requested
@@ -1530,6 +1530,7 @@ mod tests {
                         .expect("failures without a durable final event fall back to stderr");
                     assert_eq!(event["stage"], stage);
                     assert_eq!(event["exit_code"], expected);
+                    assert!(!error.contains("safe local events:"), "{error}");
                 }
             }
             if stage != "platform"
@@ -1718,6 +1719,7 @@ if ($installReport.errorKind -ne 'command_failed') { throw 'Unexpected classific
             ("uac", 1, "elevate"),
             ("child", 37, "service_start"),
             ("no-log", 37, "service_start"),
+            ("final-no-log", 37, "service_start"),
             ("success", 0, "complete"),
             ("success-no-log", 0, "complete"),
             ("upload", 37, "service_start"),
@@ -1736,14 +1738,16 @@ if ($installReport.errorKind -ne 'command_failed') { throw 'Unexpected classific
 $env:TEMP=$PSScriptRoot
 function Add-Content {
     [CmdletBinding()] param($LiteralPath,$Value)
-    if ($env:TEST_MODE -in 'no-log','success-no-log' -and [IO.Path]::GetFileName($LiteralPath) -eq 'progress.jsonl') { throw 'local-write-secret' }
+    if ([IO.Path]::GetFileName($LiteralPath) -eq 'progress.jsonl') {
+        if ($env:TEST_MODE -in 'no-log','success-no-log' -or ($env:TEST_MODE -eq 'final-no-log' -and ($Value | ConvertFrom-Json).outcome -eq 'failed')) { throw 'local-write-secret' }
+    }
     Microsoft.PowerShell.Management\Add-Content -LiteralPath $LiteralPath -Value $Value
 }
 function Invoke-WebRequest {
     param($Uri,$Method,$Headers,$Body,$OutFile,$ContentType,$TimeoutSec,[switch]$UseBasicParsing)
     if ($Method -eq 'Post') {
         Add-Content -LiteralPath (Join-Path $PSScriptRoot 'sent.jsonl') -Value $Body
-        if ($env:TEST_MODE -in 'upload','success-no-log') { throw 'report-token-secret' }
+        if ($env:TEST_MODE -in 'upload','success-no-log','final-no-log') { throw 'report-token-secret' }
     } elseif ($env:TEST_MODE -eq 'download') { throw 'session-token-secret' }
 }
 function Expand-Archive { if ($env:TEST_MODE -eq 'extract') { throw 'extract-secret' } }
@@ -1816,7 +1820,7 @@ function Start-Process {
                     "{mode}: {stdout}"
                 );
             }
-            if matches!(mode, "no-log" | "success-no-log") {
+            if matches!(mode, "no-log" | "success-no-log" | "final-no-log") {
                 let kept = std::fs::read_dir(dir.path())
                     .unwrap()
                     .map(Result::unwrap)
@@ -1828,7 +1832,18 @@ function Start-Process {
                     })
                     .unwrap()
                     .path();
-                assert!(!kept.join("progress.jsonl").exists());
+                assert_eq!(
+                    kept.join("progress.jsonl").is_file(),
+                    mode == "final-no-log"
+                );
+                let event: serde_json::Value = serde_json::from_str(
+                    stdout
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Safe final event: "))
+                        .expect("terminal event printed when appending fails"),
+                )
+                .unwrap();
+                assert_eq!(event["exit_code"], expected);
                 assert!(
                     stdout.contains(&format!("Installer files kept at {}", kept.display())),
                     "{stdout}"

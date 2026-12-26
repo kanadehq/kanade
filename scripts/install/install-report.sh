@@ -43,9 +43,13 @@ finish() {
     if [ "$rc" -eq 0 ]; then rc=1; fi
     report failed "$rc"
     {
-        if [ "$local_logged" -eq 0 ]; then printf '%s\n' "$body"; fi
         printf 'Failure stage: %s (%s); exit code %s.\n' "$stage" "$kind" "$rc"
-        echo "Installation attempt @@ID@@; safe local events: ${local_log:-unavailable}"
+        if [ "$local_logged" -eq 1 ]; then
+            echo "Installation attempt @@ID@@; safe local events: $local_log"
+        else
+            echo "Installation attempt @@ID@@; safe final event:"
+            printf '%s\n' "$body"
+        fi
     } >&2 || :
     exit "$rc"
 }

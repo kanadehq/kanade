@@ -87,7 +87,7 @@ describe('oneLiner', () => {
     );
   });
 
-  for (const shell of ['bash', 'zsh']) {
+  for (const shell of ['bash', 'zsh', 'fish']) {
     test.skipIf(process.platform === 'win32' || !Bun.which(shell))(`${shell}: reject truncation and preserve installer results`, async () => {
       const token = `we'ird"\\kanade-auth-fixture`;
       let script = '#!/bin/sh\n';
@@ -249,7 +249,7 @@ describe('oneLiner', () => {
           response = httpStatus === 200 ? served(body, expected) : body;
           status = httpStatus;
           const [code, stdout, stderr] = await run(
-            `$global:LASTEXITCODE = 23; $PSNativeCommandUseErrorActionPreference = $true; $ErrorActionPreference = 'Stop'; ${command}; Write-Host "Caller still running: $? / $LASTEXITCODE / $PSNativeCommandUseErrorActionPreference / $ErrorActionPreference"; exit $LASTEXITCODE`,
+            `$global:LASTEXITCODE = 24; & { $local:LASTEXITCODE = 23; $PSNativeCommandUseErrorActionPreference = $true; $ErrorActionPreference = 'Stop'; ${command}; Write-Host "Caller still running: $? / $LASTEXITCODE / $PSNativeCommandUseErrorActionPreference / $ErrorActionPreference"; exit $LASTEXITCODE }; exit $LASTEXITCODE`,
             true,
           );
           expect(code).toBe(expected);

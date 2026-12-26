@@ -1,5 +1,5 @@
 # Share diagnostic state with the helpers without touching the caller's script scope.
-$installReport = @{stage='platform'; seq=0; uploadFailed=$false; errorKind='command_failed'; phaseLines=0}
+$installReport = @{stage='platform'; seq=0; uploadFailed=$false; localLogged=$false; errorKind='command_failed'; phaseLines=0}
 $code = 0
 $tmp = $null
 function Report-Install([string]$outcome, [int]$exitCode) {
@@ -7,9 +7,14 @@ function Report-Install([string]$outcome, [int]$exitCode) {
     $event = @{seq=$installReport.seq; stage=$installReport.stage; outcome=$outcome; exit_code=$exitCode}
     if ($outcome -eq 'failed') { $event.error_kind = $installReport.errorKind }
     $body = $event | ConvertTo-Json -Compress
+    $installReport.localLogged = $false
     try {
-        if ($tmp -and (Test-Path $tmp)) { Add-Content -LiteralPath (Join-Path $tmp 'progress.jsonl') -Value $body -ErrorAction Stop }
+        if ($tmp -and (Test-Path -LiteralPath $tmp)) {
+            Add-Content -LiteralPath (Join-Path $tmp 'progress.jsonl') -Value $body -ErrorAction Stop
+            $installReport.localLogged = $true
+        }
     } catch { }
+    if (!$installReport.localLogged -and $outcome -ne 'progress') { Write-Host "Safe final event: $body" }
     if ('@@KEY@@' -eq '') { $installReport.uploadFailed = $true; return }
     try {
         Invoke-WebRequest -UseBasicParsing -Uri @@URL@@ -Method Post -Headers @{'X-Install-Key'='@@KEY@@'} -ContentType 'application/json' -Body $body -TimeoutSec 3 | Out-Null
