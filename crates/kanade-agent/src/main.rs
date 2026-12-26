@@ -634,7 +634,9 @@ fn run_session_agent() -> Result<()> {
 /// A one-shot installer check with fixed local diagnostics. Never print raw
 /// config/connection errors: they can contain broker URLs or credentials.
 fn run_connection_check(cli: &Cli) -> i32 {
-    use kanade_shared::nats_client::{ConnectionCheckError, NatsRole, check_connection};
+    use kanade_shared::nats_client::{
+        ConnectionCheckDiagnostic, NatsRole, check_connection_diagnostic,
+    };
 
     let config = (|| {
         let path =
@@ -650,14 +652,16 @@ fn run_connection_check(cli: &Cli) -> i32 {
             .build()
         {
             Ok(runtime) => {
-                let result =
-                    runtime.block_on(check_connection(NatsRole::Agent, &config.agent.nats_url));
+                let result = runtime.block_on(check_connection_diagnostic(
+                    NatsRole::Agent,
+                    &config.agent.nats_url,
+                ));
                 // A timed-out DNS lookup may still occupy a blocking worker;
                 // don't let runtime teardown extend the diagnostic's bound.
                 runtime.shutdown_background();
                 result
             }
-            Err(_) => Err(ConnectionCheckError::CredentialConfiguration),
+            Err(_) => Err(ConnectionCheckDiagnostic::CredentialConfiguration),
         },
         Err(_) => {
             return connection_check_failed(3, "configuration_error", "invalid_agent_config");
@@ -670,10 +674,10 @@ fn run_connection_check(cli: &Cli) -> i32 {
         }
         Err(error) => {
             let (code, status) = match error {
-                ConnectionCheckError::InvalidBrokerAddress
-                | ConnectionCheckError::CredentialConfiguration => (3, "configuration_error"),
-                ConnectionCheckError::Authentication => (4, "authentication_failed"),
-                ConnectionCheckError::Unreachable(_) => (5, "connection_failed"),
+                ConnectionCheckDiagnostic::InvalidBrokerAddress
+                | ConnectionCheckDiagnostic::CredentialConfiguration => (3, "configuration_error"),
+                ConnectionCheckDiagnostic::Authentication => (4, "authentication_failed"),
+                ConnectionCheckDiagnostic::Unreachable(_) => (5, "connection_failed"),
             };
             connection_check_failed(code, status, error.diagnostic())
         }

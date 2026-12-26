@@ -519,7 +519,7 @@ impl ProbeOutcome {
     fn from_handshake(result: &HandshakeResult) -> Self {
         match result {
             Ok(()) => Self::Accepted,
-            Err(ConnectionCheckError::Authentication) => Self::Rejected,
+            Err(ConnectionCheckDiagnostic::Authentication) => Self::Rejected,
             Err(_) => Self::Unreachable,
         }
     }
@@ -676,7 +676,7 @@ async fn witness(health: &ConnectionHealth) -> ProbeOutcome {
     )
 }
 
-type HandshakeResult = std::result::Result<(), ConnectionCheckError>;
+type HandshakeResult = std::result::Result<(), ConnectionCheckDiagnostic>;
 
 /// Shared by supervision and the installer diagnostic. No retrying client,
 /// credential-reporting state, subscriptions, or application traffic.
@@ -703,7 +703,7 @@ async fn credential_handshake(
                     }
                     Ok(Choice::Token) => match &creds.token {
                         Some(token) => opts = opts.token(token.clone()),
-                        None => return Err(ConnectionCheckError::Authentication),
+                        None => return Err(ConnectionCheckDiagnostic::Authentication),
                     },
                     Err(_) => return probe,
                 }
@@ -719,16 +719,25 @@ async fn credential_handshake(
             .map(drop)
             .map_err(classify_connect_error)
     };
-    tokio::time::timeout(timeout, attempt)
-        .await
-        .unwrap_or(Err(ConnectionCheckError::Unreachable(
-            BrokerFailure::Timeout,
-        )))
+    tokio::time::timeout(timeout, attempt).await.unwrap_or(Err(
+        ConnectionCheckDiagnostic::Unreachable(BrokerFailure::Timeout),
+    ))
 }
 
 /// Safe, value-free failure categories for a one-shot broker handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionCheckError {
+    /// Invalid broker address or incompletely provisioned credentials.
+    Configuration,
+    /// The broker explicitly refused the selected credentials.
+    Authentication,
+    /// No authenticated handshake completed within the bounded attempt.
+    Unreachable,
+}
+
+/// Detailed, value-free diagnostics for a one-shot broker handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionCheckDiagnostic {
     InvalidBrokerAddress,
     CredentialConfiguration,
     /// The broker explicitly refused the selected credentials.
@@ -749,7 +758,31 @@ pub enum BrokerFailure {
     Protocol,
 }
 
-impl ConnectionCheckError {
+impl ConnectionCheckDiagnostic {
+    fn coarse_error(self) -> ConnectionCheckError {
+        match self {
+            Self::InvalidBrokerAddress | Self::CredentialConfiguration => {
+                ConnectionCheckError::Configuration
+            }
+            Self::Authentication => ConnectionCheckError::Authentication,
+            Self::Unreachable(_) => ConnectionCheckError::Unreachable,
+        }
+    }
+
+    fn for_broker(self, addr: &async_nats::ServerAddr) -> Self {
+        match self {
+            Self::Unreachable(reason)
+                if !matches!(
+                    reason,
+                    BrokerFailure::CredentialConfiguration | BrokerFailure::Tls
+                ) && broker_is_loopback(addr) =>
+            {
+                Self::Unreachable(BrokerFailure::Loopback)
+            }
+            _ => self,
+        }
+    }
+
     pub fn diagnostic(self) -> &'static str {
         match self {
             Self::InvalidBrokerAddress => "invalid_broker_address",
@@ -769,15 +802,15 @@ impl ConnectionCheckError {
     }
 }
 
-fn classify_connect_error(error: async_nats::ConnectError) -> ConnectionCheckError {
+fn classify_connect_error(error: async_nats::ConnectError) -> ConnectionCheckDiagnostic {
     use async_nats::ConnectErrorKind;
 
     // Only the same explicit authorization violation as before is decisive
     // for the user-to-token fallback and the liveness witness.
     if error.kind() == ConnectErrorKind::AuthorizationViolation {
-        return ConnectionCheckError::Authentication;
+        return ConnectionCheckDiagnostic::Authentication;
     }
-    ConnectionCheckError::Unreachable(broker_failure(&error))
+    ConnectionCheckDiagnostic::Unreachable(broker_failure(&error))
 }
 
 fn broker_failure(mut cause: &(dyn std::error::Error + 'static)) -> BrokerFailure {
@@ -847,19 +880,24 @@ pub async fn check_connection(
     role: NatsRole,
     url: &str,
 ) -> std::result::Result<(), ConnectionCheckError> {
+    check_connection_diagnostic(role, url)
+        .await
+        .map_err(ConnectionCheckDiagnostic::coarse_error)
+}
+
+/// Like [`check_connection`], but returns an allowlisted reason for installer diagnostics.
+pub async fn check_connection_diagnostic(
+    role: NatsRole,
+    url: &str,
+) -> std::result::Result<(), ConnectionCheckDiagnostic> {
     let addr = url
         .parse::<async_nats::ServerAddr>()
-        .map_err(|_| ConnectionCheckError::InvalidBrokerAddress)?;
+        .map_err(|_| ConnectionCheckDiagnostic::InvalidBrokerAddress)?;
     let creds = NatsCredentials::resolve(role)
-        .map_err(|_| ConnectionCheckError::CredentialConfiguration)?;
-    match credential_handshake(url, &creds, Duration::from_secs(10)).await {
-        Err(ConnectionCheckError::Unreachable(reason))
-            if reason != BrokerFailure::CredentialConfiguration && broker_is_loopback(&addr) =>
-        {
-            Err(ConnectionCheckError::Unreachable(BrokerFailure::Loopback))
-        }
-        result => result,
-    }
+        .map_err(|_| ConnectionCheckDiagnostic::CredentialConfiguration)?;
+    credential_handshake(url, &creds, Duration::from_secs(10))
+        .await
+        .map_err(|error| error.for_broker(&addr))
 }
 
 fn install_crypto_provider() {
@@ -905,12 +943,16 @@ async fn probe_user(url: &str, user: &UserCredential) -> HandshakeResult {
             .connect(url);
         match tokio::time::timeout(PROBE_TIMEOUT + Duration::from_secs(1), attempt).await {
             Ok(result) => result.map(drop).map_err(classify_connect_error),
-            Err(_) => Err(ConnectionCheckError::Unreachable(BrokerFailure::Timeout)),
+            Err(_) => Err(ConnectionCheckDiagnostic::Unreachable(
+                BrokerFailure::Timeout,
+            )),
         }
     });
-    probe.await.unwrap_or(Err(ConnectionCheckError::Unreachable(
-        BrokerFailure::Transport,
-    )))
+    probe
+        .await
+        .unwrap_or(Err(ConnectionCheckDiagnostic::Unreachable(
+            BrokerFailure::Transport,
+        )))
 }
 
 /// Probe, decide, record. `probe` is injected so the unit tests can drive
@@ -1533,7 +1575,7 @@ mod tests {
         );
         assert_eq!(
             classify_connect_error(error),
-            ConnectionCheckError::Unreachable(BrokerFailure::Transport)
+            ConnectionCheckDiagnostic::Unreachable(BrokerFailure::Transport)
         );
     }
 
@@ -1554,7 +1596,7 @@ mod tests {
         ] {
             assert_eq!(
                 classify_connect_error(ConnectError::new(kind)),
-                ConnectionCheckError::Unreachable(expected)
+                ConnectionCheckDiagnostic::Unreachable(expected)
             );
         }
         for (error, expected) in [
@@ -1576,7 +1618,7 @@ mod tests {
         ] {
             assert_eq!(
                 classify_connect_error(ConnectError::with_source(ConnectErrorKind::Io, error)),
-                ConnectionCheckError::Unreachable(expected)
+                ConnectionCheckDiagnostic::Unreachable(expected)
             );
         }
     }
@@ -1601,6 +1643,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connection_check_keeps_the_coarse_public_error() {
+        let result = check_connection(NatsRole::Agent, "nats://[").await;
+        let category = match result {
+            Ok(()) => "success",
+            Err(ConnectionCheckError::Configuration) => "configuration",
+            Err(ConnectionCheckError::Authentication) => "authentication",
+            Err(ConnectionCheckError::Unreachable) => "unreachable",
+        };
+        assert_eq!(category, "configuration");
+        assert_eq!(
+            check_connection_diagnostic(NatsRole::Agent, "nats://[").await,
+            Err(ConnectionCheckDiagnostic::InvalidBrokerAddress)
+        );
+    }
+
+    #[test]
+    fn loopback_does_not_hide_certificate_validation_failure() {
+        use std::io::{Error, ErrorKind};
+
+        use async_nats::{ConnectError, ConnectErrorKind};
+
+        let addr = "tls://localhost:4222".parse().unwrap();
+        let error = ConnectError::with_source(
+            ConnectErrorKind::Io,
+            Error::new(
+                ErrorKind::InvalidData,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            ),
+        );
+        let diagnostic = classify_connect_error(error).for_broker(&addr);
+        assert_eq!(diagnostic.diagnostic(), "broker_tls");
+        assert_eq!(diagnostic.coarse_error(), ConnectionCheckError::Unreachable);
+    }
+
+    #[tokio::test]
     async fn refused_tcp_preserves_the_reason_with_or_without_user_probe() {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1612,9 +1689,16 @@ mod tests {
             let result = credential_handshake(&url, &creds, secs(6)).await;
             assert_eq!(
                 result,
-                Err(ConnectionCheckError::Unreachable(
+                Err(ConnectionCheckDiagnostic::Unreachable(
                     BrokerFailure::ConnectionRefused
                 ))
+            );
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .for_broker(&url.parse().unwrap())
+                    .diagnostic(),
+                "broker_loopback"
             );
             assert_eq!(
                 ProbeOutcome::from_handshake(&result),
