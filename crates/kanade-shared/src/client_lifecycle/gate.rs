@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DIRECTORY: &str = "/Library/Application Support/Kanade/client-lifecycle";
 fn denied() -> io::Error {
@@ -24,20 +25,21 @@ struct State {
 
 pub struct Gate {
     path: PathBuf,
-    file: File,
+    lease: Flock,
     owner: u32,
 }
 pub struct Reader {
     gate: Option<Gate>,
     path: PathBuf,
     owner: u32,
-    _bootstrap: Option<File>,
+    _bootstrap: Option<Flock>,
 }
 pub struct Writer {
+    // Field drop order reverses acquisition: lease, bootstrap, owner.
     gate: Gate,
-    _serial: File,
+    bootstrap: Option<Flock>,
+    _serial: Flock,
     transaction: String,
-    bootstrap: Option<File>,
 }
 impl Gate {
     /// Every component is no-follow and administrator owned. Test roots must
@@ -107,10 +109,10 @@ impl Gate {
         if m.uid() != owner || m.mode() & 0o022 != 0 {
             return Err(denied());
         }
-        let file = open_file(&path.join("lease"), owner, create, false)?;
+        let lease = Flock::new(open_file(&path.join("lease"), owner, create, false)?);
         Ok(Self {
             path: path.into(),
-            file,
+            lease,
             owner,
         })
     }
@@ -119,7 +121,7 @@ impl Gate {
         Ok(self.state()?.map(|s| s.transaction))
     }
     pub fn reader(self) -> io::Result<Reader> {
-        lock(&self.file, libc::LOCK_SH)?;
+        self.lease.acquire(libc::LOCK_SH)?;
         self.check_open()?;
         Ok(Reader {
             path: self.path.clone(),
@@ -152,8 +154,8 @@ impl Gate {
     }
     fn pinned(&self) -> io::Result<()> {
         let other = Gate::open(&self.path, self.owner, false)?;
-        let a = self.file.metadata()?;
-        let b = other.file.metadata()?;
+        let a = self.lease.file.metadata()?;
+        let b = other.lease.file.metadata()?;
         if a.dev() == b.dev() && a.ino() == b.ino() {
             Ok(())
         } else {
@@ -164,8 +166,8 @@ impl Gate {
         if transaction.is_empty() || transaction.len() > 512 {
             return Err(denied());
         }
-        let serial = open_file(&self.path.join("owner"), self.owner, true, true)?;
-        lock(&serial, libc::LOCK_EX)?;
+        let serial = Flock::new(open_file(&self.path.join("owner"), self.owner, true, true)?);
+        serial.acquire(libc::LOCK_EX)?;
         if self.state()?.is_some_and(|s| s.transaction != transaction) {
             return Err(denied());
         }
@@ -188,8 +190,8 @@ impl Reader {
     /// pin a pre-existing administrator-owned directory. The writer must also
     /// exclude these readers before recording any installer mutation intent.
     pub fn startup(path: &Path, owner: u32, bootstrap: &Path) -> io::Result<Self> {
-        let file = bootstrap_file(bootstrap, owner)?;
-        lock(&file, libc::LOCK_SH)?;
+        let file = Flock::new(bootstrap_file(bootstrap, owner)?);
+        file.acquire(libc::LOCK_SH)?;
         let gate = match Gate::open(path, owner, false) {
             Ok(gate) => Some(gate.reader()?.gate.unwrap()),
             Err(e)
@@ -250,7 +252,7 @@ fn bootstrap_file(path: &Path, owner: u32) -> io::Result<File> {
 }
 impl Writer {
     pub fn with_bootstrap(mut self, path: &Path, owner: u32) -> io::Result<Self> {
-        self.bootstrap = Some(bootstrap_file(path, owner)?);
+        self.bootstrap = Some(Flock::new(bootstrap_file(path, owner)?));
         Ok(self)
     }
     fn persist(&self, mutating: bool) -> io::Result<()> {
@@ -281,9 +283,9 @@ impl Writer {
     pub fn exclusive(&self) -> io::Result<()> {
         self.recheck()?;
         if let Some(file) = &self.bootstrap {
-            lock(file, libc::LOCK_EX)?;
+            file.acquire(libc::LOCK_EX)?;
         }
-        lock(&self.gate.file, libc::LOCK_EX)
+        self.gate.lease.acquire(libc::LOCK_EX)
     }
     pub fn recheck(&self) -> io::Result<()> {
         self.gate.pinned()?;
@@ -313,11 +315,33 @@ impl Writer {
         durable_sync(&File::open(&self.gate.path)?)
     }
 }
-fn lock(f: &File, mode: i32) -> io::Result<()> {
-    if unsafe { libc::flock(f.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
-        Err(io::Error::last_os_error())
-    } else {
+struct Flock {
+    file: File,
+    held: AtomicBool,
+}
+impl Flock {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            held: AtomicBool::new(false),
+        }
+    }
+
+    fn acquire(&self, mode: i32) -> io::Result<()> {
+        if unsafe { libc::flock(self.file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.held.store(true, Ordering::Relaxed);
         Ok(())
+    }
+}
+impl Drop for Flock {
+    fn drop(&mut self) {
+        // CLOEXEC does not prevent a forked child from keeping this open file
+        // description alive until exec. Unlock before closing our descriptor.
+        if *self.held.get_mut() {
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
     }
 }
 fn open_file(path: &Path, owner: u32, create: bool, write: bool) -> io::Result<File> {
@@ -368,24 +392,6 @@ mod tests {
     }
     #[test]
     fn payload_only_startup_and_first_provisioning_share_exclusion() {
-        // A parallel test spawning a child can transiently inherit the reader's
-        // open file description before exec closes its CLOEXEC descriptor.
-        // Test the immediate release on drop in a process that spawns no children.
-        const CHILD: &str = "KANADE_GATE_BOOTSTRAP_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "client_lifecycle::gate::tests::payload_only_startup_and_first_provisioning_share_exclusion"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
         let t = tempfile::tempdir().unwrap();
         let bootstrap = t.path().canonicalize().unwrap();
         let root = bootstrap.join("new-gate");
@@ -400,8 +406,16 @@ mod tests {
         assert!(reader.recheck().is_err());
         assert!(Reader::startup(&root, owner, &bootstrap).is_err());
         assert!(writer.mutation_intent().is_err());
+        let inherited_reader = reader
+            ._bootstrap
+            .as_ref()
+            .unwrap()
+            .file
+            .try_clone()
+            .unwrap();
         drop(reader);
         writer.mutation_intent().unwrap();
+        let inherited_writer = writer.bootstrap.as_ref().unwrap().file.try_clone().unwrap();
         drop(writer);
         // Neither a crash nor a new Client process discards durable exclusion.
         assert!(Reader::startup(&root, owner, &bootstrap).is_err());
@@ -410,8 +424,17 @@ mod tests {
             .unwrap()
             .with_bootstrap(&bootstrap, owner)
             .unwrap();
+        recovery.exclusive().unwrap();
+        let inherited_recovery = recovery
+            .bootstrap
+            .as_ref()
+            .unwrap()
+            .file
+            .try_clone()
+            .unwrap();
         recovery.finish().unwrap();
         Reader::startup(&root, owner, &bootstrap).unwrap();
+        drop((inherited_reader, inherited_writer, inherited_recovery));
         // A partially provisioned directory never becomes an absent-gate bypass.
         std::fs::remove_file(root.join("lease")).unwrap();
         assert!(Reader::startup(&root, owner, &bootstrap).is_err());
@@ -444,7 +467,7 @@ mod tests {
             std::fs::metadata(root.parent().unwrap()).unwrap().mode() & 0o777,
             0o755
         );
-        assert_eq!(gate.file.metadata().unwrap().mode() & 0o777, 0o644);
+        assert_eq!(gate.lease.file.metadata().unwrap().mode() & 0o777, 0o644);
         gate.reader().unwrap();
     }
     #[test]
@@ -457,13 +480,37 @@ mod tests {
         assert!(open(&root).reader().is_err());
         assert!(writer.exclusive().is_err());
         assert!(open(&root).writer("execution-1").is_err());
+        let inherited_reader = reader
+            .gate
+            .as_ref()
+            .unwrap()
+            .lease
+            .file
+            .try_clone()
+            .unwrap();
         drop(reader);
         writer.mutation_intent().unwrap();
+        // Model the shared open file description a forked child keeps until exec.
+        let inherited_owner = writer._serial.file.try_clone().unwrap();
+        let inherited_lease = writer.gate.lease.file.try_clone().unwrap();
         drop(writer);
         assert!(open(&root).reader().is_err());
-        assert!(open(&root).writer("execution-2").is_err());
+        assert_eq!(
+            open(&root).writer("execution-2").err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         let recovery = open(&root).writer("execution-1").unwrap();
+        assert!(recovery.mutation_recorded().unwrap());
         recovery.exclusive().unwrap();
+        drop((inherited_reader, inherited_owner, inherited_lease));
+        assert_eq!(
+            open(&root).writer("execution-1").err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            open(&root).reader().err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
         recovery.finish().unwrap();
         assert!(open(&root).reader().is_ok());
     }
