@@ -108,7 +108,7 @@ describe('oneLiner', () => {
           const child = Bun.spawn(
             [
               'bash', '-c',
-              'curl() { env | grep -Eq "^(KANADE_INSTALL_AUTH|install_auth)=" && return 91; command curl "$@"; }; sudo() { echo invoked-sudo; "$@"; }; export -f curl sudo; export install_auth=unrelated; exec "$@"',
+              'clean_env() { ! env | grep -Eq "^(KANADE_INSTALL_AUTH|install_auth|script)="; }; curl() { clean_env || return 91; command curl "$@"; }; sudo() { clean_env || return 92; echo invoked-sudo; "$@"; }; export -f clean_env curl sudo; export install_auth=unrelated script=unrelated; set -a; export SHELLOPTS; exec "$@"',
               'test', shell, '-c', command,
             ],
             { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
@@ -183,12 +183,22 @@ describe('oneLiner', () => {
     test.skipIf(process.platform !== 'win32' || !Bun.which(shell))(`${shell}: report failure without exiting the caller`, async () => {
       let response = '';
       let status = 200;
-      const server = Bun.serve({
-        hostname: '127.0.0.1',
-        port: 0,
-        fetch: () => new Response(response, { status }),
+      // Neither URL has an origin server: both requests must reach this proxy.
+      const origin = 'http://kanade.invalid';
+      const proxy = createServer(socket => {
+        let request = '';
+        socket.on('data', data => {
+          request += data.toString();
+          if (!request.includes('\r\n\r\n')) return;
+          const url = request.split(' ', 2)[1];
+          const archive = url === `${origin}/archive`;
+          const body = archive ? 'archive from proxy' : response;
+          const code = archive ? 200 : status;
+          socket.end(`HTTP/1.1 ${code} ${code === 200 ? 'OK' : 'Unauthorized'}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+        });
       });
-      const command = oneLiner('windows', server.url.origin, 'test');
+      proxy.listen(0, '127.0.0.1');
+      await once(proxy, 'listening');
       const run = (script: string, encoded = false) => {
         const child = Bun.spawn(
           [
@@ -205,8 +215,11 @@ describe('oneLiner', () => {
         ]);
       };
       try {
+        const address = proxy.address();
+        if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
+        const command = `$PSDefaultParameterValues['Invoke-RestMethod:Proxy'] = $PSDefaultParameterValues['Invoke-WebRequest:Proxy'] = [uri]'http://127.0.0.1:${address.port}'; ${oneLiner('windows', origin, 'test')}`;
         for (const [body, httpStatus, expected] of [
-          ["if ('確認'[0] -ne [char]0x78BA) { exit 87 }\nWrite-Host 'installed'", 200, 0],
+          [`if ('確認'[0] -ne [char]0x78BA) { exit 87 }\nif ((Invoke-WebRequest -UseBasicParsing -ErrorAction Stop '${origin}/archive').Content -ne 'archive from proxy') { exit 89 }\nWrite-Host 'installed'`, 200, 0],
           ["if ($PSCommandPath -or [Environment]::CommandLine.Contains('fixture-script-secret')) { exit 88 }\nexit 37", 200, 37],
           ['expired token', 401, 1],
         ] as const) {
@@ -225,7 +238,7 @@ describe('oneLiner', () => {
         const [standaloneCode] = await run(command);
         expect(standaloneCode).toBe(1);
       } finally {
-        await server.stop(true);
+        proxy.close();
       }
     }, 30_000);
   }

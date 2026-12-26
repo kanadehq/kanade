@@ -75,7 +75,7 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
     // A close-delimited HTTP response can end early without curl failing.
     // Require the final line added by the installer endpoint before invoking sudo.
     const install = [
-      'unset install_auth; install_auth=$KANADE_INSTALL_AUTH; unset KANADE_INSTALL_AUTH;',
+      'set +a; unset install_auth script; install_auth=$KANADE_INSTALL_AUTH; unset KANADE_INSTALL_AUTH;',
       'if script=$(printf "header = \\"Authorization: Bearer %b\\"\\n" "$install_auth" | curl -fsSL -K - "$1") && [[ "$script" == *"$(printf "\\n# kanade-installer-complete")" ]]; then',
       'printf "%s\\n" "$script" | sudo bash; code=$?;',
       'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2; fi;',
@@ -89,9 +89,11 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
   const errorAction = '-ErrorAction Ignore';
   return [
     `& { [CmdletBinding()] param(); $code = 1; $unattended = [Environment]::GetCommandLineArgs() -match '^[-/]noni'; try { $script = irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1';`,
-    // Keep the script (which contains credentials) out of files and argv.
+    // The archive download runs in the child. Carry over its proxy defaults,
+    // but keep both the installer and any proxy credentials on stdin.
+    "$proxyDefaults = @{}; foreach ($key in $PSDefaultParameterValues.Keys) { $commandName, $parameterName = $key -split ':', 2; if ($key -eq 'Disabled' -or ('Invoke-WebRequest' -like $commandName -and $parameterName -in 'Proxy','ProxyCredential','ProxyUseDefaultCredentials')) { $proxyDefaults[$key] = $PSDefaultParameterValues[$key] } };",
     '$PSNativeCommandUseErrorActionPreference = $false; $OutputEncoding = [Text.UTF8Encoding]::new($false);',
-    "$script | powershell.exe -NoProfile -NonInteractive -Command 'Invoke-Expression ([IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd())'; $code = $LASTEXITCODE }",
+    "([System.Management.Automation.PSSerializer]::Serialize(@{Script = $script; ProxyDefaults = $proxyDefaults})) | powershell.exe -NoProfile -NonInteractive -Command '$payload = [System.Management.Automation.PSSerializer]::Deserialize([IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd()); $PSDefaultParameterValues = $payload.ProxyDefaults; Invoke-Expression $payload.Script'; $code = $LASTEXITCODE }",
     "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red }",
     // Console input can be attached even in -NonInteractive mode. Other hosts
     // can also reject Read-Host, so a refused pause must not mask the result.
