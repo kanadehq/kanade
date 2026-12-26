@@ -156,6 +156,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+if ($RepairBroker -and $NoStart) {
+    throw 'Broker repair cannot be combined with -NoStart.'
+}
+
 # Write a secret value to HKLM\SOFTWARE\kanade\<subkey>\<value> and
 # strip non-admin ACEs from the leaf key. Mirrors the helper in
 # deploy-backend.ps1; here we only ever write NatsToken, but the

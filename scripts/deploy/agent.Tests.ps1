@@ -89,6 +89,13 @@ function Expect-Refusal($name, [scriptblock]$action, $message) {
     Check $name ($observed -eq $message) $observed
 }
 
+# Exercise argument validation without requiring elevation or installing anything.
+$deploy = [scriptblock]::Create(($src -replace '(?m)^#Requires[^\r\n]*', ''))
+$absentSource = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+Expect-Refusal 'repair refuses staging before checking the source or touching the service' {
+    & $deploy -SourceDir $absentSource -RepairBroker -NoStart -ForceConfig -Recreate
+} 'Broker repair cannot be combined with -NoStart.'
+
 $canonicalExe = 'C:\Program Files\Kanade\kanade-agent.exe'
 $canonicalConfig = 'C:\ProgramData\Kanade\config\agent.toml'
 $registration = @{

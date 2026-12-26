@@ -858,7 +858,8 @@ fn broker_failure(mut cause: &(dyn std::error::Error + 'static)) -> BrokerFailur
     }
 }
 
-fn broker_is_loopback(addr: &async_nats::ServerAddr) -> bool {
+/// Whether the parsed broker host names this machine's loopback interface.
+pub fn broker_is_loopback(addr: &async_nats::ServerAddr) -> bool {
     let host = addr.host();
     host.strip_suffix('.')
         .unwrap_or(host)

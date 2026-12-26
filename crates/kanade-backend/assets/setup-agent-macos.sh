@@ -134,8 +134,6 @@ repair_credentials_match() {
 
 repair_daemon_matches() {
 	local launcher
-	root_controlled "$plist_dst" && cmp -s "$plist_dst" "$bundle/launchd/${label}.plist" ||
-		return 1
 	launcher="$(/usr/bin/plutil -extract ProgramArguments.2 raw -o - "$plist_dst")" || return 1
 	# launchctl print is diagnostic output, not a stable API. Fail closed
 	# if the launch settings are unrecognized. Never print the job dump.
@@ -219,6 +217,11 @@ repair_signing_matches() {
 	esac
 }
 
+prepare_bundled_agent() {
+	# Browser-downloaded or AirDropped archives can quarantine the editor.
+	xattr -d com.apple.quarantine "$bundle/bin/kanade-agent" 2>/dev/null || true
+}
+
 repair_installed_agent() {
 	[ -z "${KANADE_NATS_URL:-}" ] ||
 		repair_error "use the managed bundle's broker address, not KANADE_NATS_URL"
@@ -228,9 +231,15 @@ repair_installed_agent() {
 		[ -f "$agent_config" ] && root_controlled "$agent_config" &&
 		[ -f /usr/local/bin/kanade-agent ] && [ -x /usr/local/bin/kanade-agent ] &&
 		root_controlled /usr/local/bin/kanade-agent &&
-		repair_daemon_matches <<< "$1" || repair_error "the loaded LaunchDaemon is not canonical"
+		[ -f "$plist_dst" ] && root_controlled "$plist_dst" &&
+		cmp -s "$plist_dst" "$bundle/launchd/${label}.plist" ||
+		repair_error "the on-disk installation is not canonical"
+	if [ "$1" -eq 0 ]; then
+		repair_daemon_matches <<< "$2" || repair_error "the loaded LaunchDaemon is not canonical"
+	fi
 	repair_credentials_match || repair_error "the explicitly provisioned credentials do not match the installed credentials"
 	[ -x "$bundle/bin/kanade-agent" ] || repair_error "the bundled editor is not executable"
+	prepare_bundled_agent
 	repair_signing_matches || repair_error "the requested command-signing policy does not match the installed policy"
 
 	echo "==> Repairing only the installed broker address"
@@ -238,9 +247,14 @@ repair_installed_agent() {
 	env -i "$bundle/bin/kanade-agent" --config "$agent_config" \
 		--install-broker-from "$bundle/etc/agent.toml" >/dev/null 2>&1 ||
 		repair_error "the bundled editor did not accept the installed and requested broker addresses"
-	echo "==> Restarting the installed agent"
 	printf 'service_start\n' >> "$bundle/install-stage" 2>/dev/null || true
-	launchctl kickstart -k "system/${label}"
+	if [ "$1" -eq 113 ]; then
+		echo "==> Loading the installed LaunchDaemon"
+		launchctl bootstrap system "$plist_dst"
+	else
+		echo "==> Restarting the installed agent"
+		launchctl kickstart -k "system/${label}"
+	fi
 }
 
 finish_install() {
@@ -284,11 +298,17 @@ if [ "$repair_broker" -eq 1 ]; then
 	daemon_status=0
 	daemon_definition="$(LC_ALL=C launchctl print "system/${label}" 2>/dev/null)" || daemon_status=$?
 	if [ "$daemon_status" -ne 113 ] || [ -e "$plist_dst" ] || [ -L "$plist_dst" ]; then
-		[ "$daemon_status" -eq 0 ] || repair_error "could not verify the loaded LaunchDaemon"
-		repair_installed_agent "$daemon_definition"
+		[ "$daemon_status" -eq 0 ] || [ "$daemon_status" -eq 113 ] ||
+			repair_error "could not verify the loaded LaunchDaemon"
+		repair_installed_agent "$daemon_status" "$daemon_definition"
 		finish_install
 		exit 0
 	fi
+	# Only a fresh install may use a caller token from a tokenless bundle.
+	if [ -n "${KANADE_INSTALL_FRESH_TOKEN:-}" ]; then
+		export KANADE_NATS_TOKEN="$KANADE_INSTALL_FRESH_TOKEN"
+	fi
+	unset KANADE_INSTALL_FRESH_TOKEN
 fi
 
 prepare_nats_user
@@ -308,10 +328,7 @@ prepare_nats_user
 # Both land in root-only 0600 files the agent reads (command-keys.json and
 # require-signed-commands) — local config, deliberately not something a NATS
 # message or the agent_config KV can change.
-# A browser-downloaded (or AirDropped) bundle carries the quarantine xattr,
-# which would block the bundled binary on first exec — and it is run below to
-# validate the keyring, before it is installed.
-xattr -d com.apple.quarantine "$bundle/bin/kanade-agent" 2>/dev/null || true
+prepare_bundled_agent
 case "${KANADE_REQUIRE_SIGNED_COMMANDS:-}" in
 	""|0|1) ;;
 	*) echo "KANADE_REQUIRE_SIGNED_COMMANDS must be 1 (enforce), 0 (stop enforcing) or unset (keep the current setting)" >&2; exit 1 ;;

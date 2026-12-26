@@ -45,13 +45,9 @@ pub(crate) fn update(installed: &Path, source: &Path, check_only: bool) -> Resul
         return Ok(());
     }
     if !valid_broker(current)
-        || !current.parse::<async_nats::ServerAddr>().is_ok_and(|addr| {
-            let host = addr.host().trim_matches(['[', ']']);
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
+        || !current
+            .parse::<async_nats::ServerAddr>()
+            .is_ok_and(|addr| kanade_shared::nats_client::broker_is_loopback(&addr))
     {
         return Err(Error::NotLoopback);
     }
@@ -106,8 +102,9 @@ fn parent(path: &Path) -> io::Result<&Path> {
 #[cfg(unix)]
 mod platform {
     use super::*;
-    use crate::native_install::fs::{Dir, Owner, RenameMode, Stat, sync_fd};
+    use crate::native_install::fs::{Dir, FileLock, Owner, RenameMode, Stat, sync_fd};
     use std::os::fd::AsRawFd;
+    use std::time::Duration;
 
     pub(super) struct Installed {
         pub(super) file: File,
@@ -153,6 +150,21 @@ mod platform {
                 // execute, set-ID, or group/other write bits on agent.toml.
                 Dir::set_new_metadata(&staged, self.original.mode & 0o644, owner)?;
                 sync_fd(staged.as_raw_fd())?;
+                // Serialize revalidation and rename across writers. Preflight
+                // never renames and must leave no new file behind.
+                let _lock = if check_only {
+                    None
+                } else {
+                    Some(
+                        FileLock::acquire(
+                            &self.dir,
+                            ".agent-broker.lock",
+                            Owner::current(),
+                            Duration::from_secs(10),
+                        )?
+                        .ok_or(io::ErrorKind::TimedOut)?,
+                    )
+                };
                 let (mut current, stat) = self.dir.open_read(&self.name)?;
                 if stat != self.original {
                     return Err(io::ErrorKind::InvalidData.into());

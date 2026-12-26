@@ -109,6 +109,35 @@ async fn changes_only_the_installed_broker_string() {
     );
 }
 
+#[tokio::test]
+async fn repairs_the_loopback_aliases_reported_by_the_connection_check() {
+    for host in ["localhost.", "[::ffff:127.0.0.1]"] {
+        let installed = OLD.replace("127.0.0.1", host);
+        let fixture = Fixture::new(&installed, NEW);
+        assert!(fixture.repair().await.status.success(), "{host}");
+        assert_eq!(fixture.contents(), NEW);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn competing_repairs_cannot_overwrite_the_winning_broker() {
+    let other_url = "nats://another-broker.example:4222";
+    let first = Fixture::new(OLD, NEW);
+    let second = Fixture::new(OLD, &NEW.replace(NEW_URL, other_url));
+    let (a, b) = tokio::join!(first.repair(), second.run(Some(&first.installed), false));
+    assert_ne!(a.status.success(), b.status.success());
+    let winner = if a.status.success() {
+        NEW_URL
+    } else {
+        other_url
+    };
+    assert_eq!(
+        first.contents(),
+        OLD.replace("nats://127.0.0.1:4222", winner)
+    );
+}
+
 #[test]
 fn installer_can_detect_repair_support_in_the_release_binary() {
     let exe = fs::read(env!("CARGO_BIN_EXE_kanade-agent")).unwrap();

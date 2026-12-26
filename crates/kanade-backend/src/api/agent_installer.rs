@@ -321,6 +321,8 @@ pub async fn installer(
         )
     })?;
 
+    check_broker_repair_support(&exe)?;
+
     // Archive assembly is CPU-bound (deflate/gzip over ~20 MB) — built in
     // a spawn_blocking closure below.
     //
@@ -888,6 +890,19 @@ fn check_version(version: &str) -> Result<(), (StatusCode, String)> {
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
+fn check_broker_repair_support(exe: &[u8]) -> Result<(), (StatusCode, String)> {
+    let flag = kanade_shared::agent_metadata::INSTALL_BROKER_FROM_FLAG.as_bytes();
+    if !exe.windows(flag.len()).any(|window| window == flag) {
+        return Err((
+            StatusCode::CONFLICT,
+            "the published agent for this platform cannot repair an installed broker; \
+             publish a newer agent with `kanade agent publish` and generate the installer again"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `agent.toml` with the loopback `nats_url` line rewritten to `nats_url`.
 ///
 /// The value goes into a TOML literal string (single quotes, no escape
@@ -1255,6 +1270,11 @@ fn render_install_sh(
     ));
     s.push_str("set -eu\n");
     s.push_str("cd \"$(dirname \"$0\")\"\n");
+    if nats_token.is_none() {
+        s.push_str("export KANADE_INSTALL_FRESH_TOKEN=\"${KANADE_NATS_TOKEN:-}\"\n");
+    } else {
+        s.push_str("unset KANADE_INSTALL_FRESH_TOKEN\n");
+    }
     s.push_str("unset KANADE_NATS_TOKEN KANADE_NATS_USER KANADE_NATS_PASSWORD\n");
     s.push_str("unset KANADE_NATS_URL KANADE_COMMAND_KEYS KANADE_REQUIRE_SIGNED_COMMANDS\n");
     if let Some(token) = nats_token {
@@ -2713,6 +2733,17 @@ function Start-Process {
     }
 
     #[test]
+    fn installer_rejects_a_release_with_only_connection_check_support() {
+        let old = b"\x7fELF\0check-connection\0";
+        let (status, message) = check_broker_repair_support(old).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(message.contains("kanade agent publish"));
+
+        let new = b"\x7fELF\0check-connection\0install-broker-from\0";
+        assert_eq!(check_broker_repair_support(new), Ok(()));
+    }
+
+    #[test]
     fn install_sh_exports_the_token_only_when_given() {
         let with = render_install_sh(
             Some("s3cret"),
@@ -2740,6 +2771,7 @@ function Start-Process {
             "setup-agent.sh",
             "a systemd service",
         );
+        assert!(without.contains("export KANADE_INSTALL_FRESH_TOKEN=\"${KANADE_NATS_TOKEN:-}\"\n"));
         assert!(without.contains("unset KANADE_NATS_TOKEN KANADE_NATS_USER KANADE_NATS_PASSWORD"));
         assert!(!without.contains("export KANADE_NATS_TOKEN="));
         assert!(without.ends_with("exec ./setup-agent.sh --repair-broker\n"));
@@ -3049,6 +3081,7 @@ function Start-Process {
              # Installs kanade-agent as a systemd service. Run as root (sudo).\n\
              set -eu\n\
              cd \"$(dirname \"$0\")\"\n\
+             unset KANADE_INSTALL_FRESH_TOKEN\n\
              unset KANADE_NATS_TOKEN KANADE_NATS_USER KANADE_NATS_PASSWORD\n\
              unset KANADE_NATS_URL KANADE_COMMAND_KEYS KANADE_REQUIRE_SIGNED_COMMANDS\n\
              export KANADE_NATS_TOKEN='tok'\n\

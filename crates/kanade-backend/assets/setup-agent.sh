@@ -242,6 +242,11 @@ if [ "$repair_broker" -eq 1 ]; then
 		finish_install
 		exit 0
 	fi
+	# Only a fresh install may use a caller token from a tokenless bundle.
+	if [ -n "${KANADE_INSTALL_FRESH_TOKEN:-}" ]; then
+		export KANADE_NATS_TOKEN="$KANADE_INSTALL_FRESH_TOKEN"
+	fi
+	unset KANADE_INSTALL_FRESH_TOKEN
 fi
 
 prepare_nats_user
