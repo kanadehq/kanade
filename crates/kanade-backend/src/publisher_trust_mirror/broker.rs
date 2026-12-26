@@ -83,7 +83,8 @@ where
         );
         let (candidate, root) = snapshot().await.context("take publication snapshot")?;
         let candidate_state = verify_candidate(&candidate, &root)?;
-        let acknowledged = compare_and_swap(client, 0, candidate_state.canonical_bytes()).await?;
+        let acknowledged =
+            compare_and_swap(client, epoch, 0, candidate_state.canonical_bytes()).await?;
         let (_, confirmed) = read_current(client, epoch).await?;
         let confirmed =
             confirmed.context("publisher trust initialization could not confirm current")?;
@@ -115,6 +116,7 @@ where
         }
         let min_revision = compare_and_swap(
             client,
+            epoch,
             current_value.revision,
             candidate_state.canonical_bytes(),
         )
@@ -146,29 +148,34 @@ fn verify_candidate(
         .map_err(|_| anyhow::anyhow!("local publication snapshot has invalid signed state"))
 }
 
+async fn read_stream_info(client: &Client, epoch: &mut StreamEpoch) -> Result<Info> {
+    let reply = client
+        .request(STREAM_INFO, Bytes::new())
+        .await
+        .map_err(|err| {
+            anyhow::anyhow!("publisher trust stream info request failed: {}", err.kind())
+        })?;
+    ensure!(
+        reply.status.is_none(),
+        "publisher trust stream info returned an invalid status"
+    );
+    let info = match serde_json::from_slice::<Response<Info>>(&reply.payload) {
+        Ok(Response::Ok(info)) => info,
+        Ok(Response::Err { error }) if error.error_code() == ErrorCode::STREAM_NOT_FOUND => {
+            bail!("publisher trust stream is missing")
+        }
+        Ok(Response::Err { .. }) => bail!("publisher trust stream info was rejected"),
+        Err(_) => bail!("publisher trust stream info is malformed"),
+    };
+    validate_stream(&info)?;
+    // Pin verified metadata even if GET or the rest of the cycle fails.
+    epoch.observe(&info)?;
+    Ok(info)
+}
+
 async fn read_current(client: &Client, epoch: &mut StreamEpoch) -> Result<(Info, Option<Current>)> {
     loop {
-        let reply = client
-            .request(STREAM_INFO, Bytes::new())
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!("publisher trust stream info request failed: {}", err.kind())
-            })?;
-        ensure!(
-            reply.status.is_none(),
-            "publisher trust stream info returned an invalid status"
-        );
-        let info = match serde_json::from_slice::<Response<Info>>(&reply.payload) {
-            Ok(Response::Ok(info)) => info,
-            Ok(Response::Err { error }) if error.error_code() == ErrorCode::STREAM_NOT_FOUND => {
-                bail!("publisher trust stream is missing")
-            }
-            Ok(Response::Err { .. }) => bail!("publisher trust stream info was rejected"),
-            Err(_) => bail!("publisher trust stream info is malformed"),
-        };
-        validate_stream(&info)?;
-        // Pin verified metadata even if GET or the rest of the cycle fails.
-        epoch.observe(&info)?;
+        let info = read_stream_info(client, epoch).await?;
         let reply = client
             .request(DIRECT_GET, Bytes::new())
             .await
@@ -325,7 +332,17 @@ fn parse_sequence(value: &str) -> Option<u64> {
 
 /// Return no revision when current must be verified again before drawing any
 /// conclusion about this send. The ACK deadline leaves room for that reread.
-async fn compare_and_swap(client: &Client, expected: u64, payload: &[u8]) -> Result<Option<u64>> {
+async fn compare_and_swap(
+    client: &Client,
+    epoch: &mut StreamEpoch,
+    expected: u64,
+    payload: &[u8],
+) -> Result<Option<u64>> {
+    // A replacement may reuse both the name and expected revision while
+    // the local snapshot runs. NATS cannot compare the creation time
+    // atomically with the publish; administrators must still quiesce
+    // writers before replacing a stream.
+    read_stream_info(client, epoch).await?;
     let mut headers = HeaderMap::new();
     let expected_header = expected.to_string();
     headers.insert(NATS_EXPECTED_STREAM, STREAM);

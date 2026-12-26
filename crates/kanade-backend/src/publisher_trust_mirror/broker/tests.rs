@@ -442,6 +442,60 @@ async fn stream_recreation_is_refused_across_failed_cycles_and_reconnect() {
 
 #[tokio::test]
 #[ignore = "requires nats-server 2.14.3 in PATH"]
+async fn replacement_during_snapshot_is_not_written_by_update_or_init() {
+    let (client, _broker) = broker().await;
+    let js = async_nats::jetstream::new(client.clone());
+    for initialize in [false, true] {
+        stream(&client).await;
+        if !initialize {
+            assert_eq!(
+                put(&client, baseline(7).0.canonical_bytes, HeaderMap::new()).await,
+                1
+            );
+        }
+
+        let (replacement, root) = baseline(10);
+        let result = run(&client, initialize, async || {
+            // Reuse the exact stream name and expected revision, but not the
+            // stream incarnation. Ordinary CAS headers alone accept this.
+            js.delete_stream(STREAM).await.unwrap();
+            stream(&client).await;
+            if !initialize {
+                assert_eq!(
+                    put(
+                        &client,
+                        replacement.canonical_bytes.clone(),
+                        HeaderMap::new()
+                    )
+                    .await,
+                    1
+                );
+            }
+            Ok(baseline(8))
+        })
+        .await;
+        reject(result, "stream was replaced");
+
+        let (info, current) = read_current(&client, &mut StreamEpoch::default())
+            .await
+            .unwrap();
+        if initialize {
+            assert!(current.is_none(), "initialization wrote to the replacement");
+            assert_eq!(info.state.last_sequence, 0);
+        } else {
+            let current = current.unwrap();
+            assert_eq!(current.revision, 1);
+            assert_eq!(
+                current.verify(&root).unwrap().digest_hex(),
+                replacement.digest
+            );
+        }
+        js.delete_stream(STREAM).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server 2.14.3 in PATH"]
 async fn never_repairs_malformed_oversize_tombstone_or_deleted_current() {
     let (client, _broker) = broker().await;
     let mut stream = stream(&client).await;
