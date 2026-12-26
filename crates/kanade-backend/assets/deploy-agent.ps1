@@ -146,6 +146,7 @@ param(
     [switch]$ForceConfig,
     [switch]$Recreate,
     [switch]$NoStart,
+    [switch]$RepairBroker,
     [string]$NatsToken   = '',
     [string]$NatsUser    = '',
     [string]$NatsPassword = '',
@@ -283,6 +284,189 @@ function Invoke-KanadeConnectionCheck {
     }
 }
 
+function Invoke-KanadeAgentStartAndCheck {
+    param([string]$Name, [string]$ExePath, [string]$ConfigPath)
+
+    Write-Host "Starting $Name"
+    Start-Service -Name $Name
+    (Get-Service -Name $Name).WaitForStatus('Running', '00:00:30')
+    Write-Host "Checking the installed agent's broker connection"
+    try { Add-Content -LiteralPath (Join-Path $PSScriptRoot 'install-stage') -Value 'connection_check' -ErrorAction Stop } catch { }
+    $check = Invoke-KanadeConnectionCheck -ExePath $ExePath -ConfigPath $ConfigPath
+    if ($check.code -ne 0) {
+        $checkKind = switch ($check.code) {
+            3 { 'configuration_error' }
+            4 { 'authentication_failed' }
+            default { 'connection_failed' }
+        }
+        try { Set-Content -LiteralPath (Join-Path $PSScriptRoot 'install-diagnostic') -Value $check.diagnostic -Encoding ascii -ErrorAction Stop } catch { }
+        try { Set-Content -LiteralPath (Join-Path $PSScriptRoot 'install-error-kind') -Value $checkKind -Encoding ascii -ErrorAction Stop } catch { }
+        try { Add-Content -LiteralPath (Join-Path $PSScriptRoot 'install.log') -Value ("install failed: " + $checkKind) -ErrorAction Stop } catch { }
+        Write-Host "Agent connection check failed: $checkKind."
+        return $check.code
+    }
+    Write-Host 'Authenticated broker connection succeeded (not backend registration).'
+    return 0
+}
+
+function Assert-KanadeBrokerRepairService {
+    param($Service, [string]$ExePath, [string]$ConfigPath)
+
+    $canonical = "`"$ExePath`" --config `"$ConfigPath`""
+    if ($Service.StartName -ne 'LocalSystem' -or $Service.ServiceType -ne 'Own Process' -or
+        $Service.PathName -cne $canonical) {
+        throw 'Broker repair requires the canonical KanadeAgent service registration.'
+    }
+}
+
+function Assert-KanadeBrokerRepairPath {
+    param([string]$Path)
+
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer) { throw 'Canonical agent file is missing.' }
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw 'The canonical agent file must not redirect to a different file.'
+    }
+    for ($parent = $item.Directory; $parent; $parent = $parent.Parent) {
+        if ($parent.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw 'The canonical agent path must not redirect to a different location.'
+        }
+    }
+}
+
+function Get-KanadeRepairRegistryString {
+    param([Microsoft.Win32.RegistryKey]$Key, [string]$Name)
+
+    if (-not $Key) { return }
+    $value = $Key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($null -ne $value -and $Key.GetValueKind($Name) -ne 'String') {
+        throw 'Unexpected agent registry value type.'
+    }
+    $value
+}
+
+function Get-KanadeBrokerFallbackNames {
+    param([hashtable]$Installed, [hashtable]$Expected)
+
+    if (-not ($Expected.NatsToken -or ($Expected.NatsUser -and $Expected.NatsPassword))) {
+        throw 'Broker repair requires explicitly provisioned NATS credentials.'
+    }
+    foreach ($name in 'NatsToken', 'NatsUser', 'NatsPassword') {
+        if (-not [string]::Equals([string]$Installed[$name], [string]$Expected[$name], [StringComparison]::Ordinal)) {
+            throw 'The installed NATS credentials do not match this installer.'
+        }
+        if (-not $Expected[$name]) { 'KANADE_NATS_' + $name.Substring(4).ToUpperInvariant() }
+    }
+}
+
+function Assert-KanadeBrokerServiceEnvironment {
+    param([string[]]$Environment, [string[]]$Fallbacks)
+
+    foreach ($entry in $Environment) {
+        if (($entry -split '=', 2)[0] -in $Fallbacks) {
+            throw 'Service environment supplies an unprovisioned NATS credential.'
+        }
+    }
+}
+
+function Assert-KanadeBrokerRepairProvisioning {
+    param([hashtable]$Expected, [string]$RequestedKeys, [bool]$RequireSigned)
+
+    $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+        [Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    $agent = $null
+    $service = $null
+    try {
+        $agent = $root.OpenSubKey('SOFTWARE\kanade\agent')
+        $installed = @{}
+        foreach ($name in $Expected.Keys) {
+            $installed[$name] = Get-KanadeRepairRegistryString -Key $agent -Name $name
+        }
+        $fallbacks = @(Get-KanadeBrokerFallbackNames -Installed $installed -Expected $Expected)
+        if ($fallbacks.Count) {
+            $service = $root.OpenSubKey('SYSTEM\CurrentControlSet\Services\KanadeAgent')
+            if (-not $service) { throw 'Service registration is unavailable.' }
+            $environment = $service.GetValue('Environment', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($null -ne $environment -and $service.GetValueKind('Environment') -ne 'MultiString') {
+                throw 'Unexpected service environment type.'
+            }
+            Assert-KanadeBrokerServiceEnvironment -Environment $environment -Fallbacks $fallbacks
+            foreach ($name in $fallbacks) {
+                foreach ($path in @(
+                    'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+                    'HKEY_USERS\S-1-5-18\Environment', 'HKEY_USERS\S-1-5-18\Volatile Environment',
+                    'HKEY_USERS\.DEFAULT\Environment', 'HKEY_USERS\.DEFAULT\Volatile Environment'
+                )) {
+                    if ($null -ne [Microsoft.Win32.Registry]::GetValue($path, $name, $null)) {
+                        throw 'System environment supplies an unprovisioned NATS credential.'
+                    }
+                }
+            }
+        }
+
+        if ($RequestedKeys -or $RequireSigned) {
+            $ring = Get-KanadeRepairRegistryString -Key $agent -Name 'CommandKeys'
+            if ($RequestedKeys -and $ring -cne $RequestedKeys.Trim()) {
+                throw 'The installed command-signing keyring does not match this installer.'
+            }
+            Assert-KanadeCommandKeyring -Json $ring
+        }
+        if ($RequireSigned) {
+            $enforce = Get-KanadeRepairRegistryString -Key $agent -Name 'RequireSignedCommands'
+            if (-not $enforce -or $enforce.Trim() -notin @('1', 'true', 'yes')) {
+                throw 'The installed agent does not require signed commands.'
+            }
+        }
+    } finally {
+        if ($service) { $service.Dispose() }
+        if ($agent) { $agent.Dispose() }
+        $root.Dispose()
+    }
+}
+
+# Use the bundled editor even when the installed binary predates broker repair.
+# Its output is private: diagnostics from this operation are fixed installer codes.
+function Invoke-KanadeBrokerEditor {
+    param([string]$ExePath, [string]$ConfigPath, [string]$SourceConfigPath)
+
+    try {
+        & $ExePath --config $ConfigPath --install-broker-from $SourceConfigPath *> $null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-KanadeBrokerRepair {
+    param($Service, [string]$ExePath, [string]$ConfigPath, [string]$EditorPath,
+          [string]$SourceConfigPath, [hashtable]$Expected, [string]$RequestedKeys, [bool]$RequireSigned)
+
+    try {
+        Assert-KanadeBrokerRepairService -Service $Service -ExePath $ExePath -ConfigPath $ConfigPath
+        Assert-KanadeBrokerRepairPath -Path $ExePath
+        Assert-KanadeBrokerRepairPath -Path $ConfigPath
+        Assert-KanadeBrokerRepairProvisioning -Expected $Expected -RequestedKeys $RequestedKeys -RequireSigned $RequireSigned
+    } catch {
+        Write-Host 'Broker repair requires the existing canonical service, config and matching provisioned credentials and signing settings. Nothing was changed.'
+        return 3
+    }
+
+    if (-not (Invoke-KanadeBrokerEditor -ExePath $EditorPath -ConfigPath $ConfigPath -SourceConfigPath $SourceConfigPath)) {
+        Write-Host 'Broker repair refused or could not edit the installed agent config.'
+        return 3
+    }
+
+    # A retry must restart even when the URL already matches: the previous
+    # installer may have exited after the edit but before the service start.
+    try { Add-Content -LiteralPath (Join-Path $PSScriptRoot 'install-stage') -Value 'service_start' -ErrorAction Stop } catch { }
+    $svc = Get-Service -Name 'KanadeAgent'
+    if ($svc.Status -ne 'Stopped') {
+        Stop-Service -InputObject $svc
+        $svc.WaitForStatus('Stopped', '00:00:30')
+    }
+    Invoke-KanadeAgentStartAndCheck -Name 'KanadeAgent' -ExePath $ExePath -ConfigPath $ConfigPath
+}
+
 # Both halves of the per-role NATS user or neither. Called before anything on
 # the machine is touched, so a half pair fails the run with the old install
 # still in place. The message names the parameters, never the values.
@@ -324,6 +508,51 @@ function Assert-KanadeCommandKeys {
     }
 }
 
+function Assert-KanadeCommandKeyring {
+    param([string]$Json)
+
+    $trimmed = $Json.Trim()
+    if (-not $trimmed.StartsWith('[')) {
+        throw 'CommandKeys must be a JSON ARRAY of entries, even for a single key.'
+    }
+    try {
+        # Assign before wrapping to enumerate arrays correctly in PowerShell 5.1.
+        $parsed = ConvertFrom-Json -InputObject $trimmed
+    } catch {
+        throw 'CommandKeys is not valid JSON.'
+    }
+    $entries = @($parsed)
+    if (-not $entries.Count) {
+        throw 'CommandKeys is an empty array — that provisions no keys at all. Omit the parameter if that is what you meant.'
+    }
+    foreach ($e in $entries) {
+        if ($e.kid -isnot [string] -or $e.public_key -isnot [string]) {
+            throw "Every CommandKeys entry needs STRING 'kid' and 'public_key' (quote them)."
+        }
+        if ([string]::IsNullOrWhiteSpace($e.kid) -or [string]::IsNullOrWhiteSpace($e.public_key)) {
+            throw "Every CommandKeys entry needs a non-empty 'kid' and 'public_key'."
+        }
+        if ($null -ne $e.label -and $e.label -isnot [string]) {
+            throw "CommandKeys entry '$($e.kid)' has a non-string 'label'."
+        }
+        if ($null -ne $e.max_age_secs -and $e.max_age_secs -isnot [int] -and $e.max_age_secs -isnot [long]) {
+            throw "CommandKeys entry '$($e.kid)' has a non-numeric 'max_age_secs' (do not quote it)."
+        }
+        if ($null -ne $e.max_age_secs -and $e.max_age_secs -le 0) {
+            throw "CommandKeys entry '$($e.kid)' needs a positive 'max_age_secs'."
+        }
+        if ($e.PSObject.Properties['audit_every_use'] -and $e.audit_every_use -isnot [bool]) {
+            throw "CommandKeys entry '$($e.kid)' has a non-boolean 'audit_every_use'."
+        }
+    }
+    Assert-KanadeCommandKeys -Entries $entries
+
+    $dupes = @($entries | Group-Object -Property kid | Where-Object { $_.Count -gt 1 })
+    if ($dupes.Count) {
+        throw "CommandKeys lists these ids more than once: $($dupes.Name -join ', '). Two different keys must never share an id."
+    }
+}
+
 Assert-KanadeNatsUserPair -User $NatsUser -Password $NatsPassword
 
 # Key material is checked this early too, so a mistyped public_key fails the run
@@ -355,6 +584,50 @@ if (-not (Test-Path $exeSrc)) {
 }
 if (-not (Test-Path $configSrc)) {
     throw [System.IO.FileNotFoundException]::new("Required agent config is missing")
+}
+
+$installerMutex = $null
+$ownsInstallerMutex = $false
+try {
+if ($RepairBroker) {
+    $installerMutex = [System.Threading.Mutex]::new($false, 'Global\KanadeAgentInstaller')
+    try {
+        $ownsInstallerMutex = $installerMutex.WaitOne([TimeSpan]::FromSeconds(30))
+    } catch [System.Threading.AbandonedMutexException] {
+        $ownsInstallerMutex = $true
+    }
+    if (-not $ownsInstallerMutex) { throw 'Another Kanade agent installer is running.' }
+
+    if (-not $NoStart) {
+        if ($ServiceName -ne 'KanadeAgent' -or $ForceConfig -or $Recreate) {
+            throw 'Broker repair requires the default service and cannot be combined with -ForceConfig or -Recreate.'
+        }
+        # Query SCM through Win32_Service, including for a stopped service.
+        # Query errors must not be treated as permission to reinstall.
+        $managed = Get-CimInstance -ClassName Win32_Service -Filter "Name = 'KanadeAgent'" -ErrorAction Stop
+        if ($managed) {
+            # The archive's child may inherit caller environment overrides;
+            # use system locations, not the caller's ProgramFiles/ProgramData.
+            $native = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+                [Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+            try {
+                $windows = $native.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion')
+                try { $programFiles = $windows.GetValue('ProgramFilesDir') }
+                finally { $windows.Dispose() }
+            } finally { $native.Dispose() }
+            $programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+            $repairExe = Join-Path $programFiles "Kanade\$exeName"
+            $repairConfig = Join-Path $programData "Kanade\config\$configName"
+            $code = Invoke-KanadeBrokerRepair -Service $managed -ExePath $repairExe -ConfigPath $repairConfig `
+                -EditorPath $exeSrc -SourceConfigPath $configSrc `
+                -Expected @{ NatsToken = $NatsToken; NatsUser = $NatsUser; NatsPassword = $NatsPassword } `
+                -RequestedKeys $CommandKeys -RequireSigned ([bool]$RequireSignedCommands)
+            if ($code -eq 3) {
+                try { Set-Content -LiteralPath (Join-Path $PSScriptRoot 'install-error-kind') -Value 'configuration_error' -Encoding ascii -ErrorAction Stop } catch { }
+            }
+            exit $code
+        }
+    }
 }
 
 # Stop the existing service first so the on-disk exe isn't locked.
@@ -422,83 +695,8 @@ if ($NatsUser) {
 # updates a ring that already exists. This is the entry that makes a newly
 # kitted machine start out trusted rather than needing someone to remember.
 if ($CommandKeys) {
-    # Validated before writing, because every way this can be wrong is
-    # silent later. A malformed ring leaves the agent holding nothing, which
-    # reads as "not provisioned yet" -- and at stage 3 that machine rejects
-    # every command it is sent, including the one that would fix it.
-    $trimmed = $CommandKeys.Trim()
-    if (-not $trimmed.StartsWith('[')) {
-        throw "CommandKeys must be a JSON ARRAY of entries, even for a single key. Got: $($trimmed.Substring(0, [Math]::Min(40, $trimmed.Length)))..."
-    }
-    try {
-        # Assign FIRST, then wrap. `@($x | ConvertFrom-Json)` looks equivalent
-        # and is not: on Windows PowerShell 5.1 -- which is what runs in
-        # production -- that form collapses the whole array into ONE element,
-        # so a two-key ring counts as one and the duplicate check below never
-        # sees a second entry to compare. Measured: 5.1 gives 1, pwsh 7 gives
-        # 2, and `-InputObject` inside `@()` is no better. Assigning
-        # materialises a real Object[], and `@()` on that is identity.
-        $parsed = ConvertFrom-Json -InputObject $trimmed
-    } catch {
-        throw "CommandKeys is not valid JSON: $($_.Exception.Message)"
-    }
-    $entries = @($parsed)
-    if ($entries.Count -eq 0) {
-        throw 'CommandKeys is an empty array — that provisions no keys at all. Omit the parameter if that is what you meant.'
-    }
-    foreach ($e in $entries) {
-        # Types are checked, not just presence. `IsNullOrWhiteSpace` coerces
-        # its argument, so an unquoted `"kid": 20260728` reads as the non-empty
-        # string "20260728" here and sails through — while the agent, whose
-        # `KeyEntry.kid` is a `String`, rejects the JSON number outright. That
-        # would push the discovery from "installing one machine" to "the ring
-        # is already on the fleet", which is the whole thing this block exists
-        # to prevent. Same for a bare `true` or an object where a string
-        # belongs. (A non-object element, e.g. `["kid1","kid2"]`, yields $null
-        # for these properties in non-strict mode, so it lands here too rather
-        # than raising a .NET error — measured on 5.1 and pwsh 7.)
-        if ($e.kid -isnot [string] -or $e.public_key -isnot [string]) {
-            throw "every CommandKeys entry needs STRING 'kid' and 'public_key' (quote them); got: $($e | ConvertTo-Json -Compress)"
-        }
-        if ([string]::IsNullOrWhiteSpace($e.kid) -or [string]::IsNullOrWhiteSpace($e.public_key)) {
-            throw "every CommandKeys entry needs a non-empty 'kid' and 'public_key'; got: $($e | ConvertTo-Json -Compress)"
-        }
-        if ($null -ne $e.label -and $e.label -isnot [string]) {
-            throw "CommandKeys entry '$($e.kid)' has a non-string 'label'; got: $($e | ConvertTo-Json -Compress)"
-        }
-        # `max_age_secs` is what makes the agent treat an entry as break-glass
-        # at all, so a quoted "900" silently demoting it to an ordinary
-        # unbounded key is exactly the mistake worth catching before the fleet
-        # has it.
-        if ($null -ne $e.max_age_secs -and $e.max_age_secs -isnot [int] -and $e.max_age_secs -isnot [long]) {
-            throw "CommandKeys entry '$($e.kid)' has a non-numeric 'max_age_secs' (do not quote it); got: $($e | ConvertTo-Json -Compress)"
-        }
-        # A zero window bricks the key silently. The agent turns any present
-        # `max_age_secs` into a break-glass policy, and `Duration::from_secs(0)`
-        # makes `verify` reject every signature whose age is not exactly zero —
-        # so the entry looks provisioned, reports nothing wrong, and fails the
-        # first time someone reaches for it, which is during an incident. A
-        # negative value is refused by the agent's `Option<u64>` instead, but
-        # only after the ring has been distributed. `kanade command-key
-        # break-glass` already refuses `--max-age-mins 0`; this is the same
-        # guard on the path that takes hand-authored input.
-        if ($null -ne $e.max_age_secs -and $e.max_age_secs -le 0) {
-            throw "CommandKeys entry '$($e.kid)' has max_age_secs = $($e.max_age_secs). A non-positive window rejects every signature made with the key. Pick a window a human can act inside."
-        }
-    }
-    Assert-KanadeCommandKeys -Entries $entries
-
-    # The agent keys its ring by id, so a repeat would silently drop one key
-    # and every command signed by it would stop verifying with nothing to
-    # explain it. `parse_keyring` refuses such a ring outright; catching it
-    # here means the operator finds out while installing one machine rather
-    # than after distributing to the fleet.
-    $dupes = @($entries | Group-Object -Property kid | Where-Object { $_.Count -gt 1 })
-    if ($dupes.Count) {
-        throw "CommandKeys lists these ids more than once: $($dupes.Name -join ', '). Two different keys must never share an id."
-    }
-
-    Set-KanadeRegistrySecret -Subkey 'agent' -ValueName 'CommandKeys' -Value $trimmed
+    Assert-KanadeCommandKeyring -Json $CommandKeys
+    Set-KanadeRegistrySecret -Subkey 'agent' -ValueName 'CommandKeys' -Value $CommandKeys.Trim()
 
     # Read back rather than echoing the input: the point is what this machine
     # actually holds, and a report that repeats its argument proves nothing.
@@ -625,29 +823,9 @@ if ($LASTEXITCODE -ne 0) { throw "sc.exe failure failed (exit $LASTEXITCODE)" }
 if ($LASTEXITCODE -ne 0) { throw "sc.exe failureflag failed (exit $LASTEXITCODE)" }
 
 if (-not $NoStart) {
-    Write-Host "Starting $ServiceName"
     try { Add-Content -LiteralPath (Join-Path $PSScriptRoot 'install-stage') -Value 'service_start' -ErrorAction Stop } catch { }
-    Start-Service -Name $ServiceName
-    (Get-Service -Name $ServiceName).WaitForStatus('Running', '00:00:30')
-    Write-Host "Checking the installed agent's broker connection"
-    try { Add-Content -LiteralPath (Join-Path $PSScriptRoot 'install-stage') -Value 'connection_check' -ErrorAction Stop } catch { }
-    $check = Invoke-KanadeConnectionCheck -ExePath $exeDst -ConfigPath $configDst
-    $checkCode = $check.code
-    if ($checkCode -ne 0) {
-        $checkKind = switch ($checkCode) {
-            3 { 'configuration_error' }
-            4 { 'authentication_failed' }
-            default { 'connection_failed' }
-        }
-        try { Set-Content -LiteralPath (Join-Path $PSScriptRoot 'install-diagnostic') -Value $check.diagnostic -Encoding ascii -ErrorAction Stop } catch { }
-        try { Set-Content -LiteralPath (Join-Path $PSScriptRoot 'install-error-kind') -Value $checkKind -Encoding ascii -ErrorAction Stop } catch { }
-        try { Add-Content -LiteralPath (Join-Path $PSScriptRoot 'install.log') -Value ("install failed: " + $checkKind) -ErrorAction Stop } catch { }
-        Write-Host "Agent connection check failed: $checkKind."
-        # Do not throw: the outer installer must retain the child's exit code,
-        # including an older binary's unsupported-flag failure.
-        exit $checkCode
-    }
-    Write-Host 'Authenticated broker connection succeeded (not backend registration).'
+    $checkCode = Invoke-KanadeAgentStartAndCheck -Name $ServiceName -ExePath $exeDst -ConfigPath $configDst
+    if ($checkCode) { exit $checkCode }
 } else {
     Write-Host 'Staging only (-NoStart): service start and connection check skipped.'
 }
@@ -656,3 +834,7 @@ Write-Host ''
 Write-Host "Installed bin: $exeDst"
 Write-Host "Runtime root:  $dataRoot"
 & $exeDst --version
+} finally {
+    if ($ownsInstallerMutex) { $installerMutex.ReleaseMutex() }
+    if ($installerMutex) { $installerMutex.Dispose() }
+}

@@ -58,7 +58,7 @@
 //!     `KANADE_COMMAND_KEYS` when this backend signs commands and
 //!     `KANADE_REQUIRE_SIGNED_COMMANDS=1` when the require-signed-commands
 //!     setting is on and there is a key to back it, then
-//!     `exec ./setup-agent.sh`. `KANADE_NATS_URL` is deliberately NOT
+//!     `exec ./setup-agent.sh --repair-broker`. `KANADE_NATS_URL` is deliberately NOT
 //!     exported — the baked agent.toml already carries it.
 //!   * `README.txt` — extract + `sudo ./install.sh` instructions, with
 //!     the same command-signing / enforcement note the Windows ZIP carries.
@@ -976,7 +976,7 @@ fn render_install_ps1(
     command_keys: Option<&str>,
     require_signed_commands: bool,
 ) -> String {
-    let mut args = String::new();
+    let mut args = String::from(" -RepairBroker");
     if let Some(token) = nats_token {
         args.push_str(&format!(" -NatsToken {}", ps_quote(token)));
     }
@@ -1255,6 +1255,8 @@ fn render_install_sh(
     ));
     s.push_str("set -eu\n");
     s.push_str("cd \"$(dirname \"$0\")\"\n");
+    s.push_str("unset KANADE_NATS_TOKEN KANADE_NATS_USER KANADE_NATS_PASSWORD\n");
+    s.push_str("unset KANADE_NATS_URL KANADE_COMMAND_KEYS KANADE_REQUIRE_SIGNED_COMMANDS\n");
     if let Some(token) = nats_token {
         s.push_str(&format!("export KANADE_NATS_TOKEN={}\n", sh_quote(token)));
     }
@@ -1274,7 +1276,7 @@ fn render_install_sh(
     if require_signed_commands {
         s.push_str("export KANADE_REQUIRE_SIGNED_COMMANDS=1\n");
     }
-    s.push_str(&format!("exec ./{setup_script}\n"));
+    s.push_str(&format!("exec ./{setup_script} --repair-broker\n"));
     s
 }
 
@@ -2724,7 +2726,7 @@ function Start-Process {
         assert!(with.starts_with("#!/bin/sh\n"));
         assert!(with.contains("set -eu\n"));
         assert!(with.contains("export KANADE_NATS_TOKEN='s3cret'\n"));
-        assert!(with.ends_with("exec ./setup-agent.sh\n"));
+        assert!(with.ends_with("exec ./setup-agent.sh --repair-broker\n"));
         // No url export — the baked agent.toml carries it (setup-agent.sh
         // only overrides when KANADE_NATS_URL is set).
         assert!(!with.contains("KANADE_NATS_URL"));
@@ -2739,8 +2741,9 @@ function Start-Process {
             "setup-agent.sh",
             "a systemd service",
         );
-        assert!(!without.contains("KANADE_NATS_TOKEN"));
-        assert!(without.ends_with("exec ./setup-agent.sh\n"));
+        assert!(without.contains("unset KANADE_NATS_TOKEN KANADE_NATS_USER KANADE_NATS_PASSWORD"));
+        assert!(!without.contains("export KANADE_NATS_TOKEN="));
+        assert!(without.ends_with("exec ./setup-agent.sh --repair-broker\n"));
     }
 
     #[test]
@@ -3026,12 +3029,12 @@ function Start-Process {
             "export KANADE_NATS_TOKEN='tok'\n\
              export KANADE_NATS_USER='svc agent'\n\
              export KANADE_NATS_PASSWORD='it'\\''s a \"$pw\" \\ `x`'\n\
-             exec ./setup-agent.sh\n"
+             exec ./setup-agent.sh --repair-broker\n"
         ));
     }
 
     #[test]
-    fn install_sh_without_a_pair_is_byte_for_byte_the_old_output() {
+    fn install_sh_without_a_pair_clears_ambient_credentials() {
         let out = render_install_sh(
             Some("tok"),
             None,
@@ -3047,10 +3050,12 @@ function Start-Process {
              # Installs kanade-agent as a systemd service. Run as root (sudo).\n\
              set -eu\n\
              cd \"$(dirname \"$0\")\"\n\
+             unset KANADE_NATS_TOKEN KANADE_NATS_USER KANADE_NATS_PASSWORD\n\
+             unset KANADE_NATS_URL KANADE_COMMAND_KEYS KANADE_REQUIRE_SIGNED_COMMANDS\n\
              export KANADE_NATS_TOKEN='tok'\n\
              export KANADE_COMMAND_KEYS='[1]'\n\
              export KANADE_REQUIRE_SIGNED_COMMANDS=1\n\
-             exec ./setup-agent.sh\n"
+             exec ./setup-agent.sh --repair-broker\n"
         );
     }
 
@@ -3077,7 +3082,7 @@ function Start-Process {
             let sh = String::from_utf8(with["install.sh"].1.clone()).unwrap();
             assert!(sh.contains("export KANADE_NATS_TOKEN='tok'\n"));
             assert!(sh.contains("export KANADE_NATS_USER='svc agent'\n"));
-            assert!(sh.contains(&format!("exec ./{setup}\n")));
+            assert!(sh.contains(&format!("exec ./{setup} --repair-broker\n")));
             let readme = String::from_utf8(with["README.txt"].1.clone()).unwrap();
             assert!(readme.contains("NATS user and password"));
             assert!(!readme.contains("svc agent") && !readme.contains("$pw"));
@@ -3086,7 +3091,8 @@ function Start-Process {
             // No pair → README and install.sh carry no trace of one.
             let without = build(None);
             let sh = String::from_utf8(without["install.sh"].1.clone()).unwrap();
-            assert!(!sh.contains("KANADE_NATS_USER") && !sh.contains("KANADE_NATS_PASSWORD"));
+            assert!(!sh.contains("export KANADE_NATS_USER="));
+            assert!(!sh.contains("export KANADE_NATS_PASSWORD="));
             let readme = String::from_utf8(without["README.txt"].1.clone()).unwrap();
             assert!(!readme.contains("NATS user"));
             assert!(

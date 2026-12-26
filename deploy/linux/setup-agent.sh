@@ -34,6 +34,13 @@
 # the service so a re-deploy actually swaps the running binary.
 set -euo pipefail
 
+repair_broker=0
+case "$#:$*" in
+	0:) ;;
+	1:--repair-broker) repair_broker=1 ;;
+	*) echo "usage: bash setup-agent.sh [--repair-broker]" >&2; exit 1 ;;
+esac
+
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 
 # The bundle root is this script's directory. Everything is installed
@@ -84,8 +91,160 @@ prepare_nats_user() {
 	nats_user_lines="KANADE_NATS_USER=\"$(env_quote "$nats_user")\"
 KANADE_NATS_PASSWORD=\"$(env_quote "$nats_pass")\""
 }
-prepare_nats_user
 # <<< nats-user
+
+agent_config=/etc/kanade/agent.toml
+keys_file=/etc/kanade/command-keys.json
+enforce_file=/etc/kanade/require-signed-commands
+unit=kanade-agent.service
+
+repair_error() {
+	printf 'Cannot repair the installed agent broker: %s.\n' "$1" >&2
+	exit 1
+}
+
+root_controlled() {
+	local metadata mode
+	[ ! -L "$1" ] && metadata="$(stat -c '%u %a' -- "$1")" || return 1
+	[[ "$metadata" =~ ^0\ ([0-7]{3,4})$ ]] || return 1
+	mode="${BASH_REMATCH[1]}"
+	(( (8#$mode & 022) == 0 ))
+}
+
+repair_credentials_match() {
+	local LC_ALL=C token="${KANADE_NATS_TOKEN:-}"
+	# For the unquoted token emitted by this installer, systemd interprets
+	# backslashes and quotes at the beginning, and trims edge whitespace.
+	# Refuse ambiguous values rather than comparing their raw spelling.
+	case "$token" in
+		''|[[:space:]]*|*[[:space:]]|*[![:print:]]*|"'"*|'"'*|*'\'*) return 1 ;;
+	esac
+	case "$nats_user$nats_pass" in *[![:print:]]*) return 1 ;; esac
+	{ [ -n "$nats_user" ] && [ -n "$nats_pass" ]; } ||
+		{ [ -z "$nats_user" ] && [ -z "$nats_pass" ]; } || return 1
+	[ -f "$agent_env" ] && [ "$(stat -c '%u %a' -- "$agent_env")" = '0 600' ] &&
+		root_controlled "$agent_env" || return 1
+	# Exact canonical serialization excludes extra assignments, duplicates,
+	# continuations and hidden bytes without sourcing a secret file.
+	cmp -s "$agent_env" <(
+		printf 'KANADE_NATS_TOKEN=%s\n' "$token"
+		if [ -n "$nats_user" ]; then
+			printf 'KANADE_NATS_USER="%s"\nKANADE_NATS_PASSWORD="%s"\n' \
+				"$(env_quote "$nats_user")" "$(env_quote "$nats_pass")"
+		fi
+	)
+}
+
+repair_unit_matches() {
+	local settings manager_env property
+	root_controlled /etc/systemd/system &&
+		cmp -s "/etc/systemd/system/$unit" "$bundle/systemd/$unit" &&
+		root_controlled "/etc/systemd/system/$unit" || return 1
+	settings="$(systemctl show --all \
+		-p FragmentPath -p NeedDaemonReload -p DropInPaths -p Environment \
+		-p EnvironmentFiles -p PassEnvironment -p UnsetEnvironment -p ExecStartEx \
+		"$unit" 2>/dev/null)" || return 1
+	settings=$'\n'"$settings"$'\n'
+	for property in "FragmentPath=/etc/systemd/system/$unit" NeedDaemonReload=no \
+		'DropInPaths=' 'PassEnvironment=' 'UnsetEnvironment=' \
+		"Environment=KANADE_AGENT_CONFIG=$agent_config KANADE_AGENT_DATA_DIR=/var/lib/kanade-agent" \
+		"EnvironmentFiles=$agent_env (ignore_errors=no)"; do
+		[[ "$settings" == *$'\n'"$property"$'\n'* ]] || return 1
+	done
+	[[ "$settings" == *$'\nExecStartEx={ path=/usr/local/bin/kanade-agent ; argv[]=/usr/local/bin/kanade-agent ; flags= ; '* ]] ||
+		return 1
+	# In particular, a manager credential must not supply an absent pair.
+	manager_env="$(systemctl show-environment 2>/dev/null)" || return 1
+	while IFS= read -r property; do
+		case "$property" in ''|LANG=*|LANGUAGE=*|LC_*=*|PATH=*) ;; *) return 1 ;; esac
+	done <<< "$manager_env"
+}
+
+repair_signing_matches() {
+	if [ -n "${KANADE_COMMAND_KEYS:-}" ] || [ "${KANADE_REQUIRE_SIGNED_COMMANDS:-}" = 1 ]; then
+		[ -f "$keys_file" ] && root_controlled "$keys_file" &&
+			"$bundle/bin/kanade-agent" --check-command-keys "$keys_file" >/dev/null 2>&1 || return 1
+	fi
+	if [ -n "${KANADE_COMMAND_KEYS:-}" ]; then
+		cmp -s "$keys_file" <(printf '%s\n' "$KANADE_COMMAND_KEYS") || return 1
+	fi
+	case "${KANADE_REQUIRE_SIGNED_COMMANDS:-}" in
+		'') ;;
+		0) [ ! -e "$enforce_file" ] && [ ! -L "$enforce_file" ] || return 1 ;;
+		1) [ -f "$enforce_file" ] && root_controlled "$enforce_file" &&
+			cmp -s "$enforce_file" <(printf '1\n') || return 1 ;;
+		*) return 1 ;;
+	esac
+}
+
+repair_installed_agent() {
+	[ -z "${KANADE_NATS_URL:-}" ] ||
+		repair_error "use the managed bundle's broker address, not KANADE_NATS_URL"
+	[ -d /etc/kanade ] && root_controlled /etc/kanade &&
+		[ -f "$agent_config" ] && root_controlled "$agent_config" &&
+		root_controlled /usr/local && root_controlled /usr/local/bin &&
+		[ -f /usr/local/bin/kanade-agent ] && [ -x /usr/local/bin/kanade-agent ] &&
+		root_controlled /usr/local/bin/kanade-agent &&
+		repair_unit_matches || repair_error "the installed systemd service is not canonical"
+	repair_credentials_match || repair_error "the explicitly provisioned credentials do not match the installed credentials"
+	[ -x "$bundle/bin/kanade-agent" ] || repair_error "the bundled editor is not executable"
+	repair_signing_matches || repair_error "the requested command-signing policy does not match the installed policy"
+
+	echo "==> Repairing only the installed broker address"
+	printf 'placement\n' >> "$bundle/install-stage" 2>/dev/null || true
+	env -i "$bundle/bin/kanade-agent" --config "$agent_config" \
+		--install-broker-from "$bundle/etc/agent.toml" >/dev/null 2>&1 ||
+		repair_error "the bundled editor did not accept the installed and requested broker addresses"
+	echo "==> Restarting the installed agent"
+	printf 'service_start\n' >> "$bundle/install-stage" 2>/dev/null || true
+	systemctl restart "$unit"
+}
+
+finish_install() {
+	local check_code=0 check_output check_kind diagnostic
+	echo "==> Checking the installed agent's broker connection"
+	printf 'connection_check\n' >> "$bundle/install-stage" 2>/dev/null || true
+	# Let systemd read the same EnvironmentFile as the installed service.
+	# No secret is passed via argv or evaluated by the shell.
+	check_output=$(systemd-run --quiet --wait --pipe --service-type=exec \
+		--property="Environment=KANADE_NATS_TOKEN= KANADE_NATS_USER= KANADE_NATS_PASSWORD=" \
+		--property="EnvironmentFile=$agent_env" \
+		/usr/local/bin/kanade-agent --check-connection --config "$agent_config" \
+		2>&1) || check_code=$?
+	if [ "$check_code" -ne 0 ]; then
+		case "$check_code" in
+			3) check_kind=configuration_error ;;
+			4) check_kind=authentication_failed ;;
+			*) check_kind=connection_failed ;;
+		esac
+		diagnostic=$(printf '%s\n' "$check_output" |
+			sed -nE 's/^install-diagnostic: (invalid_agent_config|invalid_broker_address|credential_configuration|broker_auth_rejected|broker_loopback|broker_timeout|broker_dns|broker_connection_refused|broker_tls|broker_transport|broker_protocol)$/\1/p' |
+			head -n 1)
+		printf '%s\n' "${diagnostic:-check_no_diagnostic}" > "$bundle/install-diagnostic" 2>/dev/null || true
+		printf '%s\n' "$check_kind" > "$bundle/install-error-kind" 2>/dev/null || true
+		printf 'Agent connection check failed: %s.\n' "$check_kind" >&2
+		exit "$check_code"
+	fi
+	echo "    authenticated broker connection succeeded (not backend registration)"
+	echo
+	echo "==> Done. Checks:"
+	echo "    systemctl status kanade-agent"
+	echo "    journalctl -u kanade-agent -f"
+	echo "    # the agent should appear in the SPA fleet as this host's name"
+}
+
+if [ "$repair_broker" -eq 1 ]; then
+	load_state="$(systemctl show --property=LoadState --value "$unit" 2>/dev/null)" ||
+		[ "$load_state" = not-found ] || repair_error "could not determine whether a systemd service is installed"
+	[ -n "$load_state" ] || repair_error "systemd returned no service load state"
+	if [ "$load_state" != not-found ] || [ -e "/etc/systemd/system/$unit" ] || [ -L "/etc/systemd/system/$unit" ]; then
+		repair_installed_agent
+		finish_install
+		exit 0
+	fi
+fi
+
+prepare_nats_user
 
 # Command-signing keyring + enforcement (optional). Validated here, before
 # anything on the box is stopped or changed, so a bad ring fails the run with
@@ -102,8 +261,6 @@ prepare_nats_user
 # Both land in root-only 0600 files the agent reads (command-keys.json and
 # require-signed-commands) — local config, deliberately not something a NATS
 # message or the agent_config KV can change.
-keys_file=/etc/kanade/command-keys.json
-enforce_file=/etc/kanade/require-signed-commands
 case "${KANADE_REQUIRE_SIGNED_COMMANDS:-}" in
 	""|0|1) ;;
 	*) echo "KANADE_REQUIRE_SIGNED_COMMANDS must be 1 (enforce), 0 (stop enforcing) or unset (keep the current setting)" >&2; exit 1 ;;
@@ -285,38 +442,4 @@ systemctl enable kanade-agent.service
 # running with the OLD binary, and `enable --now` would leave it running.
 # restart swaps to the just-installed binary (and starts it if stopped).
 systemctl restart kanade-agent.service
-
-echo "==> Checking the installed agent's broker connection"
-printf 'connection_check\n' >> "$bundle/install-stage" 2>/dev/null || true
-# Let systemd read the installed EnvironmentFile as data, using exactly the
-# service's quoting rules. Empty defaults prevent a system-manager credential
-# from filling in a pair or token absent from the file; the file overrides them.
-# No credentials enter argv, and neither the caller's environment nor shell
-# evaluation participates in loading the installed secrets.
-check_code=0
-check_output=$(systemd-run --quiet --wait --pipe --service-type=exec \
-	--property="Environment=KANADE_NATS_TOKEN= KANADE_NATS_USER= KANADE_NATS_PASSWORD=" \
-	--property="EnvironmentFile=$agent_env" \
-	/usr/local/bin/kanade-agent --check-connection --config /etc/kanade/agent.toml \
-	2>&1) || check_code=$?
-if [ "$check_code" -ne 0 ]; then
-	case "$check_code" in
-		3) check_kind=configuration_error ;;
-		4) check_kind=authentication_failed ;;
-		*) check_kind=connection_failed ;;
-	esac
-	diagnostic=$(printf '%s\n' "$check_output" |
-		sed -nE 's/^install-diagnostic: (invalid_agent_config|invalid_broker_address|credential_configuration|broker_auth_rejected|broker_loopback|broker_timeout|broker_dns|broker_connection_refused|broker_tls|broker_transport|broker_protocol)$/\1/p' |
-		head -n 1)
-	printf '%s\n' "${diagnostic:-check_no_diagnostic}" > "$bundle/install-diagnostic" 2>/dev/null || true
-	printf '%s\n' "$check_kind" > "$bundle/install-error-kind" 2>/dev/null || true
-	printf 'Agent connection check failed: %s.\n' "$check_kind" >&2
-	exit "$check_code"
-fi
-echo "    authenticated broker connection succeeded (not backend registration)"
-
-echo
-echo "==> Done. Checks:"
-echo "    systemctl status kanade-agent"
-echo "    journalctl -u kanade-agent -f"
-echo "    # the agent should appear in the SPA fleet as this host's name"
+finish_install
