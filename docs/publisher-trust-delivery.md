@@ -174,7 +174,15 @@ Agent 同期の集中検証で実行した範囲（WSL Linux、broker 試験は�
 
 Windows では `cargo test --locked -p kanade-agent --bin kanade-agent publisher_trust_sync_startup_tests`
 が 1 件合格。明示設定しても同期対象にならず、ストアを作成しないことを確認した。
-これらは本番環境や実機カナリアの結果ではない。
+
+既存の CI 適合試験にも実 Agent プロセスでの検証を追加した。使い捨ての NATS
+2.14.3 を使い、`cargo test --locked -p kanade-agent --test nats_role_conformance publisher_trust -- --ignored`
+は Windows で 2 件、WSL Linux（`--target x86_64-unknown-linux-gnu`）で 4 件合格した。
+`/connz` で、Linux の無効時と Windows の有効設定時には通常接続だけが残ることを確認した。
+Linux では未準備で起動し、確定後に pin の破損と基準 state の欠落を順に作って接続を切断した。
+各異常時に新しい補助接続を開かず、復旧後は Backend 不在でも新しい補助接続で後継を
+確定し、Agent と broker の停止後にストアを開き直して読み戻せた。macOS の試験は
+CI の対象だが、この集中検証では実行していない。これらは本番環境や実機カナリアの結果ではない。
 
 | ゲート | 試験境界 | 合格条件 |
 | --- | --- | --- |

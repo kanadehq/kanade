@@ -63,6 +63,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "nats_role_conformance/publisher_trust_agent.rs"]
+mod publisher_trust_agent;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
@@ -2470,6 +2472,29 @@ fn trust_sync_users_conf() -> String {
     USERS_CONF.replace(MARKER, "")
 }
 
+async fn trust_stream_writer(broker: &Broker) -> RoleClient {
+    use kanade_shared::publisher_trust_broker::{MAX_MESSAGE_BYTES, STREAM};
+
+    assert_eq!(broker.monitor("/varz").await["version"], "2.14.3");
+    let writer = RoleClient::open_fast(&broker.url(), Role::Backend).await;
+    writer
+        .js
+        .create_stream(jetstream::stream::Config {
+            name: STREAM.to_owned(),
+            subjects: vec![TRUST_KEY.to_owned()],
+            allow_direct: true,
+            storage: jetstream::stream::StorageType::File,
+            discard: jetstream::stream::DiscardPolicy::New,
+            max_messages_per_subject: 1,
+            max_message_size: MAX_MESSAGE_BYTES,
+            max_bytes: 256 * 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    writer
+}
+
 // Use a fresh event-callback mark even for operations with identical subjects
 // (e.g. PUT, DEL and PURGE). Only the broker's precise violation is evidence.
 async fn trust_denial(
@@ -2525,27 +2550,12 @@ async fn trust_denial(
 #[tokio::test]
 #[ignore = "requires pinned nats-server 2.14.3 in PATH"]
 async fn publisher_trust_acl_is_an_exact_two_grant_opt_in() {
-    const STREAM: &str = "KV_publisher_trust";
+    use kanade_shared::publisher_trust_broker::STREAM;
+
     let opt_in = trust_sync_users_conf();
     for (enabled, conf) in [(false, USERS_CONF), (true, opt_in.as_str())] {
         let b = Broker::start_with_users_conf(Auth::Users, conf).await;
-        assert_eq!(b.monitor("/varz").await["version"], "2.14.3");
-        let backend = RoleClient::open_fast(&b.url(), Role::Backend).await;
-        backend
-            .js
-            .create_stream(jetstream::stream::Config {
-                name: STREAM.to_owned(),
-                subjects: vec![TRUST_KEY.to_owned()],
-                allow_direct: true,
-                storage: jetstream::stream::StorageType::File,
-                discard: jetstream::stream::DiscardPolicy::New,
-                max_messages_per_subject: 1,
-                max_message_size: 65792,
-                max_bytes: 262144,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let backend = trust_stream_writer(&b).await;
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
         let ack = backend
