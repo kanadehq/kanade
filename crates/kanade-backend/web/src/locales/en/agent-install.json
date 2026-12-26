@@ -31,6 +31,22 @@
     "report": "Report",
     "exitCode": "Exit code",
     "errorKind": "Error kind",
+    "diagnosticCode": "Connection diagnostic code",
+    "diagnostics": {
+      "invalid_agent_config": "The connection check could not load the agent configuration. Check the configuration file on the target machine.",
+      "invalid_broker_address": "The configured broker address is invalid. Check the broker URL in the agent configuration.",
+      "credential_configuration": "The agent could not load or use its broker credentials. Check the credential settings and file access on the target machine.",
+      "broker_auth_rejected": "The broker rejected the agent's authentication. Check that the agent credentials match the broker settings.",
+      "broker_loopback": "The broker address points to this machine. If the broker runs on another machine, configure an address reachable from the target machine.",
+      "broker_timeout": "The broker connection timed out. Check that the broker is running and reachable from the target machine.",
+      "broker_dns": "The broker hostname could not be resolved. Check the hostname and DNS on the target machine.",
+      "broker_connection_refused": "The broker connection was refused. Check that the broker is listening on the configured port and that the target machine can reach it.",
+      "broker_tls": "The broker TLS connection failed. Check the broker's TLS settings, certificates, and trust on the target machine.",
+      "broker_transport": "A network error interrupted the broker connection. Check network connectivity from the target machine.",
+      "broker_protocol": "The broker did not complete the expected protocol exchange. Check that the configured endpoint serves NATS.",
+      "check_launch_failed": "The installer could not start the agent connection check. Check that the agent executable is present and can run on the target machine.",
+      "check_no_diagnostic": "The agent connection check failed without reporting a specific cause. Check the installer output on the target machine."
+    },
     "os": {
       "windows": "Windows",
       "linux": "Linux",

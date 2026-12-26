@@ -1,7 +1,7 @@
 //! Bounded, write-only installation telemetry independent of agent registration.
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,23 @@ pub enum ErrorKind {
     CommandFailed,
 }
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Diagnostic {
+    InvalidAgentConfig,
+    InvalidBrokerAddress,
+    CredentialConfiguration,
+    BrokerAuthRejected,
+    BrokerLoopback,
+    BrokerTimeout,
+    BrokerDns,
+    BrokerConnectionRefused,
+    BrokerTls,
+    BrokerTransport,
+    BrokerProtocol,
+    CheckLaunchFailed,
+    CheckNoDiagnostic,
+}
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
     seq: i64,
@@ -108,6 +125,8 @@ pub struct Event {
     exit_code: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error_kind: Option<ErrorKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<Diagnostic>,
 }
 fn label<T: Serialize>(value: &T) -> String {
     serde_json::to_value(value)
@@ -119,6 +138,8 @@ fn label<T: Serialize>(value: &T) -> String {
 
 async fn append(pool: &SqlitePool, id: &str, key: &str, event: &Event) -> Result<(), Error> {
     if (event.outcome != Outcome::Failed && event.error_kind.is_some())
+        || (event.diagnostic.is_some()
+            && (event.stage != Stage::ConnectionCheck || event.outcome != Outcome::Failed))
         || !(1..=MAX_EVENTS).contains(&event.seq)
         || (event.outcome == Outcome::Succeeded
             && (event.stage != Stage::Complete || event.exit_code != 0))
@@ -145,13 +166,14 @@ async fn append(pool: &SqlitePool, id: &str, key: &str, event: &Event) -> Result
     let stage = label(&event.stage);
     let outcome = label(&event.outcome);
     let error_kind = event.error_kind.as_ref().map(label);
+    let diagnostic = event.diagnostic.as_ref().map(label);
     let status: String = row.get("status");
     let seq: i64 = row.get("seq");
     if matches!(status.as_str(), "succeeded" | "failed") && event.outcome == Outcome::Progress {
         return Err((StatusCode::CONFLICT, "attempt is terminal".into()));
     }
     if let Some(old) = sqlx::query(
-        "SELECT stage,outcome,exit_code,error_kind FROM install_events WHERE attempt_id=? AND seq=?",
+        "SELECT stage,outcome,exit_code,error_kind,diagnostic FROM install_events WHERE attempt_id=? AND seq=?",
     )
     .bind(id)
     .bind(event.seq)
@@ -163,6 +185,7 @@ async fn append(pool: &SqlitePool, id: &str, key: &str, event: &Event) -> Result
             && old.get::<String, _>("outcome") == outcome
             && old.get::<i32, _>("exit_code") == event.exit_code
             && old.get::<Option<String>, _>("error_kind") == error_kind
+            && old.get::<Option<String>, _>("diagnostic") == diagnostic
         {
             return Ok(());
         }
@@ -186,7 +209,7 @@ async fn append(pool: &SqlitePool, id: &str, key: &str, event: &Event) -> Result
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("INSERT INTO install_events(attempt_id,seq,stage,outcome,exit_code,received_at,error_kind) VALUES(?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO install_events(attempt_id,seq,stage,outcome,exit_code,received_at,error_kind,diagnostic) VALUES(?,?,?,?,?,?,?,?)")
         .bind(id)
         .bind(event.seq)
         .bind(stage)
@@ -194,6 +217,7 @@ async fn append(pool: &SqlitePool, id: &str, key: &str, event: &Event) -> Result
         .bind(event.exit_code)
         .bind(now)
         .bind(error_kind)
+        .bind(diagnostic)
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
@@ -201,17 +225,19 @@ async fn append(pool: &SqlitePool, id: &str, key: &str, event: &Event) -> Result
 }
 
 pub async fn report(
-    State(state): State<AppState>,
+    State(pool): State<SqlitePool>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Json(event): Json<Event>,
+    event: Result<Json<Event>, JsonRejection>,
 ) -> Result<StatusCode, Error> {
+    // Extractor errors can quote rejected values; report only a fixed message.
+    let Json(event) = event.map_err(|err| (err.status(), "invalid installation event".into()))?;
     let key = headers
         .get("x-install-key")
         .and_then(|v| v.to_str().ok())
         .filter(|v| v.len() == 64)
         .ok_or((StatusCode::UNAUTHORIZED, "report key required".into()))?;
-    append(&state.pool, &id, key, &event).await?;
+    append(&pool, &id, key, &event).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -232,12 +258,12 @@ async fn history(pool: &SqlitePool) -> Result<serde_json::Value, Error> {
 }
 
 pub async fn detail(
-    State(state): State<AppState>,
+    State(pool): State<SqlitePool>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, Error> {
-    let rows = sqlx::query("SELECT seq,stage,outcome,exit_code,received_at,error_kind FROM install_events WHERE attempt_id=? AND received_at>=? ORDER BY seq")
-        .bind(id).bind(chrono::Utc::now().timestamp()-RETENTION).fetch_all(&state.pool).await.map_err(db_error)?;
-    Ok(Json(rows.into_iter().map(|r| serde_json::json!({"seq":r.get::<i64,_>("seq"),"stage":r.get::<String,_>("stage"),"outcome":r.get::<String,_>("outcome"),"exit_code":r.get::<i32,_>("exit_code"),"received_at":r.get::<i64,_>("received_at"),"error_kind":r.get::<Option<String>,_>("error_kind")})).collect::<Vec<_>>().into()))
+    let rows = sqlx::query("SELECT seq,stage,outcome,exit_code,received_at,error_kind,diagnostic FROM install_events WHERE attempt_id=? AND received_at>=? ORDER BY seq")
+        .bind(id).bind(chrono::Utc::now().timestamp()-RETENTION).fetch_all(&pool).await.map_err(db_error)?;
+    Ok(Json(rows.into_iter().map(|r| serde_json::json!({"seq":r.get::<i64,_>("seq"),"stage":r.get::<String,_>("stage"),"outcome":r.get::<String,_>("outcome"),"exit_code":r.get::<i32,_>("exit_code"),"received_at":r.get::<i64,_>("received_at"),"error_kind":r.get::<Option<String>,_>("error_kind"),"diagnostic":r.get::<Option<String>,_>("diagnostic")})).collect::<Vec<_>>().into()))
 }
 
 /// Bind archive reachability to the authenticated issuer, never a supplied identity.
@@ -286,6 +312,12 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261226000000_install_diagnostics.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         pool
     }
     fn event(seq: i64, outcome: Outcome) -> Event {
@@ -299,6 +331,7 @@ mod tests {
             exit_code: if outcome == Outcome::Failed { 22 } else { 0 },
             outcome,
             error_kind: None,
+            diagnostic: None,
         }
     }
     #[tokio::test]
@@ -457,9 +490,21 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
             // Missing intermediate reports do not prevent delivery of the final result.
-            let final_event = event(4, outcome);
+            let mut final_event = event(4, outcome);
+            if final_event.outcome == Outcome::Failed {
+                // Older installers send failed connection checks without a diagnostic.
+                final_event.stage = Stage::ConnectionCheck;
+                final_event.exit_code = 5;
+            }
             append(&p, &id, &key, &final_event).await.unwrap();
             append(&p, &id, &key, &final_event).await.unwrap();
+            if final_event.outcome == Outcome::Failed {
+                final_event.diagnostic = Some(Diagnostic::BrokerTimeout);
+                assert_eq!(
+                    append(&p, &id, &key, &final_event).await.unwrap_err().0,
+                    StatusCode::CONFLICT
+                );
+            }
             assert_eq!(
                 append(&p, &id, &key, &first).await.unwrap_err().0,
                 StatusCode::CONFLICT
@@ -518,81 +563,124 @@ mod tests {
 
     #[tokio::test]
     async fn install_reports_use_only_attempt_capability_and_enforce_body_limit() {
-        use axum::{Router, body::Body, http::Request, middleware, routing::post};
+        use axum::{
+            Router,
+            body::{Body, to_bytes},
+            http::Request,
+            middleware,
+            routing::{get, post},
+        };
         use tower::ServiceExt;
-        async fn ingest(
-            State(pool): State<SqlitePool>,
-            Path(id): Path<String>,
-            headers: HeaderMap,
-            Json(event): Json<Event>,
-        ) -> Result<StatusCode, Error> {
-            let key = headers
-                .get("x-install-key")
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("");
-            append(&pool, &id, key, &event).await?;
-            Ok(StatusCode::NO_CONTENT)
-        }
+
         let p = pool().await;
         let (id, key) = issue(&p, &Caller::default(), "unix").await.unwrap();
         let app = Router::new()
             .route(
                 "/api/install-reports/{id}",
-                post(ingest).layer(axum::extract::DefaultBodyLimit::max(1024)),
+                post(report).layer(axum::extract::DefaultBodyLimit::max(1024)),
             )
+            .route("/api/agents/install-attempts/{id}", get(detail))
             .with_state(p.clone())
             .layer(middleware::from_fn(crate::auth::require_features))
-            .layer(middleware::from_fn_with_state(p, crate::auth::verify));
-        for (method, url, key, body, expected) in [
+            .layer(middleware::from_fn_with_state(
+                p.clone(),
+                crate::auth::verify,
+            ));
+        let report_url = format!("/api/install-reports/{id}");
+        let detail_url = format!("/api/agents/install-attempts/{id}");
+        let failure = r#"{"seq":2,"stage":"connection_check","outcome":"failed","exit_code":5,"error_kind":"connection_failed","diagnostic":"broker_dns"}"#;
+        let cases = [
             (
                 "POST",
-                format!("/api/install-reports/{id}"),
-                key.clone(),
+                report_url.as_str(),
                 serde_json::to_string(&event(1, Outcome::Progress)).unwrap(),
                 StatusCode::NO_CONTENT,
             ),
             (
                 "POST",
-                format!("/api/install-reports/{id}"),
-                "wrong".into(),
-                serde_json::to_string(&event(2, Outcome::Failed)).unwrap(),
-                StatusCode::UNAUTHORIZED,
-            ),
-            (
-                "POST",
-                format!("/api/install-reports/{id}"),
-                key.clone(),
+                report_url.as_str(),
                 " ".repeat(1025),
                 StatusCode::PAYLOAD_TOO_LARGE,
             ),
+            ("GET", report_url.as_str(), String::new(), StatusCode::UNAUTHORIZED),
+            ("GET", detail_url.as_str(), String::new(), StatusCode::UNAUTHORIZED),
             (
-                "GET",
-                format!("/api/install-reports/{id}"),
-                key.clone(),
-                String::new(),
-                StatusCode::UNAUTHORIZED,
+                "POST",
+                report_url.as_str(),
+                failure.replace("broker_dns", "nats://user:password@host:4222"),
+                StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
-                "GET",
-                "/api/agents/install-attempts".into(),
-                key,
-                String::new(),
-                StatusCode::UNAUTHORIZED,
+                "POST",
+                report_url.as_str(),
+                failure.replace("broker_dns", "broker_future"),
+                StatusCode::UNPROCESSABLE_ENTITY,
             ),
-        ] {
+            (
+                "POST",
+                report_url.as_str(),
+                failure.replace("connection_check", "service_start"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "POST",
+                report_url.as_str(),
+                r#"{"seq":2,"stage":"connection_check","outcome":"progress","exit_code":0,"diagnostic":"broker_dns"}"#.into(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "POST",
+                report_url.as_str(),
+                r#"{"seq":2,"stage":"complete","outcome":"succeeded","exit_code":0,"diagnostic":"broker_dns"}"#.into(),
+                StatusCode::BAD_REQUEST,
+            ),
+            ("POST", report_url.as_str(), failure.into(), StatusCode::NO_CONTENT),
+            ("POST", report_url.as_str(), failure.into(), StatusCode::NO_CONTENT),
+            (
+                "POST",
+                report_url.as_str(),
+                failure.replace("broker_dns", "broker_timeout"),
+                StatusCode::CONFLICT,
+            ),
+            (
+                "POST",
+                report_url.as_str(),
+                failure.replace(r#","diagnostic":"broker_dns""#, ""),
+                StatusCode::CONFLICT,
+            ),
+        ];
+        let (_, other_key) = issue(&p, &Caller::default(), "unix").await.unwrap();
+        let wrong_key = Request::post(report_url.as_str())
+            .header("content-type", "application/json")
+            .header("x-install-key", other_key)
+            .body(Body::from(failure))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(wrong_key).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for (method, url, body, expected) in cases {
             let request = Request::builder()
                 .method(method)
                 .uri(url)
                 .header("content-type", "application/json")
-                .header("x-install-key", key)
+                .header("x-install-key", key.as_str())
                 .header("authorization", "Bearer expired-session")
                 .body(Body::from(body))
                 .unwrap();
-            assert_eq!(
-                app.clone().oneshot(request).await.unwrap().status(),
-                expected
-            );
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::UNPROCESSABLE_ENTITY {
+                let body = to_bytes(response.into_body(), 1024).await.unwrap();
+                assert_eq!(body.as_ref(), b"invalid installation event");
+            }
         }
+
+        let Json(events) = detail(State(p), Path(id)).await.unwrap();
+        assert_eq!(events.as_array().unwrap().len(), 2);
+        assert_eq!(events[0].get("diagnostic"), Some(&serde_json::Value::Null));
+        assert_eq!(events[1]["diagnostic"], "broker_dns");
+        assert_eq!(events[1]["error_kind"], "connection_failed");
     }
 
     #[tokio::test]
@@ -634,15 +722,25 @@ mod tests {
                     "/api/agents/install-attempts",
                     get(|| async { StatusCode::OK }),
                 )
+                .route("/api/agents/install-attempts/{id}", get(detail))
+                .with_state(pool().await)
                 .layer(middleware::from_fn(crate::auth::require_operator))
                 .layer(middleware::from_fn(crate::auth::require_features));
-            let mut request = Request::builder()
-                .method(Method::GET)
-                .uri("/api/agents/install-attempts")
-                .body(Body::empty())
-                .unwrap();
-            request.extensions_mut().insert(claims);
-            assert_eq!(app.oneshot(request).await.unwrap().status(), expected);
+            for uri in [
+                "/api/agents/install-attempts",
+                "/api/agents/install-attempts/example",
+            ] {
+                let mut request = Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap();
+                request.extensions_mut().insert(claims.clone());
+                assert_eq!(
+                    app.clone().oneshot(request).await.unwrap().status(),
+                    expected
+                );
+            }
         }
     }
 }

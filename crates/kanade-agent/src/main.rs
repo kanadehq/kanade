@@ -657,28 +657,33 @@ fn run_connection_check(cli: &Cli) -> i32 {
                 runtime.shutdown_background();
                 result
             }
-            Err(_) => Err(ConnectionCheckError::Configuration),
+            Err(_) => Err(ConnectionCheckError::CredentialConfiguration),
         },
-        Err(_) => Err(ConnectionCheckError::Configuration),
+        Err(_) => {
+            return connection_check_failed(3, "configuration_error", "invalid_agent_config");
+        }
     };
     match result {
         Ok(()) => {
             println!("connection check succeeded");
             0
         }
-        Err(ConnectionCheckError::Configuration) => {
-            eprintln!("connection check failed: configuration_error");
-            3
-        }
-        Err(ConnectionCheckError::Authentication) => {
-            eprintln!("connection check failed: authentication_failed");
-            4
-        }
-        Err(ConnectionCheckError::Unreachable) => {
-            eprintln!("connection check failed: connection_failed");
-            5
+        Err(error) => {
+            let (code, status) = match error {
+                ConnectionCheckError::InvalidBrokerAddress
+                | ConnectionCheckError::CredentialConfiguration => (3, "configuration_error"),
+                ConnectionCheckError::Authentication => (4, "authentication_failed"),
+                ConnectionCheckError::Unreachable(_) => (5, "connection_failed"),
+            };
+            connection_check_failed(code, status, error.diagnostic())
         }
     }
+}
+
+fn connection_check_failed(code: i32, status: &str, diagnostic: &str) -> i32 {
+    eprintln!("connection check failed: {status}");
+    eprintln!("install-diagnostic: {diagnostic}");
+    code
 }
 
 /// Run the agent's tokio main loop. Called either from console
