@@ -17,7 +17,32 @@ export interface InstallEvent {
   outcome: string;
   exit_code: number;
   error_kind?: string | null;
+  diagnostic?: unknown;
   received_at: number;
+}
+
+const connectionDiagnostics = {
+  invalid_agent_config: true,
+  invalid_broker_address: true,
+  credential_configuration: true,
+  broker_auth_rejected: true,
+  broker_loopback: true,
+  broker_timeout: true,
+  broker_dns: true,
+  broker_connection_refused: true,
+  broker_tls: true,
+  broker_transport: true,
+  broker_protocol: true,
+  check_launch_failed: true,
+  check_no_diagnostic: true,
+};
+
+export function connectionDiagnostic({ stage, outcome, diagnostic }: InstallEvent): string | undefined {
+  if (stage === 'connection_check' && outcome === 'failed'
+    && typeof diagnostic === 'string' && Object.hasOwn(connectionDiagnostics, diagnostic)) {
+    return diagnostic;
+  }
+  return undefined;
 }
 
 export function newestAttempts(attempts: readonly InstallAttempt[]): InstallAttempt[] {

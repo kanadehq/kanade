@@ -264,15 +264,20 @@ function Invoke-KanadeConnectionCheck {
         }
         $process = [System.Diagnostics.Process]::new()
         $process.StartInfo = $start
-        if (-not $process.Start()) { return 3 }
+        if (-not $process.Start()) { return @{code=3; diagnostic='check_launch_failed'} }
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
         $process.WaitForExit()
         $null = $stdout.GetAwaiter().GetResult()
-        $null = $stderr.GetAwaiter().GetResult()
-        return $process.ExitCode
+        $output = $stderr.GetAwaiter().GetResult()
+        $diagnostic = $null
+        if ($process.ExitCode -ne 0) {
+            $match = [regex]::Match($output, '(?m)^install-diagnostic: (invalid_agent_config|invalid_broker_address|credential_configuration|broker_auth_rejected|broker_loopback|broker_timeout|broker_dns|broker_connection_refused|broker_tls|broker_transport|broker_protocol)\r?$')
+            $diagnostic = if ($match.Success) { $match.Groups[1].Value } else { 'check_no_diagnostic' }
+        }
+        return @{code=$process.ExitCode; diagnostic=$diagnostic}
     } catch {
-        return 3
+        return @{code=3; diagnostic='check_launch_failed'}
     } finally {
         if ($process) { $process.Dispose() }
     }
@@ -626,13 +631,15 @@ if (-not $NoStart) {
     (Get-Service -Name $ServiceName).WaitForStatus('Running', '00:00:30')
     Write-Host "Checking the installed agent's broker connection"
     try { Add-Content -LiteralPath (Join-Path $PSScriptRoot 'install-stage') -Value 'connection_check' -ErrorAction Stop } catch { }
-    $checkCode = Invoke-KanadeConnectionCheck -ExePath $exeDst -ConfigPath $configDst
+    $check = Invoke-KanadeConnectionCheck -ExePath $exeDst -ConfigPath $configDst
+    $checkCode = $check.code
     if ($checkCode -ne 0) {
         $checkKind = switch ($checkCode) {
             3 { 'configuration_error' }
             4 { 'authentication_failed' }
             default { 'connection_failed' }
         }
+        try { Set-Content -LiteralPath (Join-Path $PSScriptRoot 'install-diagnostic') -Value $check.diagnostic -Encoding ascii -ErrorAction Stop } catch { }
         try { Set-Content -LiteralPath (Join-Path $PSScriptRoot 'install-error-kind') -Value $checkKind -Encoding ascii -ErrorAction Stop } catch { }
         try { Add-Content -LiteralPath (Join-Path $PSScriptRoot 'install.log') -Value ("install failed: " + $checkKind) -ErrorAction Stop } catch { }
         Write-Host "Agent connection check failed: $checkKind."

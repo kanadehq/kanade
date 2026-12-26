@@ -5,7 +5,17 @@ $tmp = $null
 function Report-Install([string]$outcome, [int]$exitCode) {
     $installReport.seq++
     $event = @{seq=$installReport.seq; stage=$installReport.stage; outcome=$outcome; exit_code=$exitCode}
-    if ($outcome -eq 'failed') { $event.error_kind = $installReport.errorKind }
+    if ($outcome -eq 'failed') {
+        $event.error_kind = $installReport.errorKind
+        if ($installReport.stage -eq 'connection_check') {
+            try {
+                $diagnostic = Get-Content -LiteralPath (Join-Path $tmp 'install-diagnostic') -TotalCount 1 -ErrorAction Stop
+                if ($diagnostic -cmatch '^(invalid_agent_config|invalid_broker_address|credential_configuration|broker_auth_rejected|broker_loopback|broker_timeout|broker_dns|broker_connection_refused|broker_tls|broker_transport|broker_protocol|check_launch_failed|check_no_diagnostic)$') {
+                    $event.diagnostic = $Matches[1]
+                }
+            } catch { }
+        }
+    }
     $body = $event | ConvertTo-Json -Compress
     $installReport.localLogged = $false
     try {

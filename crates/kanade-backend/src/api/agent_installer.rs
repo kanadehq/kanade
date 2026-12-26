@@ -1426,6 +1426,8 @@ mod tests {
             (0, 0, 98, 7, 0, "complete"),
             (22, 0, 0, 0, 22, "download"),
             (0, 2, 0, 0, 2, "extract"),
+            (0, 0, 5, 0, 5, "connection_check"),
+            (0, 0, 6, 0, 5, "connection_check"),
             (0, 0, 37, 0, 37, "install"),
             (0, 0, 37, 7, 37, "install"),
             (0, 0, 38, 7, 38, "install"),
@@ -1454,7 +1456,7 @@ mod tests {
                 ),
                 (
                     "tar",
-                    "#!/bin/sh\n[ \"$EXTRACT_RC\" -eq 0 ] || exit \"$EXTRACT_RC\"\ncode=$INSTALL_RC\nif [ \"$code\" -eq 38 ] || [ \"$code\" -eq 98 ]; then\n  mv \"$TEST_TMP/progress.jsonl\" \"$TEST_TMP/earlier.jsonl\"\n  mkdir \"$TEST_TMP/progress.jsonl\"\n  [ \"$code\" -ne 98 ] || code=0\nfi\nprintf 'exit %s\\n' \"$code\" > \"$TEST_TMP/install.sh\"\n",
+                    "#!/bin/sh\n[ \"$EXTRACT_RC\" -eq 0 ] || exit \"$EXTRACT_RC\"\ncode=$INSTALL_RC\ncase \"$code\" in\n  5|6) printf 'connection_check\\n' > \"$TEST_TMP/install-stage\"\n       if [ \"$code\" -eq 5 ]; then printf 'broker_timeout\\n'; else printf 'do-not-upload-secret\\n'; fi > \"$TEST_TMP/install-diagnostic\"\n       code=5 ;;\nesac\nif [ \"$code\" -eq 38 ] || [ \"$code\" -eq 98 ]; then\n  mv \"$TEST_TMP/progress.jsonl\" \"$TEST_TMP/earlier.jsonl\"\n  mkdir \"$TEST_TMP/progress.jsonl\"\n  [ \"$code\" -ne 98 ] || code=0\nfi\nprintf 'exit %s\\n' \"$code\" > \"$TEST_TMP/install.sh\"\n",
                 ),
             ] {
                 let p = bin.join(name);
@@ -1492,13 +1494,23 @@ mod tests {
                 "{sent}"
             );
             assert!(!sent.contains("session-secret"));
+            assert!(!sent.contains("do-not-upload-secret"));
             for data in sent.lines().filter_map(|line| line.strip_prefix("data = ")) {
                 let json: String = serde_json::from_str(data).unwrap();
                 let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
                 assert!(parsed["stage"].is_string());
                 assert_eq!(
                     parsed.as_object().unwrap().len(),
-                    if parsed["outcome"] == "failed" { 5 } else { 4 }
+                    if parsed["outcome"] == "failed" {
+                        if install == 5 {
+                            assert_eq!(parsed["diagnostic"], "broker_timeout");
+                            6
+                        } else {
+                            5
+                        }
+                    } else {
+                        4
+                    }
                 );
             }
 
@@ -1733,6 +1745,8 @@ if ($installReport.errorKind -ne 'command_failed') { throw 'Unexpected classific
             ("extract", 1, "extract"),
             ("uac", 1, "elevate"),
             ("child", 37, "service_start"),
+            ("connection", 5, "connection_check"),
+            ("invalid-diagnostic", 5, "connection_check"),
             ("no-log", 37, "service_start"),
             ("final-no-log", 37, "service_start"),
             ("success", 0, "complete"),
@@ -1770,8 +1784,16 @@ function Start-Process {
     param($FilePath,$ArgumentList,$Verb,[switch]$PassThru)
     if ($env:TEST_MODE -eq 'uac') { throw 'uac-secret' }
     Set-Content -LiteralPath (Join-Path $tmp 'install-stage') -Value @('placement','service_start')
-    Set-Content -LiteralPath (Join-Path $tmp 'install-error-kind') -Value 'permission_denied'
-    $p=[pscustomobject]@{HasExited=$true; ExitCode=$(if ($env:TEST_MODE -in 'success','success-no-log') {0} else {37})}
+    if ($env:TEST_MODE -in 'connection','invalid-diagnostic') {
+        Add-Content -LiteralPath (Join-Path $tmp 'install-stage') -Value 'connection_check'
+        Set-Content -LiteralPath (Join-Path $tmp 'install-error-kind') -Value 'connection_failed'
+        Set-Content -LiteralPath (Join-Path $tmp 'install-diagnostic') -Value $(if ($env:TEST_MODE -eq 'connection') {'broker_connection_refused'} else {'do-not-upload-secret'})
+        $exitCode = 5
+    } else {
+        Set-Content -LiteralPath (Join-Path $tmp 'install-error-kind') -Value 'permission_denied'
+        $exitCode = if ($env:TEST_MODE -in 'success','success-no-log') {0} else {37}
+    }
+    $p=[pscustomobject]@{HasExited=$true; ExitCode=$exitCode}
     $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
     return $p
 }
@@ -1803,6 +1825,12 @@ function Start-Process {
             let last = events.last().unwrap();
             assert_eq!(last["stage"], stage, "{sent}");
             assert_eq!(last["exit_code"], expected, "{sent}");
+            if mode == "connection" {
+                assert_eq!(last["diagnostic"], "broker_connection_refused");
+                assert_eq!(last["error_kind"], "connection_failed");
+            } else {
+                assert!(last.get("diagnostic").is_none(), "{sent}");
+            }
             assert_eq!(
                 last["outcome"],
                 if expected == 0 { "succeeded" } else { "failed" }

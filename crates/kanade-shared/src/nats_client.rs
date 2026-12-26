@@ -516,6 +516,14 @@ enum ProbeOutcome {
 }
 
 impl ProbeOutcome {
+    fn from_handshake(result: &HandshakeResult) -> Self {
+        match result {
+            Ok(()) => Self::Accepted,
+            Err(ConnectionCheckDiagnostic::Authentication) => Self::Rejected,
+            Err(_) => Self::Unreachable,
+        }
+    }
+
     /// Stable diagnostic codes; never include a broker error or destination.
     fn code(self) -> &'static str {
         match self {
@@ -663,8 +671,12 @@ fn connection_health(client: &async_nats::Client) -> Option<Arc<ConnectionHealth
 /// It never retries, and neither its traffic nor its errors advance the
 /// original client's progress clock or refusal accounting.
 async fn witness(health: &ConnectionHealth) -> ProbeOutcome {
-    credential_handshake(&health.url, &health.creds, HEALTH_TIMEOUT).await
+    ProbeOutcome::from_handshake(
+        &credential_handshake(&health.url, &health.creds, HEALTH_TIMEOUT).await,
+    )
 }
+
+type HandshakeResult = std::result::Result<(), ConnectionCheckDiagnostic>;
 
 /// Shared by supervision and the installer diagnostic. No retrying client,
 /// credential-reporting state, subscriptions, or application traffic.
@@ -672,7 +684,7 @@ async fn credential_handshake(
     url: &str,
     creds: &NatsCredentials,
     timeout: Duration,
-) -> ProbeOutcome {
+) -> HandshakeResult {
     install_crypto_provider();
     let attempt = async {
         let mut opts = async_nats::ConnectOptions::new()
@@ -680,16 +692,20 @@ async fn credential_handshake(
             .connection_timeout(timeout);
         match &creds.user {
             Some(user) => {
-                let outcome = probe_user(url, user).await;
-                match select(outcome, None, creds.token.is_some()) {
+                let probe = probe_user(url, user).await;
+                match select(
+                    ProbeOutcome::from_handshake(&probe),
+                    None,
+                    creds.token.is_some(),
+                ) {
                     Ok(Choice::User) => {
                         opts = opts.user_and_password(user.name.clone(), user.password.clone());
                     }
                     Ok(Choice::Token) => match &creds.token {
                         Some(token) => opts = opts.token(token.clone()),
-                        None => return ProbeOutcome::Rejected,
+                        None => return Err(ConnectionCheckDiagnostic::Authentication),
                     },
-                    Err(_) => return outcome,
+                    Err(_) => return probe,
                 }
             }
             None => {
@@ -698,17 +714,14 @@ async fn credential_handshake(
                 }
             }
         }
-        match opts.connect(url).await {
-            Ok(_) => ProbeOutcome::Accepted,
-            Err(error) if error.kind() == async_nats::ConnectErrorKind::AuthorizationViolation => {
-                ProbeOutcome::Rejected
-            }
-            Err(_) => ProbeOutcome::Unreachable,
-        }
+        opts.connect(url)
+            .await
+            .map(drop)
+            .map_err(classify_connect_error)
     };
-    tokio::time::timeout(timeout, attempt)
-        .await
-        .unwrap_or(ProbeOutcome::Unreachable)
+    tokio::time::timeout(timeout, attempt).await.unwrap_or(Err(
+        ConnectionCheckDiagnostic::Unreachable(BrokerFailure::Timeout),
+    ))
 }
 
 /// Safe, value-free failure categories for a one-shot broker handshake.
@@ -722,6 +735,141 @@ pub enum ConnectionCheckError {
     Unreachable,
 }
 
+/// Detailed, value-free diagnostics for a one-shot broker handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionCheckDiagnostic {
+    InvalidBrokerAddress,
+    CredentialConfiguration,
+    /// The broker explicitly refused the selected credentials.
+    Authentication,
+    /// No authenticated handshake completed within the bounded attempt.
+    Unreachable(BrokerFailure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerFailure {
+    CredentialConfiguration,
+    Loopback,
+    Timeout,
+    Dns,
+    ConnectionRefused,
+    Tls,
+    Transport,
+    Protocol,
+}
+
+impl ConnectionCheckDiagnostic {
+    fn coarse_error(self) -> ConnectionCheckError {
+        match self {
+            Self::InvalidBrokerAddress | Self::CredentialConfiguration => {
+                ConnectionCheckError::Configuration
+            }
+            Self::Authentication => ConnectionCheckError::Authentication,
+            Self::Unreachable(_) => ConnectionCheckError::Unreachable,
+        }
+    }
+
+    fn for_broker(self, addr: &async_nats::ServerAddr) -> Self {
+        match self {
+            Self::Unreachable(reason)
+                if !matches!(
+                    reason,
+                    BrokerFailure::CredentialConfiguration | BrokerFailure::Tls
+                ) && broker_is_loopback(addr) =>
+            {
+                Self::Unreachable(BrokerFailure::Loopback)
+            }
+            _ => self,
+        }
+    }
+
+    pub fn diagnostic(self) -> &'static str {
+        match self {
+            Self::InvalidBrokerAddress => "invalid_broker_address",
+            Self::CredentialConfiguration
+            | Self::Unreachable(BrokerFailure::CredentialConfiguration) => {
+                "credential_configuration"
+            }
+            Self::Authentication => "broker_auth_rejected",
+            Self::Unreachable(BrokerFailure::Loopback) => "broker_loopback",
+            Self::Unreachable(BrokerFailure::Timeout) => "broker_timeout",
+            Self::Unreachable(BrokerFailure::Dns) => "broker_dns",
+            Self::Unreachable(BrokerFailure::ConnectionRefused) => "broker_connection_refused",
+            Self::Unreachable(BrokerFailure::Tls) => "broker_tls",
+            Self::Unreachable(BrokerFailure::Transport) => "broker_transport",
+            Self::Unreachable(BrokerFailure::Protocol) => "broker_protocol",
+        }
+    }
+}
+
+fn classify_connect_error(error: async_nats::ConnectError) -> ConnectionCheckDiagnostic {
+    use async_nats::ConnectErrorKind;
+
+    // Only the same explicit authorization violation as before is decisive
+    // for the user-to-token fallback and the liveness witness.
+    if error.kind() == ConnectErrorKind::AuthorizationViolation {
+        return ConnectionCheckDiagnostic::Authentication;
+    }
+    ConnectionCheckDiagnostic::Unreachable(broker_failure(&error))
+}
+
+fn broker_failure(mut cause: &(dyn std::error::Error + 'static)) -> BrokerFailure {
+    use std::io::{Error, ErrorKind};
+
+    use async_nats::ConnectErrorKind;
+
+    let mut fallback = BrokerFailure::Transport;
+    loop {
+        if let Some(error) = cause.downcast_ref::<async_nats::ConnectError>() {
+            match error.kind() {
+                ConnectErrorKind::Authentication => return BrokerFailure::CredentialConfiguration,
+                ConnectErrorKind::Dns => return BrokerFailure::Dns,
+                ConnectErrorKind::TimedOut => return BrokerFailure::Timeout,
+                ConnectErrorKind::Tls => return BrokerFailure::Tls,
+                // The configured address already passed parsing; e.g. NATS
+                // can fail to parse addresses discovered in the broker's INFO.
+                ConnectErrorKind::ServerParse => return BrokerFailure::Protocol,
+                _ => {}
+            }
+        } else if cause.is::<rustls::Error>() {
+            return BrokerFailure::Tls;
+        } else if cause.is::<async_nats::ServerError>() {
+            return BrokerFailure::Protocol;
+        } else if let Some(error) = cause.downcast_ref::<Error>() {
+            match error.kind() {
+                ErrorKind::TimedOut => return BrokerFailure::Timeout,
+                ErrorKind::ConnectionRefused => return BrokerFailure::ConnectionRefused,
+                // async-nats reports malformed protocol input as InvalidInput.
+                ErrorKind::InvalidInput | ErrorKind::InvalidData => {
+                    fallback = BrokerFailure::Protocol;
+                }
+                _ => {}
+            }
+            // Error::source() can skip the payload of a custom io::Error.
+            if let Some(inner) = error.get_ref() {
+                cause = inner;
+                continue;
+            }
+        }
+        let Some(next) = cause.source() else {
+            return fallback;
+        };
+        cause = next;
+    }
+}
+
+fn broker_is_loopback(addr: &async_nats::ServerAddr) -> bool {
+    let host = addr.host();
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .eq_ignore_ascii_case("localhost")
+        || match host.parse::<std::net::IpAddr>() {
+            Ok(ip) if ip.is_loopback() => true,
+            Ok(std::net::IpAddr::V6(ip)) => ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback()),
+            _ => false,
+        }
+}
+
 /// Check the role's installed credentials using the normal user-probe/token
 /// fallback policy, without starting a daemon or changing liveness state.
 ///
@@ -732,14 +880,24 @@ pub async fn check_connection(
     role: NatsRole,
     url: &str,
 ) -> std::result::Result<(), ConnectionCheckError> {
-    url.parse::<async_nats::ServerAddr>()
-        .map_err(|_| ConnectionCheckError::Configuration)?;
-    let creds = NatsCredentials::resolve(role).map_err(|_| ConnectionCheckError::Configuration)?;
-    match credential_handshake(url, &creds, Duration::from_secs(10)).await {
-        ProbeOutcome::Accepted => Ok(()),
-        ProbeOutcome::Rejected => Err(ConnectionCheckError::Authentication),
-        ProbeOutcome::Unreachable => Err(ConnectionCheckError::Unreachable),
-    }
+    check_connection_diagnostic(role, url)
+        .await
+        .map_err(ConnectionCheckDiagnostic::coarse_error)
+}
+
+/// Like [`check_connection`], but returns an allowlisted reason for installer diagnostics.
+pub async fn check_connection_diagnostic(
+    role: NatsRole,
+    url: &str,
+) -> std::result::Result<(), ConnectionCheckDiagnostic> {
+    let addr = url
+        .parse::<async_nats::ServerAddr>()
+        .map_err(|_| ConnectionCheckDiagnostic::InvalidBrokerAddress)?;
+    let creds = NatsCredentials::resolve(role)
+        .map_err(|_| ConnectionCheckDiagnostic::CredentialConfiguration)?;
+    credential_handshake(url, &creds, Duration::from_secs(10))
+        .await
+        .map_err(|error| error.for_broker(&addr))
 }
 
 fn install_crypto_provider() {
@@ -775,7 +933,7 @@ fn select(
 ///
 /// Runs on a spawned task because the auth callback's future must be `Sync`
 /// and async-nats' connect future is not; a join handle is.
-async fn probe_user(url: &str, user: &UserCredential) -> ProbeOutcome {
+async fn probe_user(url: &str, user: &UserCredential) -> HandshakeResult {
     let (url, name, password) = (url.to_string(), user.name.clone(), user.password.clone());
     let probe = tokio::spawn(async move {
         let attempt = async_nats::ConnectOptions::new()
@@ -784,14 +942,17 @@ async fn probe_user(url: &str, user: &UserCredential) -> ProbeOutcome {
             .user_and_password(name, password)
             .connect(url);
         match tokio::time::timeout(PROBE_TIMEOUT + Duration::from_secs(1), attempt).await {
-            Ok(Ok(_client)) => ProbeOutcome::Accepted,
-            Ok(Err(e)) if e.kind() == async_nats::ConnectErrorKind::AuthorizationViolation => {
-                ProbeOutcome::Rejected
-            }
-            Ok(Err(_)) | Err(_) => ProbeOutcome::Unreachable,
+            Ok(result) => result.map(drop).map_err(classify_connect_error),
+            Err(_) => Err(ConnectionCheckDiagnostic::Unreachable(
+                BrokerFailure::Timeout,
+            )),
         }
     });
-    probe.await.unwrap_or(ProbeOutcome::Unreachable)
+    probe
+        .await
+        .unwrap_or(Err(ConnectionCheckDiagnostic::Unreachable(
+            BrokerFailure::Transport,
+        )))
 }
 
 /// Probe, decide, record. `probe` is injected so the unit tests can drive
@@ -1213,9 +1374,11 @@ where
                 let (url, token, user, live) =
                     (url.clone(), token.clone(), user.clone(), live.clone());
                 async move {
-                    let choice = choose(role, token.is_some(), &live, || probe_user(&url, &user))
-                        .await
-                        .map_err(async_nats::AuthError::new)?;
+                    let choice = choose(role, token.is_some(), &live, || async {
+                        ProbeOutcome::from_handshake(&probe_user(&url, &user).await)
+                    })
+                    .await
+                    .map_err(async_nats::AuthError::new)?;
                     let mut auth = async_nats::Auth::new();
                     match choice {
                         Choice::User => {
@@ -1403,6 +1566,145 @@ pub fn exit_on_dead(role: NatsRole, client: &async_nats::Client) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unclassified_text_is_not_handshake_evidence() {
+        let error = async_nats::ConnectError::with_source(
+            async_nats::ConnectErrorKind::Io,
+            "connection refused: expected INFO",
+        );
+        assert_eq!(
+            classify_connect_error(error),
+            ConnectionCheckDiagnostic::Unreachable(BrokerFailure::Transport)
+        );
+    }
+
+    #[test]
+    fn handshake_classifies_typed_causes() {
+        use std::io::{Error, ErrorKind};
+
+        use async_nats::{ConnectError, ConnectErrorKind};
+
+        for (kind, expected) in [
+            (ConnectErrorKind::Dns, BrokerFailure::Dns),
+            (ConnectErrorKind::TimedOut, BrokerFailure::Timeout),
+            (ConnectErrorKind::Tls, BrokerFailure::Tls),
+            (
+                ConnectErrorKind::Authentication,
+                BrokerFailure::CredentialConfiguration,
+            ),
+        ] {
+            assert_eq!(
+                classify_connect_error(ConnectError::new(kind)),
+                ConnectionCheckDiagnostic::Unreachable(expected)
+            );
+        }
+        for (error, expected) in [
+            (
+                Error::other(Error::from(ErrorKind::ConnectionRefused)),
+                BrokerFailure::ConnectionRefused,
+            ),
+            (
+                Error::new(
+                    ErrorKind::InvalidData,
+                    rustls::Error::General("alert".into()),
+                ),
+                BrokerFailure::Tls,
+            ),
+            (
+                Error::new(ErrorKind::InvalidInput, "invalid NATS operation"),
+                BrokerFailure::Protocol,
+            ),
+        ] {
+            assert_eq!(
+                classify_connect_error(ConnectError::with_source(ConnectErrorKind::Io, error)),
+                ConnectionCheckDiagnostic::Unreachable(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_uses_only_the_parsed_broker_host() {
+        for url in [
+            "nats://LOCALHOST.:4222",
+            "127.9.0.3:4222",
+            "tls://[::1]:4222",
+            "nats://[::ffff:127.0.0.1]:4222",
+        ] {
+            assert!(broker_is_loopback(&url.parse().unwrap()));
+        }
+        for url in [
+            "nats://localhost@broker.example:4222",
+            "nats://localhost.example:4222",
+            "ws://broker.example/127.0.0.1",
+        ] {
+            assert!(!broker_is_loopback(&url.parse().unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_check_keeps_the_coarse_public_error() {
+        let result = check_connection(NatsRole::Agent, "nats://[").await;
+        let category = match result {
+            Ok(()) => "success",
+            Err(ConnectionCheckError::Configuration) => "configuration",
+            Err(ConnectionCheckError::Authentication) => "authentication",
+            Err(ConnectionCheckError::Unreachable) => "unreachable",
+        };
+        assert_eq!(category, "configuration");
+        assert_eq!(
+            check_connection_diagnostic(NatsRole::Agent, "nats://[").await,
+            Err(ConnectionCheckDiagnostic::InvalidBrokerAddress)
+        );
+    }
+
+    #[test]
+    fn loopback_does_not_hide_certificate_validation_failure() {
+        use std::io::{Error, ErrorKind};
+
+        use async_nats::{ConnectError, ConnectErrorKind};
+
+        let addr = "tls://localhost:4222".parse().unwrap();
+        let error = ConnectError::with_source(
+            ConnectErrorKind::Io,
+            Error::new(
+                ErrorKind::InvalidData,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            ),
+        );
+        let diagnostic = classify_connect_error(error).for_broker(&addr);
+        assert_eq!(diagnostic.diagnostic(), "broker_tls");
+        assert_eq!(diagnostic.coarse_error(), ConnectionCheckError::Unreachable);
+    }
+
+    #[tokio::test]
+    async fn silent_broker_preserves_the_timeout_with_or_without_user_probe() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("nats://{}", listener.local_addr().unwrap());
+        for user in [None, Some(("user".into(), "password".into()))] {
+            let creds = NatsCredentials::new(Some("token".into()), user);
+            // Keep the listener open but never send a broker greeting.
+            let result =
+                credential_handshake(&url, &creds, std::time::Duration::from_millis(250)).await;
+            assert_eq!(
+                result,
+                Err(ConnectionCheckDiagnostic::Unreachable(
+                    BrokerFailure::Timeout
+                ))
+            );
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .for_broker(&url.parse().unwrap())
+                    .diagnostic(),
+                "broker_loopback"
+            );
+            assert_eq!(
+                ProbeOutcome::from_handshake(&result),
+                ProbeOutcome::Unreachable
+            );
+        }
+    }
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)

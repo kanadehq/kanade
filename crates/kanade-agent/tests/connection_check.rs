@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tempfile::TempDir;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::process::{Child, Command};
 
 struct Broker {
@@ -68,6 +68,7 @@ async fn check(
     user: Option<&str>,
     password: Option<&str>,
     want: i32,
+    diagnostic: &'static str,
 ) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("agent.toml");
@@ -102,28 +103,60 @@ async fn check(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let status = match want {
+        3 => "configuration_error",
+        4 => "authentication_failed",
+        5 => "connection_failed",
+        0 => "",
+        _ => unreachable!(),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if want == 0 {
+        assert_eq!(stdout, "connection check succeeded\n");
+        assert!(stderr.is_empty());
+    } else {
+        assert!(stdout.is_empty());
+        assert_eq!(
+            stderr,
+            format!("connection check failed: {status}\ninstall-diagnostic: {diagnostic}\n")
+        );
+    }
     // No boot sentinel, state database, log directory, or other daemon files.
     let entries: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(entries, [std::ffi::OsString::from("agent.toml")]);
-    for secret in [token, password].into_iter().flatten() {
-        assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
-        assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
-    }
 }
 
 #[tokio::test]
 async fn invalid_configuration_and_half_credentials_exit_three_without_state() {
-    check("not valid toml", None, None, None, 3).await;
-    check(&config("http://not-a-nats-broker"), None, None, None, 3).await;
+    check(
+        "not valid toml",
+        None,
+        None,
+        None,
+        3,
+        "invalid_agent_config",
+    )
+    .await;
+    check(
+        &config("http://not-a-nats-broker"),
+        None,
+        None,
+        None,
+        3,
+        "invalid_broker_address",
+    )
+    .await;
     check(
         &config("nats://127.0.0.1:1"),
         None,
         Some("test-user"),
         None,
         3,
+        "credential_configuration",
     )
     .await;
     check(
@@ -132,6 +165,7 @@ async fn invalid_configuration_and_half_credentials_exit_three_without_state() {
         None,
         Some("test-password"),
         3,
+        "credential_configuration",
     )
     .await;
     check(
@@ -140,12 +174,13 @@ async fn invalid_configuration_and_half_credentials_exit_three_without_state() {
         None,
         None,
         3,
+        "invalid_agent_config",
     )
     .await;
 }
 
 #[tokio::test]
-async fn offline_and_silent_brokers_exit_five_within_the_bound_without_state() {
+async fn silent_loopback_broker_exits_five_within_the_bound_without_state() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let url = format!("nats://{}", listener.local_addr().unwrap());
     // The listening socket accepts TCP but never supplies a NATS greeting.
@@ -155,11 +190,27 @@ async fn offline_and_silent_brokers_exit_five_within_the_bound_without_state() {
         Some("test-user"),
         Some("test-password"),
         5,
+        "broker_loopback",
     )
     .await;
-    check(&config(&url), Some("test-token"), None, None, 5).await;
-    drop(listener);
-    check(&config(&url), None, None, None, 5).await;
+    check(
+        &config(&url),
+        Some("test-token"),
+        None,
+        None,
+        5,
+        "broker_loopback",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn refused_loopback_broker_reports_loopback_without_state() {
+    // Reserve the port without listening so another test cannot claim it.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("nats://{}", socket.local_addr().unwrap());
+    check(&config(&url), None, None, None, 5, "broker_loopback").await;
 }
 
 #[tokio::test]
@@ -167,15 +218,24 @@ async fn offline_and_silent_brokers_exit_five_within_the_bound_without_state() {
 async fn token_handshake_and_user_fallback_report_real_authentication_results() {
     let broker = Broker::start("authorization { token: \"test-token\" }").await;
     let cfg = config(&broker.url);
-    check(&cfg, Some("test-token"), None, None, 0).await;
-    check(&cfg, Some("wrong-token"), None, None, 4).await;
-    check(&cfg, None, None, None, 4).await;
+    check(&cfg, Some("test-token"), None, None, 0, "").await;
+    check(
+        &cfg,
+        Some("wrong-token"),
+        None,
+        None,
+        4,
+        "broker_auth_rejected",
+    )
+    .await;
+    check(&cfg, None, None, None, 4, "broker_auth_rejected").await;
     check(
         &cfg,
         Some("test-token"),
         Some("test-user"),
         Some("test-password"),
         0,
+        "",
     )
     .await;
     check(
@@ -184,6 +244,7 @@ async fn token_handshake_and_user_fallback_report_real_authentication_results() 
         Some("test-user"),
         Some("test-password"),
         4,
+        "broker_auth_rejected",
     )
     .await;
     broker.stop().await;
@@ -197,23 +258,41 @@ async fn user_handshake_reports_wrong_user_and_password_without_state() {
     )
     .await;
     let cfg = config(&broker.url);
-    check(&cfg, None, Some("test-user"), Some("test-password"), 0).await;
+    check(&cfg, None, Some("test-user"), Some("test-password"), 0, "").await;
     check(
         &cfg,
         Some("wrong-token"),
         Some("test-user"),
         Some("test-password"),
         0,
+        "",
     )
     .await;
-    check(&cfg, None, Some("wrong-user"), Some("test-password"), 4).await;
-    check(&cfg, None, Some("test-user"), Some("wrong-password"), 4).await;
+    check(
+        &cfg,
+        None,
+        Some("wrong-user"),
+        Some("test-password"),
+        4,
+        "broker_auth_rejected",
+    )
+    .await;
+    check(
+        &cfg,
+        None,
+        Some("test-user"),
+        Some("wrong-password"),
+        4,
+        "broker_auth_rejected",
+    )
+    .await;
     check(
         &cfg,
         Some("wrong-token"),
         Some("test-user"),
         Some("wrong-password"),
         4,
+        "broker_auth_rejected",
     )
     .await;
     broker.stop().await;

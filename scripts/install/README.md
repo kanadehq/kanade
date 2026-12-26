@@ -73,6 +73,13 @@ cancellation, HTTP failures and generic command failure. Windows classifies exce
 fixed categories and numeric native codes; neither the message nor source text
 is retained. The elevated child leaves the same safe classification in
 `install-error-kind` and `install.log`, including manual ZIP installs.
+When the connection check fails, the same HTTP event can carry a fixed
+diagnostic code for the underlying failure. This distinguishes the installed
+configuration, loopback destinations, authentication rejection, and available
+transport errors such as DNS failure, connection refusal, and timeout.
+Launch failure or an older agent without a diagnostic record is reported
+separately. The operator sees the reason in **Installation logs** even when
+NATS is unreachable, provided the HTTP report reaches the backend.
 No command output, exception text, transcript, config,
 environment or source lines are uploaded. Invalid/extra fields are rejected
 instead of storing and attempting to mask potentially secret content.

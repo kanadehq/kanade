@@ -23,7 +23,15 @@ report() {
                 esac ;;
             esac ;;
         esac
-        body=$(printf '{"seq":%s,"stage":"%s","outcome":"failed","exit_code":%s,"error_kind":"%s"}' "$seq" "$stage" "$2" "$kind")
+        detail=
+        if [ "$stage" = connection_check ] && [ -f "$TMP/install-diagnostic" ]; then
+            diagnostic=$(head -n 1 "$TMP/install-diagnostic" 2>/dev/null) || diagnostic=
+            case "$diagnostic" in
+                invalid_agent_config|invalid_broker_address|credential_configuration|broker_auth_rejected|broker_loopback|broker_timeout|broker_dns|broker_connection_refused|broker_tls|broker_transport|broker_protocol|check_launch_failed|check_no_diagnostic)
+                    detail=$(printf ',"diagnostic":"%s"' "$diagnostic") ;;
+            esac
+        fi
+        body=$(printf '{"seq":%s,"stage":"%s","outcome":"failed","exit_code":%s,"error_kind":"%s"%s}' "$seq" "$stage" "$2" "$kind" "$detail")
     fi
     local_logged=0
     if [ -n "$local_log" ] && { printf '%s\n' "$body" >> "$local_log"; } 2>/dev/null; then local_logged=1; fi

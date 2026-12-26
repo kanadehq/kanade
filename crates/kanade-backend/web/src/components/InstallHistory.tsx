@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { apiFetch } from '@/lib/api';
 
-import { type InstallAttempt, type InstallEvent, newestAttempts, sortEvents, reconcileSelection, formatTimestamp } from './installHistoryModel';
+import { type InstallAttempt, type InstallEvent, newestAttempts, sortEvents, reconcileSelection, formatTimestamp, connectionDiagnostic } from './installHistoryModel';
 
 export function InstallHistory() {
   const { t, i18n } = useTranslation('agent-install');
@@ -99,20 +99,25 @@ export function InstallHistory() {
                 </div>}
                 {events.isSuccess && events.data.length === 0 && <p className="text-sm">{t('logs.noEvents')}</p>}
                 <ol className="space-y-3">
-                  {sortEvents(events.data ?? []).map((e) => <li key={e.seq} className="min-w-0 space-y-1 border-l-2 border-border pl-3 text-sm [overflow-wrap:anywhere]">
-                    <p className="font-medium">{label('stages', e.stage)} · {label('outcomes', e.outcome)}</p>
-                    <p className="text-xs text-muted">{t('logs.receivedAt')}: <time dateTime={new Date(e.received_at * 1000).toISOString()}>{date(e.received_at)}</time></p>
-                    {e.error_kind && <p className="text-danger">{label('errors', e.error_kind)}</p>}
-                    <details>
-                      <summary className="min-h-11 cursor-pointer py-3 text-xs text-muted">{t('logs.technical')}</summary>
-                      <dl className="space-y-1 break-all text-xs">
-                        <dt>{t('logs.report')}</dt><dd>#{e.seq} · {e.stage} · {e.outcome}</dd>
-                        <dt>{t('logs.exitCode')}</dt><dd>{e.exit_code}</dd>
-                        {e.error_kind && <><dt>{t('logs.errorKind')}</dt><dd>{e.error_kind}</dd></>}
-                        <dt>{t('logs.receivedAt')}</dt><dd>{new Date(e.received_at * 1000).toISOString()}</dd>
-                      </dl>
-                    </details>
-                  </li>)}
+                  {sortEvents(events.data ?? []).map((e) => {
+                    const diagnostic = connectionDiagnostic(e);
+                    return <li key={e.seq} className="min-w-0 space-y-1 border-l-2 border-border pl-3 text-sm [overflow-wrap:anywhere]">
+                      <p className="font-medium">{label('stages', e.stage)} · {label('outcomes', e.outcome)}</p>
+                      <p className="text-xs text-muted">{t('logs.receivedAt')}: <time dateTime={new Date(e.received_at * 1000).toISOString()}>{date(e.received_at)}</time></p>
+                      {e.error_kind && <p className="text-danger">{label('errors', e.error_kind)}</p>}
+                      {diagnostic && <p className="text-danger">{t(`logs.diagnostics.${diagnostic}`)}</p>}
+                      <details>
+                        <summary className="min-h-11 cursor-pointer py-3 text-xs text-muted">{t('logs.technical')}</summary>
+                        <dl className="space-y-1 break-all text-xs">
+                          <dt>{t('logs.report')}</dt><dd>#{e.seq} · {e.stage} · {e.outcome}</dd>
+                          <dt>{t('logs.exitCode')}</dt><dd>{e.exit_code}</dd>
+                          {e.error_kind && <><dt>{t('logs.errorKind')}</dt><dd>{e.error_kind}</dd></>}
+                          {diagnostic && <><dt>{t('logs.diagnosticCode')}</dt><dd><code>{diagnostic}</code></dd></>}
+                          <dt>{t('logs.receivedAt')}</dt><dd>{new Date(e.received_at * 1000).toISOString()}</dd>
+                        </dl>
+                      </details>
+                    </li>;
+                  })}
                 </ol>
               </section>}
             </li>;

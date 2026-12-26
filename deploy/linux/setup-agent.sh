@@ -294,17 +294,21 @@ printf 'connection_check\n' >> "$bundle/install-stage" 2>/dev/null || true
 # No credentials enter argv, and neither the caller's environment nor shell
 # evaluation participates in loading the installed secrets.
 check_code=0
-systemd-run --quiet --wait --pipe --service-type=exec \
+check_output=$(systemd-run --quiet --wait --pipe --service-type=exec \
 	--property="Environment=KANADE_NATS_TOKEN= KANADE_NATS_USER= KANADE_NATS_PASSWORD=" \
 	--property="EnvironmentFile=$agent_env" \
 	/usr/local/bin/kanade-agent --check-connection --config /etc/kanade/agent.toml \
-	>/dev/null 2>&1 || check_code=$?
+	2>&1) || check_code=$?
 if [ "$check_code" -ne 0 ]; then
 	case "$check_code" in
 		3) check_kind=configuration_error ;;
 		4) check_kind=authentication_failed ;;
 		*) check_kind=connection_failed ;;
 	esac
+	diagnostic=$(printf '%s\n' "$check_output" |
+		sed -nE 's/^install-diagnostic: (invalid_agent_config|invalid_broker_address|credential_configuration|broker_auth_rejected|broker_loopback|broker_timeout|broker_dns|broker_connection_refused|broker_tls|broker_transport|broker_protocol)$/\1/p' |
+		head -n 1)
+	printf '%s\n' "${diagnostic:-check_no_diagnostic}" > "$bundle/install-diagnostic" 2>/dev/null || true
 	printf '%s\n' "$check_kind" > "$bundle/install-error-kind" 2>/dev/null || true
 	printf 'Agent connection check failed: %s.\n' "$check_kind" >&2
 	exit "$check_code"
