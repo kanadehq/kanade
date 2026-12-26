@@ -165,7 +165,7 @@ describe('oneLiner', () => {
       const decoder = new TextDecoder();
       let output = '';
       const child = Bun.spawn(
-        ['bash', '-c', `set -e; export SHELLOPTS; sudo() { "$@"; }; export -f sudo; ${command}`],
+        ['bash', '--noprofile', '--norc', '-ic', `set -e; export SHELLOPTS; sudo() { "$@"; }; export -f sudo; ${command}`],
         {
           terminal: {
             data(_terminal, chunk) {
