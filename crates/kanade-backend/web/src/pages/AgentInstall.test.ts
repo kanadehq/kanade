@@ -149,42 +149,44 @@ describe('oneLiner', () => {
     });
   }
 
-  test.skipIf(process.platform === 'win32')('unix: show the result before waiting for Enter in a foreground terminal', async () => {
-    const server = Bun.serve({
-      hostname: '127.0.0.1',
-      port: 0,
-      fetch: () => new Response("echo 'connection check failed' >&2\nexit 37\n# kanade-installer-complete\n"),
-    });
-    const command = oneLiner('linux', server.url.origin, 'test');
-    const prompt = Promise.withResolvers<void>();
-    const decoder = new TextDecoder();
-    let output = '';
-    const child = Bun.spawn(
-      ['bash', '-c', `set -e; export SHELLOPTS; sudo() { "$@"; }; export -f sudo; ${command}`],
-      {
-        terminal: {
-          data(_terminal, chunk) {
-            output += decoder.decode(chunk, { stream: true });
-            if (output.includes('Press Enter to finish:')) prompt.resolve();
+  for (const [label, input] of [['Enter', '\n'], ['EOF', '\x04']] as const) {
+    test.skipIf(process.platform === 'win32')(`unix: show the result and retain status after ${label}`, async () => {
+      const server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch: () => new Response("echo 'connection check failed' >&2\nexit 37\n# kanade-installer-complete\n"),
+      });
+      const command = oneLiner('linux', server.url.origin, 'test');
+      const prompt = Promise.withResolvers<void>();
+      const decoder = new TextDecoder();
+      let output = '';
+      const child = Bun.spawn(
+        ['bash', '-c', `set -e; export SHELLOPTS; sudo() { "$@"; }; export -f sudo; ${command}`],
+        {
+          terminal: {
+            data(_terminal, chunk) {
+              output += decoder.decode(chunk, { stream: true });
+              if (output.includes('Press Enter to finish:')) prompt.resolve();
+            },
           },
         },
-      },
-    );
-    try {
-      await Promise.race([
-        prompt.promise,
-        child.exited.then(code => { throw new Error(`Installer exited before Enter (${code}):\n${output}`); }),
-      ]);
-      expect(output).toMatch(/connection check failed[\s\S]*exited with code 37[\s\S]*Press Enter to finish:/);
-      expect(child.exitCode).toBeNull();
-      child.terminal!.write('\n');
-      expect(await child.exited).toBe(37);
-    } finally {
-      if (child.exitCode === null) child.kill();
-      child.terminal?.close();
-      await server.stop(true);
-    }
-  });
+      );
+      try {
+        await Promise.race([
+          prompt.promise,
+          child.exited.then(code => { throw new Error(`Installer exited before the prompt (${code}):\n${output}`); }),
+        ]);
+        expect(output).toMatch(/connection check failed[\s\S]*exited with code 37[\s\S]*Press Enter to finish:/);
+        expect(child.exitCode).toBeNull();
+        child.terminal!.write(input);
+        expect(await child.exited).toBe(37);
+      } finally {
+        if (child.exitCode === null) child.kill();
+        child.terminal?.close();
+        await server.stop(true);
+      }
+    });
+  }
 
   for (const shell of ['powershell.exe', 'pwsh.exe']) {
     test.skipIf(process.platform !== 'win32' || !Bun.which(shell))(`${shell}: report failure without exiting the caller`, async () => {

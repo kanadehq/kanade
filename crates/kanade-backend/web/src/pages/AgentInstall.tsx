@@ -80,7 +80,7 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
       'code=0; printf "%s\\n" "$script" | sudo bash || code=$?;',
       'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2; fi;',
       'else code=$?; printf "FAILED: Could not download the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code %s).\\n" "$code" >&2; fi;',
-      'if [ -t 0 ] && read -r terminal state < <(ps -o tty= -o stat= -p "$$") && [[ "$state" == *+* && "$(tty)" == "/dev/$terminal" ]] && { printf "Press Enter to finish: " >/dev/tty; } 2>/dev/null; then IFS= read -r _; fi;',
+      'if [ -t 0 ] && read -r terminal state < <(ps -o tty= -o stat= -p "$$") && [[ "$state" == *+* && "$(tty)" == "/dev/$terminal" ]] && { printf "Press Enter to finish: " >/dev/tty; } 2>/dev/null; then IFS= read -r _ || :; fi;',
       'exit "$code"',
     ].join(' ');
     return `KANADE_INSTALL_AUTH='${quoted}' bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
