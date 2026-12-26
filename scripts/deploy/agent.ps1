@@ -151,7 +151,8 @@ param(
     [string]$NatsUser    = '',
     [string]$NatsPassword = '',
     [string]$CommandKeys = '',
-    [switch]$RequireSignedCommands
+    [switch]$RequireSignedCommands,
+    [switch]$BrokerEditorUnavailable
 )
 
 $ErrorActionPreference = 'Stop'
@@ -441,9 +442,27 @@ function Invoke-KanadeBrokerEditor {
     }
 }
 
+function Test-KanadeConnectionCheckSupport {
+    param([string]$ExePath)
+
+    # Inspect help without contacting the broker or using the service credentials.
+    try {
+        $agentHelp = & $ExePath --help 2>$null
+        return ($LASTEXITCODE -eq 0 -and [bool]($agentHelp -cmatch '^\s+--check-connection(\s|$)'))
+    } catch {
+        return $false
+    }
+}
+
 function Invoke-KanadeBrokerRepair {
     param($Service, [string]$ExePath, [string]$ConfigPath, [string]$EditorPath,
-          [string]$SourceConfigPath, [hashtable]$Expected, [string]$RequestedKeys, [bool]$RequireSigned)
+          [string]$SourceConfigPath, [hashtable]$Expected, [string]$RequestedKeys, [bool]$RequireSigned,
+          [switch]$EditorUnavailable)
+
+    if ($EditorUnavailable) {
+        Write-Host 'This bundle has no broker editor. Publish a newer agent and generate a new installer. Nothing was changed.'
+        return 3
+    }
 
     try {
         Assert-KanadeBrokerRepairService -Service $Service -ExePath $ExePath -ConfigPath $ConfigPath
@@ -452,6 +471,11 @@ function Invoke-KanadeBrokerRepair {
         Assert-KanadeBrokerRepairProvisioning -Expected $Expected -RequestedKeys $RequestedKeys -RequireSigned $RequireSigned
     } catch {
         Write-Host 'Broker repair requires the existing canonical service, config and matching provisioned credentials and signing settings. Nothing was changed.'
+        return 3
+    }
+
+    if (-not (Test-KanadeConnectionCheckSupport -ExePath $ExePath)) {
+        Write-Host 'The installed agent cannot run the connection check. Upgrade it using your normal deployment procedure before retrying. Nothing was changed.'
         return 3
     }
 
@@ -625,7 +649,7 @@ if ($RepairBroker) {
             $code = Invoke-KanadeBrokerRepair -Service $managed -ExePath $repairExe -ConfigPath $repairConfig `
                 -EditorPath $exeSrc -SourceConfigPath $configSrc `
                 -Expected @{ NatsToken = $NatsToken; NatsUser = $NatsUser; NatsPassword = $NatsPassword } `
-                -RequestedKeys $CommandKeys -RequireSigned ([bool]$RequireSignedCommands)
+                -RequestedKeys $CommandKeys -RequireSigned ([bool]$RequireSignedCommands) -EditorUnavailable:$BrokerEditorUnavailable
             if ($code -eq 3) {
                 try { Set-Content -LiteralPath (Join-Path $PSScriptRoot 'install-error-kind') -Value 'configuration_error' -Encoding ascii -ErrorAction Stop } catch { }
             }

@@ -321,8 +321,6 @@ pub async fn installer(
         )
     })?;
 
-    check_broker_repair_support(&exe)?;
-
     // Archive assembly is CPU-bound (deflate/gzip over ~20 MB) — built in
     // a spawn_blocking closure below.
     //
@@ -358,6 +356,7 @@ pub async fn installer(
                 user_pair.as_ref(),
                 command_keys.as_deref(),
                 enforcement == EnforcementPlan::Embedded,
+                has_broker_editor(&exe),
             );
             let install_cmd = render_install_cmd(&key);
             let mut readme = render_readme(&key, command_keys.is_some(), enforcement);
@@ -890,17 +889,9 @@ fn check_version(version: &str) -> Result<(), (StatusCode, String)> {
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
-fn check_broker_repair_support(exe: &[u8]) -> Result<(), (StatusCode, String)> {
+fn has_broker_editor(exe: &[u8]) -> bool {
     let flag = kanade_shared::agent_metadata::INSTALL_BROKER_FROM_FLAG.as_bytes();
-    if !exe.windows(flag.len()).any(|window| window == flag) {
-        return Err((
-            StatusCode::CONFLICT,
-            "the published agent for this platform cannot repair an installed broker; \
-             publish a newer agent with `kanade agent publish` and generate the installer again"
-                .into(),
-        ));
-    }
-    Ok(())
+    exe.windows(flag.len()).any(|window| window == flag)
 }
 
 /// `agent.toml` with the loopback `nats_url` line rewritten to `nats_url`.
@@ -990,8 +981,12 @@ fn render_install_ps1(
     user_pair: Option<&NatsUserPair>,
     command_keys: Option<&str>,
     require_signed_commands: bool,
+    broker_editor_available: bool,
 ) -> String {
     let mut args = String::from(" -RepairBroker");
+    if !broker_editor_available {
+        args.push_str(" -BrokerEditorUnavailable");
+    }
     if let Some(token) = nats_token {
         args.push_str(&format!(" -NatsToken {}", ps_quote(token)));
     }
@@ -1200,6 +1195,7 @@ fn unix_tar_entries(
         enforcement == EnforcementPlan::Embedded,
         setup_name,
         service_kind,
+        has_broker_editor(&exe),
     );
     vec![
         TarEntry::new("bin/kanade-agent", 0o755, exe),
@@ -1261,6 +1257,7 @@ fn render_install_sh(
     require_signed_commands: bool,
     setup_script: &str,
     service: &str,
+    broker_editor_available: bool,
 ) -> String {
     let mut s = String::new();
     s.push_str("#!/bin/sh\n");
@@ -1296,7 +1293,12 @@ fn render_install_sh(
     if require_signed_commands {
         s.push_str("export KANADE_REQUIRE_SIGNED_COMMANDS=1\n");
     }
-    s.push_str(&format!("exec ./{setup_script} --repair-broker\n"));
+    let mode = if broker_editor_available {
+        "--repair-broker"
+    } else {
+        "--repair-broker-unavailable"
+    };
+    s.push_str(&format!("exec ./{setup_script} {mode}\n"));
     s
 }
 
@@ -1665,7 +1667,14 @@ mod tests {
             let path = dir.path().join("install-agent.ps1");
             fs::write(
                 &path,
-                render_install_ps1("1.0.0", Some("provisioning-secret"), None, None, false),
+                render_install_ps1(
+                    "1.0.0",
+                    Some("provisioning-secret"),
+                    None,
+                    None,
+                    false,
+                    true,
+                ),
             )
             .unwrap();
             fs::write(dir.path().join("deploy-agent.ps1"),format!("Set-Content -LiteralPath (Join-Path $PSScriptRoot 'install-stage') -Value '{phase}'\nthrow {exception}\n")).unwrap();
@@ -2230,6 +2239,7 @@ function Start-Process {
             None,
             Some(r#"[{"kid":"backend-1","public_key":"AAAA","label":"backend"}]"#),
             false,
+            true,
         );
         assert!(out.contains("# Installs kanade-agent 0.43.99 as a Windows service."));
         assert!(out.contains("-NatsToken 's3cret'"));
@@ -2249,6 +2259,7 @@ function Start-Process {
             Some("s3cret"),
             None,
             Some(r#"[{"kid":"backend-1","public_key":"AAAA"}]"#),
+            true,
             true,
         );
         assert!(out.contains("-CommandKeys"));
@@ -2285,7 +2296,7 @@ function Start-Process {
         // Windows-facing like every other ps1 we generate — a bare LF
         // inside the try/finally block would still run under PowerShell,
         // but stay consistent with the rest of the ZIP.
-        let out = render_install_ps1("0.43.99", Some("tok"), None, None, false);
+        let out = render_install_ps1("0.43.99", Some("tok"), None, None, false, true);
         for (i, b) in out.bytes().enumerate() {
             if b == b'\n' {
                 assert!(
@@ -2314,7 +2325,7 @@ function Start-Process {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("install-agent.ps1"),
-            render_install_ps1("9.9.9", None, None, None, false),
+            render_install_ps1("9.9.9", None, None, None, false, true),
         )
         .unwrap();
         std::fs::write(
@@ -2345,7 +2356,7 @@ function Start-Process {
 
     #[test]
     fn install_ps1_omits_unprovisioned_args() {
-        let out = render_install_ps1("0.43.99", None, None, None, false);
+        let out = render_install_ps1("0.43.99", None, None, None, false, true);
         assert!(!out.contains("-NatsToken"));
         assert!(!out.contains("-CommandKeys"));
         assert!(!out.contains("-RequireSignedCommands"));
@@ -2357,7 +2368,7 @@ function Start-Process {
         // PowerShell single-quoted literal escaping: `'` becomes `''`. An
         // unescaped quote would terminate the literal and let the rest of
         // the token run as script.
-        let out = render_install_ps1("0.43.99", Some("it's"), None, None, false);
+        let out = render_install_ps1("0.43.99", Some("it's"), None, None, false, true);
         assert!(out.contains("-NatsToken 'it''s'"));
     }
 
@@ -2392,6 +2403,7 @@ function Start-Process {
             Some("tok"),
             None,
             Some("[{\"kid\":\"k\"}]"),
+            true,
             true,
         );
         let entries: Vec<(&str, Vec<u8>)> = vec![
@@ -2733,14 +2745,31 @@ function Start-Process {
     }
 
     #[test]
-    fn installer_rejects_a_release_with_only_connection_check_support() {
+    fn older_release_wrappers_still_check_for_an_existing_service() {
         let old = b"\x7fELF\0check-connection\0";
-        let (status, message) = check_broker_repair_support(old).unwrap_err();
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert!(message.contains("kanade agent publish"));
+        let windows =
+            render_install_ps1("0.43.99", None, None, None, false, has_broker_editor(old));
+        assert!(windows.contains(" -RepairBroker -BrokerEditorUnavailable\r\n"));
 
-        let new = b"\x7fELF\0check-connection\0install-broker-from\0";
-        assert_eq!(check_broker_repair_support(new), Ok(()));
+        for (os, setup) in [
+            (InstallerOs::Linux, "setup-agent.sh"),
+            (InstallerOs::Macos, "setup-agent-macos.sh"),
+        ] {
+            let entries = unix_tar_entries(
+                os,
+                "0.43.99",
+                old.to_vec(),
+                "toml".into(),
+                None,
+                None,
+                None,
+                EnforcementPlan::Off,
+            );
+            let archive = tar_round_trip(entries);
+            assert_eq!(archive["bin/kanade-agent"].1, old);
+            let wrapper = str::from_utf8(&archive["install.sh"].1).unwrap();
+            assert!(wrapper.ends_with(&format!("exec ./{setup} --repair-broker-unavailable\n")));
+        }
     }
 
     #[test]
@@ -2752,6 +2781,7 @@ function Start-Process {
             false,
             "setup-agent.sh",
             "a systemd service",
+            true,
         );
         assert!(with.starts_with("#!/bin/sh\n"));
         assert!(with.contains("set -eu\n"));
@@ -2770,6 +2800,7 @@ function Start-Process {
             false,
             "setup-agent.sh",
             "a systemd service",
+            true,
         );
         assert!(without.contains("export KANADE_INSTALL_FRESH_TOKEN=\"${KANADE_NATS_TOKEN:-}\"\n"));
         assert!(without.contains("unset KANADE_NATS_TOKEN KANADE_NATS_USER KANADE_NATS_PASSWORD"));
@@ -2789,6 +2820,7 @@ function Start-Process {
             false,
             "setup-agent.sh",
             "a systemd service",
+            true,
         );
         assert!(out.contains("export KANADE_NATS_TOKEN='it'\\''s'\n"));
     }
@@ -2858,7 +2890,8 @@ function Start-Process {
                 None,
                 false,
                 "setup-agent.sh",
-                "a systemd service"
+                "a systemd service",
+                false,
             )
             .as_bytes()
         );
@@ -2875,7 +2908,7 @@ function Start-Process {
         let seen = tar_round_trip(unix_tar_entries(
             InstallerOs::Macos,
             "0.45.4-macos-aarch64",
-            b"\xcf\xfa\xed\xfe-fake".to_vec(),
+            b"\xcf\xfa\xed\xfe-fake\0install-broker-from\0".to_vec(),
             agent_toml.clone(),
             Some("tok"),
             None,
@@ -3023,7 +3056,7 @@ function Start-Process {
     #[test]
     fn install_ps1_embeds_the_user_pair_after_the_token_with_quoting() {
         let pair = awkward_pair();
-        let out = render_install_ps1("0.43.99", Some("tok"), Some(&pair), None, false);
+        let out = render_install_ps1("0.43.99", Some("tok"), Some(&pair), None, false, true);
         assert!(
             out.contains(
                 " -NatsToken 'tok' -NatsUser 'svc agent' \
@@ -3032,14 +3065,14 @@ function Start-Process {
             "{out}"
         );
         // Without a token the pair still embeds; the token never depends on it.
-        let out = render_install_ps1("0.43.99", None, Some(&pair), None, false);
+        let out = render_install_ps1("0.43.99", None, Some(&pair), None, false, true);
         assert!(out.contains(" -NatsUser 'svc agent' -NatsPassword "));
         assert!(!out.contains("-NatsToken"));
     }
 
     #[test]
     fn install_ps1_without_a_pair_uses_safe_logging() {
-        let out = render_install_ps1("0.43.99", Some("tok"), None, Some("[1]"), true);
+        let out = render_install_ps1("0.43.99", Some("tok"), None, Some("[1]"), true, true);
         assert!(!out.contains("Transcript"));
         assert!(out.contains(" -NatsToken 'tok' -CommandKeys '[1]' -RequireSignedCommands"));
         assert!(out.contains("install failed: "));
@@ -3055,6 +3088,7 @@ function Start-Process {
             false,
             "setup-agent.sh",
             "a systemd service",
+            true,
         );
         assert!(out.contains(
             "export KANADE_NATS_TOKEN='tok'\n\
@@ -3073,6 +3107,7 @@ function Start-Process {
             true,
             "setup-agent.sh",
             "a systemd service",
+            true,
         );
         assert_eq!(
             out,
@@ -3102,7 +3137,7 @@ function Start-Process {
                 tar_round_trip(unix_tar_entries(
                     os,
                     "0.45.4-x",
-                    b"bin".to_vec(),
+                    b"bin\0install-broker-from\0".to_vec(),
                     "toml".into(),
                     Some("tok"),
                     p,

@@ -59,7 +59,13 @@ printf 'nats_url = "tls://broker.example:4222"\nkeep = true\n' > "$ROOT/expected
 printf 'nats_url = "tls://broker.example:4222"\n' > "$bundle/etc/agent.toml"
 printf 'KANADE_NATS_TOKEN=installed-token\nKANADE_NATS_USER="agent"\nKANADE_NATS_PASSWORD="password"\n' > "$credentials"
 chmod 0600 "$credentials"
-printf 'installed executable, not the editor\n' > "$installed"
+cat > "$installed" <<'SH'
+#!/bin/sh
+[ "$*" = '--help' ] || exit 99
+if [ ! -e "${0%/usr/local/bin/*}/old-checker" ]; then
+    printf '      --check-connection  Probe the broker\n'
+fi
+SH
 cp "$installed" "$ROOT/installed-before"
 cp "$credentials" "$ROOT/credentials-before"
 cp "$config" "$ROOT/config-before"
@@ -90,14 +96,20 @@ ExecStartEx={ path=$ROOT/usr/local/bin/kanade-agent ; argv[]=$ROOT/usr/local/bin
 EOF
         ;;
     'show-environment ') echo LANG=C ;;
-    'daemon-reload '|'enable kanade-agent.service') ;;
-    'restart kanade-agent.service') printf 'restart\n' >> "$ROOT/etc/kanade/events" ;;
+    'daemon-reload ') ;;
+    'enable kanade-agent.service') touch "$ROOT/enabled-at-boot" ;;
+    'restart kanade-agent.service')
+        [ -f "$ROOT/enabled-at-boot" ] || exit 99
+        printf 'restart\n' >> "$ROOT/etc/kanade/events" ;;
     *) exit 99 ;;
 esac
 SH
 cat > "$ROOT/fake/systemd-run" <<'SH'
 #!/bin/sh
 printf 'check\n' >> "$ROOT/etc/kanade/events"
+if [ "${TEST_FRESH:-}" = yes ]; then
+    exec "$ROOT/usr/local/bin/kanade-agent" --check-connection
+fi
 if [ "${TEST_FAIL_CHECK:-}" = yes ]; then
     echo 'install-diagnostic: broker_auth_rejected'
     exit 4
@@ -129,13 +141,20 @@ chmod +x "$ROOT/fake/"* "$bundle/bin/kanade-agent" "$installed"
 export PATH="$ROOT/fake:/usr/bin:/bin"
 unset KANADE_NATS_URL KANADE_COMMAND_KEYS KANADE_REQUIRE_SIGNED_COMMANDS
 export KANADE_NATS_TOKEN=installed-token KANADE_NATS_USER=agent KANADE_NATS_PASSWORD=password
-run() { bash "$bundle/setup-agent.sh" --repair-broker; }
+run() { bash "$bundle/setup-agent.sh" "${1:---repair-broker}"; }
 
+if run --repair-broker-unavailable > "$ROOT/refusal" 2>&1; then exit 1; fi
+grep -q 'publish a newer agent' "$ROOT/refusal"
+touch "$ROOT/old-checker"
+if run > "$ROOT/refusal" 2>&1; then exit 1; fi
+grep -q 'upgrade it' "$ROOT/refusal"
+rm "$ROOT/old-checker"
 if KANADE_NATS_TOKEN= KANADE_INSTALL_FRESH_TOKEN=installed-token run; then exit 1; fi
 if KANADE_NATS_PASSWORD=wrong run; then exit 1; fi
 if TEST_DROPIN=/extra.conf run; then exit 1; fi
 if KANADE_REQUIRE_SIGNED_COMMANDS=1 run; then exit 1; fi
 [ ! -e "$ROOT/etc/kanade/events" ]
+[ ! -e "$ROOT/enabled-at-boot" ]
 cmp "$config" "$ROOT/config-before"
 
 rc=0
@@ -153,9 +172,13 @@ cmp "$ROOT/etc/kanade/events" "$ROOT/expected-events"
 
 # Once no service is installed, the same caller-supplied input may provision
 # a fresh host with no local credentials.
-rm "$unit" "$config" "$credentials" "$installed"
-KANADE_NATS_TOKEN= KANADE_NATS_USER= KANADE_NATS_PASSWORD= \
-    KANADE_INSTALL_FRESH_TOKEN='caller token' run
+rm "$unit" "$config" "$credentials" "$installed" "$ROOT/enabled-at-boot"
+cat > "$bundle/bin/kanade-agent" <<'SH'
+#!/bin/sh
+[ "$1" = --check-connection ]
+SH
+TEST_FRESH=yes KANADE_NATS_TOKEN= KANADE_NATS_USER= KANADE_NATS_PASSWORD= \
+    KANADE_INSTALL_FRESH_TOKEN='caller token' run --repair-broker-unavailable
 printf 'KANADE_NATS_TOKEN=caller token\n' > "$ROOT/expected-credentials"
 cmp "$credentials" "$ROOT/expected-credentials"
 "#;
@@ -175,6 +198,8 @@ mkdir -p "$ROOT/fake" "$bundle/bin" "$bundle/etc" "$bundle/launchd" \
 sed -e "s|/etc/kanade|$ROOT/etc/kanade|g" \
     -e "s|/usr/local|$ROOT/usr/local|g" \
     -e "s|/Library/LaunchDaemons|$ROOT/Library/LaunchDaemons|g" \
+    -e "s|/var/log/kanade|$ROOT/var/log/kanade|g" \
+    -e "s|/var/lib/kanade-agent|$ROOT/var/lib/kanade-agent|g" \
     "$assets/setup-agent-macos.sh" > "$bundle/setup-agent-macos.sh"
 cp "$assets/com.kanade.agent.plist" "$bundle/launchd/com.kanade.agent.plist"
 cp "$bundle/launchd/com.kanade.agent.plist" "$plist"
@@ -207,6 +232,7 @@ case "$*" in
     "bootstrap system $ROOT/Library/LaunchDaemons/com.kanade.agent.plist")
         cmp "$ROOT/etc/kanade/agent.toml" "$ROOT/bundle/etc/agent.toml" || exit 99
         printf 'bootstrap\n' >> "$ROOT/events" ;;
+    'enable system/com.kanade.agent'|'kickstart -k system/com.kanade.agent') ;;
     *) exit 99 ;;
 esac
 SH
@@ -218,6 +244,12 @@ printf 'prepare\n' >> "$ROOT/events"
 SH
 cat > "$installed" <<'SH'
 #!/bin/sh
+if [ "$*" = '--help' ]; then
+    if [ ! -e "${0%/usr/local/bin/*}/old-checker" ]; then
+        printf '      --check-connection  Probe the broker\n'
+    fi
+    exit 0
+fi
 [ "$1" = --check-connection ] && [ "$KANADE_NATS_TOKEN" = installed-token ] || exit 99
 printf 'check\n' >> "$ROOT/events"
 SH
@@ -243,7 +275,13 @@ touch "$bundle/quarantine"
 export PATH="$ROOT/fake:/usr/bin:/bin"
 unset KANADE_NATS_URL KANADE_NATS_USER KANADE_NATS_PASSWORD KANADE_REQUIRE_SIGNED_COMMANDS
 export KANADE_NATS_TOKEN=installed-token KANADE_COMMAND_KEYS='[1]'
-run() { bash "$bundle/setup-agent-macos.sh" --repair-broker; }
+run() { bash "$bundle/setup-agent-macos.sh" "${1:---repair-broker}"; }
+if run --repair-broker-unavailable > "$ROOT/refusal" 2>&1; then exit 1; fi
+grep -q 'publish a newer agent' "$ROOT/refusal"
+touch "$ROOT/old-checker"
+if run > "$ROOT/refusal" 2>&1; then exit 1; fi
+grep -q 'upgrade it' "$ROOT/refusal"
+rm "$ROOT/old-checker"
 if TEST_PRINT_STATUS=42 run; then exit 1; fi
 if KANADE_NATS_TOKEN=wrong run; then exit 1; fi
 printf '\n' >> "$plist"
@@ -258,4 +296,28 @@ cmp "$installed" "$ROOT/installed-before"
 cmp "$plist" "$bundle/launchd/com.kanade.agent.plist"
 printf 'prepare\nvalidate\nedit\nbootstrap\ncheck\n' > "$ROOT/expected-events"
 cmp "$ROOT/events" "$ROOT/expected-events"
+
+# A legacy release can still install and run its connection check on a fresh host.
+rm "$plist" "$config" "$credentials" "$installed" "$ROOT/etc/kanade/command-keys.json"
+cat > "$ROOT/fake/install" <<'SH'
+#!/bin/bash
+args=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac
+done
+exec /usr/bin/install "${args[@]}"
+SH
+cat > "$ROOT/fake/chown" <<'SH'
+#!/bin/sh
+[ "$*" = "root:wheel $ROOT/etc/kanade/agent.env" ]
+SH
+cat > "$bundle/bin/kanade-agent" <<'SH'
+#!/bin/sh
+[ "$1" = --check-connection ] && [ "$KANADE_NATS_TOKEN" = 'caller token' ]
+SH
+chmod +x "$ROOT/fake/install" "$ROOT/fake/chown"
+KANADE_NATS_TOKEN= KANADE_COMMAND_KEYS= \
+    KANADE_INSTALL_FRESH_TOKEN='caller token' run --repair-broker-unavailable
+cmp "$plist" "$bundle/launchd/com.kanade.agent.plist"
+cmp "$installed" "$bundle/bin/kanade-agent"
 "#;

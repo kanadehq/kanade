@@ -39,10 +39,12 @@
 set -euo pipefail
 
 repair_broker=0
+broker_editor_available=1
 case "$#:$*" in
 	0:) ;;
 	1:--repair-broker) repair_broker=1 ;;
-	*) echo "usage: bash setup-agent.sh [--repair-broker]" >&2; exit 1 ;;
+	1:--repair-broker-unavailable) repair_broker=1; broker_editor_available=0 ;;
+	*) echo "usage: bash setup-agent.sh [--repair-broker|--repair-broker-unavailable]" >&2; exit 1 ;;
 esac
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
@@ -238,6 +240,11 @@ repair_installed_agent() {
 		repair_daemon_matches <<< "$2" || repair_error "the loaded LaunchDaemon is not canonical"
 	fi
 	repair_credentials_match || repair_error "the explicitly provisioned credentials do not match the installed credentials"
+	# Inspect help without contacting the broker or using the service credentials.
+	local installed_help
+	installed_help="$(env -i LC_ALL=C /usr/local/bin/kanade-agent --help 2>/dev/null)" &&
+		grep -Eq '^[[:space:]]+--check-connection([[:space:]]|$)' <<< "$installed_help" ||
+		repair_error "the installed agent cannot run the connection check; upgrade it using your normal deployment procedure before retrying"
 	[ -x "$bundle/bin/kanade-agent" ] || repair_error "the bundled editor is not executable"
 	prepare_bundled_agent
 	repair_signing_matches || repair_error "the requested command-signing policy does not match the installed policy"
@@ -300,6 +307,8 @@ if [ "$repair_broker" -eq 1 ]; then
 	if [ "$daemon_status" -ne 113 ] || [ -e "$plist_dst" ] || [ -L "$plist_dst" ]; then
 		[ "$daemon_status" -eq 0 ] || [ "$daemon_status" -eq 113 ] ||
 			repair_error "could not verify the loaded LaunchDaemon"
+		[ "$broker_editor_available" -eq 1 ] ||
+			repair_error "this bundle has no broker editor; publish a newer agent and generate a new installer"
 		repair_installed_agent "$daemon_status" "$daemon_definition"
 		finish_install
 		exit 0

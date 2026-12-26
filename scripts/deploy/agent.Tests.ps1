@@ -96,6 +96,22 @@ Expect-Refusal 'repair refuses staging before checking the source or touching th
     & $deploy -SourceDir $absentSource -RepairBroker -NoStart -ForceConfig -Recreate
 } 'Broker repair cannot be combined with -NoStart.'
 
+if ($env:OS -eq 'Windows_NT') {
+    $source = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    $null = New-Item -ItemType Directory -Path $source
+    try {
+        $null = New-Item -ItemType File -Path (Join-Path $source 'kanade-agent.exe'), (Join-Path $source 'agent.toml')
+        function Get-CimInstance { [CmdletBinding()] param($ClassName, $Filter) }
+        function Get-Service { [CmdletBinding()] param($Name) throw 'Reached fresh installation' }
+        Expect-Refusal 'a legacy bundle with no installed service reaches normal installation' {
+            & $deploy -SourceDir $source -RepairBroker -BrokerEditorUnavailable
+        } 'Reached fresh installation'
+    } finally {
+        Remove-Item Function:\Get-CimInstance, Function:\Get-Service
+        Remove-Item -LiteralPath $source -Recurse -Force
+    }
+}
+
 $canonicalExe = 'C:\Program Files\Kanade\kanade-agent.exe'
 $canonicalConfig = 'C:\ProgramData\Kanade\config\agent.toml'
 $registration = @{
@@ -134,7 +150,7 @@ Expect-Refusal 'a token differing only in case is not a match' {
 # Exercise retry ordering without registry or SCM mutations. The first check
 # fails after the edit; the second still restarts and checks the unchanged URL.
 & {
-    $script:repairTestState = @{ Config = 'loopback'; Stops = 0; Starts = 0; Rejected = $false }
+    $script:repairTestState = @{ Config = 'loopback'; Stops = 0; Starts = 0; Rejected = $false; SupportsCheck = $true }
     $stages = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
     $null = New-Item -ItemType Directory -Path $stages
     $PSScriptRoot = $stages
@@ -142,6 +158,10 @@ Expect-Refusal 'a token differing only in case is not a match' {
         function Assert-KanadeBrokerRepairPath($Path) {}
         function Assert-KanadeBrokerRepairProvisioning($Expected, $RequestedKeys, $RequireSigned) {
             if ($script:repairTestState.Rejected) { throw 'signing mismatch' }
+        }
+        function Test-KanadeConnectionCheckSupport($ExePath) {
+            if ($ExePath -ne $canonicalExe) { throw 'Wrong binary for capability check' }
+            return $script:repairTestState.SupportsCheck
         }
         function Invoke-KanadeBrokerEditor($ExePath, $ConfigPath, $SourceConfigPath) {
             if ($ExePath -ne 'bundled.exe' -or $ConfigPath -ne $canonicalConfig -or $SourceConfigPath -ne 'incoming.toml') {
@@ -166,6 +186,14 @@ Expect-Refusal 'a token differing only in case is not a match' {
             Service = $registration; ExePath = $canonicalExe; ConfigPath = $canonicalConfig
             EditorPath = 'bundled.exe'; SourceConfigPath = 'incoming.toml'; Expected = $desired
         }
+        $blocked = Invoke-KanadeBrokerRepair @argsForRepair -EditorUnavailable
+        Check 'a legacy bundle refuses repair without editing or stopping the service' `
+            ($blocked -eq 3 -and $script:repairTestState.Config -eq 'loopback' -and $script:repairTestState.Stops -eq 0)
+        $script:repairTestState.SupportsCheck = $false
+        $blocked = Invoke-KanadeBrokerRepair @argsForRepair
+        Check 'an installed agent without the checker is not edited or stopped' `
+            ($blocked -eq 3 -and $script:repairTestState.Config -eq 'loopback' -and $script:repairTestState.Stops -eq 0)
+        $script:repairTestState.SupportsCheck = $true
         $script:repairTestState.Rejected = $true
         $blocked = Invoke-KanadeBrokerRepair @argsForRepair
         Check 'provisioning mismatch neither edits the config nor stops the service' `

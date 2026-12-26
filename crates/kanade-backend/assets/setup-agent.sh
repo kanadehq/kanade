@@ -35,10 +35,12 @@
 set -euo pipefail
 
 repair_broker=0
+broker_editor_available=1
 case "$#:$*" in
 	0:) ;;
 	1:--repair-broker) repair_broker=1 ;;
-	*) echo "usage: bash setup-agent.sh [--repair-broker]" >&2; exit 1 ;;
+	1:--repair-broker-unavailable) repair_broker=1; broker_editor_available=0 ;;
+	*) echo "usage: bash setup-agent.sh [--repair-broker|--repair-broker-unavailable]" >&2; exit 1 ;;
 esac
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
@@ -187,6 +189,11 @@ repair_installed_agent() {
 		root_controlled /usr/local/bin/kanade-agent &&
 		repair_unit_matches || repair_error "the installed systemd service is not canonical"
 	repair_credentials_match || repair_error "the explicitly provisioned credentials do not match the installed credentials"
+	# Inspect help without contacting the broker or using the service credentials.
+	local installed_help
+	installed_help="$(env -i LC_ALL=C /usr/local/bin/kanade-agent --help 2>/dev/null)" &&
+		grep -Eq '^[[:space:]]+--check-connection([[:space:]]|$)' <<< "$installed_help" ||
+		repair_error "the installed agent cannot run the connection check; upgrade it using your normal deployment procedure before retrying"
 	[ -x "$bundle/bin/kanade-agent" ] || repair_error "the bundled editor is not executable"
 	repair_signing_matches || repair_error "the requested command-signing policy does not match the installed policy"
 
@@ -195,8 +202,9 @@ repair_installed_agent() {
 	env -i "$bundle/bin/kanade-agent" --config "$agent_config" \
 		--install-broker-from "$bundle/etc/agent.toml" >/dev/null 2>&1 ||
 		repair_error "the bundled editor did not accept the installed and requested broker addresses"
-	echo "==> Restarting the installed agent"
+	echo "==> Enabling and restarting the installed agent"
 	printf 'service_start\n' >> "$bundle/install-stage" 2>/dev/null || true
+	systemctl enable "$unit"
 	systemctl restart "$unit"
 }
 
@@ -238,6 +246,8 @@ if [ "$repair_broker" -eq 1 ]; then
 		[ "$load_state" = not-found ] || repair_error "could not determine whether a systemd service is installed"
 	[ -n "$load_state" ] || repair_error "systemd returned no service load state"
 	if [ "$load_state" != not-found ] || [ -e "/etc/systemd/system/$unit" ] || [ -L "/etc/systemd/system/$unit" ]; then
+		[ "$broker_editor_available" -eq 1 ] ||
+			repair_error "this bundle has no broker editor; publish a newer agent and generate a new installer"
 		repair_installed_agent
 		finish_install
 		exit 0
