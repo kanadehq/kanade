@@ -625,12 +625,12 @@ async fn intercept_publish_acks(
                     .unwrap();
                 payload.resize(length + 2, 0);
                 server_read.read_exact(&mut payload).await?;
-                if line.starts_with("MSG ") {
-                    if let Ok(ack) = serde_json::from_slice::<PublishAck>(&payload[..length]) {
-                        if ack.stream == STREAM && !forward_ack(ack).await {
-                            continue;
-                        }
-                    }
+                if line.starts_with("MSG ")
+                    && let Ok(ack) = serde_json::from_slice::<PublishAck>(&payload[..length])
+                    && ack.stream == STREAM
+                    && !forward_ack(ack).await
+                {
+                    continue;
                 }
                 client_write.write_all(line.as_bytes()).await?;
                 client_write.write_all(&payload).await?;
