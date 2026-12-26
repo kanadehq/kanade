@@ -1678,19 +1678,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_tcp_preserves_the_reason_with_or_without_user_probe() {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let url = format!("nats://{}", socket.local_addr().unwrap());
+    async fn silent_broker_preserves_the_timeout_with_or_without_user_probe() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("nats://{}", listener.local_addr().unwrap());
         for user in [None, Some(("user".into(), "password".into()))] {
             let creds = NatsCredentials::new(Some("token".into()), user);
-            // Windows can delay reporting refusal for a bound socket that is
-            // not listening; allow the existing three-second user probe.
-            let result = credential_handshake(&url, &creds, secs(6)).await;
+            // Keep the listener open but never send a broker greeting.
+            let result =
+                credential_handshake(&url, &creds, std::time::Duration::from_millis(250)).await;
             assert_eq!(
                 result,
                 Err(ConnectionCheckDiagnostic::Unreachable(
-                    BrokerFailure::ConnectionRefused
+                    BrokerFailure::Timeout
                 ))
             );
             assert_eq!(
