@@ -114,7 +114,8 @@ enum Diagnostic {
     BrokerTransport,
     BrokerProtocol,
     CheckLaunchFailed,
-    CheckNoDiagnostic,
+    #[serde(rename = "check_no_diagnostic")]
+    CheckMissingCode,
 }
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
