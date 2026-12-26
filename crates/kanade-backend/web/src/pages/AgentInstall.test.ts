@@ -106,7 +106,11 @@ describe('oneLiner', () => {
         const command = oneLiner('linux', `http://127.0.0.1:${address.port}`, token);
         const run = async () => {
           const child = Bun.spawn(
-            ['bash', '-c', 'sudo() { echo invoked-sudo; "$@"; }; export -f sudo; exec "$@"', 'test', shell, '-c', command],
+            [
+              'bash', '-c',
+              'curl() { env | grep -Eq "^(KANADE_INSTALL_AUTH|install_auth)=" && return 91; command curl "$@"; }; sudo() { echo invoked-sudo; "$@"; }; export -f curl sudo; export install_auth=unrelated; exec "$@"',
+              'test', shell, '-c', command,
+            ],
             { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
           );
           return Promise.all([
@@ -138,8 +142,45 @@ describe('oneLiner', () => {
     });
   }
 
+  test.skipIf(process.platform === 'win32')('unix: show the result before waiting for Enter in a foreground terminal', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: () => new Response("echo 'connection check failed' >&2\nexit 37\n# kanade-installer-complete\n"),
+    });
+    const command = oneLiner('linux', server.url.origin, 'test');
+    const prompt = Promise.withResolvers<void>();
+    const decoder = new TextDecoder();
+    let output = '';
+    const child = Bun.spawn(
+      ['bash', '-c', `sudo() { "$@"; }; export -f sudo; ${command}`],
+      {
+        terminal: {
+          data(_terminal, chunk) {
+            output += decoder.decode(chunk, { stream: true });
+            if (output.includes('Press Enter to finish:')) prompt.resolve();
+          },
+        },
+      },
+    );
+    try {
+      await Promise.race([
+        prompt.promise,
+        child.exited.then(code => { throw new Error(`Installer exited before Enter (${code}):\n${output}`); }),
+      ]);
+      expect(output).toMatch(/connection check failed[\s\S]*exited with code 37[\s\S]*Press Enter to finish:/);
+      expect(child.exitCode).toBeNull();
+      child.terminal!.write('\n');
+      expect(await child.exited).toBe(37);
+    } finally {
+      if (child.exitCode === null) child.kill();
+      child.terminal?.close();
+      await server.stop(true);
+    }
+  });
+
   for (const shell of ['powershell.exe', 'pwsh.exe']) {
-    test.skipIf(process.platform !== 'win32' || !Bun.which(shell))(`${shell}: exact standalone status and caller survival without prompting`, async () => {
+    test.skipIf(process.platform !== 'win32' || !Bun.which(shell))(`${shell}: report failure without exiting the caller`, async () => {
       let response = '';
       let status = 200;
       const server = Bun.serve({
@@ -148,9 +189,13 @@ describe('oneLiner', () => {
         fetch: () => new Response(response, { status }),
       });
       const command = oneLiner('windows', server.url.origin, 'test');
-      const run = (script: string) => {
+      const run = (script: string, encoded = false) => {
         const child = Bun.spawn(
-          [shell, '-NoProfile', '-NonInteractive', '-Command', script],
+          [
+            shell, '-NoProfile', '-NonInteractive',
+            encoded ? '-EncodedCommand' : '-c',
+            encoded ? Buffer.from(script, 'utf16le').toString('base64') : script,
+          ],
           { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
         );
         return Promise.all([
@@ -167,19 +212,18 @@ describe('oneLiner', () => {
         ] as const) {
           response = body;
           status = httpStatus;
-          const [code, stdout, stderr] = await run(command);
+          const [code, stdout, stderr] = await run(
+            `$global:LASTEXITCODE = 23; $PSNativeCommandUseErrorActionPreference = $true; $ErrorActionPreference = 'Stop'; ${command}; Write-Host "Caller still running: $? / $LASTEXITCODE / $PSNativeCommandUseErrorActionPreference / $ErrorActionPreference"; exit $LASTEXITCODE`,
+            true,
+          );
           expect(code).toBe(expected);
+          expect(stdout).toContain(`Caller still running: ${expected === 0 ? 'True' : 'False'} / ${expected} / True / Stop`);
           if (httpStatus === 401) expect(stdout).toContain('FAILED: Could not download');
           if (httpStatus === 200) expect(stdout).not.toContain('FAILED: Could not download');
           expect(stdout + stderr).not.toContain('Press Enter');
-
-          const [callerCode, callerOut, callerErr] = await run(
-            `$global:LASTEXITCODE = 23; $PSNativeCommandUseErrorActionPreference = $true; $ErrorActionPreference = 'Stop'; ${command}; Write-Host "Caller still running: $? / $LASTEXITCODE / $PSNativeCommandUseErrorActionPreference / $ErrorActionPreference"`,
-          );
-          expect(callerCode).toBe(0);
-          expect(callerOut).toContain(`Caller still running: ${expected === 0 ? 'True' : 'False'} / ${expected} / True / Stop`);
-          expect(callerOut + callerErr).not.toContain('Press Enter');
         }
+        const [standaloneCode] = await run(command);
+        expect(standaloneCode).toBe(1);
       } finally {
         await server.stop(true);
       }

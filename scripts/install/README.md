@@ -86,7 +86,10 @@ network timeout and cannot replace the installer's failure exit code.
 The one-liner displays the result in the original terminal and waits for Enter
 when run interactively. On failure it shows the last stage, safe error kind and
 exit code when available. If the script could not be fetched, the one-liner shows
-a separate download failure; no attempt ID may be available.
+a separate download failure; no attempt ID may be available. In PowerShell,
+the command leaves the caller open and sets `$LASTEXITCODE` to the installer
+status. For unattended automation, append `; exit $LASTEXITCODE` to return
+that exact status rather than PowerShell's generic command failure code.
 
 The console prints the attempt ID at startup. On failure it also prints the
 location of `progress.jsonl` if available in the private temporary extraction

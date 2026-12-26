@@ -66,33 +66,29 @@ export function installerUrl(os: InstallerOs, arch: InstallerArch): string {
 // so the shape is unit-testable.
 export function oneLiner(os: InstallerOs, origin: string, token: string): string {
   if (os !== 'windows') {
-    // printf (a shell builtin — never a /proc cmdline entry) feeds curl a
-    // config on stdin, so the token never appears in any process's argv:
-    // /proc/<pid>/cmdline is world-readable on Linux, and `ps` shows every
-    // user's argv on macOS. Encode quotes and backslashes for printf %b so
-    // the single-quoted argument parses the same way in fish and POSIX shells.
+    // Give only the Bash launcher the credential in its environment, not
+    // argv. Leave its stdin alone so it can use the caller's terminal.
+    // Octal escapes keep the assignment literal in both fish and POSIX shells.
     const quoted = token.replace(/[\\'"]/g, c =>
       c === '\\' ? '\\0134\\0134' : c === '"' ? '\\0134\\0042' : '\\0047',
     );
     // A close-delimited HTTP response can end early without curl failing.
     // Require the final line added by the installer endpoint before invoking sudo.
     const install = [
-      'IFS= read -r terminal;',
-      'if script=$(curl -fsSL -K - "$1") && [[ "$script" == *"$(printf "\\n# kanade-installer-complete")" ]]; then',
+      'unset install_auth; install_auth=$KANADE_INSTALL_AUTH; unset KANADE_INSTALL_AUTH;',
+      'if script=$(printf "header = \\"Authorization: Bearer %b\\"\\n" "$install_auth" | curl -fsSL -K - "$1") && [[ "$script" == *"$(printf "\\n# kanade-installer-complete")" ]]; then',
       'printf "%s\\n" "$script" | sudo bash; code=$?;',
       'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2; fi;',
       'else code=$?; printf "FAILED: Could not download the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code %s).\\n" "$code" >&2; fi;',
-      'if [[ "$terminal" == /* && "$(ps -o stat= -p "$$")" == *+* ]]; then { printf "Press Enter to finish: " >&3; IFS= read -r _ <&3; } 3<>"$terminal"; fi;',
+      'if [ -t 0 ] && read -r terminal state < <(ps -o tty= -o stat= -p "$$") && [[ "$state" == *+* && "$(tty)" == "/dev/$terminal" ]] && { printf "Press Enter to finish: " >/dev/tty; } 2>/dev/null; then IFS= read -r _; fi;',
       'exit "$code"',
     ].join(' ');
-    // The left side still has the caller's stdin. Pass its tty name ahead
-    // of the curl config, then read from it only in the foreground.
-    return `printf '%s\\nheader = "Authorization: Bearer %b"\\n' "$(tty 2>/dev/null || true)" '${quoted}' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
+    return `KANADE_INSTALL_AUTH='${quoted}' bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
   }
   const quoted = token.replace(/'/g, "''");
   const errorAction = '-ErrorAction Ignore';
   return [
-    `& { [CmdletBinding()] param(); $code = 1; $cli = [Environment]::GetCommandLineArgs(); $unattended = $cli -match '^[-/]noni'; try { $script = irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1';`,
+    `& { [CmdletBinding()] param(); $code = 1; $unattended = [Environment]::GetCommandLineArgs() -match '^[-/]noni'; try { $script = irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1';`,
     // Keep the script (which contains credentials) out of files and argv.
     '$PSNativeCommandUseErrorActionPreference = $false; $OutputEncoding = [Text.UTF8Encoding]::new($false);',
     "$script | powershell.exe -NoProfile -NonInteractive -Command 'Invoke-Expression ([IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd())'; $code = $LASTEXITCODE }",
@@ -100,9 +96,6 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
     // Console input can be attached even in -NonInteractive mode. Other hosts
     // can also reject Read-Host, so a refused pause must not mask the result.
     "finally { if (-not $unattended -and -not [Console]::IsInputRedirected) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException] {} } }; $global:LASTEXITCODE = $code;",
-    // PowerShell maps $? to 0/1 for -Command. Explicitly exit only when this
-    // invocation is the entire unattended payload, never as part of a caller.
-    `if ($unattended -and -not ($cli -match '^[-/](?:f|noe)') -and $cli[-2] -ieq '-Command' -and $cli[-1].Trim() -ceq ('& ' + $MyInvocation.MyCommand.ScriptBlock.Ast.Extent.Text + ' ${errorAction}')) { exit $code };`,
     // Mark $? false without raising a terminating native error in the caller.
     `if ($code -ne 0) { $PSCmdlet.WriteError([System.Management.Automation.ErrorRecord]::new([Exception]::new('Kanade agent installer failed.'), 'KanadeInstallerFailed', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)) } } ${errorAction}`,
   ].join(' ');
