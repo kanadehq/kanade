@@ -731,6 +731,15 @@ struct Loaded {
     high_water: u64,
 }
 
+impl Loaded {
+    fn authorize(&self, key_id: &str, now: u64) -> Result<AuthorizedPublisher, TrustError> {
+        if self.high_water >= self.state.claims.not_after {
+            return Err(TrustError::Expired);
+        }
+        self.state.authorize(key_id, now)
+    }
+}
+
 /// Public, secret-free view for `trust-store-status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustStatus {
@@ -934,29 +943,25 @@ impl DeliveryDirectory<'_> {
             Self::Verified(_) => return Err(StoreStorage::publication_only()),
         };
         let path = dir.join(STATE_FILE);
-        let expiry = state.claims.not_after;
-        let restore = temp_path(&path)?;
-        // Stage a complete baseline checkpoint before exposing the successor.
-        // Install the expiry floor only if that boundary is actually reached.
-        write_tmp(
-            &restore,
-            &PublisherTrustStore::record_bytes(baseline, expiry),
-        )?;
-        let result = (|| {
-            write_atomic_checked(
-                &path,
-                &PublisherTrustStore::record_bytes(state, high_water),
-                || check_state_time(state, checked_now()?, high_water),
-            )?;
-            let now = checked_now()?;
-            if now >= expiry {
-                std::fs::rename(&restore, &path).map_err(|e| storage("restore baseline", e))?;
+        let mut expired_at = None;
+        let result = write_atomic_checked(
+            &path,
+            &PublisherTrustStore::record_bytes(state, high_water),
+            || {
                 sync_dir(&path)?;
-                return Err(TrustError::Expired);
-            }
-            check_state_time(state, now, high_water)
-        })();
-        let _ = std::fs::remove_file(restore);
+                let now = checked_now()?;
+                let freshness = check_state_time(state, now, high_water);
+                if freshness == Err(TrustError::Expired) {
+                    expired_at = Some(now);
+                }
+                freshness
+            },
+        );
+        if let Some(now) = expired_at {
+            // The successor was never installed. Checkpoint the actual observation
+            // on the baseline, even if both records expired during staging.
+            self.persist(baseline, now)?;
+        }
         result
     }
 
@@ -1284,10 +1289,10 @@ impl PublisherTrustStore {
     /// visible record without rewriting it and recheck the clock under the
     /// writer lock. An existing expiry checkpoint must be confirmed durable
     /// before returning `Expired`; sync failures return `Storage`. A successor
-    /// is checked again before rename. If it expires during directory sync,
-    /// a pre-synced baseline with the successor's expiry as the clock floor
-    /// is restored and synced before returning `Expired`. The root pin is
-    /// never replaced.
+    /// is checked after staging syncs, immediately before rename. An expiry
+    /// observed there is checkpointed on the still-current baseline. Rename
+    /// installs a fresh decision; the final directory sync confirms durability,
+    /// not continued freshness. The root pin is never replaced.
     pub fn apply_synchronized(
         &self,
         state_bytes: &[u8],
@@ -1351,9 +1356,9 @@ impl PublisherTrustStore {
                 })?;
             }
             // A state applied while taking the lock may have revoked this key.
-            return again.state.authorize(key_id, now);
+            return again.authorize(key_id, now);
         }
-        loaded.state.authorize(key_id, now)
+        loaded.authorize(key_id, now)
     }
 
     pub fn status(&self) -> TrustStatus {
@@ -1414,7 +1419,7 @@ impl PublisherTrustStore {
         };
         let health = match self.checked_now(loaded.high_water) {
             Err(_) => "clock-uncertain",
-            Ok(now) if now >= c.not_after => "expired",
+            Ok(now) if now.max(loaded.high_water) >= c.not_after => "expired",
             Ok(_) => "ok",
         };
         TrustStatus {
@@ -1739,7 +1744,6 @@ fn temp_path(path: &Path) -> Result<PathBuf, TrustError> {
 }
 
 fn write_tmp(tmp: &Path, bytes: &[u8]) -> Result<(), TrustError> {
-    storage_checkpoint(3)?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -2591,6 +2595,14 @@ mod tests {
         let new = env.sign(&claims(2, T0, vec![], &[]));
         s.apply(&old).unwrap();
         INTERRUPT_STORAGE.with(|c| c.set(2));
+        let staging = s.apply_synchronized(&new);
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+        assert!(matches!(staging, Err(TrustError::Storage(_))));
+        assert_eq!(s.status().state.unwrap().sequence, 1);
+
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(|| INTERRUPT_STORAGE.with(|c| c.set(2)))));
+        });
         assert!(matches!(
             s.apply_synchronized(&new),
             Err(TrustError::Storage(_))
@@ -2632,111 +2644,114 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn synchronized_advance_preserves_baseline_when_expiry_is_reached_during_sync() {
-        for (renamed, hook) in [(false, &AFTER_TEMP_SYNC), (true, &AFTER_DIRECTORY_SYNC)] {
+    fn synchronized_advance_checkpoints_actual_expiry_before_rename() {
+        for hook in [&AFTER_TEMP_SYNC, &AFTER_DIRECTORY_SYNC] {
             let env = Env::new();
             let s = env.provisioned();
-            let baseline = env.sign(&claims(1, T0, vec![], &[]));
+            let publisher = random_key();
+            let baseline = env.sign(
+                &TrustStateClaims::new(
+                    "fleet".into(),
+                    1,
+                    T0,
+                    T0 + 2,
+                    vec![entry(&publisher, T0, T0 + 2)],
+                    vec![],
+                )
+                .unwrap(),
+            );
             s.apply(&baseline).unwrap();
-            let expiry = T0 + 1;
             let new = env.sign(
-                &TrustStateClaims::new("fleet".into(), 2, T0, expiry, vec![], vec![]).unwrap(),
+                &TrustStateClaims::new("fleet".into(), 2, T0, T0 + 1, vec![], vec![]).unwrap(),
             );
             let clock = env.clock.clone();
-            hook.with(|slot| slot.set(Some(Box::new(move || clock.advance(1)))));
+            hook.with(|slot| slot.set(Some(Box::new(move || clock.advance(3)))));
             assert_eq!(s.apply_synchronized(&new).unwrap_err(), TrustError::Expired);
             drop(s);
 
-            let restarted = env.store();
+            let reopened = PublisherTrustStore::open(&env.path, TestClock::new(T0 + 1));
+            let status = reopened.status();
+            assert_eq!(status.state.unwrap().sequence, 1);
+            assert_eq!(status.health, "expired");
             assert_eq!(
-                restarted.publication_snapshot().unwrap().canonical_bytes,
-                baseline
+                reopened.authorize(&kid(&publisher)),
+                Err(TrustError::Expired)
             );
             assert_eq!(
-                restarted.apply_synchronized(&new).unwrap_err(),
+                reopened.publication_snapshot().unwrap_err(),
                 TrustError::Expired
             );
+            let bytes = std::fs::read(env.path.join(STATE_FILE)).unwrap();
+            let saved: Record = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(saved.high_water, T0 + 3);
+            assert_eq!(STANDARD.decode(saved.state).unwrap(), baseline);
             assert_eq!(std::fs::read_dir(&env.path).unwrap().count(), 3);
-
-            // If the candidate was briefly visible, its observed expiry
-            // survives even a restart with a slightly regressed clock.
-            if renamed {
-                let restarted = PublisherTrustStore::open(&env.path, TestClock::new(T0));
-                assert_eq!(
-                    restarted.apply_synchronized(&new).unwrap_err(),
-                    TrustError::Expired
-                );
-            }
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn synchronized_expiry_restores_baseline_without_creating_a_file_after_rename() {
-        let env = Env::new();
-        let s = env.provisioned();
-        let baseline = env.sign(&claims(1, T0, vec![], &[]));
-        s.apply(&baseline).unwrap();
-        let path = env.path.join(STATE_FILE);
-        let original = std::fs::read(&path).unwrap();
-        let new = env
-            .sign(&TrustStateClaims::new("fleet".into(), 2, T0, T0 + 1, vec![], vec![]).unwrap());
+    fn synchronized_expiry_preserves_baseline_if_checkpoint_storage_fails() {
+        for checkpoint in [1, 2] {
+            let env = Env::new();
+            let s = env.provisioned();
+            let baseline = env.sign(&claims(1, T0, vec![], &[]));
+            s.apply(&baseline).unwrap();
+            let new = env.sign(
+                &TrustStateClaims::new("fleet".into(), 2, T0, T0 + 1, vec![], vec![]).unwrap(),
+            );
+            let clock = env.clock.clone();
+            AFTER_DIRECTORY_SYNC.with(|hook| {
+                hook.set(Some(Box::new(move || {
+                    clock.advance(1);
+                    INTERRUPT_STORAGE.with(|c| c.set(checkpoint));
+                })));
+            });
+            let result = s.apply_synchronized(&new);
+            INTERRUPT_STORAGE.with(|c| c.set(0));
+            assert!(matches!(result, Err(TrustError::Storage(_))));
+            drop(s);
 
-        // If there is no room for a temporary record up front, leave the
-        // existing record untouched.
-        INTERRUPT_STORAGE.with(|c| c.set(3));
-        let result = s.apply_synchronized(&new);
-        INTERRUPT_STORAGE.with(|c| c.set(0));
-        assert!(matches!(result, Err(TrustError::Storage(_))));
-        assert_eq!(std::fs::read(path).unwrap(), original);
-
-        let clock = env.clock.clone();
-        AFTER_DIRECTORY_SYNC.with(|hook| {
-            hook.set(Some(Box::new(move || {
-                clock.advance(1);
-                INTERRUPT_STORAGE.with(|c| c.set(3));
-            })));
-        });
-        let result = s.apply_synchronized(&new);
-        INTERRUPT_STORAGE.with(|c| c.set(0));
-        assert_eq!(result.unwrap_err(), TrustError::Expired);
-        let reopened = PublisherTrustStore::open(&env.path, TestClock::new(T0));
-        assert_eq!(
-            reopened.publication_snapshot().unwrap().canonical_bytes,
-            baseline
-        );
-        assert_eq!(
-            reopened.apply_synchronized(&new).unwrap_err(),
-            TrustError::Expired
-        );
+            let reopened = env.store();
+            assert_eq!(
+                reopened.publication_snapshot().unwrap().canonical_bytes,
+                baseline
+            );
+            assert_eq!(
+                reopened.apply_synchronized(&new).unwrap_err(),
+                TrustError::Expired
+            );
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn synchronized_expiry_does_not_confirm_a_baseline_restore_when_directory_sync_fails() {
+    fn synchronized_advance_does_not_undo_a_fresh_rename_after_final_sync() {
         let env = Env::new();
         let s = env.provisioned();
-        let baseline = env.sign(&claims(1, T0, vec![], &[]));
-        s.apply(&baseline).unwrap();
+        s.apply(&env.sign(&claims(1, T0, vec![], &[]))).unwrap();
         let new = env
             .sign(&TrustStateClaims::new("fleet".into(), 2, T0, T0 + 1, vec![], vec![]).unwrap());
         let clock = env.clock.clone();
         AFTER_DIRECTORY_SYNC.with(|hook| {
             hook.set(Some(Box::new(move || {
-                clock.advance(1);
-                INTERRUPT_STORAGE.with(|c| c.set(2));
+                AFTER_DIRECTORY_SYNC.with(|hook| {
+                    hook.set(Some(Box::new(move || clock.advance(1))));
+                });
             })));
         });
-        let result = s.apply_synchronized(&new);
-        INTERRUPT_STORAGE.with(|c| c.set(0));
-        assert!(matches!(result, Err(TrustError::Storage(_))));
-        let reopened = PublisherTrustStore::open(&env.path, TestClock::new(T0));
+
         assert_eq!(
-            reopened.publication_snapshot().unwrap().canonical_bytes,
-            baseline
+            s.apply_synchronized(&new).unwrap().outcome,
+            ApplyOutcome::Advanced
         );
+        drop(s);
+        let reopened = env.store();
+        let status = reopened.status();
+        assert_eq!(status.state.unwrap().sequence, 2);
+        assert_eq!(status.health, "expired");
         assert_eq!(
-            reopened.apply_synchronized(&new).unwrap_err(),
+            reopened.publication_snapshot().unwrap_err(),
             TrustError::Expired
         );
     }
@@ -2755,7 +2770,9 @@ mod tests {
         s.apply(&old).unwrap();
         let pin_path = env.path.join(ROOT_FILE);
         let pin = std::fs::read(&pin_path).unwrap();
-        INTERRUPT_STORAGE.with(|c| c.set(2));
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(|| INTERRUPT_STORAGE.with(|c| c.set(2)))));
+        });
         let apply = s.apply_synchronized(&new);
         INTERRUPT_STORAGE.with(|c| c.set(0));
         assert!(matches!(apply, Err(TrustError::Storage(_))));
@@ -3053,8 +3070,10 @@ mod tests {
             near.apply_synchronized(&state).unwrap_err(),
             TrustError::Expired
         );
-        // Legacy authorization still uses wall time inside the tolerance.
-        near.authorize(&kid(&publisher)).unwrap();
+        assert_eq!(
+            near.authorize(&kid(&publisher)).unwrap_err(),
+            TrustError::Expired
+        );
 
         let far =
             PublisherTrustStore::open(&env.path, TestClock::new(expiry - CLOCK_TOLERANCE_SECS - 1));
