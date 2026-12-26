@@ -729,7 +729,7 @@ fn track_installer_sh(base: &str, id: &str, key: &str, script: String) -> String
         .replace("'&arch='\"$ARCH\"", &format!("'&arch='\"$ARCH\"'&attempt={id}'"))
         .replace("tar xzf", "stage=extract\nreport progress 0\ntar xzf")
         .replace("sh \"$TMP/install.sh\"", "stage=install\nreport progress 0\nbash \"$TMP/install.sh\" &\nchild=$!\nwhile kill -0 \"$child\" 2>/dev/null; do collect_stage; sleep 1; done\nrc=0\nwait \"$child\" || rc=$?\ncollect_stage\n[ \"$rc\" -eq 0 ] || exit \"$rc\"")
-        .replace("echo \"kanade-agent installed.\"", "stage=complete\nreport succeeded 0\ntrap - EXIT\nif [ \"$upload_failed\" -eq 0 ]; then rm -rf \"$TMP\"; else echo \"Safe local events: $local_log\"; fi\necho 'SUCCESS: Kanade agent installed and the NATS connection check passed. Confirm this host appears in Inventory.'")
+        .replace("echo \"kanade-agent installed.\"", "stage=complete\nreport succeeded 0\ntrap - EXIT\nif [ \"$upload_failed\" -eq 0 ]; then\n    rm -rf \"$TMP\"\nelif [ \"$local_logged\" -eq 1 ]; then\n    echo \"Safe local events: $local_log\"\nelse\n    printf 'Safe final event:\\n%s\\nInstaller files kept at %s.\\n' \"$body\" \"$TMP\"\nfi\necho 'SUCCESS: Kanade agent installed and the NATS connection check passed. Confirm this host appears in Inventory.'")
 }
 
 fn track_installer_ps1(base: &str, id: &str, key: &str, script: String) -> String {
@@ -1423,6 +1423,7 @@ mod tests {
         for (download, extract, install, upload, expected, stage) in [
             (0, 0, 0, 0, 0, "complete"),
             (0, 0, 0, 7, 0, "complete"),
+            (0, 0, 98, 7, 0, "complete"),
             (22, 0, 0, 0, 22, "download"),
             (0, 2, 0, 0, 2, "extract"),
             (0, 0, 37, 0, 37, "install"),
@@ -1453,7 +1454,7 @@ mod tests {
                 ),
                 (
                     "tar",
-                    "#!/bin/sh\n[ \"$EXTRACT_RC\" -eq 0 ] || exit \"$EXTRACT_RC\"\nif [ \"$INSTALL_RC\" -eq 38 ]; then\n  mv \"$TEST_TMP/progress.jsonl\" \"$TEST_TMP/earlier.jsonl\"\n  mkdir \"$TEST_TMP/progress.jsonl\"\nfi\nprintf 'exit %s\\n' \"$INSTALL_RC\" > \"$TEST_TMP/install.sh\"\n",
+                    "#!/bin/sh\n[ \"$EXTRACT_RC\" -eq 0 ] || exit \"$EXTRACT_RC\"\ncode=$INSTALL_RC\nif [ \"$code\" -eq 38 ] || [ \"$code\" -eq 98 ]; then\n  mv \"$TEST_TMP/progress.jsonl\" \"$TEST_TMP/earlier.jsonl\"\n  mkdir \"$TEST_TMP/progress.jsonl\"\n  [ \"$code\" -ne 98 ] || code=0\nfi\nprintf 'exit %s\\n' \"$code\" > \"$TEST_TMP/install.sh\"\n",
                 ),
             ] {
                 let p = bin.join(name);
@@ -1511,6 +1512,20 @@ mod tests {
                     stdout.contains("Confirm this host appears in Inventory."),
                     "{stdout}"
                 );
+                if install == 98 {
+                    let event = stdout
+                        .lines()
+                        .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                        .expect("success without a durable final event falls back to stdout");
+                    assert_eq!(event["outcome"], "succeeded");
+                    assert_eq!(event["stage"], stage);
+                    assert_eq!(event["exit_code"], 0);
+                    assert!(!stdout.contains("Safe local events:"), "{stdout}");
+                    assert!(
+                        stdout.contains(&format!("Installer files kept at {}.", tmp.display())),
+                        "{stdout}"
+                    );
+                }
             } else {
                 let error = String::from_utf8_lossy(&output.stderr);
                 assert!(
@@ -1535,7 +1550,7 @@ mod tests {
             }
             if stage != "platform"
                 && stage != "temporary_directory"
-                && install != 38
+                && !matches!(install, 38 | 98)
                 && (expected != 0 || upload != 0)
             {
                 let local = fs::read_to_string(tmp.join("progress.jsonl")).unwrap();
@@ -1844,9 +1859,17 @@ function Start-Process {
                 )
                 .unwrap();
                 assert_eq!(event["exit_code"], expected);
-                assert!(
-                    stdout.contains(&format!("Installer files kept at {}", kept.display())),
-                    "{stdout}"
+                let kept_path = stdout
+                    .lines()
+                    .find_map(|line| {
+                        line.trim()
+                            .strip_prefix("Installer files kept at ")?
+                            .strip_suffix('.')
+                    })
+                    .expect("the terminal reports the retained installer directory");
+                assert_eq!(
+                    std::fs::canonicalize(kept_path).unwrap(),
+                    kept.canonicalize().unwrap()
                 );
                 assert!(!stdout.contains("progress.jsonl"), "{stdout}");
             } else if expected != 0 {
