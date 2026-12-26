@@ -25,7 +25,8 @@ report() {
         esac
         body=$(printf '{"seq":%s,"stage":"%s","outcome":"failed","exit_code":%s,"error_kind":"%s"}' "$seq" "$stage" "$2" "$kind")
     fi
-    if [ -n "$local_log" ]; then printf '%s\n' "$body" >> "$local_log" 2>/dev/null || true; fi
+    local_logged=0
+    if [ -n "$local_log" ] && { printf '%s\n' "$body" >> "$local_log"; } 2>/dev/null; then local_logged=1; fi
     if [ -z '@@KEY@@' ]; then upload_failed=1; return 0; fi
     escaped_body=$(printf '%s' "$body" | sed 's/"/\\"/g')
     # stdin config keeps the capability out of process arguments.
@@ -41,8 +42,15 @@ finish() {
     trap - EXIT
     if [ "$rc" -eq 0 ]; then rc=1; fi
     report failed "$rc"
-    if [ -z "$local_log" ]; then printf '%s\n' "$body" >&2; fi
-    echo "Installation attempt @@ID@@; safe local events: ${local_log:-unavailable}" >&2
+    {
+        printf 'Failure stage: %s (%s); exit code %s.\n' "$stage" "$kind" "$rc"
+        if [ "$local_logged" -eq 1 ]; then
+            echo "Installation attempt @@ID@@; safe local events: $local_log"
+        else
+            echo "Installation attempt @@ID@@; safe final event:"
+            printf '%s\n' "$body"
+        fi
+    } >&2 || :
     exit "$rc"
 }
 trap finish EXIT
