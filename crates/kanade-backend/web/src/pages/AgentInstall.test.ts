@@ -150,6 +150,7 @@ describe('oneLiner', () => {
         function Invoke-RestMethod { ${response} }
         function Read-Host { Write-Host 'unexpected prompt' }
         ${command}
+        Write-Host 'Caller still running'
         exit $LASTEXITCODE
       `;
       const encoded = Buffer.from(script, 'utf16le').toString('base64');
@@ -163,6 +164,7 @@ describe('oneLiner', () => {
         new Response(child.stderr).text(),
       ]);
       expect(code).toBe(expected);
+      if (expected === 1) expect(stdout).toContain('Caller still running');
       expect(stdout + stderr).not.toContain('unexpected prompt');
       expect(stderr).not.toContain('S="Error"');
     }

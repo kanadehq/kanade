@@ -81,15 +81,17 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
       'printf "%s\\n" "$script" | sudo bash; code=$?;',
       'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2; fi;',
       'else code=$?; printf "FAILED: Could not download the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code %s).\\n" "$code" >&2; fi;',
-      'if [ -t 1 ]; then printf "Press Enter to finish: "; IFS= read -r _ </dev/tty; fi;',
+      'if [ -t 3 ] && [[ "$(ps -o stat= -p "$$")" == *+* ]]; then printf "Press Enter to finish: " >/dev/tty; IFS= read -r _ <&3; fi;',
       'exit "$code"',
     ].join(' ');
-    return `printf 'header = "Authorization: Bearer %s"\\n' '${quoted}' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
+    // FD 3 keeps the original input across the curl-config pipe. A
+    // background process group must not read from the controlling terminal.
+    return `{ printf 'header = "Authorization: Bearer %s"\\n' '${quoted}' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'; } 3<&0`;
   }
   const quoted = token.replace(/'/g, "''");
   return [
     `try { iex (irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1'); $global:LASTEXITCODE = 0 }`,
-    "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red; exit 1 }",
+    "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red; $global:LASTEXITCODE = 1 }",
     // Console input can be attached even in -NonInteractive mode. Other hosts
     // can also reject Read-Host, so a refused pause must not mask the result.
     "finally { if (-not [Console]::IsInputRedirected -and -not ([Environment]::GetCommandLineArgs() -match '^[-/]noni')) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException] {} } }",
