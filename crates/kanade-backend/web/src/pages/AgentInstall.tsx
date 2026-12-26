@@ -90,17 +90,21 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
     return `printf '%s\\nheader = "Authorization: Bearer %b"\\n' "$(tty 2>/dev/null || true)" '${quoted}' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
   }
   const quoted = token.replace(/'/g, "''");
+  const errorAction = '-ErrorAction Ignore';
   return [
-    `& { $installer = $null; $code = 1; try { $script = irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1';`,
-    "$installer = Join-Path ([IO.Path]::GetTempPath()) ('kanade-installer-' + [Guid]::NewGuid() + '.ps1'); [IO.File]::WriteAllText($installer, $script, [Text.Encoding]::UTF8);",
-    'powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer; $code = $LASTEXITCODE }',
+    `& { [CmdletBinding()] param(); $code = 1; $cli = [Environment]::GetCommandLineArgs(); $unattended = $cli -match '^[-/]noni'; try { $script = irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1';`,
+    // Keep the script (which contains credentials) out of files and argv.
+    '$PSNativeCommandUseErrorActionPreference = $false; $OutputEncoding = [Text.UTF8Encoding]::new($false);',
+    "$script | powershell.exe -NoProfile -NonInteractive -Command 'Invoke-Expression ([IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd())'; $code = $LASTEXITCODE }",
     "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red }",
     // Console input can be attached even in -NonInteractive mode. Other hosts
     // can also reject Read-Host, so a refused pause must not mask the result.
-    "finally { if ($installer) { Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue }; if (-not [Console]::IsInputRedirected -and -not ([Environment]::GetCommandLineArgs() -match '^[-/]noni')) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException] {} } }; $global:LASTEXITCODE = $code };",
-    // A final native failure sets $? as well as $LASTEXITCODE, so -Command
-    // reports failure without exiting an existing PowerShell session.
-    'if ($LASTEXITCODE -ne 0) { cmd.exe /d /c exit $LASTEXITCODE }',
+    "finally { if (-not $unattended -and -not [Console]::IsInputRedirected) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException] {} } }; $global:LASTEXITCODE = $code;",
+    // PowerShell maps $? to 0/1 for -Command. Explicitly exit only when this
+    // invocation is the entire unattended payload, never as part of a caller.
+    `if ($unattended -and -not ($cli -match '^[-/](?:f|noe)') -and $cli[-2] -ieq '-Command' -and $cli[-1].Trim() -ceq ('& ' + $MyInvocation.MyCommand.ScriptBlock.Ast.Extent.Text + ' ${errorAction}')) { exit $code };`,
+    // Mark $? false without raising a terminating native error in the caller.
+    `if ($code -ne 0) { $PSCmdlet.WriteError([System.Management.Automation.ErrorRecord]::new([Exception]::new('Kanade agent installer failed.'), 'KanadeInstallerFailed', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)) } } ${errorAction}`,
   ].join(' ');
 }
 

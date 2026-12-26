@@ -138,49 +138,53 @@ describe('oneLiner', () => {
     });
   }
 
-  test.skipIf(process.platform !== 'win32')('windows: standalone status and caller survival without prompting', async () => {
-    let response = '';
-    let status = 200;
-    const server = Bun.serve({
-      hostname: '127.0.0.1',
-      port: 0,
-      fetch: () => new Response(response, { status }),
-    });
-    const command = oneLiner('windows', server.url.origin, 'test');
-    const run = (script: string) => {
-      const child = Bun.spawn(
-        ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
-        { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
-      );
-      return Promise.all([
-        child.exited,
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-      ]);
-    };
-    try {
-      for (const [body, httpStatus, expected] of [
-        ["Write-Host 'installed'", 200, 0],
-        ['exit 37', 200, 37],
-        ['expired token', 401, 1],
-      ] as const) {
-        response = body;
-        status = httpStatus;
-        const [code, stdout, stderr] = await run(command);
-        expect(code).toBe(expected === 0 ? 0 : 1);
-        if (httpStatus === 401) expect(stdout).toContain('FAILED: Could not download');
-        expect(stdout + stderr).not.toContain('Press Enter');
-
-        const [, callerOut, callerErr] = await run(
-          `cmd.exe /d /c exit 23; ${command}; Write-Host "Caller still running: $? / $LASTEXITCODE"`,
+  for (const shell of ['powershell.exe', 'pwsh.exe']) {
+    test.skipIf(process.platform !== 'win32' || !Bun.which(shell))(`${shell}: exact standalone status and caller survival without prompting`, async () => {
+      let response = '';
+      let status = 200;
+      const server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch: () => new Response(response, { status }),
+      });
+      const command = oneLiner('windows', server.url.origin, 'test');
+      const run = (script: string) => {
+        const child = Bun.spawn(
+          [shell, '-NoProfile', '-NonInteractive', '-Command', script],
+          { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
         );
-        expect(callerOut).toContain(`Caller still running: ${expected === 0 ? 'True' : 'False'} / ${expected}`);
-        expect(callerOut + callerErr).not.toContain('Press Enter');
+        return Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+      };
+      try {
+        for (const [body, httpStatus, expected] of [
+          ["if ('確認'[0] -ne [char]0x78BA) { exit 87 }\nWrite-Host 'installed'", 200, 0],
+          ["if ($PSCommandPath -or [Environment]::CommandLine.Contains('fixture-script-secret')) { exit 88 }\nexit 37", 200, 37],
+          ['expired token', 401, 1],
+        ] as const) {
+          response = body;
+          status = httpStatus;
+          const [code, stdout, stderr] = await run(command);
+          expect(code).toBe(expected);
+          if (httpStatus === 401) expect(stdout).toContain('FAILED: Could not download');
+          if (httpStatus === 200) expect(stdout).not.toContain('FAILED: Could not download');
+          expect(stdout + stderr).not.toContain('Press Enter');
+
+          const [callerCode, callerOut, callerErr] = await run(
+            `$global:LASTEXITCODE = 23; $PSNativeCommandUseErrorActionPreference = $true; $ErrorActionPreference = 'Stop'; ${command}; Write-Host "Caller still running: $? / $LASTEXITCODE / $PSNativeCommandUseErrorActionPreference / $ErrorActionPreference"`,
+          );
+          expect(callerCode).toBe(0);
+          expect(callerOut).toContain(`Caller still running: ${expected === 0 ? 'True' : 'False'} / ${expected} / True / Stop`);
+          expect(callerOut + callerErr).not.toContain('Press Enter');
+        }
+      } finally {
+        await server.stop(true);
       }
-    } finally {
-      await server.stop(true);
-    }
-  }, 30_000);
+    }, 30_000);
+  }
 
   test('origin and token are interpolated verbatim', () => {
     const cmd = oneLiner('windows', 'http://localhost:1420', 'dev');
