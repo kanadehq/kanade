@@ -49,8 +49,12 @@ pub struct BackendConfig {
     pub nats: NatsSection,
     pub db: DbSection,
     pub log: LogSection,
-    #[serde(default)]
-    pub publisher_trust_mirror: PublisherTrustMirrorSection,
+    #[serde(
+        default = "default_mirror_section",
+        deserialize_with = "deserialize_publisher_trust_mirror"
+    )]
+    pub publisher_trust_mirror:
+        Result<PublisherTrustMirrorSection, PublisherTrustMirrorConfigError>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -58,6 +62,31 @@ pub struct BackendConfig {
 pub struct PublisherTrustMirrorSection {
     pub enabled: bool,
     pub store_dir: Option<PathBuf>,
+}
+
+/// An invalid mirror section must not prevent the rest of Backend from starting.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error(
+    "invalid publisher_trust_mirror section: expected only boolean enabled and string store_dir"
+)]
+pub struct PublisherTrustMirrorConfigError;
+
+fn default_mirror_section() -> Result<PublisherTrustMirrorSection, PublisherTrustMirrorConfigError>
+{
+    Ok(PublisherTrustMirrorSection::default())
+}
+
+fn deserialize_publisher_trust_mirror<'de, D>(
+    deserializer: D,
+) -> Result<Result<PublisherTrustMirrorSection, PublisherTrustMirrorConfigError>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // A valid TOML value of the wrong shape is a mirror-only configuration
+    // error. Discard the decoder's diagnostic: it can quote config contents.
+    Ok(toml::Value::deserialize(deserializer)?
+        .try_into()
+        .map_err(|_| PublisherTrustMirrorConfigError))
 }
 
 /// Non-secret SMTP connection settings. Lives here (rather than in `wire`)
@@ -225,19 +254,20 @@ pub fn load_backend_config(path: &Path) -> Result<BackendConfig> {
 mod tests {
     use super::*;
 
+    const BACKEND_CONFIG: &str = r#"
+        [server]
+        bind = "localhost:8080"
+        [nats]
+        url = "nats://localhost"
+        [db]
+        sqlite_path = "backend.db"
+        [log]
+        path = "logs"
+        level = "info"
+    "#;
+
     #[test]
     fn publisher_trust_mirror_requires_explicit_opt_in() {
-        let original = r#"
-            [server]
-            bind = "localhost:8080"
-            [nats]
-            url = "nats://localhost"
-            [db]
-            sqlite_path = "backend.db"
-            [log]
-            path = "logs"
-            level = "info"
-        "#;
         for (section, enabled, dir) in [
             ("", false, None),
             (
@@ -252,12 +282,38 @@ mod tests {
                 Some("/example/trust"),
             ),
         ] {
-            let config: BackendConfig = toml::from_str(&format!("{original}\n{section}")).unwrap();
-            assert_eq!(config.publisher_trust_mirror.enabled, enabled);
-            assert_eq!(
-                config.publisher_trust_mirror.store_dir.as_deref(),
-                dir.map(Path::new)
-            );
+            let config: BackendConfig =
+                toml::from_str(&format!("{BACKEND_CONFIG}\n{section}")).unwrap();
+            let mirror = config.publisher_trust_mirror.unwrap();
+            assert_eq!(mirror.enabled, enabled);
+            assert_eq!(mirror.store_dir.as_deref(), dir.map(Path::new));
+        }
+    }
+
+    #[test]
+    fn malformed_mirror_does_not_prevent_backend_config_decode() {
+        let assert_isolated = |config: BackendConfig| {
+            assert_eq!(config.nats.url, "nats://localhost");
+            assert_eq!(config.db.sqlite_path, "backend.db");
+            assert_eq!(config.log.level, "info");
+            let error = config.publisher_trust_mirror.unwrap_err();
+            assert!(!format!("{error:?}: {error}").contains("private_data"));
+        };
+        let input = format!("publisher_trust_mirror = 'private_data'\n{BACKEND_CONFIG}");
+        assert_isolated(toml::from_str(&input).unwrap());
+
+        for fields in [
+            "enabled = 'private_data'",
+            "enabled = false\nstore_dir = 7",
+            "enabled = false\nstore_dir = ['private_data']",
+            "enabled = true\nstore_dir = { private_data = true }",
+            "enabled = false\nprivate_data = 'secret'",
+            "enabled = true\nprivate_data = 'secret'",
+        ] {
+            let input = format!("{BACKEND_CONFIG}\n[publisher_trust_mirror]\n{fields}");
+            // Exercise the same TOML-value decode used by load_backend_config.
+            let parsed: toml::Value = toml::from_str(&input).unwrap();
+            assert_isolated(parsed.try_into().unwrap());
         }
     }
 

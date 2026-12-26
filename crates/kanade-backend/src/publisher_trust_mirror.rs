@@ -39,7 +39,13 @@ impl Worker {
 }
 
 pub(crate) fn start(cfg: &BackendConfig, artifact_dir: Option<&Path>) -> Option<Worker> {
-    let settings = &cfg.publisher_trust_mirror;
+    let settings = match &cfg.publisher_trust_mirror {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::warn!(%error, "publisher trust mirror disabled");
+            return None;
+        }
+    };
     if !settings.enabled {
         return None;
     }
@@ -82,7 +88,7 @@ pub(crate) async fn start_offline_for_test(
 pub(crate) fn initialize(config: Option<&Path>) -> Result<()> {
     let path = default_paths::find_config(config, "KANADE_BACKEND_CONFIG", "backend.toml")?;
     let cfg = load_backend_config(&path)?;
-    let settings = cfg.publisher_trust_mirror;
+    let settings = cfg.publisher_trust_mirror?;
     anyhow::ensure!(settings.enabled, "publisher trust delivery is disabled");
     let dir = settings
         .store_dir
@@ -96,7 +102,8 @@ pub(crate) fn initialize(config: Option<&Path>) -> Result<()> {
         source.snapshot().await.context("publisher trust source is not ready")?;
         let result = tokio::time::timeout(NETWORK_BUDGET, async {
             let (client, disconnected) = connect(&cfg.nats.url).await?;
-            reconcile(&client, &disconnected, true, &source).await
+            let mut epoch = broker::StreamEpoch::default();
+            reconcile(&client, &disconnected, true, &mut epoch, &source).await
         }).await;
         source.finish_local_io().await;
         let seen = result.context("publisher trust initialization timed out; outcome not confirmed")??;
@@ -209,12 +216,13 @@ async fn reconcile(
     client: &Client,
     disconnected: &CancellationToken,
     initialize: bool,
+    stream_epoch: &mut broker::StreamEpoch,
     source: &Source,
 ) -> Result<broker::Observation> {
     tokio::select! {
         biased;
         _ = disconnected.cancelled() => anyhow::bail!("publisher trust broker disconnected"),
-        result = broker::reconcile(client, initialize, || source.snapshot()) => result,
+        result = broker::reconcile(client, initialize, stream_epoch, || source.snapshot()) => result,
     }
 }
 
@@ -227,6 +235,7 @@ async fn wait_disconnected(connection: Option<&(Client, CancellationToken)>) {
 
 async fn run(source: Source, url: String, cadence: impl Fn() -> Duration) {
     let mut connection = None;
+    let mut stream_epoch = broker::StreamEpoch::default();
     let mut local_at = Instant::now();
     let mut network_at = local_at;
     let mut local_ready = false;
@@ -262,7 +271,7 @@ async fn run(source: Source, url: String, cadence: impl Fn() -> Duration) {
                             connection = Some(connect(&url).await?);
                         }
                         let (client, disconnected) = connection.as_ref().expect("connected");
-                        reconcile(client, disconnected, false, &source).await
+                        reconcile(client, disconnected, false, &mut stream_epoch, &source).await
                     }) => result,
                 };
                 match result {
@@ -299,4 +308,48 @@ async fn run(source: Source, url: String, cadence: impl Fn() -> Duration) {
     }
     drop(connection);
     source.finish_local_io().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanade_shared::{
+        package_manifest::PublisherSigningKey,
+        publisher_trust::{TrustStateClaims, hold_trust_store_lock_for_test, sign_trust_state},
+    };
+
+    #[tokio::test]
+    async fn contended_store_does_not_delay_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap().join("delivery");
+        let clock = Arc::new(SystemClock::new());
+        let admin = PublisherTrustStore::open(&dir, clock.clone());
+        let key = PublisherSigningKey::from_seed([7; 32]);
+        admin
+            .provision_root(&TrustRoot::from_signing_key(&key).to_root_json())
+            .unwrap();
+        let now = clock.unix_now();
+        let claims =
+            TrustStateClaims::new("test".into(), 1, now, now + 60, vec![], vec![]).unwrap();
+        admin.apply(&sign_trust_state(&claims, &key)).unwrap();
+
+        let lock = hold_trust_store_lock_for_test(&dir).unwrap();
+        let source = Source::new(dir, None, clock);
+        let stop = source.stop.clone();
+        let attempted = Arc::new(tokio::sync::Notify::new());
+        let notice = attempted.clone();
+        let task = tokio::spawn(run(source, "invalid".into(), move || {
+            notice.notify_one();
+            Duration::from_secs(30)
+        }));
+        let mut resources = crate::shutdown::BackendResources::default();
+        resources.publisher_trust_mirror = Some(Worker { stop, task });
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            attempted.notified().await;
+            resources.close().await;
+        })
+        .await;
+        drop(lock);
+        outcome.expect("snapshot and Backend shutdown must finish while the CLI holds the lock");
+    }
 }

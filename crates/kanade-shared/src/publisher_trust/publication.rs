@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{
     STATE_FILE, TrustError, check_absolute_dir, check_ancestor_metadata, check_private_metadata,
-    flock_exclusive, storage, storage_checkpoint, sync_directory_with, temp_name,
+    flock, storage, storage_checkpoint, sync_directory_with, temp_name,
 };
 
 const DIRECTORY_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
@@ -65,8 +65,10 @@ impl Source {
         )
         .map_err(|e| storage("open lock", e))?;
         check_private_file(&file)?;
-        let lock = flock_exclusive(file)?;
-        // The configured paths may have changed while another writer held the lock.
+        // A paused administrative writer must not strand the mirror's
+        // blocking snapshot task during Backend shutdown.
+        let lock = flock(file, libc::LOCK_EX | libc::LOCK_NB)?;
+        // A path may have changed since the pre-lock checks.
         self.recheck()?;
         Ok(lock)
     }

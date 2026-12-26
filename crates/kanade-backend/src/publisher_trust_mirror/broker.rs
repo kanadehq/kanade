@@ -32,6 +32,23 @@ pub(super) struct Observation {
     pub(super) revision: u64,
 }
 
+/// Keep this for the life of the normal worker, including across reconnects.
+#[derive(Default)]
+pub(super) struct StreamEpoch {
+    created_nanos: Option<i128>,
+}
+
+impl StreamEpoch {
+    fn observe(&mut self, info: &Info) -> Result<()> {
+        let created = info.created.unix_timestamp_nanos();
+        ensure!(
+            *self.created_nanos.get_or_insert(created) == created,
+            "publisher trust stream was replaced; stop delivery, review broker state, and restart"
+        );
+        Ok(())
+    }
+}
+
 struct Current {
     revision: u64,
     payload: Bytes,
@@ -48,6 +65,7 @@ impl Current {
 pub(super) async fn reconcile<Fut>(
     client: &Client,
     initialize: bool,
+    epoch: &mut StreamEpoch,
     snapshot: impl Fn() -> Fut,
 ) -> Result<Observation>
 where
@@ -57,7 +75,7 @@ where
         client.max_payload() >= MIN_MESSAGE_BYTES as usize,
         "publisher trust broker max_payload is too small for CAS"
     );
-    let (mut info, mut current) = read_current(client).await?;
+    let (info, mut current) = read_current(client, epoch).await?;
     if initialize {
         ensure!(
             current.is_none() && info.state.last_sequence == 0,
@@ -66,11 +84,7 @@ where
         let (candidate, root) = snapshot().await.context("take publication snapshot")?;
         let candidate_state = verify_candidate(&candidate, &root)?;
         let acknowledged = compare_and_swap(client, 0, candidate_state.canonical_bytes()).await?;
-        let (confirmed_info, confirmed) = read_current(client).await?;
-        ensure!(
-            confirmed_info.created == info.created,
-            "publisher trust stream was replaced"
-        );
+        let (_, confirmed) = read_current(client, epoch).await?;
         let confirmed =
             confirmed.context("publisher trust initialization could not confirm current")?;
         ensure!(
@@ -110,16 +124,12 @@ where
         // Even a valid ACK identifies a committed write, not today's current.
         // Verify the reread winner and take a fresh local snapshot before any
         // retry. A deletion never turns an update into a create.
-        let (fresh_info, fresh_current) = read_current(client).await?;
-        ensure!(
-            fresh_info.created == info.created,
-            "publisher trust stream was replaced"
-        );
+        let (fresh_info, fresh_current) = read_current(client, epoch).await?;
         ensure!(
             fresh_info.state.last_sequence >= min_revision,
             "publisher trust stream revision moved backwards"
         );
-        (info, current) = (fresh_info, fresh_current);
+        current = fresh_current;
     }
 }
 
@@ -136,7 +146,7 @@ fn verify_candidate(
         .map_err(|_| anyhow::anyhow!("local publication snapshot has invalid signed state"))
 }
 
-async fn read_current(client: &Client) -> Result<(Info, Option<Current>)> {
+async fn read_current(client: &Client, epoch: &mut StreamEpoch) -> Result<(Info, Option<Current>)> {
     loop {
         let reply = client
             .request(STREAM_INFO, Bytes::new())
@@ -157,6 +167,8 @@ async fn read_current(client: &Client) -> Result<(Info, Option<Current>)> {
             Err(_) => bail!("publisher trust stream info is malformed"),
         };
         validate_stream(&info)?;
+        // Pin verified metadata even if GET or the rest of the cycle fails.
+        epoch.observe(&info)?;
         let reply = client
             .request(DIRECT_GET, Bytes::new())
             .await

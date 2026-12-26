@@ -84,9 +84,18 @@ async fn run(
     initialize: bool,
     snapshot: impl AsyncFn() -> Result<(TrustPublicationSnapshot, TrustRoot)>,
 ) -> Result<Observation> {
+    run_with_epoch(client, initialize, &mut StreamEpoch::default(), snapshot).await
+}
+
+async fn run_with_epoch(
+    client: &Client,
+    initialize: bool,
+    epoch: &mut StreamEpoch,
+    snapshot: impl AsyncFn() -> Result<(TrustPublicationSnapshot, TrustRoot)>,
+) -> Result<Observation> {
     tokio::time::timeout(
         Duration::from_secs(5),
-        reconcile(client, initialize, || snapshot()),
+        reconcile(client, initialize, epoch, || snapshot()),
     )
     .await
     .expect("reconcile exceeded worker deadline")
@@ -103,7 +112,7 @@ async fn put(client: &Client, payload: Vec<u8>, headers: HeaderMap) -> u64 {
 }
 
 async fn confirmed(client: &Client) -> Current {
-    read_current(client)
+    read_current(client, &mut StreamEpoch::default())
         .await
         .unwrap()
         .1
@@ -290,7 +299,13 @@ async fn init_race_only_accepts_equal_winner_and_zero_cas_cannot_resurrect() {
         "initialization could not confirm current",
     );
     assert_eq!(stream.info().await.unwrap().state.last_sequence, 1);
-    assert!(read_current(&client).await.unwrap().1.is_none());
+    assert!(
+        read_current(&client, &mut StreamEpoch::default())
+            .await
+            .unwrap()
+            .1
+            .is_none()
+    );
     reject(
         run(&client, true, async || Ok(baseline(2))).await,
         "not pristine",
@@ -382,6 +397,47 @@ async fn conflicts_recheck_fresh_candidate_and_keep_expired_lower_bound() {
         current.verify(&baseline(1).1).unwrap().claims().sequence(),
         7
     );
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server 2.14.3 in PATH"]
+async fn stream_recreation_is_refused_across_failed_cycles_and_reconnect() {
+    let (client, _broker) = broker().await;
+    let js = async_nats::jetstream::new(client.clone());
+    let url = format!("nats://127.0.0.1:{}", client.server_info().port);
+    let now = chrono::Utc::now().timestamp() as u64;
+    let material = |sequence| snapshot_with(1, sequence, now - 60, now + 600, vec![]);
+    for (operation, reason) in [("PUT", "lower than the stored 10"), ("DEL", "tombstone")] {
+        let mut old = stream(&client).await;
+        let mut headers = HeaderMap::new();
+        headers.insert("KV-Operation", operation);
+        assert_eq!(
+            put(&client, material(10).0.canonical_bytes, headers).await,
+            1
+        );
+        let mut epoch = StreamEpoch::default();
+        reject(
+            run_with_epoch(&client, false, &mut epoch, async || Ok(material(8))).await,
+            reason,
+        );
+        assert_eq!(old.info().await.unwrap().state.last_sequence, 1);
+
+        js.delete_stream(STREAM).await.unwrap();
+        let _replacement = stream(&client).await;
+        let lower = material(7).0.canonical_bytes;
+        let revision = put(&client, lower.clone(), HeaderMap::new()).await;
+        let reconnected = async_nats::connect(url.as_str()).await.unwrap();
+        for client in [&client, &reconnected, &reconnected] {
+            reject(
+                run_with_epoch(client, false, &mut epoch, async || Ok(material(8))).await,
+                "stream was replaced",
+            );
+            let current = confirmed(client).await;
+            assert_eq!(current.revision, revision);
+            assert_eq!(current.payload.as_ref(), lower);
+        }
+        js.delete_stream(STREAM).await.unwrap();
+    }
 }
 
 #[tokio::test]

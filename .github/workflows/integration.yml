@@ -127,6 +127,7 @@ jobs:
           api::agent_releases api::app_artifacts api::exec::typed_gate_e2e
           api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies
           api::agent_config api::agent_meta api::test_broker --ignored
+          --skip publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback
 
       - uses: codecov/codecov-action@v5
         if: runner.os == 'Linux'
@@ -139,7 +140,11 @@ jobs:
         if: runner.os != 'Linux'
         env:
           KANADE_APP_ARTIFACT_PUBLICATION: backend-exclusive
-        run: cargo test -p kanade-backend -- api::agent_releases api::app_artifacts api::exec::typed_gate_e2e api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies --ignored
+        run: >-
+          cargo test -p kanade-backend --
+          api::agent_releases api::app_artifacts api::exec::typed_gate_e2e
+          api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies --ignored
+          --skip publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback
 
       - uses: actions/setup-go@v6
         if: runner.os != 'Windows'
@@ -164,6 +169,10 @@ jobs:
         # The WSS fixture uses Python's standard-library TLS byte tunnel and
         # an OpenSSL test certificate; no production credentials or endpoints are used.
         run: cargo test --locked -p kanade-backend --bin kanade-backend projector::nats_conns::tests::live_connz_ -- --ignored
+
+      - name: Publisher trust mirror (Backend, pinned NATS)
+        if: runner.os != 'Windows'
+        run: python3 scripts/ci/magi-e2e.py --publisher-trust-mirror
 
       - name: NATS auth (user / token fallback) integration tests
         run: cargo test -p kanade-shared --test nats_auth_live -- --ignored

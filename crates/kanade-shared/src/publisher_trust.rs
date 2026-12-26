@@ -1491,14 +1491,19 @@ fn lock_directory(dir: &Path) -> Result<std::fs::File, TrustError> {
         &file.metadata().map_err(|e| storage("fstat lock", e))?,
         false,
     )?;
-    flock_exclusive(file)
+    flock(file, libc::LOCK_EX)
+}
+
+#[cfg(all(unix, feature = "test-util"))]
+pub fn hold_trust_store_lock_for_test(dir: &Path) -> Result<std::fs::File, TrustError> {
+    lock_directory(dir)
 }
 
 #[cfg(unix)]
-fn flock_exclusive(file: std::fs::File) -> Result<std::fs::File, TrustError> {
+fn flock(file: std::fs::File, operation: libc::c_int) -> Result<std::fs::File, TrustError> {
     use std::os::fd::AsRawFd;
     // SAFETY: file owns a valid descriptor; closing it releases the lock.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
         return Err(storage(
             "lock trust directory",
             std::io::Error::last_os_error(),
@@ -2074,7 +2079,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn publication_source_rechecks_artifact_after_waiting_for_flock() {
+    fn publication_source_rechecks_artifact_after_acquiring_flock() {
         for alias in [false, true] {
             let delivery = Env::new();
             let artifact = Env::new();
@@ -2093,20 +2098,20 @@ mod tests {
             let mirror = delivery.mirror(Some(artifact.path.clone()));
             delivery.clock.advance(1);
 
-            let result = race_delivery(
-                &delivery,
-                |_| mirror.publication_snapshot(),
-                || {
-                    std::fs::rename(&artifact.path, &previous).unwrap();
-                    if alias {
-                        std::os::unix::fs::symlink(&delivery.path, &artifact.path).unwrap();
-                        assert_eq!(artifact.path.canonicalize().unwrap(), delivery.path);
-                    }
-                },
-            );
+            let dir = mirror.delivery_dir(true).unwrap();
+            std::fs::rename(&artifact.path, &previous).unwrap();
+            if alias {
+                std::os::unix::fs::symlink(&delivery.path, &artifact.path).unwrap();
+                assert_eq!(artifact.path.canonicalize().unwrap(), delivery.path);
+            }
+
+            let result: Result<(), _> =
+                PublisherTrustStore::with_delivery_record(&dir, |_, _, _| {
+                    panic!("separation must be rechecked before using the local record");
+                });
             assert!(
                 matches!(result, Err(TrustError::Storage(_))),
-                "artifact path changed while waiting (alias={alias}): {result:?}"
+                "artifact path changed before locking (alias={alias}): {result:?}"
             );
             assert_eq!(std::fs::read(delivery_state).unwrap(), delivery_before);
             assert_eq!(

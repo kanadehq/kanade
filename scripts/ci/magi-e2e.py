@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """既存の focused e2e を実行し、空振りと CI の NATS ピンのずれを拒否する。"""
 
+import argparse
 import os
 import platform
 from pathlib import Path
@@ -15,14 +16,32 @@ import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
+OFFLINE_MIRROR_TEST = "publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback"
+
+
+def publisher_trust_mirror_commands():
+    # Each group gets a separate nonempty assertion; a passing broker case
+    # must not mask a missing auth or offline coverage test.
+    for test_filter in (
+        "publisher_trust_mirror::broker::tests::",
+        "projector::nats_conns::tests::publisher_trust_dedicated_user_preserves_backend_auth_audit",
+        "api::app_artifacts::tests::signed::" + OFFLINE_MIRROR_TEST,
+    ):
+        yield ["cargo", "test", "--locked", "-p", "kanade-backend",
+               "--bin", "kanade-backend", test_filter, "--", "--ignored"]
+    yield ["cargo", "test", "--locked", "-p", "kanade-backend",
+           "--bin", "kanade-backend",
+           "publisher_trust_mirror::tests::contended_store_does_not_delay_shutdown",
+           "--", "--exact"]
 
 
 def commands():
     if os.name == "posix":
         yield ["python3", "tools/nats-identity/verify.py"]
+        yield from publisher_trust_mirror_commands()
     yield ["cargo", "test", "-p", "kanade-backend", "--",
            "api::agent_releases", "api::app_artifacts",
-           "api::exec::typed_gate_e2e", "--ignored"]
+           "api::exec::typed_gate_e2e", "--ignored", "--skip", OFFLINE_MIRROR_TEST]
     for module in ("package_manifest", "publisher_trust", "package_admission",
                    "typed_operation", "wire::typed_command", "wire::envelope",
                    "wire::command"):
@@ -184,26 +203,37 @@ def prepare_nats(env):
     return env
 
 
-def main():
+def main(mirror_only=False):
     if sys.version_info < (3, 11):
         raise ValueError("ローカル E2E には tomllib を備えた Python 3.11 以上が必要です。")
-    env = prepare_nats(os.environ.copy())
+    if mirror_only and os.name != "posix":
+        raise ValueError("Publisher trust mirror E2E requires Unix.")
+    env = os.environ.copy()
+    if mirror_only:
+        check_nats(env=env)
+    else:
+        env = prepare_nats(env)
     env["KANADE_APP_ARTIFACT_PUBLICATION"] = "backend-exclusive"
     env["CARGO_TERM_COLOR"] = "never"
-    for command in commands():
+    selected = publisher_trust_mirror_commands() if mirror_only else commands()
+    for command in selected:
         code = run(command, env)
         if code:
             return code
     return 0
 
 
-def cli():
+def cli(argv=None):
     # Preserve the caller's console encoding without losing diagnostics that
     # cannot be represented in it.
     sys.stdout.reconfigure(errors="backslashreplace")
     sys.stderr.reconfigure(errors="backslashreplace")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--publisher-trust-mirror", action="store_true",
+                        help="run Unix Backend mirror tests with the pinned nats-server on PATH")
+    args = parser.parse_args(argv)
     try:
-        return main()
+        return main(mirror_only=args.publisher_trust_mirror)
     except (OSError, ValueError, subprocess.SubprocessError,
             tarfile.TarError, zipfile.BadZipFile) as error:
         print(f"ERROR: {error}", file=sys.stderr)
