@@ -731,15 +731,6 @@ struct Loaded {
     high_water: u64,
 }
 
-impl Loaded {
-    fn authorize(&self, key_id: &str, now: u64) -> Result<AuthorizedPublisher, TrustError> {
-        if self.high_water >= self.state.claims.not_after {
-            return Err(TrustError::Expired);
-        }
-        self.state.authorize(key_id, now)
-    }
-}
-
 /// Public, secret-free view for `trust-store-status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustStatus {
@@ -1356,9 +1347,9 @@ impl PublisherTrustStore {
                 })?;
             }
             // A state applied while taking the lock may have revoked this key.
-            return again.authorize(key_id, now);
+            return again.state.authorize(key_id, now);
         }
-        loaded.authorize(key_id, now)
+        loaded.state.authorize(key_id, now)
     }
 
     pub fn status(&self) -> TrustStatus {
@@ -2674,13 +2665,14 @@ mod tests {
             assert_eq!(status.state.unwrap().sequence, 1);
             assert_eq!(status.health, "expired");
             assert_eq!(
-                reopened.authorize(&kid(&publisher)),
-                Err(TrustError::Expired)
+                reopened.apply_synchronized(&baseline).unwrap_err(),
+                TrustError::Expired
             );
             assert_eq!(
                 reopened.publication_snapshot().unwrap_err(),
                 TrustError::Expired
             );
+            reopened.authorize(&kid(&publisher)).unwrap();
             let bytes = std::fs::read(env.path.join(STATE_FILE)).unwrap();
             let saved: Record = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(saved.high_water, T0 + 3);
@@ -3070,10 +3062,8 @@ mod tests {
             near.apply_synchronized(&state).unwrap_err(),
             TrustError::Expired
         );
-        assert_eq!(
-            near.authorize(&kid(&publisher)).unwrap_err(),
-            TrustError::Expired
-        );
+        // Legacy authorization still uses wall time inside the tolerance.
+        near.authorize(&kid(&publisher)).unwrap();
 
         let far =
             PublisherTrustStore::open(&env.path, TestClock::new(expiry - CLOCK_TOLERANCE_SECS - 1));
