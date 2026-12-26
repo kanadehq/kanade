@@ -603,6 +603,7 @@ fn render_installer_ps1(base: &str, token: &str) -> String {
     );
     s.push_str("# Installs the latest agent as a Windows service. The embedded token expires\r\n");
     s.push_str("# with the issuer's session.\r\n");
+    s.push_str("param([hashtable]$KanadeResult)\r\n");
     s.push_str("$ErrorActionPreference = 'Stop'\r\n");
     s.push_str("$tmp = Join-Path $env:TEMP ('kanade-agent-install-' + [guid]::NewGuid())\r\n");
     s.push_str("New-Item -ItemType Directory -Path $tmp | Out-Null\r\n");
@@ -638,6 +639,8 @@ fn render_installer_ps1(base: &str, token: &str) -> String {
     );
     s.push_str("    throw \"$($_.Exception.Message)$hint\"\r\n");
     s.push_str("}\r\n");
+    // Keep the result protocol marker last and in sync with AgentInstall.tsx.
+    s.push_str("# kanade-installer-result-v1\r\n");
     s
 }
 
@@ -742,18 +745,18 @@ fn track_installer_ps1(base: &str, id: &str, key: &str, script: String) -> Strin
     .replace("@@KEY@@", key)
     .replace("@@ID@@", id)
     .replace("\n", "\r\n");
-    script.replace("$tmp = Join-Path", &format!("{prelude}\r\ntry {{\r\n$stage = 'temporary_directory'\r\n$tmp = Join-Path"))
-        .replace("try {\r\n    Invoke-WebRequest", "$stage = 'download'\r\nReport-Install progress 0\r\n    Invoke-WebRequest")
+    script.replace("$tmp = Join-Path", &format!("{prelude}\r\ntry {{\r\n$installReport.stage = 'temporary_directory'\r\n$tmp = Join-Path"))
+        .replace("try {\r\n    Invoke-WebRequest", "$installReport.stage = 'download'\r\nReport-Install progress 0\r\n    Invoke-WebRequest")
         .replace("/api/agents/installer'", &format!("/api/agents/installer?attempt={id}'"))
-        .replace("    Expand-Archive", "    $stage = 'extract'\r\n    Report-Install progress 0\r\n    Expand-Archive")
-        .replace("    $isAdmin =", "    $stage = 'elevate'\r\n    Report-Install progress 0\r\n    $isAdmin =")
-        .replace("        & $installScript", "        $stage = 'install'\r\n        Report-Install progress 0\r\n        & $installScript")
-        .replace("    Write-Host \"kanade-agent installed.\"", "    $stage = 'complete'\r\n    Report-Install succeeded 0\r\n    Write-Host 'SUCCESS: Kanade agent installed and the NATS connection check passed. Confirm this PC appears in Inventory.' -ForegroundColor Green")
-        .replace("} catch {\r\n    # Covers", "} catch {\r\n    $script:errorKind = Get-InstallErrorKind $_ $stage\r\n    Read-InstallErrorKind\r\n    if (!$code -or $code -eq 0) { $code = 1 }\r\n    Report-Install failed $code\r\n    Write-Host \"FAILED: Kanade agent installation failed at $stage ($script:errorKind; exit code $code).\" -ForegroundColor Red\r\n    Write-Host \"Installation attempt @@ID@@\"\r\n    # Covers".replace("@@ID@@", id).as_str())
-        .replace("    throw \"$($_.Exception.Message)$hint\"", "    Write-Host $hint\r\n    exit $code")
+        .replace("    Expand-Archive", "    $installReport.stage = 'extract'\r\n    Report-Install progress 0\r\n    Expand-Archive")
+        .replace("    $isAdmin =", "    $installReport.stage = 'elevate'\r\n    Report-Install progress 0\r\n    $isAdmin =")
+        .replace("        & $installScript", "        $installReport.stage = 'install'\r\n        Report-Install progress 0\r\n        & $installScript")
+        .replace("    Write-Host \"kanade-agent installed.\"", "    $installReport.stage = 'complete'\r\n    Report-Install succeeded 0\r\n    Write-Host 'SUCCESS: Kanade agent installed and the NATS connection check passed. Confirm this PC appears in Inventory.' -ForegroundColor Green")
+        .replace("} catch {\r\n    # Covers", "} catch {\r\n    $installReport.errorKind = Get-InstallErrorKind $_ $installReport.stage\r\n    Read-InstallErrorKind\r\n    if (!$code -or $code -eq 0) { $code = 1 }\r\n    Report-Install failed $code\r\n    Write-Host \"FAILED: Kanade agent installation failed at $($installReport.stage) ($($installReport.errorKind); exit code $code).\" -ForegroundColor Red\r\n    Write-Host \"Installation attempt @@ID@@\"\r\n    # Covers".replace("@@ID@@", id).as_str())
+        .replace("    throw \"$($_.Exception.Message)$hint\"", "    Write-Host $hint\r\n    if ($KanadeResult) { $KanadeResult.ExitCode = $code; return }\r\n    exit $code")
         .replace("        & $installScript\r\n        $code = $LASTEXITCODE", "        $proc = Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',\"`\"$installScript`\"\" -PassThru\r\n        Wait-Install $proc\r\n        $code = $proc.ExitCode")
-        .replace(" -Wait -PassThru\r\n        $code = $proc.ExitCode", " -PassThru\r\n        $stage = 'install'\r\n        Report-Install progress 0\r\n        Wait-Install $proc\r\n        $code = $proc.ExitCode")
-        .replace("    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue", "    if (!$script:uploadFailed) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue } else { Write-Host \"Safe local events: $tmp/progress.jsonl\" }")
+        .replace(" -Wait -PassThru\r\n        $code = $proc.ExitCode", " -PassThru\r\n        $installReport.stage = 'install'\r\n        Report-Install progress 0\r\n        Wait-Install $proc\r\n        $code = $proc.ExitCode")
+        .replace("    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue", "    if (!$installReport.uploadFailed) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue } else { Write-Host \"Safe local events: $tmp/progress.jsonl\" }\r\n    if ($KanadeResult) { $KanadeResult.ExitCode = 0 }")
         .replace("$log = Join-Path $tmp 'install.log'", "$log = if ($tmp) { Join-Path $tmp 'progress.jsonl' } else { $null }")
         .replace("if (Test-Path $log)", "if ($log -and (Test-Path $log))")
         .replace(" Installer files kept at $tmp.", " No local progress log was written.")
@@ -1653,16 +1656,16 @@ $tmp = $PSScriptRoot
 foreach ($expected in @('permission_denied','file_not_found','invalid_archive','io_error','service_error','elevation_cancelled','http_error','command_failed')) {
     Set-Content -LiteralPath (Join-Path $tmp 'install-error-kind') -Value $expected
     Read-InstallErrorKind
-    if ($script:errorKind -ne $expected) { throw 'Diagnostic classification changed' }
-    if ($script:errorKind.PSObject.Properties['PSPath'] -or $script:errorKind.PSObject.Properties['ReadCount']) {
+    if ($installReport.errorKind -ne $expected) { throw 'Diagnostic classification changed' }
+    if ($installReport.errorKind.PSObject.Properties['PSPath'] -or $installReport.errorKind.PSObject.Properties['ReadCount']) {
         throw 'Diagnostic classification retained file metadata'
     }
     Report-Install failed 1
 }
-$script:errorKind = 'command_failed'
+$installReport.errorKind = 'command_failed'
 Set-Content -LiteralPath (Join-Path $tmp 'install-error-kind') -Value 'credential-secret'
 Read-InstallErrorKind
-if ($script:errorKind -ne 'command_failed') { throw 'Unexpected classification accepted' }
+if ($installReport.errorKind -ne 'command_failed') { throw 'Unexpected classification accepted' }
 "#;
         let path = dir.path().join("verify.ps1");
         fs::write(
@@ -1739,8 +1742,13 @@ function Start-Process {
     return $p
 }
 "#;
+            let served = dir.path().join("served.ps1");
+            std::fs::write(&served, script).unwrap();
             let path = dir.path().join("script.ps1");
-            std::fs::write(&path, format!("{prefix}\n{script}")).unwrap();
+            std::fs::write(&path, format!(
+                "{prefix}\n$result = @{{ExitCode=99}}\n& ([ScriptBlock]::Create([IO.File]::ReadAllText({}))) -KanadeResult $result\nWrite-Host 'Caller still running'\nexit $result.ExitCode\n",
+                ps_quote(&served.to_string_lossy()),
+            )).unwrap();
             let out = Command::new(shell)
                 .args(["-NoProfile", "-File"])
                 .arg(path)
@@ -1776,6 +1784,7 @@ function Start-Process {
                 assert!(events.iter().any(|event| event["stage"] == "service_start"));
             }
             let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("Caller still running"), "{stdout}");
             if expected == 0 {
                 assert!(
                     stdout.contains("SUCCESS: Kanade agent installed"),
@@ -1817,12 +1826,14 @@ function Start-Process {
             "report-secret",
             render_installer_ps1("https://backend.invalid", "session-secret"),
         );
-        // Force an early failure and stub only the transport, with no network or UAC.
-        let script = format!(
-            "function Invoke-WebRequest {{ throw 'upload-secret' }}\nfunction New-Item {{ throw 'temporary-secret' }}\n$env:TEMP='.'\n{script}"
-        );
+        // Exercise the direct script exit without the one-liner result handoff.
+        let served = dir.path().join("served.ps1");
+        std::fs::write(&served, script).unwrap();
         let path = dir.path().join("script.ps1");
-        std::fs::write(&path, script).unwrap();
+        std::fs::write(&path, format!(
+            "function Invoke-WebRequest {{ throw 'upload-secret' }}\nfunction New-Item {{ throw 'temporary-secret' }}\n$env:TEMP='.'\n& {}\nexit $LASTEXITCODE\n",
+            ps_quote(&served.to_string_lossy()),
+        )).unwrap();
         let out = Command::new(shell)
             .args(["-NoProfile", "-File"])
             .arg(path)

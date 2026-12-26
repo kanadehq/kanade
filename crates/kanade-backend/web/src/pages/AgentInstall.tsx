@@ -77,7 +77,7 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
     const install = [
       'set +a; unset install_auth script; install_auth=$KANADE_INSTALL_AUTH; unset KANADE_INSTALL_AUTH;',
       'if script=$(printf "header = \\"Authorization: Bearer %b\\"\\n" "$install_auth" | curl -fsSL -K - "$1") && [[ "$script" == *"$(printf "\\n# kanade-installer-complete")" ]]; then',
-      'printf "%s\\n" "$script" | sudo bash; code=$?;',
+      'code=0; printf "%s\\n" "$script" | sudo bash || code=$?;',
       'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2; fi;',
       'else code=$?; printf "FAILED: Could not download the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code %s).\\n" "$code" >&2; fi;',
       'if [ -t 0 ] && read -r terminal state < <(ps -o tty= -o stat= -p "$$") && [[ "$state" == *+* && "$(tty)" == "/dev/$terminal" ]] && { printf "Press Enter to finish: " >/dev/tty; } 2>/dev/null; then IFS= read -r _; fi;',
@@ -88,20 +88,16 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
   const quoted = token.replace(/'/g, "''");
   const errorAction = '-ErrorAction Ignore';
   return [
-    `& { [CmdletBinding()] param(); $code = 1; $unattended = [Environment]::GetCommandLineArgs() -match '^[-/]noni'; try { $script = irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1';`,
-    // The archive download runs in the child. Carry over its proxy defaults,
-    // but keep both the installer and any proxy credentials on stdin.
-    "$proxyDefaults = @{}; foreach ($key in $PSDefaultParameterValues.Keys) { $commandName, $parameterName = $key -split ':', 2; if ($key -eq 'Disabled' -or ('Invoke-WebRequest' -like $commandName -and $parameterName -in 'Proxy','ProxyCredential','ProxyUseDefaultCredentials')) { $proxyDefaults[$key] = $PSDefaultParameterValues[$key] } };",
-    // Use the caller's engine so it also interprets inherited proxy variables the same way.
-    "$engine = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' });",
-    '$PSNativeCommandUseErrorActionPreference = $false; $OutputEncoding = [Text.UTF8Encoding]::new($false);',
-    "([System.Management.Automation.PSSerializer]::Serialize(@{Script = $script; ProxyDefaults = $proxyDefaults})) | & $engine -NoProfile -NonInteractive -Command '$payload = [System.Management.Automation.PSSerializer]::Deserialize([IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd()); $PSDefaultParameterValues = $payload.ProxyDefaults; Invoke-Expression $payload.Script'; $code = $LASTEXITCODE }",
+    `& { [CmdletBinding()] param(); $result = @{ExitCode = 1}; $unattended = [Environment]::GetCommandLineArgs() -match '^[-/]noni'; try { $script = [string](irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1');`,
+    // The final marker confirms the download supports reporting status without exiting
+    // this session. A child scope still inherits the caller's web cmdlet defaults.
+    "if (-not $script.TrimEnd().EndsWith(\"`n# kanade-installer-result-v1\", [StringComparison]::Ordinal)) { throw 'Incomplete or incompatible installer script' }; & ([ScriptBlock]::Create($script)) -KanadeResult $result }",
     "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red }",
     // Console input can be attached even in -NonInteractive mode. Other hosts
     // can also reject Read-Host, so a refused pause must not mask the result.
-    "finally { if (-not $unattended -and -not [Console]::IsInputRedirected) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException] {} } }; $global:LASTEXITCODE = $code;",
+    "finally { if (-not $unattended -and -not [Console]::IsInputRedirected) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException] {} } }; $global:LASTEXITCODE = $result.ExitCode;",
     // Mark $? false without raising a terminating native error in the caller.
-    `if ($code -ne 0) { $PSCmdlet.WriteError([System.Management.Automation.ErrorRecord]::new([Exception]::new('Kanade agent installer failed.'), 'KanadeInstallerFailed', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)) } } ${errorAction}`,
+    `if ($result.ExitCode -ne 0) { $PSCmdlet.WriteError([System.Management.Automation.ErrorRecord]::new([Exception]::new('Kanade agent installer failed.'), 'KanadeInstallerFailed', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)) } } ${errorAction}`,
   ].join(' ');
 }
 

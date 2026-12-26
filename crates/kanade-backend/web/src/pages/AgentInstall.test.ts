@@ -153,7 +153,7 @@ describe('oneLiner', () => {
     const decoder = new TextDecoder();
     let output = '';
     const child = Bun.spawn(
-      ['bash', '-c', `sudo() { "$@"; }; export -f sudo; ${command}`],
+      ['bash', '-c', `set -e; export SHELLOPTS; sudo() { "$@"; }; export -f sudo; ${command}`],
       {
         terminal: {
           data(_terminal, chunk) {
@@ -225,14 +225,15 @@ describe('oneLiner', () => {
         if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
         const proxyUrl = `http://127.0.0.1:${address.port}`;
         const launcher = oneLiner('windows', origin, 'test');
-        const command = `$PSDefaultParameterValues['Invoke-RestMethod:Proxy'] = $PSDefaultParameterValues['Invoke-WebRequest:Proxy'] = [uri]'${proxyUrl}'; ${launcher}`;
-        const archiveDownload = `if ((Invoke-WebRequest -UseBasicParsing -ErrorAction Stop '${origin}/archive').Content -ne 'archive from proxy') { exit 89 }`;
+        const command = `$fixtureProxy = [uri]'${proxyUrl}'; $PSDefaultParameterValues['Invoke-RestMethod:Proxy'] = $fixtureProxy; $PSDefaultParameterValues['Invoke-WebRequest:Proxy'] = { $fixtureProxy }; ${launcher}`;
+        const archiveDownload = `if ((Invoke-WebRequest -UseBasicParsing -ErrorAction Stop '${origin}/archive').Content -ne 'archive from proxy') { $KanadeResult.ExitCode = 89; return }`;
+        const served = (body: string, code: number) => `param([hashtable]$KanadeResult)\n${body}\n$KanadeResult.ExitCode = ${code}\n# kanade-installer-result-v1\n`;
         for (const [body, httpStatus, expected] of [
-          [`if ('確認'[0] -ne [char]0x78BA) { exit 87 }\n${archiveDownload}\nWrite-Host 'installed'`, 200, 0],
-          ["if ($PSCommandPath -or [Environment]::CommandLine.Contains('fixture-script-secret')) { exit 88 }\nexit 37", 200, 37],
+          [`if ('確認'[0] -ne [char]0x78BA) { $KanadeResult.ExitCode = 87; return }\n${archiveDownload}\nWrite-Host 'installed'`, 200, 0],
+          ["Write-Host 'connection check failed'", 200, 37],
           ['expired token', 401, 1],
         ] as const) {
-          response = body;
+          response = httpStatus === 200 ? served(body, expected) : body;
           status = httpStatus;
           const [code, stdout, stderr] = await run(
             `$global:LASTEXITCODE = 23; $PSNativeCommandUseErrorActionPreference = $true; $ErrorActionPreference = 'Stop'; ${command}; Write-Host "Caller still running: $? / $LASTEXITCODE / $PSNativeCommandUseErrorActionPreference / $ErrorActionPreference"; exit $LASTEXITCODE`,
@@ -244,14 +245,18 @@ describe('oneLiner', () => {
           if (httpStatus === 200) expect(stdout).not.toContain('FAILED: Could not download');
           expect(stdout + stderr).not.toContain('Press Enter');
         }
-        const [standaloneCode] = await run(command);
+        status = 200;
+        response = "Write-Host 'incomplete script ran'";
+        const [standaloneCode, standaloneOut] = await run(command);
         expect(standaloneCode).toBe(1);
+        expect(standaloneOut).toContain('FAILED: Could not download');
+        expect(standaloneOut).not.toContain('incomplete script ran');
 
         if (shell === 'pwsh.exe') {
           // Verify an archive download without cmdlet defaults and observe the
           // HTTPS proxy tunnel without adding any trusted test certificates.
           status = 200;
-          response = `${archiveDownload}\ntry { Invoke-WebRequest -ErrorAction Stop 'https://kanade.invalid/archive' } catch {}\nWrite-Host 'installed via environment proxy'`;
+          response = served(`${archiveDownload}\ntry { Invoke-WebRequest -ErrorAction Stop 'https://kanade.invalid/archive' } catch {}\nWrite-Host 'installed via environment proxy'`, 0);
           const [code, stdout] = await run(`${launcher}; exit $LASTEXITCODE`, true, {
             ...process.env, HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, ALL_PROXY: '', NO_PROXY: '',
           });
