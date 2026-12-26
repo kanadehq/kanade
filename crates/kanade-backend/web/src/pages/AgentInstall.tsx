@@ -95,7 +95,7 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
     "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red }",
     // Console input can be attached even in -NonInteractive mode. Other hosts
     // can also reject Read-Host, so a refused pause must not mask the result.
-    "finally { if (-not $unattended -and -not [Console]::IsInputRedirected) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException] {} } }; $global:LASTEXITCODE = $result.ExitCode;",
+    "finally { $global:LASTEXITCODE = $result.ExitCode; if (-not $unattended -and -not [Console]::IsInputRedirected) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException], [System.NotSupportedException] {} } };",
     // Mark $? false without raising a terminating native error in the caller.
     `if ($result.ExitCode -ne 0) { $PSCmdlet.WriteError([System.Management.Automation.ErrorRecord]::new([Exception]::new('Kanade agent installer failed.'), 'KanadeInstallerFailed', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)) } } ${errorAction}`,
   ].join(' ');

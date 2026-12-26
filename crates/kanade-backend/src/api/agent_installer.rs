@@ -756,7 +756,7 @@ fn track_installer_ps1(base: &str, id: &str, key: &str, script: String) -> Strin
         .replace("    throw \"$($_.Exception.Message)$hint\"", "    Write-Host $hint\r\n    if ($KanadeResult) { $KanadeResult.ExitCode = $code; return }\r\n    exit $code")
         .replace("        & $installScript\r\n        $code = $LASTEXITCODE", "        $proc = Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',\"`\"$installScript`\"\" -PassThru\r\n        Wait-Install $proc\r\n        $code = $proc.ExitCode")
         .replace(" -Wait -PassThru\r\n        $code = $proc.ExitCode", " -PassThru\r\n        $installReport.stage = 'install'\r\n        Report-Install progress 0\r\n        Wait-Install $proc\r\n        $code = $proc.ExitCode")
-        .replace("    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue", "    if (!$installReport.uploadFailed) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue } else { Write-Host \"Safe local events: $tmp/progress.jsonl\" }\r\n    if ($KanadeResult) { $KanadeResult.ExitCode = 0 }")
+        .replace("    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue", "    if (!$installReport.uploadFailed) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue } else {\r\n        $log = Join-Path $tmp 'progress.jsonl'\r\n        if (Test-Path -LiteralPath $log -PathType Leaf -ErrorAction SilentlyContinue) { Write-Host \"Safe local events: $log\" } else { Write-Host \"Installer files kept at $tmp.\" }\r\n    }\r\n    if ($KanadeResult) { $KanadeResult.ExitCode = 0 }")
         .replace("$log = Join-Path $tmp 'install.log'", "$log = if ($tmp) { Join-Path $tmp 'progress.jsonl' } else { $null }")
 }
 
@@ -1522,6 +1522,14 @@ mod tests {
                 );
                 assert!(error.contains(&format!("exit code {expected}.")), "{error}");
                 assert!(!error.contains("secret"), "{error}");
+                if matches!(stage, "platform" | "temporary_directory") {
+                    let event = error
+                        .lines()
+                        .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                        .expect("early failures retain a structured local event on stderr");
+                    assert_eq!(event["stage"], stage);
+                    assert_eq!(event["exit_code"], expected);
+                }
             }
             if stage != "platform"
                 && stage != "temporary_directory"
@@ -1709,6 +1717,7 @@ if ($installReport.errorKind -ne 'command_failed') { throw 'Unexpected classific
             ("child", 37, "service_start"),
             ("no-log", 37, "service_start"),
             ("success", 0, "complete"),
+            ("success-no-log", 0, "complete"),
             ("upload", 37, "service_start"),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -1725,14 +1734,14 @@ if ($installReport.errorKind -ne 'command_failed') { throw 'Unexpected classific
 $env:TEMP=$PSScriptRoot
 function Add-Content {
     [CmdletBinding()] param($LiteralPath,$Value)
-    if ($env:TEST_MODE -eq 'no-log' -and [IO.Path]::GetFileName($LiteralPath) -eq 'progress.jsonl') { throw 'local-write-secret' }
+    if ($env:TEST_MODE -in 'no-log','success-no-log' -and [IO.Path]::GetFileName($LiteralPath) -eq 'progress.jsonl') { throw 'local-write-secret' }
     Microsoft.PowerShell.Management\Add-Content -LiteralPath $LiteralPath -Value $Value
 }
 function Invoke-WebRequest {
     param($Uri,$Method,$Headers,$Body,$OutFile,$ContentType,$TimeoutSec,[switch]$UseBasicParsing)
     if ($Method -eq 'Post') {
         Add-Content -LiteralPath (Join-Path $PSScriptRoot 'sent.jsonl') -Value $Body
-        if ($env:TEST_MODE -eq 'upload') { throw 'report-token-secret' }
+        if ($env:TEST_MODE -in 'upload','success-no-log') { throw 'report-token-secret' }
     } elseif ($env:TEST_MODE -eq 'download') { throw 'session-token-secret' }
 }
 function Expand-Archive { if ($env:TEST_MODE -eq 'extract') { throw 'extract-secret' } }
@@ -1741,7 +1750,7 @@ function Start-Process {
     if ($env:TEST_MODE -eq 'uac') { throw 'uac-secret' }
     Set-Content -LiteralPath (Join-Path $tmp 'install-stage') -Value @('placement','service_start')
     Set-Content -LiteralPath (Join-Path $tmp 'install-error-kind') -Value 'permission_denied'
-    $p=[pscustomobject]@{HasExited=$true; ExitCode=$(if ($env:TEST_MODE -eq 'success') {0} else {37})}
+    $p=[pscustomobject]@{HasExited=$true; ExitCode=$(if ($env:TEST_MODE -in 'success','success-no-log') {0} else {37})}
     $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
     return $p
 }
@@ -1804,26 +1813,27 @@ function Start-Process {
                     stdout.contains(&format!("FAILED: Kanade agent installation failed at {stage} ({kind}; exit code {expected}).")),
                     "{mode}: {stdout}"
                 );
-                if mode == "no-log" {
-                    let kept = std::fs::read_dir(dir.path())
-                        .unwrap()
-                        .map(Result::unwrap)
-                        .find(|entry| {
-                            entry
-                                .file_name()
-                                .to_string_lossy()
-                                .starts_with("kanade-agent-install-")
-                        })
-                        .unwrap()
-                        .path();
-                    assert!(!kept.join("progress.jsonl").exists());
-                    assert!(
-                        stdout.contains(&format!("Installer files kept at {}", kept.display())),
-                        "{stdout}"
-                    );
-                } else {
-                    assert!(stdout.contains("progress.jsonl"), "{stdout}");
-                }
+            }
+            if matches!(mode, "no-log" | "success-no-log") {
+                let kept = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .find(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("kanade-agent-install-")
+                    })
+                    .unwrap()
+                    .path();
+                assert!(!kept.join("progress.jsonl").exists());
+                assert!(
+                    stdout.contains(&format!("Installer files kept at {}", kept.display())),
+                    "{stdout}"
+                );
+                assert!(!stdout.contains("progress.jsonl"), "{stdout}");
+            } else if expected != 0 {
+                assert!(stdout.contains("progress.jsonl"), "{stdout}");
             }
             assert!(!sent.contains("secret"));
             assert!(!stdout.contains("secret"));

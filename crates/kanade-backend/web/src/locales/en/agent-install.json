@@ -135,7 +135,7 @@
       "linux": "Uses sudo to install the systemd service. Check the result in the terminal before pressing Enter.",
       "macos": "Uses sudo to install the launchd daemon on Apple Silicon. Check the result in the terminal before pressing Enter."
     },
-    "tokenWarning": "The command embeds your session token: it expires with your session, so run it soon — and anyone holding it can download the installer while it's valid. Treat it like a password.",
+    "tokenWarning": "This command contains your session token. Run it soon, with shell tracing and session recording off. Treat it like a password.",
     "copyTitle": "Copy command to clipboard",
     "copied": "Copied to clipboard",
     "copyFailed": "Couldn't copy — select the command and copy it manually"
