@@ -10,19 +10,29 @@ use tokio::sync::Mutex;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-pub(super) struct TestBroker {
+pub(crate) struct TestBroker {
     child: Child,
     dir: tempfile::TempDir,
 }
 
 impl TestBroker {
-    pub(super) async fn start() -> (async_nats::Client, Self) {
+    pub(crate) async fn start() -> (async_nats::Client, Self) {
         Self::start_with(Command::new("nats-server"))
             .await
             .unwrap_or_else(|err| panic!("{err:#}"))
     }
 
-    async fn start_with(mut command: Command) -> anyhow::Result<(async_nats::Client, Self)> {
+    pub(crate) async fn start_with(command: Command) -> anyhow::Result<(async_nats::Client, Self)> {
+        let (client, broker, _) =
+            Self::start_with_connector(command, async |url| Ok(async_nats::connect(url).await?))
+                .await?;
+        Ok((client, broker))
+    }
+
+    pub(crate) async fn start_with_connector(
+        mut command: Command,
+        connect: impl AsyncFn(&str) -> anyhow::Result<async_nats::Client>,
+    ) -> anyhow::Result<(async_nats::Client, Self, String)> {
         // A burst of child launches from libtest threads can starve the
         // brokers during startup. Serialize startup, not the live tests.
         static STARTING: Mutex<()> = Mutex::const_new(());
@@ -46,7 +56,11 @@ impl TestBroker {
         let port_suffix = format!("_{pid}.ports");
         let ready = tokio::time::timeout(STARTUP_TIMEOUT, async {
             tokio::select! {
-                result = connect(broker.dir.path(), &port_suffix) => result,
+                result = async {
+                    let url = announced_url(broker.dir.path(), &port_suffix).await;
+                    let client = connect(&url).await.context("connect to the broker's announced port")?;
+                    Ok((client, url))
+                } => result,
                 result = wait_for_exit(&mut broker.child) => {
                     bail!("broker exited before ready: {}", result.context("poll broker exit status")?)
                 }
@@ -54,7 +68,7 @@ impl TestBroker {
         })
         .await;
         let failure = match ready {
-            Ok(Ok(client)) => return Ok((client, broker)),
+            Ok(Ok((client, url))) => return Ok((client, broker, url)),
             Ok(Err(err)) => format!("{err:#}"),
             Err(_) => "broker did not start in 5s".into(),
         };
@@ -89,16 +103,13 @@ async fn wait_for_exit(child: &mut Child) -> io::Result<ExitStatus> {
     }
 }
 
-async fn connect(dir: &Path, suffix: &str) -> anyhow::Result<async_nats::Client> {
-    let port = loop {
+async fn announced_url(dir: &Path, suffix: &str) -> String {
+    loop {
         if let Some(port) = announced_port(dir, suffix) {
-            break port;
+            return format!("nats://127.0.0.1:{port}");
         }
         tokio::time::sleep(POLL_INTERVAL).await;
-    };
-    async_nats::connect(format!("nats://127.0.0.1:{port}"))
-        .await
-        .context("connect to the broker's announced port")
+    }
 }
 
 fn announced_port(dir: &Path, suffix: &str) -> Option<u16> {

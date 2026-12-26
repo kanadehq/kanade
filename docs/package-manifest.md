@@ -197,11 +197,11 @@ sequence を上げた state を再署名・適用。⑤ rotation／失効は上�
 
 ### 実装境界と残る判断
 
-* **管理配送は未実装**: 現在はローカルの provision／apply／status と検証のみ。
-  [Stage 2d の設計と受入マトリクス](publisher-trust-delivery.md) は、専用 KV が
-  Linux/macOS Agent に署名済み state だけを届ける範囲を定める。root pin と
-  初期基準 state は独立経路の管理操作のまま。既存 CLI の使い方は変わらず、
-  Windows の配送、常駐 admission、heartbeat 報告や typed dispatch は接続しない。
+* **管理配送は Unix Backend ミラーまで実装**:
+  [Stage 2d の設定と受入マトリクス](publisher-trust-delivery.md) を参照。
+  専用 KV への反映は明示 opt-in。Linux/macOS Agent の取得・永続化は未接続で、
+  root pin と初期基準 state は独立経路の管理操作のまま。既存 CLI の使い方は
+  変わらず、Windows の配送、常駐 admission、heartbeat 報告や typed dispatch は接続しない。
 * 特権配備、typed command 配送、job 実行、install／update、Agent self-update、
   CI 署名秘密は変更しない。artifact publication は既定無効のまま。
 * 署名付き publication（Stage 2c）は既存の backend-exclusive な

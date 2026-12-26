@@ -2271,6 +2271,147 @@ mod tests {
         (socket, info["client_id"].as_u64().unwrap())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires disposable nats-server 2.14.3"]
+    async fn publisher_trust_dedicated_user_preserves_backend_auth_audit() {
+        use kanade_shared::nats_client::{
+            NatsCredentials, connect_role_user_once_for_test, connect_with_credentials,
+        };
+        use kanade_shared::wire::NatsAuthMode;
+
+        const USER: &str = "backend";
+        const PASS: &str = "fixture-password";
+        const TOKEN: &str = "fixture-token";
+        const USERS: &str =
+            "authorization { users: [{user: backend, password: fixture-password}] }";
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let (mut server, dir, port, base) = disposable_broker(USERS).await;
+            let url = format!("nats://127.0.0.1:{port}");
+            let role = NatsRole::Backend;
+            let credentials =
+                NatsCredentials::new(Some(TOKEN.into()), Some((USER.into(), PASS.into())));
+            let probe = CredentialProbe::for_test_role(role, &credentials);
+            let primary = connect_with_credentials(role, &url, credentials.clone())
+                .await
+                .unwrap();
+            primary.flush().await.unwrap();
+            let ended = tokio_util::sync::CancellationToken::new();
+            let disconnected = ended.clone();
+            let mirror =
+                connect_role_user_once_for_test(role, &url, credentials.clone(), move |event| {
+                    if matches!(event, async_nats::Event::Disconnected) {
+                        disconnected.cancel();
+                    }
+                    std::future::ready(())
+                })
+                .await
+                .unwrap();
+            let http: MonitorClient = Client::builder(TokioExecutor::new()).build_http();
+            let (conns, complete, varz) = fetch_walk(&http, &base).await.unwrap();
+            assert!(complete);
+            assert_eq!(primary.server_info().version, "2.14.3");
+            assert_ne!(
+                primary.server_info().client_id,
+                mirror.server_info().client_id
+            );
+            let ev = monitor_evidence(
+                &probe,
+                true,
+                &primary.server_info().server_id,
+                primary.server_info().client_id,
+                &varz,
+                &conns,
+            );
+            assert_eq!(ev, Evidence::UsersMode);
+            let observed = observe(&conns, &probe, ev);
+            let backends: Vec<_> = observed
+                .iter()
+                .filter(|c| c.claimed == Claimed::Role(role))
+                .collect();
+            assert_eq!(backends.len(), 2);
+            for c in backends {
+                assert_eq!(c.label, USER);
+                assert!(
+                    super::super::nats_auth_findings::evaluate_observed(NatsAuthMode::Users, c)
+                        .is_none()
+                );
+            }
+
+            server.kill().await.unwrap();
+            ended.cancelled().await;
+            let path = dir.path().join("nats.conf");
+            let config = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(
+                &path,
+                config.replace(USERS, "authorization { token: fixture-token }"),
+            )
+            .unwrap();
+            let mut replacement = tokio::process::Command::new("nats-server")
+                .arg("-c")
+                .arg(&path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let (conns, varz) = loop {
+                if let Ok((conns, true, varz)) = fetch_walk(&http, &base).await
+                    && primary.server_info().server_id == varz.server_id
+                    && conns.iter().any(|c| {
+                        c.cid == primary.server_info().client_id
+                            && c.authorized_user.as_deref() == Some(REDACTED_BY_BROKER)
+                    })
+                {
+                    break (conns, varz);
+                }
+                assert!(replacement.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let error =
+                connect_role_user_once_for_test(
+                    role,
+                    &url,
+                    credentials,
+                    |_| std::future::ready(()),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&async_nats::ConnectErrorKind::AuthorizationViolation.to_string())
+            );
+            let ev = monitor_evidence(
+                &probe,
+                true,
+                &primary.server_info().server_id,
+                primary.server_info().client_id,
+                &varz,
+                &conns,
+            );
+            assert_eq!(ev, Evidence::TokenMode);
+            let (conns, _, _) = fetch_walk(&http, &base).await.unwrap();
+            let observed = observe(&conns, &probe, ev);
+            let backends: Vec<_> = observed
+                .iter()
+                .filter(|c| c.claimed == Claimed::Role(role))
+                .collect();
+            assert_eq!(backends.len(), 1, "only primary reconnects with the token");
+            assert_eq!(backends[0].label, LABEL_SHARED_TOKEN);
+            assert!(
+                super::super::nats_auth_findings::evaluate_observed(
+                    NatsAuthMode::Users,
+                    backends[0]
+                )
+                .is_some()
+            );
+            replacement.kill().await.unwrap();
+        })
+        .await
+        .expect("disposable broker switch deadline");
+    }
+
     #[tokio::test]
     #[ignore = "requires disposable nats-server and loopback sockets"]
     async fn live_connz_pre_connect_rejection_anonymous_auth_and_reconnect() {

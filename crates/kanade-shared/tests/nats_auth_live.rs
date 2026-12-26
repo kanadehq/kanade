@@ -122,9 +122,8 @@ impl Broker {
         assert!(status.success(), "could not signal nats-server to reload");
     }
 
-    /// What the broker reports as `authorized_user` for our connection
-    /// (named `kanade-cli`), or `None` when it has no such connection.
-    async fn authorized_user(&self) -> Option<String> {
+    /// What the broker reports as `authorized_user` for a named connection.
+    async fn authorized_user(&self, name: &str) -> Option<String> {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", self.http_port))
             .await
             .ok()?;
@@ -137,7 +136,7 @@ impl Broker {
         body["connections"]
             .as_array()?
             .iter()
-            .find(|c| c["name"] == "kanade-cli")
+            .find(|c| c["name"] == name)
             .map(|c| {
                 c["authorized_user"]
                     .as_str()
@@ -324,11 +323,143 @@ async fn round_trip(client: &async_nats::Client, within: Duration) -> bool {
     false
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires nats-server 2.14.3 in PATH"]
+async fn publisher_trust_session_is_users_only_across_broker_restarts() {
+    use kanade_shared::nats_client::{
+        CredentialKind, CredentialProbe, client_name, connect, connect_role_user_once,
+    };
+
+    const CHILD: &str = "KANADE_TEST_MIRROR_AUTH_CHILD";
+    const TEST: &str = "publisher_trust_session_is_users_only_across_broker_restarts";
+    const BACKEND_AUTH: &str =
+        "authorization { users: [ { user: \"backend\", password: \"backend-password\" } ] }";
+    let role = NatsRole::Backend;
+
+    // Exercise the production resolver without mutating process-wide credentials
+    // in the test harness. The shared token remains present in every scenario.
+    let Ok(scenario) = std::env::var(CHILD) else {
+        for (scenario, user, password) in [
+            ("missing", None, None),
+            ("half", Some("backend"), None),
+            ("wrong-role", Some("agent"), Some("agent-password")),
+            ("restart", Some("backend"), Some("backend-password")),
+        ] {
+            let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--ignored", "--exact", TEST])
+                .env(CHILD, scenario)
+                .env("KANADE_NATS_TOKEN", TOKEN)
+                .env_remove("KANADE_NATS_USER")
+                .env_remove("KANADE_NATS_PASSWORD");
+            if let Some(user) = user {
+                cmd.env("KANADE_NATS_USER", user);
+            }
+            if let Some(password) = password {
+                cmd.env("KANADE_NATS_PASSWORD", password);
+            }
+            assert!(cmd.status().await.unwrap().success(), "{scenario}");
+        }
+        return;
+    };
+
+    let ignore_event = |_| std::future::ready(());
+    if scenario != "restart" {
+        let error = connect_role_user_once(role, "nats://127.0.0.1:1", ignore_event)
+            .await
+            .unwrap_err();
+        let expected = match scenario.as_str() {
+            "missing" => "NATS role user credentials are required",
+            "half" => "NATS user is set but its password is missing",
+            "wrong-role" => "dedicated NATS connection requires the backend role user",
+            _ => panic!("unexpected auth scenario"),
+        };
+        assert!(error.to_string().starts_with(expected), "{error}");
+        return;
+    }
+
+    let mut broker = Broker::start(BACKEND_AUTH)
+        .await
+        .expect("nats-server 2.14.3 is required");
+    let url = broker.url();
+    for authority in ["backend:backend-password@", "fleet-token@", ":password@"] {
+        let embedded = url.replace("://", &format!("://{authority}"));
+        let error = connect_role_user_once(role, &embedded, ignore_event)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "publisher trust delivery does not accept NATS URL credentials"
+        );
+    }
+
+    let disconnected = std::sync::Arc::new(tokio::sync::Notify::new());
+    let notice = disconnected.clone();
+    let old = connect_role_user_once(role, &url, move |event| {
+        if matches!(
+            event,
+            async_nats::Event::Disconnected | async_nats::Event::Closed
+        ) {
+            notice.notify_one();
+        }
+        std::future::ready(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(old.server_info().version, "2.14.3");
+    assert!(round_trip(&old, Duration::from_secs(5)).await);
+    assert_eq!(
+        broker
+            .authorized_user(&client_name(role, None))
+            .await
+            .as_deref(),
+        Some("backend")
+    );
+
+    broker.restart(TOKEN_AUTH).await;
+    tokio::time::timeout(Duration::from_secs(5), disconnected.notified())
+        .await
+        .expect("mirror owner did not observe the disconnect");
+    // The ordinary Backend can still use the same configured shared token.
+    let primary = connect(role, &url).await.unwrap();
+    assert!(round_trip(&primary, Duration::from_secs(5)).await);
+    let audit = CredentialProbe::for_role(role);
+    for _ in 0..2 {
+        let error = connect_role_user_once(role, &url, ignore_event)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&async_nats::ConnectErrorKind::AuthorizationViolation.to_string()),
+            "{error}"
+        );
+        assert_eq!(audit.kind(), CredentialKind::Token);
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !is_dead(&old).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("old mirror session did not close");
+
+    broker.restart(BACKEND_AUTH).await;
+    let fresh = connect_role_user_once(role, &url, ignore_event)
+        .await
+        .unwrap();
+    assert!(round_trip(&fresh, Duration::from_secs(5)).await);
+    assert!(
+        is_dead(&old).await,
+        "old mirror client resumed after restart"
+    );
+}
+
 /// Wait until the broker reports our connection as `want`.
 async fn wait_for_user(broker: &Broker, want: impl Fn(&str) -> bool, within: Duration) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
-        if let Some(u) = broker.authorized_user().await
+        if let Some(u) = broker.authorized_user("kanade-cli").await
             && want(&u)
         {
             return true;
@@ -407,7 +538,10 @@ async fn assert_reported_failed(role: NatsRole, broker: &Broker, creds: NatsCred
         }
     }
     assert!(
-        broker.authorized_user().await.is_none(),
+        broker
+            .authorized_user(&kanade_shared::nats_client::client_name(role, None))
+            .await
+            .is_none(),
         "the refused client must not hold a broker connection"
     );
 }

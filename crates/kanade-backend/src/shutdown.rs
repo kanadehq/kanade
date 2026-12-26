@@ -31,6 +31,8 @@ pub(crate) fn sqlite_options(path: &str) -> Result<SqliteConnectOptions> {
 pub(crate) struct BackendResources {
     pub writer: Option<SqlitePool>,
     pub reader: Option<SqlitePool>,
+    #[cfg(unix)]
+    pub publisher_trust_mirror: Option<crate::publisher_trust_mirror::Worker>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -50,6 +52,11 @@ impl BackendResources {
         for task in &self.tasks {
             task.abort();
         }
+        #[cfg(unix)]
+        let mirror = self
+            .publisher_trust_mirror
+            .take()
+            .map(|worker| worker.stop());
         let close = async {
             for task in self.tasks.drain(..) {
                 let _ = task.await;
@@ -69,6 +76,12 @@ impl BackendResources {
             tracing::warn!("SQLite shutdown timed out; WAL recovery will run on next open");
         } else {
             tracing::info!("backend tasks stopped and SQLite pools closed");
+        }
+        #[cfg(unix)]
+        if let Some(mirror) = mirror
+            && let Err(error) = mirror.await
+        {
+            tracing::error!(%error, "publisher trust mirror task failed");
         }
     }
 }

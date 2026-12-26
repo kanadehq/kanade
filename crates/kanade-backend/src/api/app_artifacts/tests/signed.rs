@@ -403,6 +403,201 @@ async fn signed_publication_rejects_cross_artifact_multipart_and_body_mismatch()
     assert_eq!(get(&app, &p, "").await.status(), StatusCode::NOT_FOUND);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires disposable nats-server and backend-exclusive opt-in"]
+async fn publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback() {
+    use crate::{api::test_broker::TestBroker, publisher_trust_mirror};
+    use kanade_shared::nats_client::{NatsCredentials, NatsRole, connect_role_user_once_for_test};
+
+    let scenario = async {
+        let artifact = TrustFixture::new();
+        artifact.pin();
+        artifact.apply(1, false);
+        let p = publication("linux-x86_64-musl.tar_gz", PAYLOAD);
+        let manifest = artifact.manifest(&p);
+        let app = artifact.app().await;
+        assert!(
+            post(&app, &p, &manifest, PAYLOAD)
+                .await
+                .status()
+                .is_success()
+        );
+        let original = assert_readback(&app, &p, &manifest).await;
+
+        let delivery = TrustFixture::new();
+        delivery.pin();
+        // A stale local state would advance the broker if the worker sent it.
+        let state = |sequence, issued_at| {
+            let claims = TrustStateClaims::new(
+                "test".into(),
+                sequence,
+                issued_at,
+                issued_at + TTL,
+                vec![],
+                vec![],
+            )
+            .unwrap();
+            sign_trust_state(&claims, &delivery.root)
+        };
+        delivery.store.apply(&state(2, NOW)).unwrap();
+
+        let dir = |f: &TrustFixture| f.dir.path().canonicalize().unwrap().join("trust");
+        let artifact_state = dir(&artifact).join("state.json");
+        let untouched = std::fs::read(&artifact_state).unwrap();
+        let delivery_state = dir(&delivery).join("state.json");
+        let credentials = NatsCredentials::new(
+            None,
+            Some((
+                NatsRole::Backend.as_str().into(),
+                "mirror-test-password".into(),
+            )),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_url = format!("nats://{}", listener.local_addr().unwrap());
+        let (worker, mut checkpoints) = publisher_trust_mirror::start_offline_for_test(
+            dir(&delivery),
+            dir(&artifact),
+            delivery.clock.clone(),
+            stalled_url,
+            credentials.clone(),
+        );
+
+        // Let the real Backend connector reach TCP, but withhold NATS INFO
+        // until after the worker has persisted the offline expiry checkpoint.
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("mirror did not make a real connection attempt")
+            .unwrap();
+        checkpoints.mark_unchanged();
+        delivery.clock.0.store(TTL, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(7), async {
+            loop {
+                checkpoints.changed().await.unwrap();
+                let record: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&delivery_state).unwrap()).unwrap();
+                if record["high_water"].as_u64() == Some(NOW + TTL) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("worker did not persist expiry with the broker unavailable");
+        worker.stop().await.unwrap();
+        drop(socket);
+        drop(listener);
+        assert_eq!(std::fs::read(&artifact_state).unwrap(), untouched);
+
+        // Probe a reopened store at rolled-back times.
+        let reopen = |offset| {
+            PublisherTrustStore::open_for_publication(
+                dir(&delivery),
+                Some(dir(&artifact)),
+                Arc::new(Clock(AtomicU64::new(offset))),
+            )
+            .unwrap()
+            .publication_snapshot_with_pin()
+        };
+        assert!(matches!(
+            reopen(TTL - 600),
+            Err(TrustError::ClockUncertain(_))
+        ));
+        assert!(matches!(reopen(TTL - 240), Err(TrustError::Expired)));
+
+        let config = delivery.dir.path().join("nats.conf");
+        std::fs::write(
+            &config,
+            "authorization { users: [{user: backend, password: mirror-test-password}] }",
+        )
+        .unwrap();
+        let mut command = std::process::Command::new("nats-server");
+        command.arg("-c").arg(config);
+        let (client, _broker, url) = TestBroker::start_with_connector(command, async |url| {
+            connect_role_user_once_for_test(NatsRole::Backend, url, credentials.clone(), |_| {
+                std::future::ready(())
+            })
+            .await
+        })
+        .await
+        .unwrap();
+        assert_eq!(client.server_info().version, "2.14.3");
+        let stream = publisher_trust_mirror::create_stream_for_test(&client).await;
+        let subject = stream.cached_info().config.subjects[0].clone();
+        let js = async_nats::jetstream::new(client.clone());
+        let baseline = bytes::Bytes::from(state(1, NOW));
+        let revision = js
+            .publish(subject.clone(), baseline.clone())
+            .await
+            .unwrap()
+            .await
+            .unwrap()
+            .sequence;
+
+        // The worker's checkpoint normally gates network work. Exercise
+        // reconciliation on the recovered authenticated connection after
+        // restarting the store with a rolled-back wall clock.
+        let expired = publisher_trust_mirror::reconcile_for_test(
+            &client,
+            dir(&delivery),
+            dir(&artifact),
+            Arc::new(Clock(AtomicU64::new(TTL - 240))),
+        )
+        .await
+        .expect_err("an expired local successor must not be published");
+        let diagnostic = format!("{expired:#}");
+        assert!(diagnostic.contains("local state expired"), "{diagnostic}");
+        let current = stream
+            .get_last_raw_message_by_subject(&subject)
+            .await
+            .unwrap();
+        assert_eq!(current.sequence, revision);
+        assert_eq!(current.payload, baseline);
+
+        let successor = state(3, NOW + TTL);
+        delivery.store.apply(&successor).unwrap();
+        let (worker, _) = publisher_trust_mirror::start_offline_for_test(
+            dir(&delivery),
+            dir(&artifact),
+            delivery.clock.clone(),
+            url,
+            credentials,
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if stream.get_info().await.unwrap().state.last_sequence != revision {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("worker did not deliver the valid successor to the recovered broker");
+        worker.stop().await.unwrap();
+        let current = stream
+            .get_last_raw_message_by_subject(&subject)
+            .await
+            .unwrap();
+        assert_eq!(current.sequence, revision + 1);
+        assert_eq!(&current.payload[..], successor.as_slice());
+        assert_eq!(std::fs::read(&artifact_state).unwrap(), untouched);
+
+        artifact.clock.0.store(TTL - 600, Ordering::Relaxed);
+        let next = publication("linux-aarch64-musl.tar_gz", PAYLOAD);
+        let next_manifest = artifact.manifest(&next);
+        assert!(
+            post(&app, &next, &next_manifest, PAYLOAD)
+                .await
+                .status()
+                .is_success()
+        );
+        assert_readback(&app, &next, &next_manifest).await;
+        assert_eq!(assert_readback(&app, &p, &manifest).await, original);
+    };
+    tokio::time::timeout(Duration::from_secs(25), scenario)
+        .await
+        .expect("offline expiry and authenticated broker recovery deadline");
+}
+
 #[tokio::test]
 #[ignore = "requires disposable nats-server and backend-exclusive opt-in"]
 async fn signed_publication_trust_fails_closed_but_readback_is_historical() {

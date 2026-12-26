@@ -53,6 +53,25 @@ class E2eTests(unittest.TestCase):
         for module in ("package_manifest", "publisher_trust", "package_admission"):
             self.assertTrue(any(module + "::tests::" in cmd for cmd in commands))
 
+    def test_mirror_only_rejects_zero_tests_in_each_group(self):
+        filters = (
+            "publisher_trust_mirror::broker::tests::",
+            "projector::nats_conns::tests::publisher_trust_dedicated_user_preserves_backend_auth_audit",
+            "api::app_artifacts::tests::signed::"
+            "publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback",
+            "publisher_trust_mirror::tests::contended_store_does_not_delay_shutdown",
+        )
+        for missing in (*filters, None):
+            def cargo(command, **kwargs):
+                test_filter = command[command.index("--") - 1]
+                return subprocess.CompletedProcess(
+                    command, 0, output(0, 0) if missing == test_filter else output(1, 1))
+
+            with self.subTest(missing=missing), patch.object(e2e.os, "name", "posix"), \
+                    patch.object(e2e, "check_nats"), \
+                    patch.object(e2e.subprocess, "run", side_effect=cargo):
+                self.assertEqual(e2e.main(mirror_only=True), int(missing is not None))
+
     def test_unsupported_python_fails_before_preparing_external_tools(self):
         with patch.object(e2e.sys, "version_info", (3, 9)), \
                 patch.object(e2e, "prepare_nats") as prepare:
@@ -109,7 +128,7 @@ except ValueError:
 else:
     raise AssertionError("wrong broker version accepted")
 
-def offline_main():
+def offline_main(mirror_only=False):
     payload = "\u65e5\u672c\u8a9e \U0001f680\n".encode("utf-8") + b"\xff\n"
     payload += b"running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n"
     command = [sys.executable, "-c",
@@ -117,7 +136,7 @@ def offline_main():
     return runner.run(command, os.environ.copy())
 
 runner.main = offline_main
-sys.exit(runner.cli())
+sys.exit(runner.cli([]))
 """
         env = dict(os.environ, PYTHONUTF8="0", PYTHONIOENCODING="cp932:strict",
                    PYTHONCOERCECLOCALE="0", LC_ALL="C")
