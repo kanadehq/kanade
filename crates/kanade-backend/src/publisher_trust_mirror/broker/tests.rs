@@ -10,6 +10,9 @@ use tokio::net::{TcpListener, TcpStream};
 use super::*;
 use crate::api::test_broker::TestBroker;
 
+mod durability;
+mod freshness;
+
 async fn broker() -> (Client, TestBroker) {
     let (client, broker) = TestBroker::start().await;
     assert_eq!(client.server_info().version, "2.14.3");
@@ -31,7 +34,7 @@ fn config() -> Config {
     }
 }
 
-async fn stream(client: &Client) -> Stream {
+pub(in crate::publisher_trust_mirror) async fn stream(client: &Client) -> Stream {
     async_nats::jetstream::new(client.clone())
         .create_stream(config())
         .await
@@ -263,16 +266,21 @@ async fn explicit_initialization_and_equal_current_never_rewrite() {
 async fn init_race_only_accepts_equal_winner_and_zero_cas_cannot_resurrect() {
     let (client, _broker) = broker().await;
     let js = async_nats::jetstream::new(client.clone());
+    let now = chrono::Utc::now().timestamp() as u64;
+    let state = |seq| snapshot_with(1, seq, now - 60, now + 600, vec![]);
     for equal in [true, false] {
         let _stream = stream(&client).await;
+        let calls = AtomicUsize::new(0);
         let result = run(&client, true, async || {
-            let candidate = baseline(2);
-            let winner = if equal {
-                candidate.0.canonical_bytes.clone()
-            } else {
-                baseline(1).0.canonical_bytes
-            };
-            assert_eq!(put(&client, winner, HeaderMap::new()).await, 1);
+            let candidate = state(2);
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                let winner = if equal {
+                    candidate.0.canonical_bytes.clone()
+                } else {
+                    state(1).0.canonical_bytes
+                };
+                assert_eq!(put(&client, winner, HeaderMap::new()).await, 1);
+            }
             Ok(candidate)
         })
         .await;
@@ -286,14 +294,17 @@ async fn init_race_only_accepts_equal_winner_and_zero_cas_cannot_resurrect() {
     }
 
     let mut stream = stream(&client).await;
+    let calls = AtomicUsize::new(0);
     reject(
         run(&client, true, async || {
-            assert_eq!(
-                put(&client, baseline(1).0.canonical_bytes, HeaderMap::new()).await,
-                1
-            );
-            assert!(stream.delete_message(1).await.unwrap());
-            Ok(baseline(2))
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                assert_eq!(
+                    put(&client, state(1).0.canonical_bytes, HeaderMap::new()).await,
+                    1
+                );
+                assert!(stream.delete_message(1).await.unwrap());
+            }
+            Ok(state(2))
         })
         .await,
         "initialization could not confirm current",
@@ -346,7 +357,7 @@ async fn conflicts_recheck_fresh_candidate_and_keep_expired_lower_bound() {
         .await,
         "lower than the stored 3",
     );
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
     reject(
         run(&client, false, async || Ok(material(4, false, vec![]))).await,
         "would be undone",
@@ -372,21 +383,21 @@ async fn conflicts_recheck_fresh_candidate_and_keep_expired_lower_bound() {
     .await
     .unwrap();
     assert_eq!(equal.revision, 3);
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert_eq!(confirmed(&client).await.revision, 3);
 
     let calls = AtomicUsize::new(0);
     let retried = run(&client, false, async || {
-        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+        let call = calls.fetch_add(1, Ordering::Relaxed);
+        if call == 0 {
             let winner = material(5, false, vec![revoked.clone()]);
             assert_eq!(
                 put(&client, winner.0.canonical_bytes, HeaderMap::new()).await,
                 4
             );
-            Ok(material(6, false, vec![revoked.clone()]))
-        } else {
-            Ok(material(7, false, vec![revoked.clone()]))
         }
+        let sequence = if call < 2 { 6 } else { 7 };
+        Ok(material(sequence, false, vec![revoked.clone()]))
     })
     .await
     .unwrap();
@@ -550,16 +561,16 @@ async fn a_lost_ack_is_confirmed_by_reading_the_real_broker() {
     tokio::select! {
         () = async {
             let proxied = async_nats::connect(format!("nats://{proxy_address}")).await.unwrap();
-            let initial = run(&proxied, true, async || Ok(baseline(1))).await.unwrap();
-            assert_eq!(initial.revision, 1);
             let now = chrono::Utc::now().timestamp() as u64;
+            let initial = run(&proxied, true, async || Ok(snapshot_with(1, 1, now, now + 600, vec![]))).await.unwrap();
+            assert_eq!(initial.revision, 1);
             let calls = AtomicUsize::new(0);
             let updated = run(&proxied, false, async || {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok(snapshot_with(1, 2, now + 1, now + 600, vec![]))
             }).await.unwrap();
             assert_eq!(updated.revision, 2);
-            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
             assert_eq!(dropped.load(Ordering::Relaxed), 2);
             assert_eq!(confirmed(&client).await.payload.as_ref(), updated.snapshot.canonical_bytes);
         } => {}
@@ -603,11 +614,27 @@ async fn intercept_publish_acks(
     port: u16,
     forward_ack: impl AsyncFn(PublishAck) -> bool,
 ) -> io::Result<()> {
+    intercept_replies(
+        listener,
+        port,
+        async |payload: &[u8]| match serde_json::from_slice::<PublishAck>(payload) {
+            Ok(ack) if ack.stream == STREAM => forward_ack(ack).await,
+            _ => true,
+        },
+    )
+    .await
+}
+
+async fn intercept_replies(
+    listener: &TcpListener,
+    port: u16,
+    forward: impl AsyncFn(&[u8]) -> bool,
+) -> io::Result<()> {
     let (mut downstream, _) = listener.accept().await?;
     let mut upstream = TcpStream::connect(("127.0.0.1", port)).await?;
     let (mut client_read, mut client_write) = downstream.split();
     let (server_read, mut server_write) = upstream.split();
-    let forward = async {
+    let to_client = async {
         let mut server_read = BufReader::new(server_read);
         let mut line = String::new();
         let mut payload = Vec::new();
@@ -625,11 +652,7 @@ async fn intercept_publish_acks(
                     .unwrap();
                 payload.resize(length + 2, 0);
                 server_read.read_exact(&mut payload).await?;
-                if line.starts_with("MSG ")
-                    && let Ok(ack) = serde_json::from_slice::<PublishAck>(&payload[..length])
-                    && ack.stream == STREAM
-                    && !forward_ack(ack).await
-                {
+                if line.starts_with("MSG ") && !forward(&payload[..length]).await {
                     continue;
                 }
                 client_write.write_all(line.as_bytes()).await?;
@@ -641,7 +664,7 @@ async fn intercept_publish_acks(
     };
     tokio::try_join!(
         tokio::io::copy(&mut client_read, &mut server_write),
-        forward
+        to_client
     )?;
     Ok(())
 }

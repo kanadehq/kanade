@@ -765,10 +765,14 @@ pub struct TrustPublicationSnapshot {
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(any(test, all(unix, feature = "test-util")))]
+thread_local! {
+    static INTERRUPT_STORAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 thread_local! {
     static UNSUPPORTED_STORAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static INTERRUPT_STORAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     #[cfg(unix)]
     static BEFORE_DELIVERY_FLOCK: std::cell::RefCell<Option<Arc<std::sync::Barrier>>> =
         const { std::cell::RefCell::new(None) };
@@ -1396,7 +1400,7 @@ fn check_macos_acl(
 }
 
 fn storage_checkpoint(stage: u8) -> Result<(), TrustError> {
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-util")))]
     if INTERRUPT_STORAGE.with(|c| c.get() == stage) {
         return Err(TrustError::Storage(format!(
             "simulated storage interruption at stage {stage}"
@@ -1497,6 +1501,23 @@ fn lock_directory(dir: &Path) -> Result<std::fs::File, TrustError> {
 #[cfg(all(unix, feature = "test-util"))]
 pub fn hold_trust_store_lock_for_test(dir: &Path) -> Result<std::fs::File, TrustError> {
     lock_directory(dir)
+}
+
+/// Fail directory sync on the calling thread for the duration of `operation`.
+#[cfg(all(unix, feature = "test-util"))]
+pub fn with_trust_directory_sync_failure_for_test<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a std::cell::Cell<u8>, u8);
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    INTERRUPT_STORAGE.with(|checkpoint| {
+        let _restore = Restore(checkpoint, checkpoint.replace(2));
+        operation()
+    })
 }
 
 #[cfg(unix)]

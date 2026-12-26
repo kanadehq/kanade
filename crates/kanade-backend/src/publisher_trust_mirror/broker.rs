@@ -83,8 +83,8 @@ where
         );
         let (candidate, root) = snapshot().await.context("take publication snapshot")?;
         let candidate_state = verify_candidate(&candidate, &root)?;
-        let acknowledged =
-            compare_and_swap(client, epoch, 0, candidate_state.canonical_bytes()).await?;
+        revalidate_before_write(client, epoch, &candidate, &root, &snapshot).await?;
+        let acknowledged = compare_and_swap(client, 0, candidate_state.canonical_bytes()).await?;
         let (_, confirmed) = read_current(client, epoch).await?;
         let confirmed =
             confirmed.context("publisher trust initialization could not confirm current")?;
@@ -114,9 +114,9 @@ where
                 revision: current_value.revision,
             });
         }
+        revalidate_before_write(client, epoch, &candidate, &root, &snapshot).await?;
         let min_revision = compare_and_swap(
             client,
-            epoch,
             current_value.revision,
             candidate_state.canonical_bytes(),
         )
@@ -330,19 +330,32 @@ fn parse_sequence(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-/// Return no revision when current must be verified again before drawing any
-/// conclusion about this send. The ACK deadline leaves room for that reread.
-async fn compare_and_swap(
+async fn revalidate_before_write<Fut>(
     client: &Client,
     epoch: &mut StreamEpoch,
-    expected: u64,
-    payload: &[u8],
-) -> Result<Option<u64>> {
-    // A replacement may reuse both the name and expected revision while
-    // the local snapshot runs. NATS cannot compare the creation time
-    // atomically with the publish; administrators must still quiesce
-    // writers before replacing a stream.
+    candidate: &TrustPublicationSnapshot,
+    root: &TrustRoot,
+    snapshot: &impl Fn() -> Fut,
+) -> Result<()>
+where
+    Fut: Future<Output = Result<(TrustPublicationSnapshot, TrustRoot)>>,
+{
+    // Check the incarnation after the initial snapshot, but do not use
+    // that snapshot's freshness across a broker round trip.
     read_stream_info(client, epoch).await?;
+    let (fresh, fresh_root) = snapshot()
+        .await
+        .context("revalidate publication snapshot")?;
+    ensure!(
+        &fresh_root == root && &fresh == candidate,
+        "publisher trust publication candidate changed before CAS"
+    );
+    Ok(())
+}
+
+/// Return no revision when current must be verified again before drawing any
+/// conclusion about this send. The ACK deadline leaves room for that reread.
+async fn compare_and_swap(client: &Client, expected: u64, payload: &[u8]) -> Result<Option<u64>> {
     let mut headers = HeaderMap::new();
     let expected_header = expected.to_string();
     headers.insert(NATS_EXPECTED_STREAM, STREAM);
@@ -392,4 +405,4 @@ async fn compare_and_swap(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

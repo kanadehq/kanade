@@ -24,6 +24,11 @@ use kanade_shared::{
 use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+use kanade_shared::nats_client::{NatsCredentials, connect_role_user_once_for_test};
+#[cfg(test)]
+use tokio::sync::watch;
+
 const NETWORK_BUDGET: Duration = Duration::from_secs(5);
 
 pub(crate) struct Worker {
@@ -60,29 +65,80 @@ pub(crate) fn start(cfg: &BackendConfig, artifact_dir: Option<&Path>) -> Option<
     );
     let stop = source.stop.clone();
     let url = cfg.nats.url.clone();
-    let task = tokio::spawn(run(source, url, || {
-        Duration::from_secs(rand::random_range(25..=35))
-    }));
+    let task = tokio::spawn(async move {
+        run(
+            source,
+            || connect(&url),
+            || Duration::from_secs(rand::random_range(25..=35)),
+        )
+        .await;
+    });
     Some(Worker { stop, task })
 }
 
 #[cfg(test)]
-pub(crate) async fn start_offline_for_test(
+pub(crate) fn start_offline_for_test(
     dir: PathBuf,
     artifact_dir: PathBuf,
     clock: Arc<dyn WallClock>,
     url: String,
-) -> Worker {
+    credentials: NatsCredentials,
+) -> (Worker, watch::Receiver<()>) {
     let source = Source::new(dir, Some(artifact_dir), clock);
     let stop = source.stop.clone();
-    let checkpoint = Arc::new(tokio::sync::Notify::new());
-    let ready = checkpoint.clone();
-    let task = tokio::spawn(run(source, url, move || {
-        ready.notify_one();
-        Duration::from_millis(20)
-    }));
-    checkpoint.notified().await;
-    Worker { stop, task }
+    let (checkpoint, checkpoints) = watch::channel(());
+    let task = tokio::spawn(async move {
+        run(
+            source,
+            || {
+                let url = url.clone();
+                let credentials = credentials.clone();
+                async move {
+                    let disconnected = CancellationToken::new();
+                    let client = connect_role_user_once_for_test(
+                        NatsRole::Backend,
+                        &url,
+                        credentials,
+                        disconnect_callback(disconnected.clone()),
+                    )
+                    .await?;
+                    Ok((client, disconnected))
+                }
+            },
+            || {
+                checkpoint.send_replace(());
+                Duration::from_millis(20)
+            },
+        )
+        .await;
+    });
+    (Worker { stop, task }, checkpoints)
+}
+
+#[cfg(test)]
+pub(crate) async fn create_stream_for_test(
+    client: &Client,
+) -> async_nats::jetstream::stream::Stream {
+    broker::tests::stream(client).await
+}
+
+#[cfg(test)]
+pub(crate) async fn reconcile_for_test(
+    client: &Client,
+    dir: PathBuf,
+    artifact_dir: PathBuf,
+    clock: Arc<dyn WallClock>,
+) -> Result<()> {
+    let source = Source::new(dir, Some(artifact_dir), clock);
+    reconcile(
+        client,
+        &CancellationToken::new(),
+        false,
+        &mut broker::StreamEpoch::default(),
+        &source,
+    )
+    .await
+    .map(|_| ())
 }
 
 pub(crate) fn initialize(config: Option<&Path>) -> Result<()> {
@@ -199,15 +255,22 @@ impl Source {
     }
 }
 
-async fn connect(url: &str) -> Result<(Client, CancellationToken)> {
-    let disconnected = CancellationToken::new();
-    let notice = disconnected.clone();
-    let client = connect_role_user_once(NatsRole::Backend, url, move |event| {
+fn disconnect_callback(notice: CancellationToken) -> impl Fn(Event) -> std::future::Ready<()> {
+    move |event| {
         if matches!(event, Event::Disconnected | Event::Closed) {
             notice.cancel();
         }
         ready(())
-    })
+    }
+}
+
+async fn connect(url: &str) -> Result<(Client, CancellationToken)> {
+    let disconnected = CancellationToken::new();
+    let client = connect_role_user_once(
+        NatsRole::Backend,
+        url,
+        disconnect_callback(disconnected.clone()),
+    )
     .await?;
     Ok((client, disconnected))
 }
@@ -233,7 +296,10 @@ async fn wait_disconnected(connection: Option<&(Client, CancellationToken)>) {
     }
 }
 
-async fn run(source: Source, url: String, cadence: impl Fn() -> Duration) {
+async fn run<Fut>(source: Source, connect: impl Fn() -> Fut, cadence: impl Fn() -> Duration)
+where
+    Fut: Future<Output = Result<(Client, CancellationToken)>>,
+{
     let mut connection = None;
     let mut stream_epoch = broker::StreamEpoch::default();
     let mut local_at = Instant::now();
@@ -268,7 +334,7 @@ async fn run(source: Source, url: String, cadence: impl Fn() -> Duration) {
                     _ = source.stop.cancelled() => break,
                     result = tokio::time::timeout(NETWORK_BUDGET, async {
                         if connection.is_none() {
-                            connection = Some(connect(&url).await?);
+                            connection = Some(connect().await?);
                         }
                         let (client, disconnected) = connection.as_ref().expect("connected");
                         reconcile(client, disconnected, false, &mut stream_epoch, &source).await
@@ -338,10 +404,14 @@ mod tests {
         let stop = source.stop.clone();
         let attempted = Arc::new(tokio::sync::Notify::new());
         let notice = attempted.clone();
-        let task = tokio::spawn(run(source, "invalid".into(), move || {
-            notice.notify_one();
-            Duration::from_secs(30)
-        }));
+        let task = tokio::spawn(run(
+            source,
+            || connect("invalid"),
+            move || {
+                notice.notify_one();
+                Duration::from_secs(30)
+            },
+        ));
         let mut resources = crate::shutdown::BackendResources::default();
         resources.publisher_trust_mirror = Some(Worker { stop, task });
         let outcome = tokio::time::timeout(Duration::from_secs(3), async {
