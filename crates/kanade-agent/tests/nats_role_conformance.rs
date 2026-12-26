@@ -747,11 +747,12 @@ struct Violation {
 
 impl Broker {
     async fn start(auth: Auth) -> Self {
+        Self::start_with_users_conf(auth, USERS_CONF).await
+    }
+
+    async fn start_with_users_conf(auth: Auth, users_conf: &str) -> Self {
         let dir = TempDir::new().expect("broker tempdir");
-        // The checked-in file is copied byte for byte: `include` resolves
-        // relative to the main config, so the test exercises exactly the
-        // bytes an operator would deploy.
-        std::fs::write(dir.path().join("nats-server.users.conf"), USERS_CONF).expect("users conf");
+        std::fs::write(dir.path().join("nats-server.users.conf"), users_conf).expect("users conf");
         let sentinel = Sentinel::new("[nats-server]", Output::File(dir.path().join("nats.log")));
         let mut b = Self {
             sentinel,
@@ -2449,6 +2450,205 @@ impl Op {
             Op::Subscribe(_) => "Subscription",
             _ => "Publish",
         }
+    }
+}
+
+const TRUST_INFO: &str = "$JS.API.STREAM.INFO.KV_publisher_trust";
+const TRUST_GET: &str = "$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.current";
+const TRUST_KEY: &str = "$KV.publisher_trust.current";
+
+fn trust_sync_users_conf() -> String {
+    const MARKER: &str = "# PUBLISHER_TRUST_SYNC: ";
+    let grants: Vec<_> = USERS_CONF
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(MARKER))
+        .collect();
+    assert_eq!(
+        grants,
+        [format!("\"{TRUST_INFO}\""), format!("\"{TRUST_GET}\"")]
+    );
+    USERS_CONF.replace(MARKER, "")
+}
+
+// Use a fresh event-callback mark even for operations with identical subjects
+// (e.g. PUT, DEL and PURGE). Only the broker's precise violation is evidence.
+async fn trust_denial(
+    broker: &Broker,
+    c: &RoleClient,
+    op: Op,
+    body: &'static [u8],
+    kv_operation: Option<&str>,
+) {
+    let mark = c.errors.lock().unwrap().len();
+    let mut subscription = None;
+    match op {
+        Op::Subscribe(s) => subscription = Some(c.client.subscribe(s).await.unwrap()),
+        Op::Request(s) => {
+            c.client
+                .publish_with_reply(s, c.client.new_inbox(), Bytes::from_static(body))
+                .await
+                .unwrap();
+        }
+        Op::Publish(s) => {
+            let mut headers = async_nats::HeaderMap::new();
+            if let Some(operation) = kv_operation {
+                headers.insert("KV-Operation", operation);
+            }
+            c.client
+                .publish_with_headers(s, headers, Bytes::from_static(body))
+                .await
+                .unwrap();
+        }
+    }
+    c.client.flush().await.unwrap();
+    wait_until(
+        Waiter::new(
+            &VIOLATION_ARRIVAL,
+            op.subject(),
+            vec![broker.sentinel.clone()],
+        ),
+        || async {
+            c.violated_since(mark, op.kind(), op.subject())
+                .then_some(())
+                .ok_or_else(|| {
+                    format!(
+                        "expected {op:?} violation; got {:?}",
+                        c.violations_since(mark)
+                    )
+                })
+        },
+    )
+    .await;
+    drop(subscription);
+}
+
+#[tokio::test]
+#[ignore = "requires pinned nats-server 2.14.3 in PATH"]
+async fn publisher_trust_acl_is_an_exact_two_grant_opt_in() {
+    const STREAM: &str = "KV_publisher_trust";
+    let opt_in = trust_sync_users_conf();
+    for (enabled, conf) in [(false, USERS_CONF), (true, opt_in.as_str())] {
+        let b = Broker::start_with_users_conf(Auth::Users, conf).await;
+        assert_eq!(b.monitor("/varz").await["version"], "2.14.3");
+        let backend = RoleClient::open_fast(&b.url(), Role::Backend).await;
+        backend
+            .js
+            .create_stream(jetstream::stream::Config {
+                name: STREAM.to_owned(),
+                subjects: vec![TRUST_KEY.to_owned()],
+                allow_direct: true,
+                storage: jetstream::stream::StorageType::File,
+                discard: jetstream::stream::DiscardPolicy::New,
+                max_messages_per_subject: 1,
+                max_message_size: 65792,
+                max_bytes: 262144,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
+        let ack = backend
+            .js
+            .publish_with_headers(TRUST_KEY, headers, Bytes::from_static(b"fixture"))
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(ack.stream, STREAM);
+        assert_eq!(ack.sequence, 1);
+        let agent = RoleClient::open_fast(&b.url(), Role::Agent).await;
+        let glass = RoleClient::open_fast(&b.url(), Role::Breakglass).await;
+        for (c, can_read) in [(&agent, enabled), (&glass, false)] {
+            if can_read {
+                use kanade_shared::publisher_trust_broker::{StreamEpoch, read_current};
+
+                let (info, current) = guarded(
+                    &OPERATION,
+                    "exact INFO and current GET",
+                    vec![b.sentinel.clone()],
+                    read_current(&c.client, &mut StreamEpoch::default()),
+                )
+                .await
+                .expect("Agent must read through the production reader");
+                assert_eq!(info.config.name, STREAM);
+                let current = current.expect("backend's CAS must be visible");
+                assert_eq!(current.revision, ack.sequence);
+                assert_eq!(current.payload(), b"fixture");
+                assert!(c.any_violation().is_empty());
+            } else {
+                for s in [TRUST_INFO, TRUST_GET] {
+                    trust_denial(&b, c, Op::Request(s), b"", None).await;
+                }
+            }
+            for (s, body) in [
+                (
+                    "$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.other",
+                    &b""[..],
+                ),
+                (
+                    "$JS.API.DIRECT.GET.KV_publisher_trust",
+                    &br#"{"last_by_subj":"$KV.publisher_trust.current"}"#[..],
+                ),
+                (
+                    "$JS.API.DIRECT.GET.KV_publisher_trust",
+                    &br#"{"seq":1}"#[..],
+                ),
+                (
+                    "$JS.API.STREAM.MSG.GET.KV_publisher_trust",
+                    &br#"{"seq":1}"#[..],
+                ),
+                ("$JS.API.CONSUMER.CREATE.KV_publisher_trust", &b"{}"[..]),
+                (
+                    "$JS.API.CONSUMER.CREATE.KV_publisher_trust.watch",
+                    &b"{}"[..],
+                ),
+                ("$JS.API.STREAM.CREATE.KV_publisher_trust", &b"{}"[..]),
+                ("$JS.API.STREAM.UPDATE.KV_publisher_trust", &b"{}"[..]),
+                ("$JS.API.STREAM.DELETE.KV_publisher_trust", &b""[..]),
+                (
+                    "$JS.API.STREAM.MSG.DELETE.KV_publisher_trust",
+                    &br#"{"seq":1}"#[..],
+                ),
+                ("$JS.API.STREAM.PURGE.KV_publisher_trust", &b"{}"[..]),
+            ] {
+                trust_denial(&b, c, Op::Request(s), body, None).await;
+            }
+            trust_denial(&b, c, Op::Subscribe("$KV.publisher_trust.>"), b"", None).await;
+            trust_denial(&b, c, Op::Subscribe(TRUST_KEY), b"", None).await;
+            for operation in [None, Some("DEL"), Some("PURGE")] {
+                trust_denial(&b, c, Op::Publish(TRUST_KEY), b"", operation).await;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires pinned nats-server 2.14.3 in PATH"]
+async fn publisher_trust_user_connection_cannot_fall_back_to_shared_token() {
+    use kanade_shared::nats_client::connect_role_user_once_for_test;
+
+    let broker = Broker::start(Auth::Token).await;
+    assert_eq!(broker.monitor("/varz").await["version"], "2.14.3");
+    let url = broker.url();
+    // The token really does work for normal migration traffic on this broker.
+    let normal = RoleClient::open_with(&url, Role::Agent, None, true).await;
+    normal.client.flush().await.unwrap();
+    for creds in [
+        NatsCredentials::new(Some(TOKEN.to_owned()), None),
+        Role::Agent.credentials(true),
+    ] {
+        let result = guarded(
+            &OPERATION,
+            "publisher trust connection must refuse token-only broker",
+            vec![broker.sentinel.clone()],
+            connect_role_user_once_for_test(NatsRole::Agent, &url, creds, |_| {
+                std::future::ready(())
+            }),
+        )
+        .await;
+        assert!(result.is_err());
     }
 }
 

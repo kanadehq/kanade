@@ -2283,8 +2283,7 @@ mod tests {
         const USER: &str = "backend";
         const PASS: &str = "fixture-password";
         const TOKEN: &str = "fixture-token";
-        const USERS: &str =
-            "authorization { users: [{user: backend, password: fixture-password}] }";
+        const USERS: &str = "authorization { users: [{user: backend, password: fixture-password}, {user: agent, password: fixture-password}] }";
         tokio::time::timeout(Duration::from_secs(12), async {
             let (mut server, dir, port, base) = disposable_broker(USERS).await;
             let url = format!("nats://127.0.0.1:{port}");
@@ -2307,6 +2306,29 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            let agent_role = NatsRole::Agent;
+            let host = "fixture-agent";
+            let agent = async_nats::ConnectOptions::with_user_and_password(
+                "agent".to_owned(),
+                PASS.to_owned(),
+            )
+            .name(kanade_shared::nats_client::client_name(
+                agent_role,
+                Some(host),
+            ))
+            .connect(url.as_str())
+            .await
+            .unwrap();
+            let sync = connect_role_user_once_for_test(
+                agent_role,
+                &url,
+                NatsCredentials::new(None, Some(("agent".to_owned(), PASS.to_owned()))),
+                |_| std::future::ready(()),
+            )
+            .await
+            .unwrap();
+            agent.flush().await.unwrap();
+            sync.flush().await.unwrap();
             let http: MonitorClient = Client::builder(TokioExecutor::new()).build_http();
             let (conns, complete, varz) = fetch_walk(&http, &base).await.unwrap();
             assert!(complete);
@@ -2337,6 +2359,37 @@ mod tests {
                         .is_none()
                 );
             }
+
+            // The same backend monitor evidence drives the audit and the host
+            // projection. Bind each assertion to its actual broker-issued CID.
+            for (client, expected_host) in [(&agent, Some(host)), (&sync, None)] {
+                let conn = conns
+                    .iter()
+                    .find(|c| c.cid == client.server_info().client_id)
+                    .expect("agent connection missing from broker report");
+                let rows = std::slice::from_ref(conn);
+                let audit = observe(rows, &probe, ev);
+                let [observed] = audit.as_slice() else {
+                    panic!("expected exactly one observed Agent");
+                };
+                assert_eq!(observed.claimed, Claimed::Role(agent_role));
+                assert_eq!(observed.label, "agent");
+                assert_eq!(observed.pc_id.as_deref(), expected_host);
+                assert!(
+                    super::super::nats_auth_findings::evaluate_observed(
+                        NatsAuthMode::Users,
+                        observed
+                    )
+                    .is_none()
+                );
+                let (hosts, anomalies) = correlate(rows, &probe, ev);
+                assert!(anomalies.is_empty());
+                assert_eq!(hosts.len(), usize::from(expected_host.is_some()));
+                if let Some(host) = expected_host {
+                    assert_eq!(hosts.get(host).map(String::as_str), Some("agent"));
+                }
+            }
+            drop((agent, sync));
 
             server.kill().await.unwrap();
             ended.cancelled().await;

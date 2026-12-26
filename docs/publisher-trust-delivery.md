@@ -1,10 +1,12 @@
 # 管理された publisher trust の配送設計（#1723、Stage 2d）
 
-**Unix のローカルストアと Backend ミラーまで実装。Agent 同期と ACL は未接続・未配備。** [SPEC §2.13.4.3](SPEC.md#21343-署名付きマニフェスト-packagemanifestjson) と [ローカル trust 契約](package-manifest.md#stage-2b-管理された-publisher-信頼と-admission) を前提とする。Stage 2d 全体の成功条件は、明示 opt-in の Unix Backend が、管理者が適用済みの署名付き state を、Linux/macOS Agent の既存ローカルストアまで届けて永続化すること。Agent の常駐 admission、plan の `manifest_sha256` 束縛、capability 広告、typed dispatch、`deploy apply`、署名付き CLI producer、Windows の汎用ストアは含まない。
+**Unix Backend ミラーと Linux/macOS Agent の読み取り専用同期を実装。いずれも既定無効・未配備。** [SPEC §2.13.4.3](SPEC.md#21343-署名付きマニフェスト-packagemanifestjson) と [ローカル trust 契約](package-manifest.md#stage-2b-管理された-publisher-信頼と-admission) を前提とする。Stage 2d 全体の成功条件は、管理者が適用済みの署名付き state が Agent の既存ローカルストアまで届き、永続化されること。Agent の常駐 admission、plan の `manifest_sha256` 束縛、capability 広告、typed dispatch、`deploy apply`、署名付き CLI producer、Windows の汎用ストアは含まない。
 
 ## main との照合
 
 Backend ミラーの実装起点 `63b46b3b` は #1791・#1793・#1794 のローカル耐久化を含む。並行する認証計測 #1598 には依存しない。[既存の app artifact API](app-artifacts.md) は、正確な manifest 原文・digest・検証鍵を条件付き `ObjectInfo` で成果物と一緒に確定する。応答喪失時は勝った試行の認可を特定し、確定が不明な chunks を回収しない。読み戻しは現在の trust を参照しない履歴証拠。これらの規則は変更しない。将来の Agent 利用認可は履歴証拠や配送完了とは別の境界である。
+
+Agent 側の起点は #1796 を含む `77111fa4`。起動・ACL に接する #1622、macOS の起動・仕様に接する #1678、認証計測 #1598 の公開差分は取り込まず、これらの機能や権限を前提にしない。
 
 ## 配送方式の選択
 
@@ -120,6 +122,25 @@ CAS の条件にはできないため、事前確認と CAS は不可分では�
 
 ## Agent 同期、保存、復旧
 
+users モードの管理者が、設置済みの `configs/nats-server.users.conf` の写しで
+`# PUBLISHER_TRUST_SYNC: ` を取り除くのは、Agent の publish allow にある
+INFO と subject 指定 direct GET の二行だけ。subscribe・breakglass に変更はない。
+この grant と別に、対象の `agent.toml` で明示的に有効化する。
+
+```toml
+[publisher_trust_sync]
+enabled = true
+store_dir = '/var/lib/kanade/publisher-trust-delivery'
+```
+
+`store_dir` は対象 Agent に管理者があらかじめ用意した絶対パス。
+`[agent].nats_url` には資格情報を含めず、専用接続には `KANADE_NATS_USER=agent`
+と `KANADE_NATS_PASSWORD` を用いる。共有 token しかない場合も通常接続の
+認証選択は変わらないが、配送には使わない。通常接続 `kanade-agent/<pc_id>`
+と補助接続 `kanade-agent` を区別し、後者を特定ホストの認証証拠としない。
+同期を停止するには `enabled = false` として Agent を再起動する。pin と
+最後に確定した state は残る。
+
 * ローカル設定の opt-in とストア指定を起点に、専用ワーカーを一つ立てる。書込可能なプラットフォーム・pin・基準 state の確認を取得より先に行い、未設定なら保存先も作成しない。この基準の有無は保護ストアのロック内でも確認し、確認後の消失を `apply` の初回投入に変えない。基準は期限を過ぎても署名が有効なら更新比較に使うため、オフライン中に期限切れとなったホストも有効な後継で復帰できる。正常時は起動・再接続時と周期（初期値 30 秒 ± 5 秒）に取得する。NATS 接続 callback からは起床通知だけを送り、取得は全体 5 秒で打ち切る。失敗時はジッター付きで再試行間隔を伸ばす（上限 60 秒、再接続で解除）。取得・ローカル確定は一度に一件、同期 I/O は通信タスクを塞がず、キャンセル後に重複した書込みを始めない。Backend ミラーも起動・再接続時と同じ有界周期で再照合する。
 * broker の応答は `current` の PUT だけを候補とし、サイズ上限を検証前に確認する。署名、trust set、sequence、発行時刻、累積失効、時計と `not_after` は既存の `apply` 規則で扱う。既存 `Unchanged` は時刻検査前の同一判定なので、別にローカル健全性を確認する。再受信・再接続・broker timestamp で有効期限や high-water を延ばさない。欠落・削除・通信失敗・不正候補でローカル確定値を消さない。
 * **Linux / macOS**: 管理 CLI と同じ `PublisherTrustStore` と `write.lock` (`flock`) を使い、競合時はロック内で現在値を再検証する。既存の所有者・祖先・mode・通常ファイル・リンク数・no-follow 検査（macOS の extended ACL 検査を含む）を緩めない。署名済み state（sequence を含む）と high-water を単一 `state.json` にし、同一ディレクトリの private temp を fsync → 原子的 rename → ディレクトリ fsync。rename 後の同期失敗は未確定として報告し、見えている新値を旧版で上書きしない。次回同値やプロセス再起動時も、耐久性が確認できるまでは read-back だけで成功にせず、ロック内で検証・必要なディレクトリ同期を行う。確認済み同値の再取得では state を再書込しない。
@@ -137,10 +158,23 @@ root rotation/侵害対応は自動配送外の管理作業。古い `current` �
 
 ## 受入マトリクスと段階ゲート
 
-以下は**合格条件**であり、マトリクス全体の試験結果ではない。このスライスの対象はゲート 1・2 の Backend 部分のみ。観測はローカルの構造化ログと既存 CLI から行う。root ID、trust set、sequence、正規 digest、`not_after`、結果分類を出すが、payload、資格情報、秘密鍵は出さない。heartbeat/wire 変更なし。Backend の公開確認と Agent の永続化確認を区別する。
+以下は**合格条件**であり、マトリクス全体の試験結果ではない。観測はローカルの構造化ログと既存 CLI から行う。root ID、trust set、sequence、正規 digest、`not_after`、結果分類を出すが、payload、資格情報、秘密鍵は出さない。heartbeat/wire 変更なし。Backend の公開確認・Agent の取得・Agent の耐久確定（更新または同値）を区別する。
 
 Unix Backend の集中試験は CI とローカル E2E の対象。固定版 `nats-server` を
 `PATH` に置き、`python3 scripts/ci/magi-e2e.py --publisher-trust-mirror` でこの範囲だけを検証できる。
+
+Agent 同期の集中検証で実行した範囲（WSL Linux、broker 試験は使い捨ての NATS 2.14.3）:
+
+| 対象 | 実行したコマンド | 合格件数 |
+| --- | --- | ---: |
+| 起動条件・同期・Backend 不在の再接続 | `cargo test --locked -p kanade-agent --bin kanade-agent publisher_trust_sync -- --include-ignored` | 5 |
+| users ACL の許可・拒否と token の分離 | `cargo test --locked -p kanade-agent --test nats_role_conformance publisher_trust_ -- --ignored` | 2 |
+| 署名ストアと設定の回帰 | `cargo test --locked -p kanade-shared --lib -- publisher_trust::tests:: config::tests::` | 72 |
+| ミラーの回帰、通常・補助接続の監査とホスト帰属 | `cargo test --locked -p kanade-backend --bin kanade-backend -- publisher_trust_mirror::broker::tests:: publisher_trust_dedicated_user_preserves_backend_auth_audit --ignored` | 13 |
+
+Windows では `cargo test --locked -p kanade-agent --bin kanade-agent publisher_trust_sync_startup_tests`
+が 1 件合格。明示設定しても同期対象にならず、ストアを作成しないことを確認した。
+これらは本番環境や実機カナリアの結果ではない。
 
 | ゲート | 試験境界 | 合格条件 |
 | --- | --- | --- |
@@ -156,4 +190,4 @@ Unix Backend の集中試験は CI とローカル E2E の対象。固定版 `na
 | 4: root 交代 | 旧 `current` 残存、キー削除だけ、旧 CAS の応答喪失を試した後、管理切替で旧送信を解消し、適合した新ストリームへ新 root の基準を投入。 | 旧値残存・キー削除だけでは通常ミラーは再開せず、旧 CAS 未解決の間は切替を止める。交代後も観測済み下限と累積失効を維持し、旧署名を拒否する。新 root の基準の一致と、その後の通常 CAS および Agent の耐久確定を確認する。 |
 | 後続: Windows | 実 NTFS における保護ハンドル検査、CLI 排他、耐久性、再起動と共有違反試験。 | 上記 Windows 条件を満たすまでは取得・書込とも無効。Unix 合格を代用しない。 |
 
-残る実装は Agent ワーカーと users ACL、および実機の段階検証。ゲートは順に通す。最初の正常観測を含め欠落、期限接近（残り 24 時間未満）、sequence/digest 不一致、保存未確定、または 120 秒超過があれば拡大しない。配送だけを停止できることを確認し、停止しても確定値と root pin は保持する。この実装では配備・信頼の登録・本番 broker の操作を行わない。
+実機 Linux/macOS の 120 秒カナリア、publisher の重複・失効、root の管理切替は未通過。集中試験でこれらのゲートを代用しない。最初の正常観測を含め欠落、期限接近（残り 24 時間未満）、sequence/digest 不一致、保存未確定、または 120 秒超過があれば拡大しない。配送だけを停止できることを確認し、停止しても確定値と root pin は保持する。この実装では配備・信頼の登録・本番 broker の操作を行わない。

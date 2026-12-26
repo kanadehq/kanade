@@ -9,6 +9,11 @@ use serde::{Deserialize, Serialize};
 pub struct AgentConfig {
     pub agent: AgentSection,
     pub log: LogSection,
+    #[serde(
+        default = "default_delivery_section",
+        deserialize_with = "deserialize_delivery_section"
+    )]
+    pub publisher_trust_sync: DeliverySection,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -50,43 +55,40 @@ pub struct BackendConfig {
     pub db: DbSection,
     pub log: LogSection,
     #[serde(
-        default = "default_mirror_section",
-        deserialize_with = "deserialize_publisher_trust_mirror"
+        default = "default_delivery_section",
+        deserialize_with = "deserialize_delivery_section"
     )]
-    pub publisher_trust_mirror:
-        Result<PublisherTrustMirrorSection, PublisherTrustMirrorConfigError>,
+    pub publisher_trust_mirror: DeliverySection,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct PublisherTrustMirrorSection {
+pub struct PublisherTrustDeliverySection {
     pub enabled: bool,
     pub store_dir: Option<PathBuf>,
 }
 
-/// An invalid mirror section must not prevent the rest of Backend from starting.
+/// Malformed delivery settings disable delivery, not the daemon.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error(
-    "invalid publisher_trust_mirror section: expected only boolean enabled and string store_dir"
+    "invalid publisher trust delivery settings: expected only boolean enabled and string store_dir"
 )]
-pub struct PublisherTrustMirrorConfigError;
+pub struct PublisherTrustDeliveryConfigError;
 
-fn default_mirror_section() -> Result<PublisherTrustMirrorSection, PublisherTrustMirrorConfigError>
-{
-    Ok(PublisherTrustMirrorSection::default())
+type DeliverySection = Result<PublisherTrustDeliverySection, PublisherTrustDeliveryConfigError>;
+
+fn default_delivery_section() -> DeliverySection {
+    Ok(PublisherTrustDeliverySection::default())
 }
 
-fn deserialize_publisher_trust_mirror<'de, D>(
-    deserializer: D,
-) -> Result<Result<PublisherTrustMirrorSection, PublisherTrustMirrorConfigError>, D::Error>
+fn deserialize_delivery_section<'de, D>(deserializer: D) -> Result<DeliverySection, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    // A valid TOML value of the wrong shape is a mirror-only configuration
-    // error. Discard the decoder's diagnostic: it can quote config contents.
+    // Discard decoder diagnostics: they can quote config contents.
     Ok(toml::Value::deserialize(deserializer)?
         .try_into()
-        .map_err(|_| PublisherTrustMirrorConfigError))
+        .map_err(|_| PublisherTrustDeliveryConfigError))
 }
 
 /// Non-secret SMTP connection settings. Lives here (rather than in `wire`)
