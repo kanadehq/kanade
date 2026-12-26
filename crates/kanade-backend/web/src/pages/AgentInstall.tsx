@@ -83,9 +83,9 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
       'if [[ "$input_tty" == /dev/* ]] && read -r terminal state < <(ps -o tty= -o stat= -p "$$") && [[ "$state" == *+* && "$input_tty" == "/dev/$terminal" ]] && { printf "Press Enter to finish: " >/dev/tty; } 2>/dev/null; then { IFS= read -r _ </dev/tty; } 2>/dev/null || :; fi;',
       'exit "$code"',
     ].join(' ');
-    // Use the caller's eval builtin to group the writer in Bash, Zsh and
-    // Fish. Only its input TTY name and the curl config travel over the pipe.
-    return `eval 'tty || true; printf "header = \\"Authorization: Bearer %b\\"\\n" "${quoted}"' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
+    // The eval builtin groups the writer in all three shells. Supply the
+    // delimiting newline explicitly: some tty implementations omit it.
+    return `eval 'tty || true; printf "\\nheader = \\"Authorization: Bearer %b\\"\\n" "${quoted}"' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
   }
   const quoted = token.replace(/'/g, "''");
   const errorAction = '-ErrorAction Ignore';

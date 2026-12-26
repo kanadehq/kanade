@@ -158,16 +158,21 @@ describe('oneLiner', () => {
       const server = Bun.serve({
         hostname: '127.0.0.1',
         port: 0,
-        fetch: () => new Response("echo 'connection check failed' >&2\nexit 37\n# kanade-installer-complete\n"),
+        fetch: request => request.headers.get('authorization') === 'Bearer test'
+          ? new Response("echo 'connection check failed' >&2\nexit 37\n# kanade-installer-complete\n")
+          : new Response('', { status: 401 }),
       });
       const command = oneLiner('linux', server.url.origin, 'test');
       const prompt = Promise.withResolvers<void>();
       const decoder = new TextDecoder();
       let output = '';
+      const tty = label === 'EOF'
+        ? 'tty() { local name; name=$(command tty) || return; printf "%s" "$name"; }; export -f tty; '
+        : '';
       const child = Bun.spawn(
         [
           'bash', '--noprofile', '--norc', '-ic',
-          `set -e; export SHELLOPTS; tty() { command tty | tee /dev/stderr; return "\${PIPESTATUS[0]}"; }; ps() { command ps "$@" | tee /dev/stderr; return "\${PIPESTATUS[0]}"; }; sudo() { "$@"; }; export -f tty ps sudo; ${command}`,
+          `set -e; export SHELLOPTS; sudo() { "$@"; }; export -f sudo; ${tty}${command}`,
         ],
         {
           terminal: {
