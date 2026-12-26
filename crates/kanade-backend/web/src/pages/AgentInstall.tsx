@@ -66,10 +66,11 @@ export function installerUrl(os: InstallerOs, arch: InstallerArch): string {
 // so the shape is unit-testable.
 export function oneLiner(os: InstallerOs, origin: string, token: string): string {
   if (os !== 'windows') {
-    // Octal escapes are literal in Bash, Zsh and Fish single quotes. The
-    // shell builtin feeds curl's config through stdin, never argv or env.
-    const quoted = token.replace(/[\\'"]/g, c =>
-      c === '\\' ? '\\0134\\0134' : c === '"' ? '\\0134\\0042' : '\\0047',
+    // Encode the characters that could leave or expand the quoted argument
+    // when the shell evaluates the two-command pipeline writer. Curl also
+    // needs escaped literal quotes and backslashes in the config value.
+    const quoted = token.replace(/[\\'"$`!]/g, c =>
+      `${c === '\\' || c === '"' ? '\\0134' : ''}\\0${c.charCodeAt(0).toString(8)}`,
     );
     // A close-delimited HTTP response can end early without curl failing.
     // Require the final line added by the installer endpoint before invoking sudo.
@@ -82,9 +83,9 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
       'if [[ "$input_tty" == /dev/* ]] && read -r terminal state < <(ps -o tty= -o stat= -p "$$") && [[ "$state" == *+* && "$input_tty" == "/dev/$terminal" ]] && { printf "Press Enter to finish: " >/dev/tty; } 2>/dev/null; then { IFS= read -r _ </dev/tty; } 2>/dev/null || :; fi;',
       'exit "$code"',
     ].join(' ');
-    // The first pipeline stage still sees the caller's stdin. Pass its TTY
-    // identity, not the TTY descriptor, so only the launcher can read it.
-    return `printf '%s\\nheader = "Authorization: Bearer %b"\\n' "$(tty 2>/dev/null)" '${quoted}' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
+    // Use the caller's eval builtin to group the writer in Bash, Zsh and
+    // Fish. Only its input TTY name and the curl config travel over the pipe.
+    return `eval 'tty || true; printf "header = \\"Authorization: Bearer %b\\"\\n" "${quoted}"' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
   }
   const quoted = token.replace(/'/g, "''");
   const errorAction = '-ErrorAction Ignore';

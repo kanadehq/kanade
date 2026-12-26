@@ -90,7 +90,7 @@ a separate download failure; no attempt ID may be available. In PowerShell,
 the command leaves the caller open and sets `$LASTEXITCODE` to the installer
 status. For unattended automation, append `; exit $LASTEXITCODE` to return
 that exact status rather than PowerShell's generic command failure code.
-On Linux and macOS, paste the one-liner in Bash, Zsh, or Fish 3.4 and later.
+On Linux and macOS, paste the one-liner in Bash, Zsh, or Fish.
 Turn off shell tracing and terminal recording before pasting:
 the caller sees the token in the paste before the installer runs.
 

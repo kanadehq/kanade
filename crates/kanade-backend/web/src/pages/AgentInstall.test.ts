@@ -89,7 +89,7 @@ describe('oneLiner', () => {
 
   for (const shell of ['bash', 'zsh', 'fish']) {
     test.skipIf(process.platform === 'win32' || !Bun.which(shell))(`${shell}: reject truncation and preserve installer results`, async () => {
-      const token = `we'ird"\\kanade-auth-fixture`;
+      const token = "we'ird\"\\$HOME`!kanade-auth-fixture";
       let script = '#!/bin/sh\n';
       let request = '';
       const server = createServer(socket => {
