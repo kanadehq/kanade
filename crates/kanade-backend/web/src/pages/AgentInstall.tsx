@@ -74,8 +74,10 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
     // today's JWT charset, pinned for future token formats), then `'` →
     // `'\''` for the single-quoted printf argument.
     const quoted = token.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/'/g, `'\\''`);
+    // A close-delimited HTTP response can end early without curl failing.
+    // Require the final line added by the installer endpoint before invoking sudo.
     const install = [
-      'if script=$(curl -fsSL -K - "$1") && [ -n "$script" ]; then',
+      'if script=$(curl -fsSL -K - "$1") && [[ "$script" == *"$(printf "\\n# kanade-installer-complete")" ]]; then',
       'printf "%s\\n" "$script" | sudo bash; code=$?;',
       'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2; fi;',
       'else code=$?; printf "FAILED: Could not download the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code %s).\\n" "$code" >&2; fi;',
@@ -86,9 +88,11 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
   }
   const quoted = token.replace(/'/g, "''");
   return [
-    `try { iex (irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1') }`,
+    `try { iex (irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1'); $global:LASTEXITCODE = 0 }`,
     "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red; exit 1 }",
-    "finally { $null = Read-Host 'Press Enter to finish' }",
+    // Console input can be attached even in -NonInteractive mode. Other hosts
+    // can also reject Read-Host, so a refused pause must not mask the result.
+    "finally { if (-not [Console]::IsInputRedirected -and -not ([Environment]::GetCommandLineArgs() -match '^[-/]noni')) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException] {} } }",
   ].join(' ');
 }
 

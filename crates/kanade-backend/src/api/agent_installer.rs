@@ -495,8 +495,8 @@ pub async fn installer_ps1(
 /// installer for Linux AND macOS: map `uname -s` to a release OS and the
 /// CPU to a release arch (`uname -m` on Linux; `sysctl hw.optional.arm64`
 /// on macOS, Apple Silicon only), download that tar.gz (authenticated as
-/// the caller), extract, run `install.sh`. Meant to be piped through sudo
-/// (`curl … | sudo bash`).
+/// the caller), extract, run `install.sh`. The copyable command checks the
+/// final marker before piping the script to `sudo bash`.
 pub async fn installer_sh(
     State(state): State<AppState>,
     caller: Caller,
@@ -707,6 +707,8 @@ fn render_installer_sh(base: &str, token: &str) -> String {
     s.push_str("tar xzf \"$TMP/installer.tar.gz\" -C \"$TMP\"\n");
     s.push_str("sh \"$TMP/install.sh\"\n");
     s.push_str("echo \"kanade-agent installed.\"\n");
+    // Keep this last, and in sync with the pre-sudo check in AgentInstall.tsx.
+    s.push_str("# kanade-installer-complete\n");
     s
 }
 
@@ -2061,6 +2063,8 @@ function Start-Process {
         assert!(out.contains("sudo bash"));
         // LF only.
         assert!(!out.contains('\r'));
+        let served = track_installer_sh("https://kanade.example.com", "attempt", "key", out);
+        assert!(served.ends_with("\n# kanade-installer-complete\n"));
     }
 
     #[test]

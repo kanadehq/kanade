@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
 
 import { detectOs, installerFilename, installerUrl, oneLiner } from './AgentInstall';
 
@@ -93,6 +95,78 @@ describe('oneLiner', () => {
       oneLiner('linux', 'https://kanade.example', 'tok123'),
     );
   });
+
+  test.skipIf(process.platform === 'win32')('unix: reject a close-delimited truncation before sudo', async () => {
+    let script = '#!/bin/sh\n';
+    const server = createServer(socket => {
+      socket.once('data', () => socket.end(`HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n${script}`));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
+      const command = oneLiner('linux', `http://127.0.0.1:${address.port}`, 'test');
+      const run = async () => {
+        const child = Bun.spawn(
+          ['bash', '-c', `sudo() { echo invoked-sudo; "$@"; }; export -f sudo; ${command}`],
+          { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+        );
+        return Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+      };
+
+      const [truncatedCode, truncatedOut, truncatedErr] = await run();
+      expect(truncatedCode).toBe(1);
+      expect(truncatedOut).not.toContain('invoked-sudo');
+      expect(truncatedErr).toContain('Could not download');
+
+      script += 'echo installed\n# kanade-installer-complete\n';
+      const [completeCode, completeOut] = await run();
+      expect(completeCode).toBe(0);
+      expect(completeOut).toContain('installed');
+
+      script = '#!/bin/sh\nexit 37\n# kanade-installer-complete\n';
+      const [installCode, , installErr] = await run();
+      expect(installCode).toBe(37);
+      expect(installErr).toContain('exited with code 37');
+    } finally {
+      server.close();
+    }
+  });
+
+  test.skipIf(process.platform !== 'win32')('windows: retain exit codes without prompting', async () => {
+    const command = oneLiner('windows', 'https://kanade.example', 'test');
+    for (const [response, expected] of [
+      ["'Write-Host installed'", 0],
+      ["'exit 37'", 37],
+      ["throw 'download failed'", 1],
+    ] as const) {
+      const script = `
+        cmd.exe /c exit 23
+        function Invoke-RestMethod { ${response} }
+        function Read-Host { Write-Host 'unexpected prompt' }
+        ${command}
+        exit $LASTEXITCODE
+      `;
+      const encoded = Buffer.from(script, 'utf16le').toString('base64');
+      const child = Bun.spawn(
+        ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+        { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+      );
+      const [code, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      expect(code).toBe(expected);
+      expect(stdout + stderr).not.toContain('unexpected prompt');
+      expect(stderr).not.toContain('S="Error"');
+    }
+  }, 20_000);
 
   test('origin and token are interpolated verbatim', () => {
     const cmd = oneLiner('windows', 'http://localhost:1420', 'dev');
