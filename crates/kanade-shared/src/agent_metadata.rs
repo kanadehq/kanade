@@ -37,6 +37,13 @@ pub const HEADER_LEN: usize = 16;
 /// Product identifier the official agent build embeds.
 pub const AGENT_PRODUCT_NAME: &str = "kanade-agent";
 
+/// Installer repair option, embedded as a literal by the agent's CLI parser.
+/// The backend checks for it in published binaries without executing them.
+pub const INSTALL_BROKER_FROM_FLAG: &str = "install-broker-from";
+
+/// Non-mutating preflight for the install broker update.
+pub const CHECK_INSTALL_BROKER_FLAG: &str = "check-install-broker";
+
 /// Payload of the metadata section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

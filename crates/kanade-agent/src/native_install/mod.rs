@@ -5,10 +5,10 @@
 //! installers. Client changes
 //! always use installer, never the CLI raw swap.
 //!
-//! This is a **local, offline** interface. Nothing in the agent calls it:
-//! the handler registry that feeds the heartbeat stays empty, the backend's
-//! typed-delivery barrier is untouched, and there is no remote path, no
-//! scheduler hook and no privilege-escalating shortcut. A later stage wires
+//! The CLI and Client lifecycle APIs are **local and offline**. The daemon
+//! does not call them: the handler registry that feeds the heartbeat stays
+//! empty, the backend's typed-delivery barrier is untouched, and there is no
+//! remote path, scheduler hook or privilege-escalating shortcut. A later stage wires
 //! a verified signed command, replay protection, current plan/target evidence and result
 //! publication to the installer APIs.
 //!
@@ -27,6 +27,7 @@
 pub mod admit;
 pub mod archive;
 mod elf;
+pub(crate) mod install_broker;
 pub mod macho;
 pub mod model;
 pub mod probe;
