@@ -69,32 +69,38 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
     // printf (a shell builtin — never a /proc cmdline entry) feeds curl a
     // config on stdin, so the token never appears in any process's argv:
     // /proc/<pid>/cmdline is world-readable on Linux, and `ps` shows every
-    // user's argv on macOS. Two escaping layers:
-    // `\`/`"` for the double-quoted curl-config value (unreachable with
-    // today's JWT charset, pinned for future token formats), then `'` →
-    // `'\''` for the single-quoted printf argument.
-    const quoted = token.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/'/g, `'\\''`);
+    // user's argv on macOS. Encode quotes and backslashes for printf %b so
+    // the single-quoted argument parses the same way in fish and POSIX shells.
+    const quoted = token.replace(/[\\'"]/g, c =>
+      c === '\\' ? '\\0134\\0134' : c === '"' ? '\\0134\\0042' : '\\0047',
+    );
     // A close-delimited HTTP response can end early without curl failing.
     // Require the final line added by the installer endpoint before invoking sudo.
     const install = [
+      'IFS= read -r terminal;',
       'if script=$(curl -fsSL -K - "$1") && [[ "$script" == *"$(printf "\\n# kanade-installer-complete")" ]]; then',
       'printf "%s\\n" "$script" | sudo bash; code=$?;',
       'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2; fi;',
       'else code=$?; printf "FAILED: Could not download the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code %s).\\n" "$code" >&2; fi;',
-      'if [ -t 3 ] && [[ "$(ps -o stat= -p "$$")" == *+* ]]; then printf "Press Enter to finish: " >/dev/tty; IFS= read -r _ <&3; fi;',
+      'if [[ "$terminal" == /* && "$(ps -o stat= -p "$$")" == *+* ]]; then { printf "Press Enter to finish: " >&3; IFS= read -r _ <&3; } 3<>"$terminal"; fi;',
       'exit "$code"',
     ].join(' ');
-    // FD 3 keeps the original input across the curl-config pipe. A
-    // background process group must not read from the controlling terminal.
-    return `{ printf 'header = "Authorization: Bearer %s"\\n' '${quoted}' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'; } 3<&0`;
+    // The left side still has the caller's stdin. Pass its tty name ahead
+    // of the curl config, then read from it only in the foreground.
+    return `printf '%s\\nheader = "Authorization: Bearer %b"\\n' "$(tty 2>/dev/null || true)" '${quoted}' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
   }
   const quoted = token.replace(/'/g, "''");
   return [
-    `try { iex (irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1'); $global:LASTEXITCODE = 0 }`,
-    "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red; $global:LASTEXITCODE = 1 }",
+    `& { $installer = $null; $code = 1; try { $script = irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1';`,
+    "$installer = Join-Path ([IO.Path]::GetTempPath()) ('kanade-installer-' + [Guid]::NewGuid() + '.ps1'); [IO.File]::WriteAllText($installer, $script, [Text.Encoding]::UTF8);",
+    'powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer; $code = $LASTEXITCODE }',
+    "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red }",
     // Console input can be attached even in -NonInteractive mode. Other hosts
     // can also reject Read-Host, so a refused pause must not mask the result.
-    "finally { if (-not [Console]::IsInputRedirected -and -not ([Environment]::GetCommandLineArgs() -match '^[-/]noni')) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException] {} } }",
+    "finally { if ($installer) { Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue }; if (-not [Console]::IsInputRedirected -and -not ([Environment]::GetCommandLineArgs() -match '^[-/]noni')) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException] {} } }; $global:LASTEXITCODE = $code };",
+    // A final native failure sets $? as well as $LASTEXITCODE, so -Command
+    // reports failure without exiting an existing PowerShell session.
+    'if ($LASTEXITCODE -ne 0) { cmd.exe /d /c exit $LASTEXITCODE }',
   ].join(' ');
 }
 

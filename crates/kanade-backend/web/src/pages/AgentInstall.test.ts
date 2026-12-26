@@ -81,94 +81,106 @@ describe('oneLiner', () => {
     expect(cmd).toContain("'https://kanade.example/api/agents/installer.sh'");
   });
 
-  test('linux: single quotes in the token are shell-escaped', () => {
-    expect(oneLiner('linux', 'https://k', "it's")).toContain(`'it'\\''s'`);
-  });
-
-  test('linux: double quotes and backslashes are escaped for the curl config', () => {
-    // `\` → `\\` then `"` → `\"` (the same rules render_installer_sh uses).
-    expect(oneLiner('linux', 'https://k', 'we"ird\\tok')).toContain('we\\"ird\\\\tok');
-  });
-
   test('macos and linux share the installer command', () => {
     expect(oneLiner('macos', 'https://kanade.example', 'tok123')).toBe(
       oneLiner('linux', 'https://kanade.example', 'tok123'),
     );
   });
 
-  test.skipIf(process.platform === 'win32')('unix: reject a close-delimited truncation before sudo', async () => {
-    let script = '#!/bin/sh\n';
-    const server = createServer(socket => {
-      socket.once('data', () => socket.end(`HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n${script}`));
+  for (const shell of ['bash', 'fish']) {
+    test.skipIf(process.platform === 'win32' || !Bun.which(shell))(`${shell}: reject truncation and preserve installer results`, async () => {
+      const token = `we'ird"\\tok`;
+      let script = '#!/bin/sh\n';
+      let request = '';
+      const server = createServer(socket => {
+        socket.once('data', data => {
+          request = data.toString();
+          socket.end(`HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n${script}`);
+        });
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      try {
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
+        const command = oneLiner('linux', `http://127.0.0.1:${address.port}`, token);
+        const run = async () => {
+          const child = Bun.spawn(
+            ['bash', '-c', 'sudo() { echo invoked-sudo; "$@"; }; export -f sudo; exec "$@"', 'test', shell, '-c', command],
+            { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+          );
+          return Promise.all([
+            child.exited,
+            new Response(child.stdout).text(),
+            new Response(child.stderr).text(),
+          ]);
+        };
+
+        const [truncatedCode, truncatedOut, truncatedErr] = await run();
+        expect(truncatedCode).toBe(1);
+        expect(truncatedOut).not.toContain('invoked-sudo');
+        expect(truncatedErr).toContain('Could not download');
+        expect(request).toContain(`Authorization: Bearer ${token}\r\n`);
+
+        script += 'echo installed\n# kanade-installer-complete\n';
+        const [completeCode, completeOut, completeErr] = await run();
+        expect(completeCode).toBe(0);
+        expect(completeOut).toContain('installed');
+        expect(completeOut + completeErr).not.toContain('Press Enter');
+
+        script = '#!/bin/sh\nexit 37\n# kanade-installer-complete\n';
+        const [installCode, , installErr] = await run();
+        expect(installCode).toBe(37);
+        expect(installErr).toContain('exited with code 37');
+      } finally {
+        server.close();
+      }
     });
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    try {
-      const address = server.address();
-      if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
-      const command = oneLiner('linux', `http://127.0.0.1:${address.port}`, 'test');
-      const run = async () => {
-        const child = Bun.spawn(
-          ['bash', '-c', `sudo() { echo invoked-sudo; "$@"; }; export -f sudo; ${command}`],
-          { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
-        );
-        return Promise.all([
-          child.exited,
-          new Response(child.stdout).text(),
-          new Response(child.stderr).text(),
-        ]);
-      };
+  }
 
-      const [truncatedCode, truncatedOut, truncatedErr] = await run();
-      expect(truncatedCode).toBe(1);
-      expect(truncatedOut).not.toContain('invoked-sudo');
-      expect(truncatedErr).toContain('Could not download');
-
-      script += 'echo installed\n# kanade-installer-complete\n';
-      const [completeCode, completeOut] = await run();
-      expect(completeCode).toBe(0);
-      expect(completeOut).toContain('installed');
-
-      script = '#!/bin/sh\nexit 37\n# kanade-installer-complete\n';
-      const [installCode, , installErr] = await run();
-      expect(installCode).toBe(37);
-      expect(installErr).toContain('exited with code 37');
-    } finally {
-      server.close();
-    }
-  });
-
-  test.skipIf(process.platform !== 'win32')('windows: retain exit codes without prompting', async () => {
-    const command = oneLiner('windows', 'https://kanade.example', 'test');
-    for (const [response, expected] of [
-      ["'Write-Host installed'", 0],
-      ["'exit 37'", 37],
-      ["throw 'download failed'", 1],
-    ] as const) {
-      const script = `
-        cmd.exe /c exit 23
-        function Invoke-RestMethod { ${response} }
-        function Read-Host { Write-Host 'unexpected prompt' }
-        ${command}
-        Write-Host 'Caller still running'
-        exit $LASTEXITCODE
-      `;
-      const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  test.skipIf(process.platform !== 'win32')('windows: standalone status and caller survival without prompting', async () => {
+    let response = '';
+    let status = 200;
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: () => new Response(response, { status }),
+    });
+    const command = oneLiner('windows', server.url.origin, 'test');
+    const run = (script: string) => {
       const child = Bun.spawn(
-        ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+        ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
         { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
       );
-      const [code, stdout, stderr] = await Promise.all([
+      return Promise.all([
         child.exited,
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
       ]);
-      expect(code).toBe(expected);
-      if (expected === 1) expect(stdout).toContain('Caller still running');
-      expect(stdout + stderr).not.toContain('unexpected prompt');
-      expect(stderr).not.toContain('S="Error"');
+    };
+    try {
+      for (const [body, httpStatus, expected] of [
+        ["Write-Host 'installed'", 200, 0],
+        ['exit 37', 200, 37],
+        ['expired token', 401, 1],
+      ] as const) {
+        response = body;
+        status = httpStatus;
+        const [code, stdout, stderr] = await run(command);
+        expect(code).toBe(expected === 0 ? 0 : 1);
+        if (httpStatus === 401) expect(stdout).toContain('FAILED: Could not download');
+        expect(stdout + stderr).not.toContain('Press Enter');
+
+        const [, callerOut, callerErr] = await run(
+          `cmd.exe /d /c exit 23; ${command}; Write-Host "Caller still running: $? / $LASTEXITCODE"`,
+        );
+        expect(callerOut).toContain(`Caller still running: ${expected === 0 ? 'True' : 'False'} / ${expected}`);
+        expect(callerOut + callerErr).not.toContain('Press Enter');
+      }
+    } finally {
+      await server.stop(true);
     }
-  }, 20_000);
+  }, 30_000);
 
   test('origin and token are interpolated verbatim', () => {
     const cmd = oneLiner('windows', 'http://localhost:1420', 'dev');
