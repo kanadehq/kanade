@@ -183,6 +183,7 @@ describe('oneLiner', () => {
     test.skipIf(process.platform !== 'win32' || !Bun.which(shell))(`${shell}: report failure without exiting the caller`, async () => {
       let response = '';
       let status = 200;
+      let sawHttpsTunnel = false;
       // Neither URL has an origin server: both requests must reach this proxy.
       const origin = 'http://kanade.invalid';
       const proxy = createServer(socket => {
@@ -190,6 +191,11 @@ describe('oneLiner', () => {
         socket.on('data', data => {
           request += data.toString();
           if (!request.includes('\r\n\r\n')) return;
+          if (request.startsWith('CONNECT kanade.invalid:443 ')) {
+            sawHttpsTunnel = true;
+            socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+            return;
+          }
           const url = request.split(' ', 2)[1];
           const archive = url === `${origin}/archive`;
           const body = archive ? 'archive from proxy' : response;
@@ -199,14 +205,14 @@ describe('oneLiner', () => {
       });
       proxy.listen(0, '127.0.0.1');
       await once(proxy, 'listening');
-      const run = (script: string, encoded = false) => {
+      const run = (script: string, encoded = false, env?: NodeJS.ProcessEnv) => {
         const child = Bun.spawn(
           [
             shell, '-NoProfile', '-NonInteractive',
             encoded ? '-EncodedCommand' : '-c',
             encoded ? Buffer.from(script, 'utf16le').toString('base64') : script,
           ],
-          { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+          { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env },
         );
         return Promise.all([
           child.exited,
@@ -217,9 +223,12 @@ describe('oneLiner', () => {
       try {
         const address = proxy.address();
         if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
-        const command = `$PSDefaultParameterValues['Invoke-RestMethod:Proxy'] = $PSDefaultParameterValues['Invoke-WebRequest:Proxy'] = [uri]'http://127.0.0.1:${address.port}'; ${oneLiner('windows', origin, 'test')}`;
+        const proxyUrl = `http://127.0.0.1:${address.port}`;
+        const launcher = oneLiner('windows', origin, 'test');
+        const command = `$PSDefaultParameterValues['Invoke-RestMethod:Proxy'] = $PSDefaultParameterValues['Invoke-WebRequest:Proxy'] = [uri]'${proxyUrl}'; ${launcher}`;
+        const archiveDownload = `if ((Invoke-WebRequest -UseBasicParsing -ErrorAction Stop '${origin}/archive').Content -ne 'archive from proxy') { exit 89 }`;
         for (const [body, httpStatus, expected] of [
-          [`if ('確認'[0] -ne [char]0x78BA) { exit 87 }\nif ((Invoke-WebRequest -UseBasicParsing -ErrorAction Stop '${origin}/archive').Content -ne 'archive from proxy') { exit 89 }\nWrite-Host 'installed'`, 200, 0],
+          [`if ('確認'[0] -ne [char]0x78BA) { exit 87 }\n${archiveDownload}\nWrite-Host 'installed'`, 200, 0],
           ["if ($PSCommandPath -or [Environment]::CommandLine.Contains('fixture-script-secret')) { exit 88 }\nexit 37", 200, 37],
           ['expired token', 401, 1],
         ] as const) {
@@ -237,6 +246,19 @@ describe('oneLiner', () => {
         }
         const [standaloneCode] = await run(command);
         expect(standaloneCode).toBe(1);
+
+        if (shell === 'pwsh.exe') {
+          // Verify an archive download without cmdlet defaults and observe the
+          // HTTPS proxy tunnel without adding any trusted test certificates.
+          status = 200;
+          response = `${archiveDownload}\ntry { Invoke-WebRequest -ErrorAction Stop 'https://kanade.invalid/archive' } catch {}\nWrite-Host 'installed via environment proxy'`;
+          const [code, stdout] = await run(`${launcher}; exit $LASTEXITCODE`, true, {
+            ...process.env, HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, ALL_PROXY: '', NO_PROXY: '',
+          });
+          expect(code).toBe(0);
+          expect(stdout).toContain('installed via environment proxy');
+          expect(sawHttpsTunnel).toBe(true);
+        }
       } finally {
         proxy.close();
       }
