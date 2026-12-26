@@ -121,6 +121,14 @@ struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
 
+    /// Internal: update just the installed broker URL from a provisioned
+    /// agent.toml and exit, without starting the agent.
+    #[arg(long = kanade_shared::agent_metadata::INSTALL_BROKER_FROM_FLAG, hide = true, requires = "config")]
+    install_broker_from: Option<PathBuf>,
+
+    #[arg(long = kanade_shared::agent_metadata::CHECK_INSTALL_BROKER_FLAG, hide = true, requires = "install_broker_from")]
+    check_install_broker: bool,
+
     /// Check installed config and authenticate to NATS, then exit without
     /// starting the agent. Does not prove backend registration.
     #[arg(long)]
@@ -214,7 +222,17 @@ fn main() -> Result<()> {
     // rollback attempt counter in the shared data dir) and must NOT attach to
     // the SCM — so branch out before either. It reads its own argv only.
     let cli = Cli::parse();
-    // Installer diagnostic: no boot sentinel, SCM, tracing, or agent state.
+    // Installer-only operations never touch the boot sentinel, SCM, tracing, or agent state.
+    if let Some(source) = &cli.install_broker_from {
+        let config = cli.config.as_deref().expect("clap requires --config");
+        if let Err(error) =
+            native_install::install_broker::update(config, source, cli.check_install_broker)
+        {
+            eprintln!("install broker update failed: {error}");
+            std::process::exit(3);
+        }
+        return Ok(());
+    }
     if cli.check_connection {
         std::process::exit(run_connection_check(&cli));
     }

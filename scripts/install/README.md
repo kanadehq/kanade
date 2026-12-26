@@ -57,6 +57,15 @@ It retains the normal user-credential probe and shared-token fallback policy.
 
 A failed check leaves the installed service in place, still able to reconnect,
 but the installer exits nonzero and reports failure at `connection_check`.
+If the diagnostic is `broker_loopback`, rerun a fresh one-liner from the
+intended backend. The installer can repair a standard installed service
+in place when its existing broker credentials match the bundle. It
+replaces the loopback address, restarts the existing service, and checks
+its connection. It does not replace the executable, service definition,
+or credentials. If the connection check still fails, the repaired
+address is retained for the next retry. Changing between different
+non-loopback brokers or provisioning new credentials is not part of
+this repair.
 Fix the provisioning credentials or network before retrying with a fresh
 one-liner. Windows `-NoStart` is explicitly staging-only and skips both service
 startup and the connection check.

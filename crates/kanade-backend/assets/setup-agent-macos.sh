@@ -38,6 +38,15 @@
 # the running binary.
 set -euo pipefail
 
+repair_broker=0
+broker_editor_available=1
+case "$#:$*" in
+	0:) ;;
+	1:--repair-broker) repair_broker=1 ;;
+	1:--repair-broker-unavailable) repair_broker=1; broker_editor_available=0 ;;
+	*) echo "usage: bash setup-agent.sh [--repair-broker|--repair-broker-unavailable]" >&2; exit 1 ;;
+esac
+
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
 [ "$(uname -s)" = "Darwin" ] || { echo "this installer is for macOS — use deploy/linux/setup-agent.sh on Linux" >&2; exit 1; }
 
@@ -87,8 +96,262 @@ prepare_nats_user() {
 	nats_user_lines="KANADE_NATS_USER=${nats_user}
 KANADE_NATS_PASSWORD=${nats_pass}"
 }
-prepare_nats_user
 # <<< nats-user
+
+agent_config=/etc/kanade/agent.toml
+keys_file=/etc/kanade/command-keys.json
+enforce_file=/etc/kanade/require-signed-commands
+
+repair_error() {
+	printf 'Cannot repair the installed agent broker: %s.\n' "$1" >&2
+	exit 1
+}
+
+root_controlled() {
+	local metadata mode acl
+	[ ! -L "$1" ] && metadata="$(stat -f '%u %Lp' "$1")" || return 1
+	[[ "$metadata" =~ ^0\ ([0-7]{3,4})$ ]] || return 1
+	mode="${BASH_REMATCH[1]}"
+	(( (8#$mode & 022) == 0 )) || return 1
+	# A macOS ACL can grant write access independently of the mode bits.
+	acl="$(LC_ALL=C ls -lde "$1")" && [[ "$acl" != *$'\n'* ]]
+}
+
+repair_credentials_match() {
+	local token="${KANADE_NATS_TOKEN:-}"
+	[ -n "$token" ] || return 1
+	case "$token$nats_user$nats_pass" in *$'\n'*|*$'\r'*) return 1 ;; esac
+	{ [ -n "$nats_user" ] && [ -n "$nats_pass" ]; } ||
+		{ [ -z "$nats_user" ] && [ -z "$nats_pass" ]; } || return 1
+	[ -f "$agent_env" ] && [ "$(stat -f '%u %Lp' "$agent_env")" = '0 600' ] &&
+		root_controlled "$agent_env" || return 1
+	# Compare the exact bytes the canonical launcher reads as data.
+	cmp -s "$agent_env" <(
+		printf 'KANADE_NATS_TOKEN=%s\n' "$token"
+		if [ -n "$nats_user" ]; then
+			printf 'KANADE_NATS_USER=%s\nKANADE_NATS_PASSWORD=%s\n' "$nats_user" "$nats_pass"
+		fi
+	)
+}
+
+repair_daemon_matches() {
+	local launcher
+	launcher="$(/usr/bin/plutil -extract ProgramArguments.2 raw -o - "$plist_dst")" || return 1
+	# launchctl print is diagnostic output, not a stable API. Fail closed
+	# if the launch settings are unrecognized. Never print the job dump.
+	DAEMON_LAUNCHER="$launcher" LC_ALL=C awk -v label="$label" -v plist="$plist_dst" '
+		function expect(text, line) {
+			if ((getline line) != 1 || line != text) exit 1
+		}
+		BEGIN {
+			expected["path"] = plist
+			expected["type"] = "LaunchDaemon"
+			expected["program"] = "/bin/sh"
+			expected["working directory"] = "/var/lib/kanade-agent"
+			expected["domain"] = "system"
+		}
+		NR == 1 {
+			if ($0 != "system/" label " = {") exit 1
+			next
+		}
+		closed { exit 1 }
+		$0 == "}" { closed = 1; next }
+		$0 == "" { next }
+		/^\t[^ \t].* = / {
+			at = index($0, " = ")
+			key = substr($0, 2, at - 2)
+			value = substr($0, at + 3)
+			if (++seen[key] > 1 || (key in expected && value != expected[key])) exit 1
+			if (key == "arguments") {
+				if (value != "{") exit 1
+				expect("\t\t/bin/sh")
+				expect("\t\t-c")
+				expect("\t\t" ENVIRON["DAEMON_LAUNCHER"])
+				expect("\t}")
+			} else if (key == "environment") {
+				if (value != "{") exit 1
+				while ((getline) == 1 && $0 != "\t}") {
+					if ($0 == "\t\tKANADE_AGENT_CONFIG => /etc/kanade/agent.toml") config++
+					else if ($0 == "\t\tKANADE_AGENT_DATA_DIR => /var/lib/kanade-agent") data++
+					else if ($0 == "\t\tXPC_SERVICE_NAME => " label) service++
+					else if ($0 == "\t\tOSLogRateLimit => 64") log_rate++
+					else exit 1
+				}
+				if (config != 1 || data != 1 || service > 1 || log_rate > 1 || $0 != "\t}") exit 1
+			} else if (key == "default environment") {
+				if (value != "{") exit 1
+				expect("\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin")
+				expect("\t}")
+			} else if (key ~ /^(inherited environment|event triggers|sockets|endpoints)$/) {
+				if (value != "{") exit 1
+				expect("\t}")
+			} else if (key ~ /^(user(name| name| id)?|group(name| name| id)?|uid|gid|root directory)$/) {
+				exit 1
+			} else if (value == "{") {
+				if (key !~ /^(semaphores|resource coalition|jetsam coalition|jetsam)$/) exit 1
+				while ((getline) == 1 && /^\t\t/) {}
+				if ($0 != "\t}") exit 1
+			}
+			next
+		}
+		{ exit 1 }
+		END {
+			for (key in expected) if (!seen[key]) exit 1
+			if (!closed || !seen["arguments"] || !seen["environment"] ||
+				!seen["default environment"]) exit 1
+		}'
+}
+
+repair_signing_matches() {
+	if [ -n "${KANADE_COMMAND_KEYS:-}" ] || [ "${KANADE_REQUIRE_SIGNED_COMMANDS:-}" = 1 ]; then
+		[ -f "$keys_file" ] && root_controlled "$keys_file" &&
+			"$bundle/bin/kanade-agent" --check-command-keys "$keys_file" >/dev/null 2>&1 || return 1
+	fi
+	if [ -n "${KANADE_COMMAND_KEYS:-}" ]; then
+		cmp -s "$keys_file" <(printf '%s\n' "$KANADE_COMMAND_KEYS") || return 1
+	fi
+	case "${KANADE_REQUIRE_SIGNED_COMMANDS:-}" in
+		'') ;;
+		0) [ ! -e "$enforce_file" ] && [ ! -L "$enforce_file" ] || return 1 ;;
+		1) [ -f "$enforce_file" ] && root_controlled "$enforce_file" &&
+			cmp -s "$enforce_file" <(printf '1\n') || return 1 ;;
+		*) return 1 ;;
+	esac
+}
+
+prepare_bundled_agent() {
+	# Browser-downloaded or AirDropped archives can quarantine the editor.
+	xattr -d com.apple.quarantine "$bundle/bin/kanade-agent" 2>/dev/null || true
+}
+
+repair_installed_agent() {
+	[ -z "${KANADE_NATS_URL:-}" ] ||
+		repair_error "use the managed bundle's broker address, not KANADE_NATS_URL"
+	[ -d /etc/kanade ] && root_controlled /etc/kanade &&
+		root_controlled /Library/LaunchDaemons &&
+		root_controlled /usr/local && root_controlled /usr/local/bin &&
+		[ -f "$agent_config" ] && root_controlled "$agent_config" &&
+		[ -f /usr/local/bin/kanade-agent ] && [ -x /usr/local/bin/kanade-agent ] &&
+		root_controlled /usr/local/bin/kanade-agent &&
+		[ -f "$plist_dst" ] && root_controlled "$plist_dst" &&
+		cmp -s "$plist_dst" "$bundle/launchd/${label}.plist" ||
+		repair_error "the on-disk installation is not canonical"
+	if [ "$1" -eq 0 ]; then
+		repair_daemon_matches <<< "$2" || repair_error "the loaded LaunchDaemon is not canonical"
+	fi
+	repair_credentials_match || repair_error "the explicitly provisioned credentials do not match the installed credentials"
+	# Inspect help without contacting the broker or using the service credentials.
+	local installed_help
+	installed_help="$(env -i LC_ALL=C /usr/local/bin/kanade-agent --help 2>/dev/null)" &&
+		grep -Eq '^[[:space:]]+--check-connection([[:space:]]|$)' <<< "$installed_help" ||
+		repair_error "the installed agent cannot run the connection check; upgrade it using your normal deployment procedure before retrying"
+	[ -x "$bundle/bin/kanade-agent" ] || repair_error "the bundled editor is not executable"
+	prepare_bundled_agent
+	repair_signing_matches || repair_error "the requested command-signing policy does not match the installed policy"
+
+	echo "==> Repairing only the installed broker address"
+	printf 'placement\n' >> "$bundle/install-stage" 2>/dev/null || true
+	env -i "$bundle/bin/kanade-agent" --config "$agent_config" \
+		--install-broker-from "$bundle/etc/agent.toml" >/dev/null 2>&1 ||
+		repair_error "the bundled editor did not accept the installed and requested broker addresses"
+	printf 'service_start\n' >> "$bundle/install-stage" 2>/dev/null || true
+	if [ "$1" -eq 113 ]; then
+		echo "==> Enabling and loading the installed LaunchDaemon"
+		launchctl enable "system/${label}"
+		launchctl bootstrap system "$plist_dst"
+	else
+		echo "==> Restarting the installed agent"
+		launchctl kickstart -k "system/${label}"
+	fi
+}
+
+finish_install() {
+	local check_code=0 check_output check_kind diagnostic
+	echo "==> Checking the installed agent's broker connection"
+	printf 'connection_check\n' >> "$bundle/install-stage" 2>/dev/null || true
+	check_output=$({
+		# Read the same raw values as the daemon launcher, never source the file.
+		# Set even absent credentials so the caller cannot fill in a gap.
+		export KANADE_NATS_TOKEN="$(sed -n 's/^KANADE_NATS_TOKEN=//p' "$agent_env" | head -n 1)"
+		export KANADE_NATS_USER="$(sed -n 's/^KANADE_NATS_USER=//p' "$agent_env" | head -n 1)"
+		export KANADE_NATS_PASSWORD="$(sed -n 's/^KANADE_NATS_PASSWORD=//p' "$agent_env" | head -n 1)"
+		exec /usr/local/bin/kanade-agent --check-connection --config "$agent_config"
+	} 2>&1) || check_code=$?
+	if [ "$check_code" -ne 0 ]; then
+		case "$check_code" in
+			3) check_kind=configuration_error ;;
+			4) check_kind=authentication_failed ;;
+			*) check_kind=connection_failed ;;
+		esac
+		diagnostic=$(printf '%s\n' "$check_output" |
+			sed -nE 's/^install-diagnostic: (invalid_agent_config|invalid_broker_address|credential_configuration|broker_auth_rejected|broker_loopback|broker_timeout|broker_dns|broker_connection_refused|broker_tls|broker_transport|broker_protocol)$/\1/p' |
+			head -n 1)
+		printf '%s\n' "${diagnostic:-check_no_diagnostic}" > "$bundle/install-diagnostic" 2>/dev/null || true
+		printf '%s\n' "$check_kind" > "$bundle/install-error-kind" 2>/dev/null || true
+		printf 'Agent connection check failed: %s.\n' "$check_kind" >&2
+		exit "$check_code"
+	fi
+	echo "    authenticated broker connection succeeded (not backend registration)"
+	echo
+	echo "==> Done. Checks:"
+	echo "    sudo launchctl print system/${label}"
+	echo "    tail -f /var/log/kanade/agent.*.log"
+	echo "    # startup failures before logging is up land in /var/log/kanade/kanade-agent.launchd.log"
+	echo "    # the agent should appear in the SPA fleet as this host's name"
+}
+
+# macOS has no flock CLI. Use system Perl to lock the descriptor held by
+# this shell. The kernel releases it when the last descriptor closes.
+saved_umask="$(umask)"
+umask 077
+exec 7>>/var/run/kanade-agent-setup.flock
+umask "$saved_umask"
+if ! env -i /usr/bin/perl -MFcntl=:flock -e 'open(my $lock, ">&=7") or die $!; exit(flock($lock, LOCK_EX | LOCK_NB) ? 0 : 1)'; then
+	echo "Could not lock agent setup. Retry after the other installer exits." >&2
+	exit 1
+fi
+keys_stage=""
+trap 'if [ -n "$keys_stage" ]; then rm -f "$keys_stage"; fi' EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ "$repair_broker" -eq 1 ]; then
+	# launchctl returns 113 for an absent service in an existing domain.
+	# An arbitrary failure is not proof that it is safe to install.
+	daemon_status=0
+	daemon_definition="$(LC_ALL=C launchctl print "system/${label}" 2>/dev/null)" || daemon_status=$?
+	if [ "$daemon_status" -ne 113 ] || [ -e "$plist_dst" ] || [ -L "$plist_dst" ]; then
+		[ "$daemon_status" -eq 0 ] || [ "$daemon_status" -eq 113 ] ||
+			repair_error "could not verify the loaded LaunchDaemon"
+		[ "$broker_editor_available" -eq 1 ] ||
+			repair_error "this bundle has no broker editor; publish a newer agent and generate a new installer"
+		unset KANADE_INSTALL_FRESH_USER KANADE_INSTALL_FRESH_PASSWORD KANADE_INSTALL_FRESH_URL
+		unset KANADE_INSTALL_FRESH_TOKEN KANADE_INSTALL_FRESH_COMMAND_KEYS KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS
+		repair_installed_agent "$daemon_status" "$daemon_definition"
+		finish_install
+		exit 0
+	fi
+	# Only a fresh install may fall back to caller settings not embedded in the bundle.
+	if [ -n "${KANADE_INSTALL_FRESH_TOKEN:-}" ]; then
+		export KANADE_NATS_TOKEN="$KANADE_INSTALL_FRESH_TOKEN"
+	fi
+	if [ -n "${KANADE_INSTALL_FRESH_USER:-}${KANADE_INSTALL_FRESH_PASSWORD:-}" ]; then
+		nats_user="${KANADE_INSTALL_FRESH_USER:-}"
+		nats_pass="${KANADE_INSTALL_FRESH_PASSWORD:-}"
+	fi
+	if [ -n "${KANADE_INSTALL_FRESH_URL:-}" ]; then
+		export KANADE_NATS_URL="$KANADE_INSTALL_FRESH_URL"
+	fi
+	if [ -n "${KANADE_INSTALL_FRESH_COMMAND_KEYS:-}" ]; then
+		export KANADE_COMMAND_KEYS="$KANADE_INSTALL_FRESH_COMMAND_KEYS"
+	fi
+	if [ -n "${KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS:-}" ]; then
+		export KANADE_REQUIRE_SIGNED_COMMANDS="$KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS"
+	fi
+	unset KANADE_INSTALL_FRESH_USER KANADE_INSTALL_FRESH_PASSWORD KANADE_INSTALL_FRESH_URL
+	unset KANADE_INSTALL_FRESH_TOKEN KANADE_INSTALL_FRESH_COMMAND_KEYS KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS
+fi
+
+prepare_nats_user
 
 # Command-signing keyring + enforcement (optional). Validated here, before
 # anything on the box is stopped or changed, so a bad ring fails the run with
@@ -105,18 +368,11 @@ prepare_nats_user
 # Both land in root-only 0600 files the agent reads (command-keys.json and
 # require-signed-commands) — local config, deliberately not something a NATS
 # message or the agent_config KV can change.
-keys_file=/etc/kanade/command-keys.json
-enforce_file=/etc/kanade/require-signed-commands
-# A browser-downloaded (or AirDropped) bundle carries the quarantine xattr,
-# which would block the bundled binary on first exec — and it is run below to
-# validate the keyring, before it is installed.
-xattr -d com.apple.quarantine "$bundle/bin/kanade-agent" 2>/dev/null || true
+prepare_bundled_agent
 case "${KANADE_REQUIRE_SIGNED_COMMANDS:-}" in
 	""|0|1) ;;
 	*) echo "KANADE_REQUIRE_SIGNED_COMMANDS must be 1 (enforce), 0 (stop enforcing) or unset (keep the current setting)" >&2; exit 1 ;;
 esac
-keys_stage=""
-trap '[ -z "$keys_stage" ] || rm -f "$keys_stage"' EXIT
 # Validation is the agent's own parser (same strict rules it applies at run
 # time, plus the deploy-agent.ps1 checks: JSON array, non-empty, string kid +
 # public_key on every entry, no duplicate kid) so nothing can be accepted here
@@ -314,38 +570,4 @@ launchctl bootstrap system "$plist_dst"
 # running is the just-installed binary even if the bootout above was a
 # no-op for some reason.
 launchctl kickstart -k "system/${label}"
-
-echo "==> Checking the installed agent's broker connection"
-printf 'connection_check\n' >> "$bundle/install-stage" 2>/dev/null || true
-check_code=0
-check_output=$({
-	# The launchd launcher reads raw values, not shell assignments. Assign all
-	# three, including absent values, so caller credentials cannot fill a gap.
-	# Never source/eval this root-only data file.
-	export KANADE_NATS_TOKEN="$(sed -n 's/^KANADE_NATS_TOKEN=//p' "$agent_env" | head -n 1)"
-	export KANADE_NATS_USER="$(sed -n 's/^KANADE_NATS_USER=//p' "$agent_env" | head -n 1)"
-	export KANADE_NATS_PASSWORD="$(sed -n 's/^KANADE_NATS_PASSWORD=//p' "$agent_env" | head -n 1)"
-	exec /usr/local/bin/kanade-agent --check-connection --config /etc/kanade/agent.toml
-} 2>&1) || check_code=$?
-if [ "$check_code" -ne 0 ]; then
-	case "$check_code" in
-		3) check_kind=configuration_error ;;
-		4) check_kind=authentication_failed ;;
-		*) check_kind=connection_failed ;;
-	esac
-	diagnostic=$(printf '%s\n' "$check_output" |
-		sed -nE 's/^install-diagnostic: (invalid_agent_config|invalid_broker_address|credential_configuration|broker_auth_rejected|broker_loopback|broker_timeout|broker_dns|broker_connection_refused|broker_tls|broker_transport|broker_protocol)$/\1/p' |
-		head -n 1)
-	printf '%s\n' "${diagnostic:-check_no_diagnostic}" > "$bundle/install-diagnostic" 2>/dev/null || true
-	printf '%s\n' "$check_kind" > "$bundle/install-error-kind" 2>/dev/null || true
-	printf 'Agent connection check failed: %s.\n' "$check_kind" >&2
-	exit "$check_code"
-fi
-echo "    authenticated broker connection succeeded (not backend registration)"
-
-echo
-echo "==> Done. Checks:"
-echo "    sudo launchctl print system/${label}"
-echo "    tail -f /var/log/kanade/agent.*.log"
-echo "    # startup failures before logging is up land in /var/log/kanade/kanade-agent.launchd.log"
-echo "    # the agent should appear in the SPA fleet as this host's name"
+finish_install
