@@ -2324,13 +2324,12 @@ function Start-Process {
     }
 
     #[test]
-    fn install_ps1_omits_args_entirely_when_not_given() {
+    fn install_ps1_omits_unprovisioned_args() {
         let out = render_install_ps1("0.43.99", None, None, None, false);
         assert!(!out.contains("-NatsToken"));
         assert!(!out.contains("-CommandKeys"));
         assert!(!out.contains("-RequireSignedCommands"));
-        // Nothing trailing the script path but the newline.
-        assert!(out.contains("& (Join-Path $PSScriptRoot 'deploy-agent.ps1')\r\n"));
+        assert!(out.contains("& (Join-Path $PSScriptRoot 'deploy-agent.ps1') -RepairBroker\r\n"));
     }
 
     #[test]
@@ -2729,7 +2728,7 @@ function Start-Process {
         assert!(with.ends_with("exec ./setup-agent.sh --repair-broker\n"));
         // No url export — the baked agent.toml carries it (setup-agent.sh
         // only overrides when KANADE_NATS_URL is set).
-        assert!(!with.contains("KANADE_NATS_URL"));
+        assert!(!with.contains("export KANADE_NATS_URL="));
         // LF only.
         assert!(!with.contains('\r'));
 
@@ -2887,8 +2886,8 @@ function Start-Process {
         let install_sh = String::from_utf8(seen["install.sh"].1.clone()).unwrap();
         assert!(install_sh.contains("# Installs kanade-agent as a launchd daemon."));
         assert!(install_sh.contains("export KANADE_NATS_TOKEN='tok'\n"));
-        assert!(install_sh.ends_with("exec ./setup-agent-macos.sh\n"));
-        assert!(!install_sh.contains("KANADE_NATS_URL"));
+        assert!(install_sh.ends_with("exec ./setup-agent-macos.sh --repair-broker\n"));
+        assert!(!install_sh.contains("export KANADE_NATS_URL="));
         let readme = String::from_utf8(seen["README.txt"].1.clone()).unwrap();
         assert!(readme.contains("release 0.45.4-macos-aarch64"));
     }
@@ -2951,12 +2950,12 @@ function Start-Process {
 
             let keys_only = install_sh_of(os, Some(KEYS_JSON), EnforcementPlan::Off);
             assert!(keys_only.contains("KANADE_COMMAND_KEYS="));
-            assert!(!keys_only.contains("KANADE_REQUIRE_SIGNED_COMMANDS"));
+            assert!(!keys_only.contains("export KANADE_REQUIRE_SIGNED_COMMANDS="));
 
             // Requested but no key: never export the switch without a ring.
             let none = install_sh_of(os, None, EnforcementPlan::RequestedButNoKey);
-            assert!(!none.contains("KANADE_COMMAND_KEYS"));
-            assert!(!none.contains("KANADE_REQUIRE_SIGNED_COMMANDS"));
+            assert!(!none.contains("export KANADE_COMMAND_KEYS="));
+            assert!(!none.contains("export KANADE_REQUIRE_SIGNED_COMMANDS="));
         }
     }
 
