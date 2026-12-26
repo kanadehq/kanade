@@ -83,12 +83,15 @@ terminal outcomes are refused. Gaps are accepted so a lost progress request
 does not block the final outcome. Reporting is best effort with a short
 network timeout and cannot replace the installer's failure exit code.
 
-The console prints the attempt ID at startup. On failure it also prints the location of
-`progress.jsonl` in the private temporary extraction directory. If reporting
-fails on a successful installation, that directory is retained too. On Unix,
-failures before temporary-directory creation print the safe final event and
-attempt ID to stderr. Windows has no local file before directory creation,
-but prints the attempt ID. The Windows child also writes fixed safe outcome
+The one-liner displays the result in the original terminal and waits for Enter
+when run interactively. On failure it shows the last stage, safe error kind and
+exit code when available. If the script could not be fetched, the one-liner shows
+a separate download failure; no attempt ID may be available.
+
+The console prints the attempt ID at startup. On failure it also prints the
+location of `progress.jsonl` if available in the private temporary extraction
+directory. If reporting fails on a successful installation, that directory is
+retained too. The Windows child also writes fixed safe outcome
 labels to `install.log`; raw transcripts are deliberately disabled. The
 retained archive/config contains provisioning credentials: share only the
 safe event files, and delete the directory after investigation. Never share

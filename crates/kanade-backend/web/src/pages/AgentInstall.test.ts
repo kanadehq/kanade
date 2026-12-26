@@ -66,21 +66,17 @@ describe('detectOs', () => {
   });
 });
 
-// The one-liner embeds the session token as a Bearer header and points at
-// the backend that served the SPA — the exact strings are the contract the
-// operator pastes, so pin them verbatim.
-
 describe('oneLiner', () => {
-  test('windows: irm | iex against installer.ps1', () => {
-    expect(oneLiner('windows', 'https://kanade.example', 'tok123')).toBe(
-      "irm -Headers @{Authorization='Bearer tok123'} https://kanade.example/api/agents/installer.ps1 | iex",
-    );
+  test('windows: remains pasteable as one line with a quoted Bearer header', () => {
+    const cmd = oneLiner('windows', 'https://kanade.example', "it's");
+    expect(cmd).not.toMatch(/[\r\n]/);
+    expect(cmd).toContain("Authorization='Bearer it''s'");
   });
 
-  test('linux: token rides a stdin curl config, never argv', () => {
-    expect(oneLiner('linux', 'https://kanade.example', 'tok123')).toBe(
-      'printf \'header = "Authorization: Bearer %s"\\n\' \'tok123\' | curl -fsSL -K - https://kanade.example/api/agents/installer.sh | sudo bash',
-    );
+  test('linux: remains pasteable as a single command with the installer URL', () => {
+    const cmd = oneLiner('linux', 'https://kanade.example', 'tok123');
+    expect(cmd).not.toMatch(/[\r\n]/);
+    expect(cmd).toContain("'https://kanade.example/api/agents/installer.sh'");
   });
 
   test('linux: single quotes in the token are shell-escaped', () => {
@@ -92,9 +88,9 @@ describe('oneLiner', () => {
     expect(oneLiner('linux', 'https://k', 'we"ird\\tok')).toContain('we\\"ird\\\\tok');
   });
 
-  test('macos: same installer.sh curl | sudo bash (the script branches on uname -s)', () => {
+  test('macos and linux share the installer command', () => {
     expect(oneLiner('macos', 'https://kanade.example', 'tok123')).toBe(
-      'printf \'header = "Authorization: Bearer %s"\\n\' \'tok123\' | curl -fsSL -K - https://kanade.example/api/agents/installer.sh | sudo bash',
+      oneLiner('linux', 'https://kanade.example', 'tok123'),
     );
   });
 

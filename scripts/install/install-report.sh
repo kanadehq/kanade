@@ -41,7 +41,7 @@ finish() {
     trap - EXIT
     if [ "$rc" -eq 0 ]; then rc=1; fi
     report failed "$rc"
-    if [ -z "$local_log" ]; then printf '%s\n' "$body" >&2; fi
+    printf 'Failure stage: %s (%s); exit code %s.\n' "$stage" "$kind" "$rc" >&2
     echo "Installation attempt @@ID@@; safe local events: ${local_log:-unavailable}" >&2
     exit "$rc"
 }

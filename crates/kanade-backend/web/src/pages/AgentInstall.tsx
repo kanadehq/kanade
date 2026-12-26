@@ -74,9 +74,22 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
     // today's JWT charset, pinned for future token formats), then `'` →
     // `'\''` for the single-quoted printf argument.
     const quoted = token.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/'/g, `'\\''`);
-    return `printf 'header = "Authorization: Bearer %s"\\n' '${quoted}' | curl -fsSL -K - ${origin}/api/agents/installer.sh | sudo bash`;
+    const install = [
+      'if script=$(curl -fsSL -K - "$1") && [ -n "$script" ]; then',
+      'printf "%s\\n" "$script" | sudo bash; code=$?;',
+      'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2; fi;',
+      'else code=$?; printf "FAILED: Could not download the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code %s).\\n" "$code" >&2; fi;',
+      'if [ -t 1 ]; then printf "Press Enter to finish: "; IFS= read -r _ </dev/tty; fi;',
+      'exit "$code"',
+    ].join(' ');
+    return `printf 'header = "Authorization: Bearer %s"\\n' '${quoted}' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
   }
-  return `irm -Headers @{Authorization='Bearer ${token}'} ${origin}/api/agents/installer.ps1 | iex`;
+  const quoted = token.replace(/'/g, "''");
+  return [
+    `try { iex (irm -UseBasicParsing -ErrorAction Stop -Headers @{Authorization='Bearer ${quoted}'} '${origin}/api/agents/installer.ps1') }`,
+    "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red; exit 1 }",
+    "finally { $null = Read-Host 'Press Enter to finish' }",
+  ].join(' ');
 }
 
 // First-time agent install for END USERS (the download-only account): no

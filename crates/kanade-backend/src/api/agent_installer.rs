@@ -724,7 +724,7 @@ fn track_installer_sh(base: &str, id: &str, key: &str, script: String) -> String
         .replace("'&arch='\"$ARCH\"", &format!("'&arch='\"$ARCH\"'&attempt={id}'"))
         .replace("tar xzf", "stage=extract\nreport progress 0\ntar xzf")
         .replace("sh \"$TMP/install.sh\"", "stage=install\nreport progress 0\nbash \"$TMP/install.sh\" &\nchild=$!\nwhile kill -0 \"$child\" 2>/dev/null; do collect_stage; sleep 1; done\nrc=0\nwait \"$child\" || rc=$?\ncollect_stage\n[ \"$rc\" -eq 0 ] || exit \"$rc\"")
-        .replace("echo \"kanade-agent installed.\"", "stage=complete\nreport succeeded 0\ntrap - EXIT\nif [ \"$upload_failed\" -eq 0 ]; then rm -rf \"$TMP\"; else echo \"Safe local events: $local_log\"; fi\necho \"kanade-agent installed.\"")
+        .replace("echo \"kanade-agent installed.\"", "stage=complete\nreport succeeded 0\ntrap - EXIT\nif [ \"$upload_failed\" -eq 0 ]; then rm -rf \"$TMP\"; else echo \"Safe local events: $local_log\"; fi\necho 'SUCCESS: Kanade agent installed and the NATS connection check passed. Confirm this host appears in Inventory.'")
 }
 
 fn track_installer_ps1(base: &str, id: &str, key: &str, script: String) -> String {
@@ -746,14 +746,15 @@ fn track_installer_ps1(base: &str, id: &str, key: &str, script: String) -> Strin
         .replace("    Expand-Archive", "    $stage = 'extract'\r\n    Report-Install progress 0\r\n    Expand-Archive")
         .replace("    $isAdmin =", "    $stage = 'elevate'\r\n    Report-Install progress 0\r\n    $isAdmin =")
         .replace("        & $installScript", "        $stage = 'install'\r\n        Report-Install progress 0\r\n        & $installScript")
-        .replace("    Write-Host \"kanade-agent installed.\"", "    $stage = 'complete'\r\n    Report-Install succeeded 0\r\n    Write-Host \"kanade-agent installed.\"")
-        .replace("} catch {\r\n    # Covers", "} catch {\r\n    $script:errorKind = Get-InstallErrorKind $_ $stage\r\n    Read-InstallErrorKind\r\n    if (!$code -or $code -eq 0) { $code = 1 }\r\n    Report-Install failed $code\r\n    Write-Host \"Installation attempt @@ID@@\"\r\n    # Covers".replace("@@ID@@", id).as_str())
+        .replace("    Write-Host \"kanade-agent installed.\"", "    $stage = 'complete'\r\n    Report-Install succeeded 0\r\n    Write-Host 'SUCCESS: Kanade agent installed and the NATS connection check passed. Confirm this PC appears in Inventory.' -ForegroundColor Green")
+        .replace("} catch {\r\n    # Covers", "} catch {\r\n    $script:errorKind = Get-InstallErrorKind $_ $stage\r\n    Read-InstallErrorKind\r\n    if (!$code -or $code -eq 0) { $code = 1 }\r\n    Report-Install failed $code\r\n    Write-Host \"FAILED: Kanade agent installation failed at $stage ($script:errorKind; exit code $code).\" -ForegroundColor Red\r\n    Write-Host \"Installation attempt @@ID@@\"\r\n    # Covers".replace("@@ID@@", id).as_str())
         .replace("    throw \"$($_.Exception.Message)$hint\"", "    Write-Host $hint\r\n    exit $code")
         .replace("        & $installScript\r\n        $code = $LASTEXITCODE", "        $proc = Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',\"`\"$installScript`\"\" -PassThru\r\n        Wait-Install $proc\r\n        $code = $proc.ExitCode")
         .replace(" -Wait -PassThru\r\n        $code = $proc.ExitCode", " -PassThru\r\n        $stage = 'install'\r\n        Report-Install progress 0\r\n        Wait-Install $proc\r\n        $code = $proc.ExitCode")
         .replace("    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue", "    if (!$script:uploadFailed) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue } else { Write-Host \"Safe local events: $tmp/progress.jsonl\" }")
         .replace("$log = Join-Path $tmp 'install.log'", "$log = if ($tmp) { Join-Path $tmp 'progress.jsonl' } else { $null }")
         .replace("if (Test-Path $log)", "if ($log -and (Test-Path $log))")
+        .replace(" Installer files kept at $tmp.", " No local progress log was written.")
 }
 
 /// The latest key (by `modified`, desc) belonging to the requested
@@ -1496,12 +1497,33 @@ mod tests {
                 );
             }
 
-            if stage == "platform" || stage == "temporary_directory" {
+            if expected == 0 {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    stdout.contains("SUCCESS: Kanade agent installed"),
+                    "{stdout}"
+                );
+                assert!(
+                    stdout.contains("Confirm this host appears in Inventory."),
+                    "{stdout}"
+                );
+            } else {
                 let error = String::from_utf8_lossy(&output.stderr);
-                assert!(error.contains("Installation attempt test-attempt"));
-                assert!(error.contains(&format!("\"exit_code\":{expected}")));
-                assert!(!error.contains("secret"));
-            } else if expected != 0 || upload != 0 {
+                assert!(
+                    error.contains("Installation attempt test-attempt"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains(&format!("Failure stage: {stage} (")),
+                    "{error}"
+                );
+                assert!(error.contains(&format!("exit code {expected}.")), "{error}");
+                assert!(!error.contains("secret"), "{error}");
+            }
+            if stage != "platform"
+                && stage != "temporary_directory"
+                && (expected != 0 || upload != 0)
+            {
                 let local = fs::read_to_string(tmp.join("progress.jsonl")).unwrap();
                 assert!(
                     local.contains(&format!("\"exit_code\":{expected}")),
@@ -1751,7 +1773,26 @@ function Start-Process {
                 assert!(events.iter().any(|event| event["stage"] == "placement"));
                 assert!(events.iter().any(|event| event["stage"] == "service_start"));
             }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if expected == 0 {
+                assert!(
+                    stdout.contains("SUCCESS: Kanade agent installed"),
+                    "{stdout}"
+                );
+                assert!(
+                    stdout.contains("Confirm this PC appears in Inventory."),
+                    "{stdout}"
+                );
+            } else {
+                let kind = last["error_kind"].as_str().unwrap();
+                assert!(
+                    stdout.contains(&format!("FAILED: Kanade agent installation failed at {stage} ({kind}; exit code {expected}).")),
+                    "{mode}: {stdout}"
+                );
+                assert!(stdout.contains("progress.jsonl"), "{stdout}");
+            }
             assert!(!sent.contains("secret"));
+            assert!(!stdout.contains("secret"));
             assert!(!String::from_utf8_lossy(&out.stderr).contains("secret"));
         }
     }
@@ -1797,6 +1838,14 @@ function Start-Process {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(text.contains("Installation attempt attempt"), "{text}");
+        assert!(
+            text.contains("FAILED: Kanade agent installation failed at temporary_directory"),
+            "{text}"
+        );
+        assert!(
+            text.contains("No local progress log was written."),
+            "{text}"
+        );
         assert!(!text.contains("secret"), "{text}");
     }
 
