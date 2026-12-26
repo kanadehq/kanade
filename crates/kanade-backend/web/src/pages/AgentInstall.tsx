@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Check, Copy, Download, Loader2, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { useState } from 'react';
+import { useId, useRef, useState, type KeyboardEvent } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 
 import { InstallHistory } from '@/components/InstallHistory';
@@ -15,6 +15,9 @@ import type { BackendSigningKey } from '@/lib/signing';
 import { toast } from 'sonner';
 
 const FALLBACK_FILENAME = 'kanade-agent-installer.zip';
+
+const TABS = ['install', 'history'] as const;
+type Tab = (typeof TABS)[number];
 
 // Pull the download filename out of the installer's Content-Disposition
 // header (`attachment; filename="kanade-agent-installer-<version>.zip"` /
@@ -111,7 +114,30 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
 // reach; the endpoint is gated by the `agent-install` feature, not by role.
 export function AgentInstall() {
   const { t } = useTranslation('agent-install');
-  const { hasRole } = useAuth();
+  const { hasRole, canSee } = useAuth();
+  const canViewHistory = hasRole('operator') && canSee('agent-install');
+  const [tab, setTab] = useState<Tab>('install');
+  const tabsId = useId();
+  const tabRefs = useRef<Record<Tab, HTMLButtonElement | null>>({ install: null, history: null });
+
+  // Reset the selection before rendering if permissions change.
+  if (!canViewHistory && tab === 'history') setTab('install');
+  const showHistory = canViewHistory && tab === 'history';
+
+  function onTabKeyDown(e: KeyboardEvent) {
+    const i = TABS.indexOf(tab);
+    let next: Tab | undefined;
+    if (e.key === 'ArrowRight') next = TABS[(i + 1) % TABS.length];
+    else if (e.key === 'ArrowLeft') next = TABS[(i - 1 + TABS.length) % TABS.length];
+    else if (e.key === 'Home') next = TABS[0];
+    else if (e.key === 'End') next = TABS[TABS.length - 1];
+    if (next) {
+      e.preventDefault();
+      setTab(next);
+      tabRefs.current[next]?.focus();
+    }
+  }
+
   // Preselect the visitor's own OS — the common case is downloading the
   // installer on (or for) a machine of the same platform. userAgentData is
   // Chromium-only; absent elsewhere, the UA string carries the same hint.
@@ -196,14 +222,15 @@ export function AgentInstall() {
     }
   }
 
-  return (
-    <div className="space-y-6">
-      {hasRole('operator') && <InstallHistory />}
-      <div className="flex items-baseline justify-between">
-        <h2 className="text-xl">{t('title')}</h2>
-        <span className="text-xs text-muted">{t('intro')}</span>
-      </div>
-
+  const installPanel = (
+    <div
+      id={`${tabsId}-install-panel`}
+      role={canViewHistory ? 'tabpanel' : undefined}
+      aria-labelledby={canViewHistory ? `${tabsId}-install-tab` : undefined}
+      tabIndex={canViewHistory ? 0 : undefined}
+      hidden={showHistory}
+      className="space-y-6"
+    >
       {/* OS toggle — switches both the instructions and the download
           target. aria-pressed toggle buttons, not the WAI-ARIA tabs
           pattern: three options don't justify the roving-tabindex +
@@ -375,8 +402,8 @@ export function AgentInstall() {
           )}
           {/* #1260 status: whether this backend signs commands decides
               whether the package embeds a command-signing public key
-              (Windows — Linux/macOS provisioning doesn't exist yet). About
-              the backend, not the selected OS, so it shows on every tab. */}
+              (Windows — Linux/macOS provisioning doesn't exist yet), regardless
+              of the OS selected here. */}
           {signingQ.error ? (
             <ErrorCard title={t('signing.errorTitle')} error={signingQ.error} />
           ) : signing && (
@@ -403,6 +430,56 @@ export function AgentInstall() {
           )}
         </CardContent>
       </Card>
+    </div>
+  );
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-baseline justify-between">
+        <h2 className="text-xl">{t('title')}</h2>
+        <span className="text-xs text-muted">{t('intro')}</span>
+      </div>
+
+      {canViewHistory && (
+        <div
+          role="tablist"
+          aria-label={t('tabs.label')}
+          className="inline-flex rounded-md border border-border bg-card text-sm overflow-hidden"
+        >
+          {TABS.map((k) => (
+            <button
+              key={k}
+              id={`${tabsId}-${k}-tab`}
+              ref={(el) => {
+                tabRefs.current[k] = el;
+              }}
+              type="button"
+              role="tab"
+              aria-controls={`${tabsId}-${k}-panel`}
+              aria-selected={tab === k}
+              tabIndex={tab === k ? 0 : -1}
+              onClick={() => setTab(k)}
+              onKeyDown={onTabKeyDown}
+              className={tab === k ? 'px-4 h-9 bg-accent/15 text-accent' : 'px-4 h-9 hover:bg-accent/5'}
+            >
+              {t(`tabs.${k}`)}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {installPanel}
+      {canViewHistory && (
+        <div
+          id={`${tabsId}-history-panel`}
+          role="tabpanel"
+          aria-labelledby={`${tabsId}-history-tab`}
+          tabIndex={0}
+          hidden={!showHistory}
+        >
+          {showHistory && <InstallHistory />}
+        </div>
+      )}
     </div>
   );
 }
