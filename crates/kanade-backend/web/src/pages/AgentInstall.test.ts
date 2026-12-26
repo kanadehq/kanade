@@ -104,12 +104,16 @@ describe('oneLiner', () => {
         const address = server.address();
         if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
         const command = oneLiner('linux', `http://127.0.0.1:${address.port}`, token);
+        // Enable xtrace in the launcher, not in the shell pasting the command.
+        const caller = shell === 'bash'
+          ? `bash() { env SHELLOPTS="$SHELLOPTS:xtrace" bash "$@"; }; export -nf bash; ${command}`
+          : command;
         const run = async () => {
           const child = Bun.spawn(
             [
               'bash', '-c',
               'clean_env() { ! env | grep -Eq "^(KANADE_INSTALL_AUTH|install_auth|script)="; }; curl() { clean_env || return 91; command curl "$@"; }; sudo() { clean_env || return 92; echo invoked-sudo; "$@"; }; export -f clean_env curl sudo; export install_auth=unrelated script=unrelated; set -a; export SHELLOPTS; exec "$@"',
-              'test', shell, '-c', command,
+              'test', shell, '-c', caller,
             ],
             { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
           );
@@ -126,11 +130,14 @@ describe('oneLiner', () => {
         expect(truncatedErr).toContain('Could not download');
         expect(request).toContain(`Authorization: Bearer ${token}\r\n`);
 
-        script += 'echo installed\n# kanade-installer-complete\n';
+        script += 'echo installed\n# private-reporting-key\n# kanade-installer-complete\n';
         const [completeCode, completeOut, completeErr] = await run();
         expect(completeCode).toBe(0);
         expect(completeOut).toContain('installed');
-        expect(completeOut + completeErr).not.toContain('Press Enter');
+        const completeOutput = completeOut + completeErr;
+        expect(completeOutput).not.toContain('Press Enter');
+        expect(completeOutput).not.toContain('private-reporting-key');
+        expect(completeOutput).not.toContain('Authorization: Bearer');
 
         script = '#!/bin/sh\nexit 37\n# kanade-installer-complete\n';
         const [installCode, , installErr] = await run();

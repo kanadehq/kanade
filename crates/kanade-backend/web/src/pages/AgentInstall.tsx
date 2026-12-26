@@ -75,7 +75,7 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
     // A close-delimited HTTP response can end early without curl failing.
     // Require the final line added by the installer endpoint before invoking sudo.
     const install = [
-      'set +a; unset install_auth script; install_auth=$KANADE_INSTALL_AUTH; unset KANADE_INSTALL_AUTH;',
+      'set +x +a; unset install_auth script; install_auth=$KANADE_INSTALL_AUTH; unset KANADE_INSTALL_AUTH;',
       'if script=$(printf "header = \\"Authorization: Bearer %b\\"\\n" "$install_auth" | curl -fsSL -K - "$1") && [[ "$script" == *"$(printf "\\n# kanade-installer-complete")" ]]; then',
       'code=0; printf "%s\\n" "$script" | sudo bash || code=$?;',
       'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2; fi;',
