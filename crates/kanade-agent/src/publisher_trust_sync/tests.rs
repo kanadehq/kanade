@@ -120,7 +120,7 @@ impl Broker {
     }
 }
 
-async fn publish(js: &jetstream::Context, value: Vec<u8>) {
+async fn put_current(js: &jetstream::Context, value: Vec<u8>) {
     js.publish(CURRENT, value.into())
         .await
         .unwrap()
@@ -263,7 +263,7 @@ async fn exact_reads_commit_only_healthy_successors_and_do_not_rewrite_repeats()
         Err("no_current")
     );
     f.assert_readback(1);
-    publish(&writer, f.state(2)).await;
+    put_current(&writer, f.state(2)).await;
     let commit = cycle(&f.store, &mut stop, &mut session, &connect)
         .await
         .unwrap();
@@ -299,7 +299,7 @@ async fn exact_reads_commit_only_healthy_successors_and_do_not_rewrite_repeats()
             "broker_read_rejected",
         ),
     ] {
-        publish(&writer, bytes).await;
+        put_current(&writer, bytes).await;
         assert_eq!(
             cycle(&f.store, &mut stop, &mut session, &connect).await,
             Err(reason)
@@ -359,7 +359,7 @@ async fn normal_reconnect_reads_persisted_current_with_writer_stopped() {
             .await
             .unwrap();
     normal.flush().await.unwrap();
-    publish(&writer, f.state(2)).await;
+    put_current(&writer, f.state(2)).await;
     let (stop, rx) = watch::channel(false);
     let worker = Worker {
         stop,
@@ -370,7 +370,7 @@ async fn normal_reconnect_reads_persisted_current_with_writer_stopped() {
         }),
     };
     await_sequence(&f.path, 2).await;
-    publish(&writer, f.state(3)).await;
+    put_current(&writer, f.state(3)).await;
     drop(writer);
     // A graceful broker restart retains the verified stream epoch and the
     // published value. No writer connection or Backend runs after restart.
