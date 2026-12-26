@@ -241,15 +241,18 @@ finish_install() {
 	echo "    # the agent should appear in the SPA fleet as this host's name"
 }
 
-# Serialize service detection and placement across bundles, including
-# standalone setup runs. An editor lock alone starts too late.
-setup_lock=/var/run/kanade-agent-setup.lock
-if ! (umask 077; mkdir "$setup_lock"); then
-	echo "Could not acquire $setup_lock. Retry after the other installer exits; remove the directory only if no installer is running." >&2
+# Hold the same inode across bundles and standalone setups. The kernel
+# releases the lock when its last descriptor closes, even after SIGKILL.
+saved_umask="$(umask)"
+umask 077
+exec 7>>/var/run/kanade-agent-setup.flock
+umask "$saved_umask"
+if ! flock -n 7; then
+	echo "Could not lock agent setup. Retry after the other installer exits." >&2
 	exit 1
 fi
 keys_stage=""
-trap 'rmdir "$setup_lock"; if [ -n "$keys_stage" ]; then rm -f "$keys_stage"; fi' EXIT
+trap 'if [ -n "$keys_stage" ]; then rm -f "$keys_stage"; fi' EXIT
 trap 'exit 1' HUP INT TERM
 
 if [ "$repair_broker" -eq 1 ]; then
@@ -259,6 +262,7 @@ if [ "$repair_broker" -eq 1 ]; then
 	if [ "$load_state" != not-found ] || [ -e "/etc/systemd/system/$unit" ] || [ -L "/etc/systemd/system/$unit" ]; then
 		[ "$broker_editor_available" -eq 1 ] ||
 			repair_error "this bundle has no broker editor; publish a newer agent and generate a new installer"
+		unset KANADE_INSTALL_FRESH_USER KANADE_INSTALL_FRESH_PASSWORD KANADE_INSTALL_FRESH_URL
 		unset KANADE_INSTALL_FRESH_TOKEN KANADE_INSTALL_FRESH_COMMAND_KEYS KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS
 		repair_installed_agent
 		finish_install
@@ -268,12 +272,20 @@ if [ "$repair_broker" -eq 1 ]; then
 	if [ -n "${KANADE_INSTALL_FRESH_TOKEN:-}" ]; then
 		export KANADE_NATS_TOKEN="$KANADE_INSTALL_FRESH_TOKEN"
 	fi
+	if [ -n "${KANADE_INSTALL_FRESH_USER:-}${KANADE_INSTALL_FRESH_PASSWORD:-}" ]; then
+		nats_user="${KANADE_INSTALL_FRESH_USER:-}"
+		nats_pass="${KANADE_INSTALL_FRESH_PASSWORD:-}"
+	fi
+	if [ -n "${KANADE_INSTALL_FRESH_URL:-}" ]; then
+		export KANADE_NATS_URL="$KANADE_INSTALL_FRESH_URL"
+	fi
 	if [ -n "${KANADE_INSTALL_FRESH_COMMAND_KEYS:-}" ]; then
 		export KANADE_COMMAND_KEYS="$KANADE_INSTALL_FRESH_COMMAND_KEYS"
 	fi
 	if [ -n "${KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS:-}" ]; then
 		export KANADE_REQUIRE_SIGNED_COMMANDS="$KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS"
 	fi
+	unset KANADE_INSTALL_FRESH_USER KANADE_INSTALL_FRESH_PASSWORD KANADE_INSTALL_FRESH_URL
 	unset KANADE_INSTALL_FRESH_TOKEN KANADE_INSTALL_FRESH_COMMAND_KEYS KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS
 fi
 

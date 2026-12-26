@@ -101,10 +101,43 @@ if ($env:OS -eq 'Windows_NT') {
     $null = New-Item -ItemType Directory -Path $source
     try {
         $null = New-Item -ItemType File -Path (Join-Path $source 'kanade-agent.exe'), (Join-Path $source 'agent.toml')
-        function Get-CimInstance { [CmdletBinding()] param($ClassName, $Filter) }
-        function Get-Service { [CmdletBinding()] param($Name) throw 'Reached fresh installation' }
-        Expect-Refusal 'a legacy bundle with no installed service reaches normal installation' {
+        function Assert-InstallerMutexHeld {
+            # Mutex ownership is per thread; a probe on this thread could
+            # reenter the installer's mutex and give the wrong result.
+            $probe = [PowerShell]::Create()
+            try {
+                $null = $probe.AddScript({
+                    $mutex = [System.Threading.Mutex]::OpenExisting('Global\KanadeAgentInstaller')
+                    try {
+                        $acquired = $mutex.WaitOne(0)
+                        if ($acquired) { $mutex.ReleaseMutex() }
+                        -not $acquired
+                    } finally {
+                        $mutex.Dispose()
+                    }
+                })
+                $result = $probe.EndInvoke($probe.BeginInvoke())
+                if ($probe.HadErrors -or $result.Count -ne 1 -or -not $result[0]) {
+                    throw 'Service detection is not protected by the shared installer mutex.'
+                }
+            } finally {
+                $probe.Dispose()
+            }
+        }
+        function Get-CimInstance { [CmdletBinding()] param($ClassName, $Filter) Assert-InstallerMutexHeld }
+        function Get-Service {
+            [CmdletBinding()] param($Name)
+            Assert-InstallerMutexHeld
+            throw 'Reached fresh installation'
+        }
+        Expect-Refusal 'a legacy bundle holds the installer mutex through service detection and fresh fallback' {
             & $deploy -SourceDir $source -RepairBroker -BrokerEditorUnavailable
+        } 'Reached fresh installation'
+        Expect-Refusal 'standalone deployment holds the same mutex before it can stop a service' {
+            & $deploy -SourceDir $source
+        } 'Reached fresh installation'
+        Expect-Refusal 'standalone staging serializes with managed service detection too' {
+            & $deploy -SourceDir $source -NoStart
         } 'Reached fresh installation'
     } finally {
         Remove-Item Function:\Get-CimInstance, Function:\Get-Service

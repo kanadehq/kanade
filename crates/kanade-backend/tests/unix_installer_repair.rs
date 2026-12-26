@@ -31,6 +31,14 @@ fn run_fixture(script: &str) {
 }
 
 const FRESH_INSTALL_HELPER: &str = r#"
+check_killed_repair() {
+    touch "$ROOT/kill-after-edit"
+    status=0
+    run || status=$?
+    [ "$status" -eq 137 ]
+    [ ! -e "$ROOT/kill-after-edit" ]
+}
+
 check_concurrent_fresh_install() {
     setup=$1
     rm -f "$bundle/install-stage"
@@ -76,7 +84,7 @@ sed -e "s|/etc/kanade|$ROOT/etc/kanade|g" \
     -e "s|/usr/local|$ROOT/usr/local|g" \
     -e "s|/var/log/kanade|$ROOT/var/log/kanade|g" \
     -e "s|/var/lib/kanade-agent|$ROOT/var/lib/kanade-agent|g" \
-    -e "s|/var/run/kanade-agent-setup.lock|$ROOT/var/run/kanade-agent-setup.lock|g" \
+    -e "s|/var/run/kanade-agent-setup.flock|$ROOT/var/run/kanade-agent-setup.flock|g" \
     "$assets/setup-agent.sh" > "$bundle/setup-agent.sh"
 cp "$assets/kanade-agent.service" "$bundle/systemd/kanade-agent.service"
 cp "$bundle/systemd/kanade-agent.service" "$unit"
@@ -150,6 +158,12 @@ if grep -q 'nats://127.0.0.1:4222' "$2"; then
     sed "1s|.*|$target|" "$2" > "$2.new"
     mv "$2.new" "$2"
 fi
+marker="${0%/bundle/bin/*}/kill-after-edit"
+if [ -f "$marker" ]; then
+    rm "$marker"
+    exec 7>&-
+    kill -KILL "$PPID"
+fi
 SH
 cat > "$ROOT/fake/install" <<'SH'
 #!/bin/bash
@@ -190,17 +204,22 @@ if KANADE_REQUIRE_SIGNED_COMMANDS=1 run; then exit 1; fi
 [ ! -e "$ROOT/enabled-at-boot" ]
 cmp "$config" "$ROOT/config-before"
 
+check_killed_repair
+cmp "$config" "$ROOT/expected"
+[ ! -e "$ROOT/enabled-at-boot" ]
 rc=0
 TEST_FAIL_CHECK=yes run || rc=$?
 [ "$rc" -eq 4 ]
 [ "$(cat "$bundle/install-diagnostic")" = broker_auth_rejected ]
 cmp "$config" "$ROOT/expected"
-KANADE_INSTALL_FRESH_COMMAND_KEYS='invalid caller ring' KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS=1 run
+KANADE_INSTALL_FRESH_COMMAND_KEYS='invalid caller ring' KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS=1 \
+    KANADE_INSTALL_FRESH_USER=wrong KANADE_INSTALL_FRESH_PASSWORD=wrong \
+    KANADE_INSTALL_FRESH_URL='tls://ignored.example:4222' run
 cmp "$config" "$ROOT/expected"
 cmp "$installed" "$ROOT/installed-before"
 cmp "$credentials" "$ROOT/credentials-before"
 cmp "$unit" "$bundle/systemd/kanade-agent.service"
-printf 'edit\nrestart\ncheck\nedit\nrestart\ncheck\n' > "$ROOT/expected-events"
+printf 'edit\nedit\nrestart\ncheck\nedit\nrestart\ncheck\n' > "$ROOT/expected-events"
 cmp "$ROOT/etc/kanade/events" "$ROOT/expected-events"
 
 # A legacy bundle with an embedded token can still install on a fresh host
@@ -216,11 +235,18 @@ esac
 SH
 fresh_ring='[{"kid":"fresh key","public_key":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="}]'
 printf '%s\n' "$fresh_ring" > "$ROOT/expected-ring"
+if KANADE_NATS_USER= KANADE_NATS_PASSWORD= KANADE_INSTALL_FRESH_USER='caller user' \
+    run --repair-broker-unavailable > "$ROOT/refusal" 2>&1; then exit 1; fi
+grep -q 'must be set together' "$ROOT/refusal"
+[ ! -e "$installed" ]
 TEST_FRESH=yes KANADE_NATS_TOKEN='embedded token' KANADE_NATS_USER= KANADE_NATS_PASSWORD= \
+    KANADE_INSTALL_FRESH_USER='caller user' KANADE_INSTALL_FRESH_PASSWORD='caller password' \
+    KANADE_INSTALL_FRESH_URL='tls://override.example:4222' \
     KANADE_INSTALL_FRESH_COMMAND_KEYS="$fresh_ring" KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS=1 \
     check_concurrent_fresh_install setup-agent.sh
-printf 'KANADE_NATS_TOKEN=embedded token\n' > "$ROOT/expected-credentials"
+printf 'KANADE_NATS_TOKEN=embedded token\nKANADE_NATS_USER="caller user"\nKANADE_NATS_PASSWORD="caller password"\n' > "$ROOT/expected-credentials"
 cmp "$credentials" "$ROOT/expected-credentials"
+grep -Fx "nats_url = 'tls://override.example:4222'" "$config"
 cmp "$ROOT/etc/kanade/command-keys.json" "$ROOT/expected-ring"
 [ "$(cat "$ROOT/etc/kanade/require-signed-commands")" = 1 ]
 "#;
@@ -242,7 +268,7 @@ sed -e "s|/etc/kanade|$ROOT/etc/kanade|g" \
     -e "s|/Library/LaunchDaemons|$ROOT/Library/LaunchDaemons|g" \
     -e "s|/var/log/kanade|$ROOT/var/log/kanade|g" \
     -e "s|/var/lib/kanade-agent|$ROOT/var/lib/kanade-agent|g" \
-    -e "s|/var/run/kanade-agent-setup.lock|$ROOT/var/run/kanade-agent-setup.lock|g" \
+    -e "s|/var/run/kanade-agent-setup.flock|$ROOT/var/run/kanade-agent-setup.flock|g" \
     "$assets/setup-agent-macos.sh" > "$bundle/setup-agent-macos.sh"
 cp "$assets/com.kanade.agent.plist" "$bundle/launchd/com.kanade.agent.plist"
 cp "$bundle/launchd/com.kanade.agent.plist" "$plist"
@@ -274,7 +300,11 @@ case "$*" in
     'print system/com.kanade.agent') exit "${TEST_PRINT_STATUS:-113}" ;;
     "bootstrap system $ROOT/Library/LaunchDaemons/com.kanade.agent.plist")
         [ -f "$ROOT/enabled-at-boot" ] || exit 99
-        cmp "$ROOT/etc/kanade/agent.toml" "$ROOT/bundle/etc/agent.toml" || exit 99
+        if [ "${TEST_FRESH:-}" = yes ]; then
+            grep -Fxq "nats_url = 'tls://override.example:4222'" "$ROOT/etc/kanade/agent.toml" || exit 99
+        else
+            cmp "$ROOT/etc/kanade/agent.toml" "$ROOT/bundle/etc/agent.toml" || exit 99
+        fi
         printf 'bootstrap\n' >> "$ROOT/events" ;;
     'enable system/com.kanade.agent')
         touch "$ROOT/enabled-at-boot"
@@ -286,7 +316,7 @@ SH
 cat > "$ROOT/fake/xattr" <<'SH'
 #!/bin/sh
 [ "$*" = "-d com.apple.quarantine $ROOT/bundle/bin/kanade-agent" ] || exit 99
-rm "$ROOT/bundle/quarantine"
+rm -f "$ROOT/bundle/quarantine"
 printf 'prepare\n' >> "$ROOT/events"
 SH
 cat > "$installed" <<'SH'
@@ -310,7 +340,12 @@ case "$1" in
         printf 'validate\n' >> "$root/events" ;;
     --config) [ "$2" = "$root/etc/kanade/agent.toml" ] && [ "$3" = '--install-broker-from' ] || exit 99
         cp "$4" "$2"
-        printf 'edit\n' >> "$root/events" ;;
+        printf 'edit\n' >> "$root/events"
+        if [ -f "$root/kill-after-edit" ]; then
+            rm "$root/kill-after-edit"
+            exec 7>&-
+            kill -KILL "$PPID"
+        fi ;;
     *) exit 99 ;;
 esac
 SH
@@ -336,12 +371,17 @@ if run; then exit 1; fi
 [ ! -e "$ROOT/events" ]
 cmp "$config" "$ROOT/config-before"
 cp "$bundle/launchd/com.kanade.agent.plist" "$plist"
-KANADE_INSTALL_FRESH_COMMAND_KEYS='invalid caller ring' KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS=1 run
+check_killed_repair
+cmp "$config" "$bundle/etc/agent.toml"
+[ ! -e "$ROOT/enabled-at-boot" ]
+KANADE_INSTALL_FRESH_COMMAND_KEYS='invalid caller ring' KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS=1 \
+    KANADE_INSTALL_FRESH_USER=wrong KANADE_INSTALL_FRESH_PASSWORD=wrong \
+    KANADE_INSTALL_FRESH_URL='tls://ignored.example:4222' run
 cmp "$config" "$bundle/etc/agent.toml"
 cmp "$credentials" "$ROOT/credentials-before"
 cmp "$installed" "$ROOT/installed-before"
 cmp "$plist" "$bundle/launchd/com.kanade.agent.plist"
-printf 'prepare\nvalidate\nedit\nenable\nbootstrap\ncheck\n' > "$ROOT/expected-events"
+printf 'prepare\nvalidate\nedit\nprepare\nvalidate\nedit\nenable\nbootstrap\ncheck\n' > "$ROOT/expected-events"
 cmp "$ROOT/events" "$ROOT/expected-events"
 
 # A legacy release can still install and run its connection check on a fresh host.
@@ -369,14 +409,17 @@ cat > "$bundle/bin/kanade-agent" <<'SH'
 #!/bin/sh
 case "$1" in
     --check-command-keys) cmp "$2" "$ROOT/expected-ring" && echo 'fresh key' ;;
-    --check-connection) [ "$KANADE_NATS_TOKEN" = 'caller token' ] ;;
+    --check-connection) [ "$KANADE_NATS_TOKEN" = 'caller token' ] &&
+        [ "$KANADE_NATS_USER" = 'caller user' ] && [ "$KANADE_NATS_PASSWORD" = 'caller password' ] ;;
     *) exit 99 ;;
 esac
 SH
 chmod +x "$ROOT/fake/install" "$ROOT/fake/chown"
 fresh_ring='[{"kid":"fresh key","public_key":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="}]'
 printf '%s\n' "$fresh_ring" > "$ROOT/expected-ring"
-KANADE_NATS_TOKEN= KANADE_COMMAND_KEYS= KANADE_INSTALL_FRESH_TOKEN='caller token' \
+TEST_FRESH=yes KANADE_NATS_TOKEN= KANADE_COMMAND_KEYS= KANADE_INSTALL_FRESH_TOKEN='caller token' \
+    KANADE_INSTALL_FRESH_USER='caller user' KANADE_INSTALL_FRESH_PASSWORD='caller password' \
+    KANADE_INSTALL_FRESH_URL='tls://override.example:4222' \
     KANADE_INSTALL_FRESH_COMMAND_KEYS="$fresh_ring" KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS=1 \
     check_concurrent_fresh_install setup-agent-macos.sh
 cmp "$plist" "$bundle/launchd/com.kanade.agent.plist"

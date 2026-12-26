@@ -622,15 +622,15 @@ if (-not (Test-Path $configSrc)) {
 $installerMutex = $null
 $ownsInstallerMutex = $false
 try {
-if ($RepairBroker) {
-    $installerMutex = [System.Threading.Mutex]::new($false, 'Global\KanadeAgentInstaller')
-    try {
-        $ownsInstallerMutex = $installerMutex.WaitOne([TimeSpan]::FromSeconds(30))
-    } catch [System.Threading.AbandonedMutexException] {
-        $ownsInstallerMutex = $true
-    }
-    if (-not $ownsInstallerMutex) { throw 'Another Kanade agent installer is running.' }
+$installerMutex = [System.Threading.Mutex]::new($false, 'Global\KanadeAgentInstaller')
+try {
+    $ownsInstallerMutex = $installerMutex.WaitOne([TimeSpan]::FromSeconds(30))
+} catch [System.Threading.AbandonedMutexException] {
+    $ownsInstallerMutex = $true
+}
+if (-not $ownsInstallerMutex) { throw 'Another Kanade agent installer is running.' }
 
+if ($RepairBroker) {
     if (-not $NoStart) {
         if ($ServiceName -ne 'KanadeAgent' -or $ForceConfig -or $Recreate) {
             throw 'Broker repair requires the default service and cannot be combined with -ForceConfig or -Recreate.'

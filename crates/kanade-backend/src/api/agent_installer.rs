@@ -58,8 +58,8 @@
 //!     `KANADE_COMMAND_KEYS` when this backend signs commands and
 //!     `KANADE_REQUIRE_SIGNED_COMMANDS=1` when the require-signed-commands
 //!     setting is on and there is a key to back it, then
-//!     `exec ./setup-agent.sh --repair-broker`. `KANADE_NATS_URL` is deliberately NOT
-//!     exported — the baked agent.toml already carries it.
+//!     `exec ./setup-agent.sh --repair-broker`. Caller overrides, including
+//!     `KANADE_NATS_URL`, are passed separately for fresh installs only.
 //!   * `README.txt` — extract + `sudo ./install.sh` instructions, with
 //!     the same command-signing / enforcement note the Windows ZIP carries.
 //!
@@ -1244,13 +1244,10 @@ fn sh_quote(value: &str) -> String {
 /// the backend's settings — plus, when this backend signs commands, its
 /// command-signing public key as `KANADE_COMMAND_KEYS` and (when the
 /// require-signed-commands setting is on) `KANADE_REQUIRE_SIGNED_COMMANDS=1` —
-/// and hands over. Caller token and signing settings are kept as fallbacks
-/// for fresh installs only, and only for values not provisioned by the wrapper.
-/// `KANADE_NATS_URL` is
-/// deliberately NOT exported: the baked `etc/agent.toml` already carries
-/// it, and both setup scripts only rewrite the url when the env var is
-/// set — leaving it unset keeps the "preserve an existing deployment's
-/// broker on redeploy" logic intact.
+/// and hands over. Caller credentials and signing settings are fallbacks
+/// only for fresh installs and only when not provisioned by the wrapper.
+/// An explicit caller broker URL may override the baked config on a fresh
+/// install; managed repair always uses the baked URL.
 fn render_install_sh(
     nats_token: Option<&str>,
     user_pair: Option<&NatsUserPair>,
@@ -1273,6 +1270,13 @@ fn render_install_sh(
     } else {
         s.push_str("unset KANADE_INSTALL_FRESH_TOKEN\n");
     }
+    if user_pair.is_none() {
+        s.push_str("export KANADE_INSTALL_FRESH_USER=\"${KANADE_NATS_USER:-}\"\n");
+        s.push_str("export KANADE_INSTALL_FRESH_PASSWORD=\"${KANADE_NATS_PASSWORD:-}\"\n");
+    } else {
+        s.push_str("unset KANADE_INSTALL_FRESH_USER KANADE_INSTALL_FRESH_PASSWORD\n");
+    }
+    s.push_str("export KANADE_INSTALL_FRESH_URL=\"${KANADE_NATS_URL:-}\"\n");
     if command_keys.is_none() {
         s.push_str("export KANADE_INSTALL_FRESH_COMMAND_KEYS=\"${KANADE_COMMAND_KEYS:-}\"\n");
     } else {
@@ -2806,8 +2810,7 @@ function Start-Process {
              unset KANADE_NATS_URL KANADE_COMMAND_KEYS KANADE_REQUIRE_SIGNED_COMMANDS\n"
         ));
         assert!(with.ends_with("exec ./setup-agent.sh --repair-broker\n"));
-        // No url export — the baked agent.toml carries it (setup-agent.sh
-        // only overrides when KANADE_NATS_URL is set).
+        // The direct broker override stays unset until setup confirms a fresh install.
         assert!(!with.contains("export KANADE_NATS_URL="));
         // LF only.
         assert!(!with.contains('\r'));
@@ -3109,6 +3112,7 @@ function Start-Process {
             "a systemd service",
             true,
         );
+        assert!(out.contains("unset KANADE_INSTALL_FRESH_USER KANADE_INSTALL_FRESH_PASSWORD\n"));
         assert!(out.contains(
             "export KANADE_NATS_TOKEN='tok'\n\
              export KANADE_NATS_USER='svc agent'\n\
@@ -3136,6 +3140,9 @@ function Start-Process {
              set -eu\n\
              cd \"$(dirname \"$0\")\"\n\
              unset KANADE_INSTALL_FRESH_TOKEN\n\
+             export KANADE_INSTALL_FRESH_USER=\"${KANADE_NATS_USER:-}\"\n\
+             export KANADE_INSTALL_FRESH_PASSWORD=\"${KANADE_NATS_PASSWORD:-}\"\n\
+             export KANADE_INSTALL_FRESH_URL=\"${KANADE_NATS_URL:-}\"\n\
              unset KANADE_INSTALL_FRESH_COMMAND_KEYS\n\
              unset KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS\n\
              unset KANADE_NATS_TOKEN KANADE_NATS_USER KANADE_NATS_PASSWORD\n\
