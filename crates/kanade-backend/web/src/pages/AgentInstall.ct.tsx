@@ -15,25 +15,46 @@ const attempts = Array.from({ length: 8 }, (_, index) => ({
 async function setup(page: Page, role: 'operator' | 'viewer') {
   await page.evaluate(() => localStorage.setItem('kanade_token', 'installer-test-token'));
   let allowedFeatures = ['agent-install'];
-  await page.route('**/api/auth/me', (route) => route.fulfill({
-    json: { username: 'installer', role, must_change_pw: false, mfa_enabled: false, allowed_features: allowedFeatures },
-  }));
-  await page.route('**/api/command-signing', (route) => route.fulfill({ json: {} }));
   const historyRequests: string[] = [];
-  await page.route(/\/api\/agents\/install-attempts(?:\/[^/?]+)?$/, (route) => {
-    const path = new URL(route.request().url()).pathname;
-    historyRequests.push(path);
-    if (path === attemptsPath) return route.fulfill({ json: attempts });
-    const stage = path.endsWith(attempts[0].id) ? 'complete' : 'download';
-    return route.fulfill({ json: [{ seq: 1, stage, outcome: 'succeeded', exit_code: 0, received_at: 1793400000 }] });
+  const unexpectedRequests: string[] = [];
+  await page.route('**/api/**', (route) => {
+    const request = route.request();
+    const { pathname, searchParams } = new URL(request.url());
+    const method = request.method();
+    if (pathname === attemptsPath || pathname.startsWith(`${attemptsPath}/`)) {
+      historyRequests.push(pathname);
+    }
+    if (method === 'GET') {
+      if (pathname === '/api/auth/me') {
+        return route.fulfill({
+          json: { username: 'installer', role, must_change_pw: false, mfa_enabled: false, allowed_features: allowedFeatures },
+        });
+      }
+      if (pathname === '/api/command-signing') return route.fulfill({ json: {} });
+      if (pathname === attemptsPath) return route.fulfill({ json: attempts });
+      const attemptIndex = attempts.findIndex(({ id }) => pathname === `${attemptsPath}/${id}`);
+      if (attemptIndex !== -1) {
+        const stage = attemptIndex === 0 ? 'complete' : 'download';
+        return route.fulfill({ json: [{ seq: 1, stage, outcome: 'succeeded', exit_code: 0, received_at: 1793400000 }] });
+      }
+      if (role === 'viewer' && pathname === '/api/agents/installer' &&
+          searchParams.get('os') === 'linux' && searchParams.get('arch') === 'aarch64') {
+        return route.fulfill({
+          headers: { 'Content-Disposition': 'attachment; filename="installer-linux-aarch64.tar.gz"' },
+          body: 'installer fixture',
+        });
+      }
+    }
+    unexpectedRequests.push(`${method} ${pathname}${searchParams.size ? `?${searchParams}` : ''}`);
+    return route.fulfill({ status: 404 });
   });
-  return { historyRequests, setFeatures: (features: string[]) => { allowedFeatures = features; } };
+  return { historyRequests, unexpectedRequests, setFeatures: (features: string[]) => { allowedFeatures = features; } };
 }
 
 test('installation stays above the fold until an operator opens records', async ({ mount, page }) => {
-  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.setViewportSize({ width: 1280, height: 640 });
   await page.clock.install();
-  const { historyRequests, setFeatures } = await setup(page, 'operator');
+  const { historyRequests, unexpectedRequests, setFeatures } = await setup(page, 'operator');
   const component = await mount(<AgentInstallHost />);
   const tabs = component.getByRole('tablist', { name: 'Agent install sections' });
   const installTab = tabs.getByRole('tab', { name: 'Install', exact: true });
@@ -41,7 +62,9 @@ test('installation stays above the fold until an operator opens records', async 
   const instructions = component.getByText('How to install', { exact: true });
 
   await expect(installTab).toHaveAttribute('aria-selected', 'true');
-  await expect(instructions).toBeInViewport();
+  await expect(instructions).toBeInViewport({ ratio: 1 });
+  await expect(component.getByRole('tabpanel', { name: 'Install', exact: true })
+    .locator('ol > li').first()).toBeInViewport({ ratio: 1 });
   await expect(component.getByText('Installation logs', { exact: true })).toHaveCount(0);
   await component.getByRole('button', { name: 'Linux', exact: true }).click();
   await component.getByLabel('Architecture').selectOption('aarch64');
@@ -83,15 +106,12 @@ test('installation stays above the fold until an operator opens records', async 
   setFeatures(['agent-install']);
   await component.getByRole('button', { name: 'Refresh identity' }).click();
   await expect(installTab).toHaveAttribute('aria-selected', 'true');
+  expect(unexpectedRequests).toEqual([]);
 });
 
 test('installer-only viewers can download and copy without access to records', async ({ mount, page, context }) => {
-  const { historyRequests } = await setup(page, 'viewer');
+  const { historyRequests, unexpectedRequests } = await setup(page, 'viewer');
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-  await page.route('**/api/agents/installer?os=linux&arch=aarch64', (route) => route.fulfill({
-    headers: { 'Content-Disposition': 'attachment; filename="installer-linux-aarch64.tar.gz"' },
-    body: 'installer fixture',
-  }));
   const component = await mount(<AgentInstallHost />);
   await expect(component.getByLabel('Resolved role')).toHaveText('viewer');
   await expect(component.getByRole('tablist')).toHaveCount(0);
@@ -109,4 +129,5 @@ test('installer-only viewers can download and copy without access to records', a
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain('/api/agents/installer.sh');
   await expect(component.getByText('Installation logs', { exact: true })).toHaveCount(0);
   expect(historyRequests).toEqual([]);
+  expect(unexpectedRequests).toEqual([]);
 });
