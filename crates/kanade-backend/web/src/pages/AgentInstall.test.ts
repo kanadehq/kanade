@@ -87,9 +87,9 @@ describe('oneLiner', () => {
     );
   });
 
-  for (const shell of ['bash', 'fish']) {
+  for (const shell of ['bash', 'zsh']) {
     test.skipIf(process.platform === 'win32' || !Bun.which(shell))(`${shell}: reject truncation and preserve installer results`, async () => {
-      const token = `we'ird"\\tok`;
+      const token = `we'ird"\\kanade-auth-fixture`;
       let script = '#!/bin/sh\n';
       let request = '';
       const server = createServer(socket => {
@@ -103,17 +103,17 @@ describe('oneLiner', () => {
       try {
         const address = server.address();
         if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
-        const command = oneLiner('linux', `http://127.0.0.1:${address.port}`, token);
+        const command = oneLiner(shell === 'zsh' ? 'macos' : 'linux', `http://127.0.0.1:${address.port}`, token);
         // Enable xtrace in the launcher, not in the shell pasting the command.
         const caller = shell === 'bash'
-          ? `bash() { env SHELLOPTS="$SHELLOPTS:xtrace" bash "$@"; }; export -nf bash; ${command}`
+          ? `bash() { ! env | grep -v '^BASH_FUNC_' | grep -Fq 'kanade-auth-fixture' || return 93; env SHELLOPTS="$SHELLOPTS:xtrace" bash "$@"; }; export -nf bash; ${command}`
           : command;
-        const run = async () => {
+        const run = async (suffix = '') => {
           const child = Bun.spawn(
             [
               'bash', '-c',
-              'clean_env() { ! env | grep -Eq "^(KANADE_INSTALL_AUTH|install_auth|script)="; }; curl() { clean_env || return 91; command curl "$@"; }; sudo() { clean_env || return 92; echo invoked-sudo; "$@"; }; export -f clean_env curl sudo; export install_auth=unrelated script=unrelated; set -a; export SHELLOPTS; exec "$@"',
-              'test', shell, '-c', caller,
+              'clean_env() { ! env | grep -E "^[^=]+=.*kanade-auth-fixture|^script=" | grep -qv "^BASH_FUNC_"; }; curl() { clean_env || return 91; command curl "$@"; }; sudo() { clean_env || return 92; echo invoked-sudo; "$@"; }; export -f clean_env curl sudo; export script=unrelated; set -a; export SHELLOPTS; exec "$@"',
+              'test', shell, '-c', caller + suffix,
             ],
             { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
           );
@@ -143,6 +143,10 @@ describe('oneLiner', () => {
         const [installCode, , installErr] = await run();
         expect(installCode).toBe(37);
         expect(installErr).toContain('exited with code 37');
+        if (process.platform === 'linux' && shell === 'bash') {
+          const [closedOutputCode] = await run(' 2>/dev/full');
+          expect(closedOutputCode).toBe(37);
+        }
       } finally {
         server.close();
       }

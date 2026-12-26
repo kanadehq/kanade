@@ -66,24 +66,22 @@ export function installerUrl(os: InstallerOs, arch: InstallerArch): string {
 // so the shape is unit-testable.
 export function oneLiner(os: InstallerOs, origin: string, token: string): string {
   if (os !== 'windows') {
-    // Give only the Bash launcher the credential in its environment, not
-    // argv. Leave its stdin alone so it can use the caller's terminal.
-    // Octal escapes keep the assignment literal in both fish and POSIX shells.
-    const quoted = token.replace(/[\\'"]/g, c =>
-      c === '\\' ? '\\0134\\0134' : c === '"' ? '\\0134\\0042' : '\\0047',
-    );
+    // The shell builtin feeds curl's configuration through stdin, so neither
+    // credentials nor the downloaded script enter process arguments or environments.
+    const quoted = token.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/'/g, `'\\''`);
     // A close-delimited HTTP response can end early without curl failing.
     // Require the final line added by the installer endpoint before invoking sudo.
     const install = [
-      'set +x +a; unset install_auth script; install_auth=$KANADE_INSTALL_AUTH; unset KANADE_INSTALL_AUTH;',
-      'if script=$(printf "header = \\"Authorization: Bearer %b\\"\\n" "$install_auth" | curl -fsSL -K - "$1") && [[ "$script" == *"$(printf "\\n# kanade-installer-complete")" ]]; then',
-      'code=0; printf "%s\\n" "$script" | sudo bash || code=$?;',
-      'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2; fi;',
-      'else code=$?; printf "FAILED: Could not download the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code %s).\\n" "$code" >&2; fi;',
-      'if [ -t 0 ] && read -r terminal state < <(ps -o tty= -o stat= -p "$$") && [[ "$state" == *+* && "$(tty)" == "/dev/$terminal" ]] && { printf "Press Enter to finish: " >/dev/tty; } 2>/dev/null; then IFS= read -r _ || :; fi;',
+      'set +x +a; unset script;',
+      'if script=$(curl -fsSL -K - "$1" 3<&-) && [[ "$script" == *"$(printf "\\n# kanade-installer-complete")" ]]; then',
+      'code=0; printf "%s\\n" "$script" | sudo bash 3<&- || code=$?;',
+      'if [ "$code" -ne 0 ]; then printf "FAILED: Kanade agent installer exited with code %s.\\n" "$code" >&2 || :; fi;',
+      'else code=$?; printf "FAILED: Could not download the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code %s).\\n" "$code" >&2 || :; fi;',
+      'if [ -t 3 ] && read -r terminal state < <(ps -o tty= -o stat= -p "$$") && [[ "$state" == *+* && "$(tty <&3)" == "/dev/$terminal" ]] && { printf "Press Enter to finish: " >/dev/tty; } 2>/dev/null; then IFS= read -r _ <&3 || :; fi;',
       'exit "$code"',
     ].join(' ');
-    return `KANADE_INSTALL_AUTH='${quoted}' bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh'`;
+    // Save the original terminal separately from the credential and script pipes.
+    return `( if [ -t 0 ]; then exec 3<&0; else exec 3</dev/null; fi; printf 'header = "Authorization: Bearer %s"\\n' '${quoted}' | bash -c '${install}' kanade-install '${origin}/api/agents/installer.sh' )`;
   }
   const quoted = token.replace(/'/g, "''");
   const errorAction = '-ErrorAction Ignore';
@@ -95,7 +93,7 @@ export function oneLiner(os: InstallerOs, origin: string, token: string): string
     "catch { Write-Host 'FAILED: Could not download or run the Kanade agent installer. Check the backend connection and sign-in, then copy a fresh command (exit code 1).' -ForegroundColor Red }",
     // Console input can be attached even in -NonInteractive mode. Other hosts
     // can also reject Read-Host, so a refused pause must not mask the result.
-    "finally { $global:LASTEXITCODE = $result.ExitCode; if (-not $unattended -and -not [Console]::IsInputRedirected) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch [System.Management.Automation.PSInvalidOperationException], [System.NotSupportedException] {} } };",
+    "finally { $global:LASTEXITCODE = $result.ExitCode; if (-not $unattended -and -not [Console]::IsInputRedirected) { try { $null = Read-Host 'Press Enter to finish' -ErrorAction Stop } catch {} } };",
     // Mark $? false without raising a terminating native error in the caller.
     `if ($result.ExitCode -ne 0) { $PSCmdlet.WriteError([System.Management.Automation.ErrorRecord]::new([Exception]::new('Kanade agent installer failed.'), 'KanadeInstallerFailed', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)) } } ${errorAction}`,
   ].join(' ');

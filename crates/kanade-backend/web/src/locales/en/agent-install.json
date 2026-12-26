@@ -127,8 +127,8 @@
   "oneLiner": {
     "label": {
       "windows": "…or paste this one-liner in PowerShell on the target PC",
-      "linux": "…or run this one-liner in a shell on the target host",
-      "macos": "…or run this one-liner in Terminal on the target Mac"
+      "linux": "…or paste this one-liner into Bash or Zsh on the target host",
+      "macos": "…or paste this one-liner into Bash or Zsh on the target Mac"
     },
     "hint": {
       "windows": "No admin rights needed to start. Approve the UAC prompt, then check the result in the original PowerShell window before pressing Enter.",

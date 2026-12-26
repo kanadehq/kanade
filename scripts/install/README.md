@@ -90,7 +90,8 @@ a separate download failure; no attempt ID may be available. In PowerShell,
 the command leaves the caller open and sets `$LASTEXITCODE` to the installer
 status. For unattended automation, append `; exit $LASTEXITCODE` to return
 that exact status rather than PowerShell's generic command failure code.
-Turn off shell tracing and terminal recording before pasting a command:
+On Linux and macOS, paste the one-liner in Bash or Zsh. From other shells,
+start Bash first. Turn off shell tracing and terminal recording before pasting:
 the caller sees the token in the paste before the installer runs.
 
 The console prints the attempt ID at startup. On failure it also prints the

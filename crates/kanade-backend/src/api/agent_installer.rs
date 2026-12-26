@@ -1427,6 +1427,7 @@ mod tests {
             (0, 2, 0, 0, 2, "extract"),
             (0, 0, 37, 0, 37, "install"),
             (0, 0, 37, 7, 37, "install"),
+            (0, 0, 38, 7, 38, "install"),
             (22, 0, 0, 7, 22, "download"),
             (99, 0, 0, 7, 1, "platform"),
             (98, 0, 0, 7, 31, "temporary_directory"),
@@ -1452,7 +1453,7 @@ mod tests {
                 ),
                 (
                     "tar",
-                    "#!/bin/sh\n[ \"$EXTRACT_RC\" -eq 0 ] || exit \"$EXTRACT_RC\"\nprintf 'exit %s\\n' \"$INSTALL_RC\" > \"$TEST_TMP/install.sh\"\n",
+                    "#!/bin/sh\n[ \"$EXTRACT_RC\" -eq 0 ] || exit \"$EXTRACT_RC\"\nif [ \"$INSTALL_RC\" -eq 38 ]; then\n  mv \"$TEST_TMP/progress.jsonl\" \"$TEST_TMP/earlier.jsonl\"\n  mkdir \"$TEST_TMP/progress.jsonl\"\nfi\nprintf 'exit %s\\n' \"$INSTALL_RC\" > \"$TEST_TMP/install.sh\"\n",
                 ),
             ] {
                 let p = bin.join(name);
@@ -1522,17 +1523,18 @@ mod tests {
                 );
                 assert!(error.contains(&format!("exit code {expected}.")), "{error}");
                 assert!(!error.contains("secret"), "{error}");
-                if matches!(stage, "platform" | "temporary_directory") {
+                if matches!(stage, "platform" | "temporary_directory") || install == 38 {
                     let event = error
                         .lines()
                         .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                        .expect("early failures retain a structured local event on stderr");
+                        .expect("failures without a durable final event fall back to stderr");
                     assert_eq!(event["stage"], stage);
                     assert_eq!(event["exit_code"], expected);
                 }
             }
             if stage != "platform"
                 && stage != "temporary_directory"
+                && install != 38
                 && (expected != 0 || upload != 0)
             {
                 let local = fs::read_to_string(tmp.join("progress.jsonl")).unwrap();
