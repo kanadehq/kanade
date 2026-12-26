@@ -70,7 +70,7 @@ async fn does_not_publish_visible_state_until_directory_sync_succeeds() {
     );
     let current = confirmed(&client).await;
     assert_eq!(current.revision, 1);
-    assert_eq!(&current.payload[..], first.canonical_bytes.as_slice());
+    assert_eq!(current.payload(), first.canonical_bytes.as_slice());
 
     // Simulate reopening after a crash that loses the unsynced rename. This
     // only models the old-record outcome; it is not a physical power-loss test.
@@ -104,7 +104,7 @@ async fn does_not_publish_visible_state_until_directory_sync_succeeds() {
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     let current = confirmed(&client).await;
     assert_eq!(current.revision, 1);
-    assert_eq!(current.payload.as_ref(), first.canonical_bytes);
+    assert_eq!(current.payload(), first.canonical_bytes);
     let advanced = run(&client, false, async || reopened.snapshot().await)
         .await
         .unwrap();
@@ -112,5 +112,5 @@ async fn does_not_publish_visible_state_until_directory_sync_succeeds() {
     assert_eq!(advanced.revision, 2);
     let current = confirmed(&client).await;
     assert_eq!(current.revision, advanced.revision);
-    assert_eq!(&current.payload[..], second.canonical_bytes.as_slice());
+    assert_eq!(current.payload(), second.canonical_bytes.as_slice());
 }

@@ -23,6 +23,8 @@ mod output_cap;
 mod ping;
 mod process;
 mod process_perf;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod publisher_trust_sync;
 mod release_metadata;
 mod self_update;
 
@@ -734,7 +736,6 @@ pub(crate) async fn run_agent() -> Result<()> {
 
     info!(
         pc_id = %cfg.agent.id,
-        nats_url = %cfg.agent.nats_url,
         version = AGENT_VERSION,
         log_path = %cfg.log.path,
         log_keep_days = cfg.log.keep_days,
@@ -1177,6 +1178,14 @@ pub(crate) async fn run_agent() -> Result<()> {
         check_sink.clone(),
     );
 
+    let sync_dir = publisher_trust_sync_dir(&cfg);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let trust_sync = sync_dir.map(|dir| {
+        publisher_trust_sync::spawn(cfg.agent.nats_url.clone(), dir, staleness_tracker.clone())
+    });
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = sync_dir;
+
     let loops = async {
         tokio::join!(
             commands::command_loop(
@@ -1206,13 +1215,18 @@ pub(crate) async fn run_agent() -> Result<()> {
     // everything else keeps the pre-KLP-on-Unix behaviour below.
     #[cfg(unix)]
     {
-        tokio::select! {
-            _ = loops => {}
-            _ = shutdown_signal() => {
-                info!("shutdown signal received; stopping");
-                drop(klp_server);
-                return Ok(());
-            }
+        let stopping = tokio::select! {
+            _ = loops => false,
+            _ = shutdown_signal() => true,
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(worker) = trust_sync {
+            worker.shutdown().await;
+        }
+        if stopping {
+            info!("shutdown signal received; stopping");
+            drop(klp_server);
+            return Ok(());
         }
     }
     #[cfg(not(unix))]
@@ -1230,6 +1244,76 @@ pub(crate) async fn run_agent() -> Result<()> {
     anyhow::bail!(
         "command subscriptions ended — NATS client closed; exiting for a supervised restart"
     )
+}
+
+fn publisher_trust_sync_dir(cfg: &kanade_shared::config::AgentConfig) -> Option<PathBuf> {
+    let Ok(section) = &cfg.publisher_trust_sync else {
+        tracing::warn!(reason = "invalid_settings", "publisher trust sync disabled");
+        return None;
+    };
+    if !section.enabled {
+        return None;
+    }
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        tracing::warn!(
+            reason = "unsupported_platform",
+            "publisher trust sync disabled"
+        );
+        return None;
+    }
+    match &section.store_dir {
+        Some(dir) if dir.is_absolute() => Some(dir.clone()),
+        _ => {
+            tracing::warn!(
+                reason = "absolute_path_required",
+                "publisher trust sync disabled"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod publisher_trust_sync_startup_tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_supported_absolute_store_starts_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("unprovisioned");
+        let cfg = temp.path().join("agent.toml");
+        for (fields, eligible) in [
+            (String::new(), false),
+            (
+                format!("enabled = false\nstore_dir = '{}'", path.display()),
+                false,
+            ),
+            (format!("store_dir = '{}'", path.display()), false),
+            ("enabled = true".into(), false),
+            ("enabled = true\nstore_dir = 'relative'".into(), false),
+            ("enabled = 'invalid'".into(), false),
+            (
+                format!("enabled = true\nstore_dir = '{}'", path.display()),
+                cfg!(any(target_os = "linux", target_os = "macos")),
+            ),
+        ] {
+            let section = if fields.is_empty() {
+                fields
+            } else {
+                format!("[publisher_trust_sync]\n{fields}\n")
+            };
+            std::fs::write(
+                &cfg,
+                format!(
+                    "[agent]\nid = 'test'\nnats_url = 'nats://localhost'\n[log]\npath = 'test.log'\nlevel = 'info'\n{section}"
+                ),
+            )
+            .unwrap();
+            let config = load_agent_config(&cfg).unwrap();
+            assert_eq!(publisher_trust_sync_dir(&config).is_some(), eligible);
+            assert!(!path.exists());
+        }
+    }
 }
 
 /// Resolves on SIGTERM or SIGINT.

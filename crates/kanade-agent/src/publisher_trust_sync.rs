@@ -1,0 +1,167 @@
+//! Read-only broker delivery into an independently provisioned local trust store.
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use async_nats::Client;
+use kanade_shared::{
+    nats_client::{NatsRole, connect_role_user_once},
+    publisher_trust::{ApplyOutcome, PublisherTrustStore, SynchronizationCommit, TrustError},
+    publisher_trust_broker::{StreamEpoch, read_current},
+};
+use tokio::{sync::watch, task::JoinHandle};
+
+use crate::staleness::Tracker;
+
+const NETWORK_BUDGET: Duration = Duration::from_secs(5);
+
+pub(crate) struct Worker {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Worker {
+    pub(crate) async fn shutdown(self) {
+        self.stop.send_replace(true);
+        if self.task.await.is_err() {
+            tracing::error!(result = "worker_failed", "publisher trust sync stopped");
+        }
+    }
+}
+
+pub(crate) fn spawn(url: String, dir: PathBuf, tracker: Tracker) -> Worker {
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let store = Arc::new(PublisherTrustStore::open_system(dir));
+        run(store, tracker, rx, || {
+            connect_role_user_once(NatsRole::Agent, &url, |_| std::future::ready(()))
+        })
+        .await;
+    });
+    Worker { stop, task }
+}
+
+fn stopped(stop: &watch::Receiver<bool>) -> bool {
+    *stop.borrow() || stop.has_changed().is_err()
+}
+
+// Do not cancel a blocking task once submitted. Even if a stop arrives during
+// fsync/rename, shutdown joins this cycle before relinquishing the store.
+async fn local<T: Send + 'static>(
+    store: &Arc<PublisherTrustStore>,
+    stop: &watch::Receiver<bool>,
+    f: impl FnOnce(&PublisherTrustStore) -> Result<T, TrustError> + Send + 'static,
+) -> Result<T, &'static str> {
+    let store = Arc::clone(store);
+    let stop = stop.clone();
+    tokio::task::spawn_blocking(move || {
+        if stopped(&stop) {
+            return Err("stopped");
+        }
+        f(&store).map_err(|err| match err {
+            TrustError::NoRoot => "no_pin",
+            TrustError::NoState => "no_baseline",
+            TrustError::Broken(_) => "invalid_store",
+            TrustError::Storage(_) => "storage_unconfirmed",
+            TrustError::Rollback(_) => "rollback",
+            TrustError::Conflict(_) => "conflict",
+            TrustError::RootMismatch => "root_mismatch",
+            TrustError::SignatureInvalid => "invalid_signature",
+            TrustError::ClockUncertain(_) => "clock_uncertain",
+            TrustError::Expired => "expired",
+            TrustError::NotYetValid(_) => "not_yet_valid",
+            _ => "invalid_state",
+        })
+    })
+    .await
+    .map_err(|_| "local_task_failed")?
+}
+
+#[derive(Default)]
+struct Session {
+    client: Option<Client>,
+    epoch: StreamEpoch,
+}
+
+async fn cycle<Fut: Future<Output = anyhow::Result<Client>>>(
+    store: &Arc<PublisherTrustStore>,
+    stop: &mut watch::Receiver<bool>,
+    session: &mut Session,
+    connect: &impl Fn() -> Fut,
+) -> Result<SynchronizationCommit, &'static str> {
+    if let Err(reason) = local(store, stop, PublisherTrustStore::synchronization_ready).await {
+        session.client = None;
+        return Err(reason);
+    }
+    if stopped(stop) {
+        return Err("stopped");
+    }
+    let current = tokio::select! {
+        biased;
+        _ = stop.changed() => return Err("stopped"),
+        result = tokio::time::timeout(NETWORK_BUDGET, async {
+            if !session.client.as_ref().is_some_and(|c| c.connection_state() == async_nats::connection::State::Connected) {
+                session.client = Some(connect().await.map_err(|_| "role_connection_failed")?);
+            }
+            let client = session.client.as_ref().expect("connected role client");
+            read_current(client, &mut session.epoch).await.map_err(|_| "broker_read_rejected")?.1.ok_or("no_current")
+        }) => result.unwrap_or(Err("network_timeout")),
+    };
+    let current = current.inspect_err(|_| session.client = None)?;
+    let revision = current.revision;
+    tracing::info!(revision, result = "fetched", "publisher trust sync");
+    let commit = local(store, stop, move |s| {
+        s.apply_synchronized(current.payload())
+    })
+    .await?;
+    tracing::info!(
+        revision,
+        result = match commit.outcome {
+            ApplyOutcome::Advanced => "durable_advanced",
+            ApplyOutcome::Unchanged => "durable_unchanged",
+        },
+        root = commit.root_key_id.as_str(), trust_set = %commit.trust_set_id,
+        sequence = commit.sequence, digest = %commit.digest, not_after = commit.not_after,
+        "publisher trust sync"
+    );
+    Ok(commit)
+}
+
+async fn run<Fut: Future<Output = anyhow::Result<Client>>>(
+    store: Arc<PublisherTrustStore>,
+    tracker: Tracker,
+    mut stop: watch::Receiver<bool>,
+    connect: impl Fn() -> Fut,
+) {
+    let mut session = Session::default();
+    let mut ceiling = 4;
+    while !stopped(&stop) {
+        let delay = match cycle(&store, &mut stop, &mut session, &connect).await {
+            Ok(_) => {
+                ceiling = 4;
+                Duration::from_secs(rand::random_range(25..=35))
+            }
+            Err("stopped") => break,
+            Err(reason) => {
+                tracing::warn!(result = reason, "publisher trust sync");
+                let delay = Duration::from_secs(rand::random_range(ceiling / 2..=ceiling));
+                ceiling = (ceiling * 2).min(60);
+                delay
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            _ = tracker.wait_connected() => {
+                ceiling = 4;
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(rand::random_range(0..=1000))) => {},
+                }
+            }
+            _ = tokio::time::sleep(delay) => {},
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

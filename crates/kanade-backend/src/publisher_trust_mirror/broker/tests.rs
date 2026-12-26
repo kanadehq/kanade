@@ -1,9 +1,10 @@
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use async_nats::jetstream::stream::{Config, Stream};
+use async_nats::jetstream::stream::{Config, DiscardPolicy, Info, StorageType, Stream};
 use kanade_shared::package_manifest::PublisherSigningKey;
 use kanade_shared::publisher_trust::{TrustStateClaims, sign_trust_state};
+use kanade_shared::publisher_trust_broker::{Current, MAX_MESSAGE_BYTES};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -258,7 +259,7 @@ async fn explicit_initialization_and_equal_current_never_rewrite() {
     );
     let current = confirmed(&client).await;
     assert_eq!(current.revision, 1);
-    assert_eq!(current.payload.as_ref(), initial.snapshot.canonical_bytes);
+    assert_eq!(current.payload(), initial.snapshot.canonical_bytes);
 }
 
 #[tokio::test]
@@ -445,7 +446,7 @@ async fn stream_recreation_is_refused_across_failed_cycles_and_reconnect() {
             );
             let current = confirmed(client).await;
             assert_eq!(current.revision, revision);
-            assert_eq!(current.payload.as_ref(), lower);
+            assert_eq!(current.payload(), lower);
         }
         js.delete_stream(STREAM).await.unwrap();
     }
@@ -572,7 +573,7 @@ async fn a_lost_ack_is_confirmed_by_reading_the_real_broker() {
             assert_eq!(updated.revision, 2);
             assert_eq!(calls.load(Ordering::Relaxed), 3);
             assert_eq!(dropped.load(Ordering::Relaxed), 2);
-            assert_eq!(confirmed(&client).await.payload.as_ref(), updated.snapshot.canonical_bytes);
+            assert_eq!(confirmed(&client).await.payload(), updated.snapshot.canonical_bytes);
         } => {}
         result = intercept_publish_acks(&listener, server_port, async |_| {
             dropped.fetch_add(1, Ordering::Relaxed);

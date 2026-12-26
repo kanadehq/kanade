@@ -131,11 +131,18 @@ jobs:
           projector::nats_conns::tests::publisher_trust_dedicated_user_preserves_backend_auth_audit
           --ignored
 
+      - name: Agent publisher trust coverage (real NATS)
+        if: runner.os == 'Linux'
+        run: >-
+          cargo llvm-cov --locked -p kanade-agent --bin kanade-agent
+          --lcov --output-path publisher-trust-agent-lcov.info --
+          publisher_trust_sync::tests:: --ignored
+
       - uses: codecov/codecov-action@v5
         if: runner.os == 'Linux'
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: agent-admission-lcov.info
+          files: agent-admission-lcov.info,publisher-trust-agent-lcov.info
           fail_ci_if_error: false
 
       - name: Publication, deployment and passkey settings (backend HTTP, real NATS)
