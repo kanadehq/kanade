@@ -791,6 +791,9 @@ thread_local! {
     #[cfg(unix)]
     static AFTER_DIRECTORY_SYNC: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    #[cfg(unix)]
+    static AFTER_TEMP_SYNC: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Directory-backed managed publisher trust. Holds no secrets; every call
@@ -915,6 +918,23 @@ impl DeliveryDirectory<'_> {
             Self::Legacy(dir) => write_atomic(&dir.join(STATE_FILE), &bytes),
             #[cfg(unix)]
             Self::Verified(source) => source.replace_state(&bytes),
+        }
+    }
+
+    fn persist_successor(
+        &self,
+        state: &VerifiedTrustState,
+        high_water: u64,
+        before_rename: impl FnOnce() -> Result<(), TrustError>,
+    ) -> Result<(), TrustError> {
+        match self {
+            Self::Legacy(dir) => write_atomic_checked(
+                &dir.join(STATE_FILE),
+                &PublisherTrustStore::record_bytes(state, high_water),
+                before_rename,
+            ),
+            #[cfg(unix)]
+            Self::Verified(_) => Err(StoreStorage::publication_only()),
         }
     }
 
@@ -1241,9 +1261,10 @@ impl PublisherTrustStore {
     /// rejected without writing one. Otherwise, identical retries sync the
     /// visible record without rewriting it and recheck the clock under the
     /// writer lock. An existing expiry checkpoint must be confirmed durable
-    /// before returning `Expired`; sync failures return `Storage`. Expiry
-    /// first reached during sync is persisted without replacing the signed
-    /// state or root pin.
+    /// before returning `Expired`; sync failures return `Storage`. A successor
+    /// is checked again before rename. If it expires during directory sync,
+    /// the baseline and observed clock are made durable before returning
+    /// `Expired`. The root pin is never replaced.
     pub fn apply_synchronized(
         &self,
         state_bytes: &[u8],
@@ -1265,8 +1286,18 @@ impl PublisherTrustStore {
             match outcome {
                 ApplyOutcome::Advanced => {
                     let high_water = loaded.high_water.max(now).max(new.claims.issued_at);
-                    dir.persist(&new, high_water)?;
-                    self.check_delivery_time_after_sync(&dir, &new, high_water)?;
+                    dir.persist_successor(&new, high_water, || {
+                        check_state_time(&new, self.checked_now(high_water)?, high_water)
+                    })?;
+                    let after_sync = self.checked_now(high_water)?;
+                    if after_sync >= new.claims.not_after {
+                        // Only restore on a confirmed expiry, not on an ambiguous
+                        // directory sync failure. Checkpoint the clock on the
+                        // baseline so a restart cannot accept this expired successor.
+                        dir.persist(&loaded.state, loaded.high_water.max(after_sync))?;
+                        return Err(TrustError::Expired);
+                    }
+                    check_state_time(&new, after_sync, high_water)?;
                 }
                 ApplyOutcome::Unchanged => {
                     self.sync_visible_delivery_record(
@@ -1731,13 +1762,27 @@ fn sync_dir(path: &Path) -> Result<(), TrustError> {
 
 /// tmp → fsync → rename over `path` → fsync dir. Old or new, never partial.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), TrustError> {
+    write_atomic_checked(path, bytes, || Ok(()))
+}
+
+fn write_atomic_checked(
+    path: &Path,
+    bytes: &[u8],
+    before_rename: impl FnOnce() -> Result<(), TrustError>,
+) -> Result<(), TrustError> {
     let tmp = temp_path(path)?;
     write_tmp(&tmp, bytes)?;
     storage_checkpoint(1)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    #[cfg(all(test, unix))]
+    if let Some(hook) = AFTER_TEMP_SYNC.with(|hook| hook.take()) {
+        hook();
+    }
+    let replaced = before_rename()
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| storage("replace file", e)));
+    if let Err(e) = replaced {
         let _ = std::fs::remove_file(&tmp);
-        storage("replace file", e)
-    })?;
+        return Err(e);
+    }
     sync_dir(path)
 }
 
@@ -2572,23 +2617,72 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn synchronized_advance_does_not_report_a_commit_that_expired_during_sync() {
+    fn synchronized_advance_preserves_baseline_when_expiry_is_reached_during_sync() {
+        for (renamed, hook) in [(false, &AFTER_TEMP_SYNC), (true, &AFTER_DIRECTORY_SYNC)] {
+            let env = Env::new();
+            let s = env.provisioned();
+            let baseline = env.sign(&claims(1, T0, vec![], &[]));
+            s.apply(&baseline).unwrap();
+            let expiry = T0 + 1;
+            let new = env.sign(
+                &TrustStateClaims::new("fleet".into(), 2, T0, expiry, vec![], vec![]).unwrap(),
+            );
+            let clock = env.clock.clone();
+            hook.with(|slot| slot.set(Some(Box::new(move || clock.advance(1)))));
+            assert_eq!(s.apply_synchronized(&new).unwrap_err(), TrustError::Expired);
+            drop(s);
+
+            let restarted = env.store();
+            assert_eq!(
+                restarted.publication_snapshot().unwrap().canonical_bytes,
+                baseline
+            );
+            assert_eq!(
+                restarted.apply_synchronized(&new).unwrap_err(),
+                TrustError::Expired
+            );
+            assert_eq!(std::fs::read_dir(&env.path).unwrap().count(), 3);
+
+            // If the candidate was briefly visible, its observed expiry
+            // survives even a restart with a slightly regressed clock.
+            if renamed {
+                let restarted = PublisherTrustStore::open(&env.path, TestClock::new(T0));
+                assert_eq!(
+                    restarted.apply_synchronized(&new).unwrap_err(),
+                    TrustError::Expired
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronized_expiry_does_not_confirm_a_baseline_restore_when_directory_sync_fails() {
         let env = Env::new();
         let s = env.provisioned();
-        s.apply(&env.sign(&claims(1, T0, vec![], &[]))).unwrap();
-        let expiry = T0 + 1;
+        let baseline = env.sign(&claims(1, T0, vec![], &[]));
+        s.apply(&baseline).unwrap();
         let new = env
-            .sign(&TrustStateClaims::new("fleet".into(), 2, T0, expiry, vec![], vec![]).unwrap());
+            .sign(&TrustStateClaims::new("fleet".into(), 2, T0, T0 + 1, vec![], vec![]).unwrap());
         let clock = env.clock.clone();
-        AFTER_DIRECTORY_SYNC.with(|hook| hook.set(Some(Box::new(move || clock.advance(1)))));
-        assert_eq!(s.apply_synchronized(&new).unwrap_err(), TrustError::Expired);
-        // A restart just before expiry cannot re-confirm the value as fresh.
-        let restarted = PublisherTrustStore::open(&env.path, TestClock::new(T0));
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                clock.advance(1);
+                INTERRUPT_STORAGE.with(|c| c.set(2));
+            })));
+        });
+        let result = s.apply_synchronized(&new);
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+        assert!(matches!(result, Err(TrustError::Storage(_))));
+        let reopened = PublisherTrustStore::open(&env.path, TestClock::new(T0));
         assert_eq!(
-            restarted.apply_synchronized(&new).unwrap_err(),
+            reopened.publication_snapshot().unwrap().canonical_bytes,
+            baseline
+        );
+        assert_eq!(
+            reopened.apply_synchronized(&new).unwrap_err(),
             TrustError::Expired
         );
-        assert_eq!(restarted.status().state.unwrap().sequence, 2);
     }
 
     #[cfg(unix)]
