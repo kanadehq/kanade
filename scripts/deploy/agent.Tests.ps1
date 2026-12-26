@@ -115,7 +115,7 @@ if ($env:OS -eq 'Windows_NT') {
 $canonicalExe = 'C:\Program Files\Kanade\kanade-agent.exe'
 $canonicalConfig = 'C:\ProgramData\Kanade\config\agent.toml'
 $registration = @{
-    StartName = 'LocalSystem'; ServiceType = 'Own Process'
+    StartName = 'LocalSystem'; ServiceType = 'Own Process'; StartMode = 'Auto'
     PathName = "`"$canonicalExe`" --config `"$canonicalConfig`""
 }
 foreach ($case in @(
@@ -189,6 +189,12 @@ Expect-Refusal 'a token differing only in case is not a match' {
         $blocked = Invoke-KanadeBrokerRepair @argsForRepair -EditorUnavailable
         Check 'a legacy bundle refuses repair without editing or stopping the service' `
             ($blocked -eq 3 -and $script:repairTestState.Config -eq 'loopback' -and $script:repairTestState.Stops -eq 0)
+        $registration.StartMode = 'Disabled'
+        $blocked = Invoke-KanadeBrokerRepair @argsForRepair
+        Check 'disabled running service is neither edited, stopped nor started' `
+            ($blocked -eq 3 -and $script:repairTestState.Config -eq 'loopback' -and
+             $script:repairTestState.Stops -eq 0 -and $script:repairTestState.Starts -eq 0)
+        $registration.StartMode = 'Auto'
         $script:repairTestState.SupportsCheck = $false
         $blocked = Invoke-KanadeBrokerRepair @argsForRepair
         Check 'an installed agent without the checker is not edited or stopped' `

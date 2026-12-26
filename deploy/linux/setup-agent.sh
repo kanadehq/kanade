@@ -241,6 +241,17 @@ finish_install() {
 	echo "    # the agent should appear in the SPA fleet as this host's name"
 }
 
+# Serialize service detection and placement across bundles, including
+# standalone setup runs. An editor lock alone starts too late.
+setup_lock=/var/run/kanade-agent-setup.lock
+if ! (umask 077; mkdir "$setup_lock"); then
+	echo "Could not acquire $setup_lock. Retry after the other installer exits; remove the directory only if no installer is running." >&2
+	exit 1
+fi
+keys_stage=""
+trap 'rmdir "$setup_lock"; if [ -n "$keys_stage" ]; then rm -f "$keys_stage"; fi' EXIT
+trap 'exit 1' HUP INT TERM
+
 if [ "$repair_broker" -eq 1 ]; then
 	load_state="$(systemctl show --property=LoadState --value "$unit" 2>/dev/null)" ||
 		[ "$load_state" = not-found ] || repair_error "could not determine whether a systemd service is installed"
@@ -248,15 +259,22 @@ if [ "$repair_broker" -eq 1 ]; then
 	if [ "$load_state" != not-found ] || [ -e "/etc/systemd/system/$unit" ] || [ -L "/etc/systemd/system/$unit" ]; then
 		[ "$broker_editor_available" -eq 1 ] ||
 			repair_error "this bundle has no broker editor; publish a newer agent and generate a new installer"
+		unset KANADE_INSTALL_FRESH_TOKEN KANADE_INSTALL_FRESH_COMMAND_KEYS KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS
 		repair_installed_agent
 		finish_install
 		exit 0
 	fi
-	# Only a fresh install may use a caller token from a tokenless bundle.
+	# Only a fresh install may fall back to caller settings not embedded in the bundle.
 	if [ -n "${KANADE_INSTALL_FRESH_TOKEN:-}" ]; then
 		export KANADE_NATS_TOKEN="$KANADE_INSTALL_FRESH_TOKEN"
 	fi
-	unset KANADE_INSTALL_FRESH_TOKEN
+	if [ -n "${KANADE_INSTALL_FRESH_COMMAND_KEYS:-}" ]; then
+		export KANADE_COMMAND_KEYS="$KANADE_INSTALL_FRESH_COMMAND_KEYS"
+	fi
+	if [ -n "${KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS:-}" ]; then
+		export KANADE_REQUIRE_SIGNED_COMMANDS="$KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS"
+	fi
+	unset KANADE_INSTALL_FRESH_TOKEN KANADE_INSTALL_FRESH_COMMAND_KEYS KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS
 fi
 
 prepare_nats_user
@@ -280,8 +298,6 @@ case "${KANADE_REQUIRE_SIGNED_COMMANDS:-}" in
 	""|0|1) ;;
 	*) echo "KANADE_REQUIRE_SIGNED_COMMANDS must be 1 (enforce), 0 (stop enforcing) or unset (keep the current setting)" >&2; exit 1 ;;
 esac
-keys_stage=""
-trap '[ -z "$keys_stage" ] || rm -f "$keys_stage"' EXIT
 # Validation is the agent's own parser (same strict rules it applies at run
 # time, plus the deploy-agent.ps1 checks: JSON array, non-empty, string kid +
 # public_key on every entry, no duplicate kid) so nothing can be accepted here

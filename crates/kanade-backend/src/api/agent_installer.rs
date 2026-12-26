@@ -1243,8 +1243,9 @@ fn sh_quote(value: &str) -> String {
 /// installs, for the header comment); this only provisions the token from
 /// the backend's settings — plus, when this backend signs commands, its
 /// command-signing public key as `KANADE_COMMAND_KEYS` and (when the
-/// require-signed-commands setting is on) `KANADE_REQUIRE_SIGNED_COMMANDS=1`,
-/// each omitted entirely when not provided/requested — and hands over.
+/// require-signed-commands setting is on) `KANADE_REQUIRE_SIGNED_COMMANDS=1` —
+/// and hands over. Caller token and signing settings are kept as fallbacks
+/// for fresh installs only, and only for values not provisioned by the wrapper.
 /// `KANADE_NATS_URL` is
 /// deliberately NOT exported: the baked `etc/agent.toml` already carries
 /// it, and both setup scripts only rewrite the url when the env var is
@@ -1271,6 +1272,18 @@ fn render_install_sh(
         s.push_str("export KANADE_INSTALL_FRESH_TOKEN=\"${KANADE_NATS_TOKEN:-}\"\n");
     } else {
         s.push_str("unset KANADE_INSTALL_FRESH_TOKEN\n");
+    }
+    if command_keys.is_none() {
+        s.push_str("export KANADE_INSTALL_FRESH_COMMAND_KEYS=\"${KANADE_COMMAND_KEYS:-}\"\n");
+    } else {
+        s.push_str("unset KANADE_INSTALL_FRESH_COMMAND_KEYS\n");
+    }
+    if !require_signed_commands {
+        s.push_str(
+            "export KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS=\"${KANADE_REQUIRE_SIGNED_COMMANDS:-}\"\n",
+        );
+    } else {
+        s.push_str("unset KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS\n");
     }
     s.push_str("unset KANADE_NATS_TOKEN KANADE_NATS_USER KANADE_NATS_PASSWORD\n");
     s.push_str("unset KANADE_NATS_URL KANADE_COMMAND_KEYS KANADE_REQUIRE_SIGNED_COMMANDS\n");
@@ -2786,6 +2799,12 @@ function Start-Process {
         assert!(with.starts_with("#!/bin/sh\n"));
         assert!(with.contains("set -eu\n"));
         assert!(with.contains("export KANADE_NATS_TOKEN='s3cret'\n"));
+        assert!(with.contains(
+            "export KANADE_INSTALL_FRESH_COMMAND_KEYS=\"${KANADE_COMMAND_KEYS:-}\"\n\
+             export KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS=\"${KANADE_REQUIRE_SIGNED_COMMANDS:-}\"\n\
+             unset KANADE_NATS_TOKEN KANADE_NATS_USER KANADE_NATS_PASSWORD\n\
+             unset KANADE_NATS_URL KANADE_COMMAND_KEYS KANADE_REQUIRE_SIGNED_COMMANDS\n"
+        ));
         assert!(with.ends_with("exec ./setup-agent.sh --repair-broker\n"));
         // No url export — the baked agent.toml carries it (setup-agent.sh
         // only overrides when KANADE_NATS_URL is set).
@@ -3117,6 +3136,8 @@ function Start-Process {
              set -eu\n\
              cd \"$(dirname \"$0\")\"\n\
              unset KANADE_INSTALL_FRESH_TOKEN\n\
+             unset KANADE_INSTALL_FRESH_COMMAND_KEYS\n\
+             unset KANADE_INSTALL_FRESH_REQUIRE_SIGNED_COMMANDS\n\
              unset KANADE_NATS_TOKEN KANADE_NATS_USER KANADE_NATS_PASSWORD\n\
              unset KANADE_NATS_URL KANADE_COMMAND_KEYS KANADE_REQUIRE_SIGNED_COMMANDS\n\
              export KANADE_NATS_TOKEN='tok'\n\

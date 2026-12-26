@@ -464,6 +464,11 @@ function Invoke-KanadeBrokerRepair {
         return 3
     }
 
+    if ($Service.StartMode -eq 'Disabled') {
+        Write-Host 'The installed KanadeAgent service is disabled. Enable it before retrying broker repair. Nothing was changed.'
+        return 3
+    }
+
     try {
         Assert-KanadeBrokerRepairService -Service $Service -ExePath $ExePath -ConfigPath $ConfigPath
         Assert-KanadeBrokerRepairPath -Path $ExePath
