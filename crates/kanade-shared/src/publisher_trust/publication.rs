@@ -65,7 +65,10 @@ impl Source {
         )
         .map_err(|e| storage("open lock", e))?;
         check_private_file(&file)?;
-        flock_exclusive(file)
+        let lock = flock_exclusive(file)?;
+        // The configured paths may have changed while another writer held the lock.
+        self.recheck()?;
+        Ok(lock)
     }
 
     pub(super) fn open_record(&self, name: &str) -> Result<Option<File>, TrustError> {

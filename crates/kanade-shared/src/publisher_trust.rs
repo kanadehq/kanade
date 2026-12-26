@@ -2074,6 +2074,50 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn publication_source_rechecks_artifact_after_waiting_for_flock() {
+        for alias in [false, true] {
+            let delivery = Env::new();
+            let artifact = Env::new();
+            let state = |env: &Env| {
+                env.sign(
+                    &TrustStateClaims::new("fleet".into(), 1, T0, T0 + 1, vec![], vec![]).unwrap(),
+                )
+            };
+            for env in [&delivery, &artifact] {
+                env.provisioned().apply(&state(env)).unwrap();
+            }
+            let delivery_state = delivery.path.join(STATE_FILE);
+            let delivery_before = std::fs::read(&delivery_state).unwrap();
+            let artifact_before = std::fs::read(artifact.path.join(STATE_FILE)).unwrap();
+            let previous = artifact.path.with_file_name("old-artifact");
+            let mirror = delivery.mirror(Some(artifact.path.clone()));
+            delivery.clock.advance(1);
+
+            let result = race_delivery(
+                &delivery,
+                |_| mirror.publication_snapshot(),
+                || {
+                    std::fs::rename(&artifact.path, &previous).unwrap();
+                    if alias {
+                        std::os::unix::fs::symlink(&delivery.path, &artifact.path).unwrap();
+                        assert_eq!(artifact.path.canonicalize().unwrap(), delivery.path);
+                    }
+                },
+            );
+            assert!(
+                matches!(result, Err(TrustError::Storage(_))),
+                "artifact path changed while waiting (alias={alias}): {result:?}"
+            );
+            assert_eq!(std::fs::read(delivery_state).unwrap(), delivery_before);
+            assert_eq!(
+                std::fs::read(previous.join(STATE_FILE)).unwrap(),
+                artifact_before
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn publication_source_checkpoints_expiry_without_mutating_artifact_storage() {
         let env = Env::new();
         let artifact = env.path.with_file_name("artifact");

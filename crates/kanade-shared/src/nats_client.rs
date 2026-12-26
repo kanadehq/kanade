@@ -1185,9 +1185,10 @@ where
     connect_inner(role, url, None, Some(cb), creds, Arc::new(Live::default())).await
 }
 
-/// Open a dedicated role-user connection. The owner reconnects with a fresh
-/// client, so queued requests cannot carry over a disconnect. This does not
-/// participate in the migration probe, role audit decision, or exit watchdog.
+/// Open a dedicated connection as the role's canonical user. The owner
+/// reconnects with a fresh client, so queued requests cannot carry over a
+/// disconnect. This does not participate in the migration probe, role audit
+/// decision, or exit watchdog.
 #[cfg(unix)]
 pub async fn connect_role_user_once<F, Fut>(
     role: NatsRole,
@@ -1238,8 +1239,13 @@ where
         "publisher trust delivery does not accept NATS URL credentials"
     );
     anyhow::ensure!(
-        !user.name.is_empty() && !user.password.is_empty(),
-        "NATS role user credentials must not be empty"
+        user.name == role.as_str(),
+        "dedicated NATS connection requires the {} role user",
+        role.as_str()
+    );
+    anyhow::ensure!(
+        !user.password.is_empty(),
+        "NATS role user password must not be empty"
     );
     install_crypto_provider();
     let attempted = AtomicBool::new(false);

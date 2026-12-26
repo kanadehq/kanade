@@ -117,6 +117,29 @@ fn reject(result: Result<Observation>, reason: &str) {
 
 #[tokio::test]
 #[ignore = "requires nats-server 2.14.3 in PATH"]
+async fn rejects_broker_payload_limit_before_reconciling() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nats.conf");
+    let limit = MIN_MESSAGE_BYTES - 1;
+    std::fs::write(&path, format!("max_payload: {limit}\n")).unwrap();
+    let mut command = std::process::Command::new("nats-server");
+    command.arg("-c").arg(&path);
+    let (client, _broker) = TestBroker::start_with(command).await.unwrap();
+    assert_eq!(client.server_info().version, "2.14.3");
+    assert_eq!(client.max_payload(), limit as usize);
+    for initialize in [true, false] {
+        reject(
+            run(&client, initialize, async || {
+                panic!("incompatible payload limit reached snapshot")
+            })
+            .await,
+            "broker max_payload is too small for CAS",
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server 2.14.3 in PATH"]
 async fn refuses_missing_bucket_and_incompatible_configuration_without_writing() {
     let (client, _broker) = broker().await;
     let js = async_nats::jetstream::new(client.clone());

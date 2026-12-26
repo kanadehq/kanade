@@ -53,6 +53,10 @@ pub(super) async fn reconcile<Fut>(
 where
     Fut: Future<Output = Result<(TrustPublicationSnapshot, TrustRoot)>>,
 {
+    ensure!(
+        client.max_payload() >= MIN_MESSAGE_BYTES as usize,
+        "publisher trust broker max_payload is too small for CAS"
+    );
     let (mut info, mut current) = read_current(client).await?;
     if initialize {
         ensure!(

@@ -22,7 +22,9 @@ impl TestBroker {
             .unwrap_or_else(|err| panic!("{err:#}"))
     }
 
-    async fn start_with(mut command: Command) -> anyhow::Result<(async_nats::Client, Self)> {
+    pub(crate) async fn start_with(
+        mut command: Command,
+    ) -> anyhow::Result<(async_nats::Client, Self)> {
         // A burst of child launches from libtest threads can starve the
         // brokers during startup. Serialize startup, not the live tests.
         static STARTING: Mutex<()> = Mutex::const_new(());

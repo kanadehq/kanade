@@ -428,29 +428,46 @@ async fn publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_
     let artifact_state = dir(&artifact).join("state.json");
     let untouched = std::fs::read(&artifact_state).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    struct ObservedClock {
+        clock: Arc<Clock>,
+        expiry_seen: tokio::sync::Notify,
+    }
+
+    impl WallClock for ObservedClock {
+        fn unix_now(&self) -> u64 {
+            let now = self.clock.unix_now();
+            if now == NOW + TTL {
+                self.expiry_seen.notify_one();
+            }
+            now
+        }
+
+        fn monotonic(&self) -> Duration {
+            self.clock.monotonic()
+        }
+    }
+
+    let observed = Arc::new(ObservedClock {
+        clock: delivery.clock.clone(),
+        expiry_seen: tokio::sync::Notify::new(),
+    });
     // This endpoint can accept TCP but never sends NATS INFO.
     let worker = crate::publisher_trust_mirror::start_offline_for_test(
         dir(&delivery),
         dir(&artifact),
-        delivery.clock.clone(),
+        observed.clone(),
         format!("nats://{}", listener.local_addr().unwrap()),
     )
     .await;
     delivery.clock.0.store(TTL, Ordering::Relaxed);
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let record: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(dir(&delivery).join("state.json")).unwrap())
-                    .unwrap();
-            if record["high_water"].as_u64() == Some(NOW + TTL) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("expiry must be recorded without a broker");
+    let seen = tokio::time::timeout(Duration::from_secs(10), observed.expiry_seen.notified()).await;
+    // The observation is inside the snapshot. Joining the worker drains that
+    // snapshot's blocking I/O before we inspect the durable checkpoint.
     worker.stop().await.unwrap();
+    seen.expect("expiry must be observed without a broker");
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir(&delivery).join("state.json")).unwrap()).unwrap();
+    assert_eq!(record["high_water"].as_u64(), Some(NOW + TTL));
     assert_eq!(std::fs::read(&artifact_state).unwrap(), untouched);
 
     delivery.clock.0.store(TTL - 600, Ordering::Relaxed);
