@@ -634,6 +634,14 @@ if ($UseNatsToken) {
 }
 # <<< nats-users-input
 
+# Record a revocation before replacing any config. A failed installation may
+# leave the old config in use, but a later redeploy must not restore the grants.
+if ($PublisherTrustSync -and $trustAcl -eq 'disabled') {
+    $trustRegistry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try { Set-NatsTrustAclRecord $trustRegistry $trustRegistryPath $trustAcl }
+    finally { $trustRegistry.Dispose() }
+}
+
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($svc -and $svc.Status -ne 'Stopped') {
     Write-Host "Stopping $ServiceName..."
@@ -896,7 +904,7 @@ token. The binary and the service are installed -- finish the job with:
     (Get-Service -Name $ServiceName).WaitForStatus('Running', '00:00:30')
 }
 
-if ($PublisherTrustSync) {
+if ($PublisherTrustSync -and $trustAcl -eq 'enabled') {
     $trustRegistry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
     try { Set-NatsTrustAclRecord $trustRegistry $trustRegistryPath $trustAcl }
     finally { $trustRegistry.Dispose() }

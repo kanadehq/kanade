@@ -113,6 +113,42 @@ if ($env:OS -eq 'Windows_NT') {
         }
         Check 'trust ACL: returning to users after disable stays disabled' (
             (Resolve-NatsTrustAcl -Recorded (Get-NatsTrustAclRecord $root $record) -InstalledUsers $installed -Users) -eq 'disabled')
+        if ($natsServer) {
+            # Exercise real install ordering with a disposable config and HKCU key.
+            # Stub service and filesystem ACL calls, not rendering or persistence.
+            & {
+                $testBinRoot = Join-Path $tmp 'bin-root'
+                $testDataRoot = Join-Path $tmp 'data-root'
+                $source = New-Item -ItemType Directory -Path (Join-Path $tmp 'source')
+                Copy-Item -LiteralPath $natsServer -Destination (Join-Path $source.FullName 'nats-server.exe')
+                [System.IO.File]::WriteAllText((Join-Path $source.FullName $UsersConfName), $template)
+                [System.IO.File]::WriteAllText((Join-Path $source.FullName 'nats-server.conf'),
+                    "authorization {`n  token: `"fixture`"`n}`n")
+                $deploy = [scriptblock]::Create($text.Replace('$env:ProgramFiles', '$testBinRoot').
+                    Replace('$env:ProgramData', '$testDataRoot').
+                    Replace("'LocalMachine', 'Registry64'", "'CurrentUser', 'Registry64'").
+                    Replace("'SOFTWARE\Kanade\Nats'", '$record'))
+                function Get-Service {}
+                function New-Service {}
+                function icacls { Set-Variable -Name LASTEXITCODE -Value 0 -Scope 1 }
+                function sc.exe { Set-Variable -Name LASTEXITCODE -Value 0 -Scope 1 }
+                function Start-Service { throw 'injected broker start failure' }
+                $argsForUsers = @{
+                    SourceDir = $source.FullName; UseNatsUsers = $true; NoFirewall = $true
+                    AgentPasswordHash = $hashes.AGENT; BackendPasswordHash = $hashes.BACKEND
+                    BreakglassPasswordHash = $hashes.BREAKGLASS
+                }
+                $usersPath = Join-Path $testDataRoot "Kanade/config/$UsersConfName"
+                & $deploy @argsForUsers -PublisherTrustSync enabled -NoStart | Out-Null
+                $failure = try { & $deploy @argsForUsers -PublisherTrustSync disabled | Out-Null }
+                           catch { $_.Exception.Message }
+                Check 'trust ACL: disable installs the disabled config before the injected start failure' (
+                    $failure -eq 'injected broker start failure' -and [System.IO.File]::ReadAllText($usersPath) -ceq $users)
+                & $deploy @argsForUsers -NoStart | Out-Null
+                Check 'trust ACL: redeploy after a failed disable must not restore the grants' (
+                    [System.IO.File]::ReadAllText($usersPath) -ceq $users)
+            }
+        }
         Set-NatsTrustAclRecord $root $record 'malformed'
         Check 'trust ACL: malformed record is rejected' (Throws { Get-NatsTrustAclRecord $root $record })
     } finally {

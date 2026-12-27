@@ -135,6 +135,10 @@ snap="$(snapshot)"
 run; rc=$?
 [ "$rc" -eq 0 ] && [ "$snap" = "$(snapshot)" ]; check "trust ACL: omitted on redeploy preserves enable" $?
 save_acl redeployed || exit 1
+chmod 0644 "$aclf"
+run; rc=$?
+[ "$rc" -ne 0 ] && grep -q 'Unsafe publisher trust ACL record' "$tmp/err"; check "trust ACL: non-private record is refused" $?
+chmod 0600 "$aclf"
 run KANADE_NATS_AUTH_MODE=token; rc=$?
 [ "$rc" -ne 0 ] && [ "$snap" = "$(snapshot)" ]; check "trust ACL: token switch requires explicit disable" $?
 rm "$aclf"

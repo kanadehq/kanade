@@ -146,8 +146,11 @@ CAS の条件にはできないため、事前確認と CAS は不可分では�
 Linux は `/etc/kanade/nats-publisher-trust-sync`（root 所有、`0600`）、
 Windows は 64-bit `HKLM\SOFTWARE\Kanade\Nats` の `PublisherTrustSync` に
 明示設定を記録する。無効化を記録するので、後で users モードに戻しても
-権限は復活しない。既存の users 資格情報を配備する手順と Windows 再生成時の
-ハッシュ指定は従来どおり。Linux では稼働中の broker を自動再起動しないため、
+権限は復活しない。Windows では入力の検証後、設定を置き換える前に無効化を
+記録する。配備に失敗した場合、記録は無効のままだが、稼働中の broker では
+旧設定が残り得る。配備をやり直し、権限が取り消されたことを確認する。
+既存の users 資格情報を配備する手順と Windows 再生成時のハッシュ指定は従来どおり。
+Linux では稼働中の broker を自動再起動しないため、
 設定を反映するには管理者が `sudo systemctl restart nats-server` を実行する。
 Linux SSH 一括配備は記録を維持するだけで、切替入力は転送しない。
 Windows の Agent 経由 NATS 更新はバイナリ専用で、切替には使わない。

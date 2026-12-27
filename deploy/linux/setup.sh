@@ -117,7 +117,7 @@ trust_info='"$JS.API.STREAM.INFO.KV_publisher_trust"'
 trust_get='"$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.current"'
 if [ -e "$trust_acl_file" ] || [ -L "$trust_acl_file" ]; then
 	if [ -L "$trust_acl_file" ] || [ ! -f "$trust_acl_file" ] || [ ! -O "$trust_acl_file" ] ||
-		[ "$(stat -c %a "$trust_acl_file")" != 600 ]; then
+		[ "$(stat -c %a "$trust_acl_file" 2>/dev/null || stat -f %Lp "$trust_acl_file")" != 600 ]; then
 		echo "Unsafe publisher trust ACL record: $trust_acl_file — nothing was changed" >&2
 		exit 1
 	fi
