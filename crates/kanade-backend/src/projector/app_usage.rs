@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 const MAX_FUTURE_MS: i64 = 60_000;
 const DAILY_RETENTION_MS: i64 = 365 * DAY_MS;
+const DELETE_EXPIRED_SPANS: &str = "DELETE FROM foreground_app_spans WHERE end_ms <= ?";
 
 pub fn is_app_usage(event: &ObsEvent) -> bool {
     event.source == SOURCE || event.kind == KIND
@@ -32,7 +33,6 @@ fn valid_window(start: i64, end: i64, now: i64, max_age: i64) -> bool {
 }
 
 pub async fn insert_app(pool: &SqlitePool, event: ObsEvent, subject_name: &str) -> Result<()> {
-    let now = Utc::now().timestamp_millis();
     if event.source != SOURCE
         || event.kind != KIND
         || subject::validate_pc_id(&event.pc_id).is_err()
@@ -53,7 +53,10 @@ pub async fn insert_app(pool: &SqlitePool, event: ObsEvent, subject_name: &str) 
     if event.at.timestamp_millis() != span.start_ms {
         return Ok(());
     }
-    project_span(pool, &event.pc_id, id, span, now).await
+    project_span(pool, &event.pc_id, id, span, || {
+        Utc::now().timestamp_millis()
+    })
+    .await
 }
 
 async fn project_span(
@@ -61,13 +64,19 @@ async fn project_span(
     pc_id: &str,
     id: Uuid,
     span: Span,
-    now: i64,
+    now: impl FnOnce() -> i64,
 ) -> Result<()> {
-    if !valid_window(span.start_ms, span.end_ms, now, APP_MAX_AGE_MS) || !valid_app(&span.app) {
+    if !valid_app(&span.app) {
+        return Ok(());
+    }
+    // Evaluate expiry only after the write lock is held. Cleanup cannot
+    // remove the dedup row between this check and the INSERT.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !valid_window(span.start_ms, span.end_ms, now(), APP_MAX_AGE_MS) {
+        tx.rollback().await?;
         return Ok(());
     }
     let app = span.app.to_lowercase();
-    let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO foreground_app_spans (pc_id, id, app, start_ms, end_ms)
          VALUES (?, ?, ?, ?, ?) ON CONFLICT (pc_id, id) DO NOTHING",
@@ -108,7 +117,7 @@ async fn project_span(
 pub async fn prune_apps(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
     // Keep the span (also the dedup key) until the same immutable end time
     // makes future deliveries ineligible for ingestion. Do not refresh on replay.
-    sqlx::query("DELETE FROM foreground_app_spans WHERE end_ms <= ?")
+    sqlx::query(DELETE_EXPIRED_SPANS)
         .bind(now.timestamp_millis() - APP_MAX_AGE_MS)
         .execute(pool)
         .await?;
@@ -387,6 +396,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn app_replay_waiting_behind_retention_cleanup_does_not_increment_totals() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261227000000_foreground_app_usage.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let span = Span {
+            app: "synthetic.exe".into(),
+            start_ms: DAY_MS + 500,
+            end_ms: DAY_MS + 1000,
+        };
+        let id = Uuid::new_v4();
+        let pc = "test-endpoint";
+        let deadline = span.end_ms + APP_MAX_AGE_MS;
+        project_span(&pool, pc, id, span.clone(), || span.end_ms)
+            .await
+            .unwrap();
+
+        let mut cleanup = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let clock = std::cell::Cell::new(deadline - 1);
+        let replay = project_span(&pool, pc, id, span.clone(), || clock.get());
+        tokio::pin!(replay);
+        assert!(futures::poll!(&mut replay).is_pending());
+
+        clock.set(deadline);
+        let removed = sqlx::query(DELETE_EXPIRED_SPANS)
+            .bind(clock.get() - APP_MAX_AGE_MS)
+            .execute(&mut *cleanup)
+            .await
+            .unwrap();
+        assert_eq!(removed.rows_affected(), 1);
+        cleanup.commit().await.unwrap();
+        replay.await.unwrap();
+
+        let duration: i64 = sqlx::query_scalar("SELECT duration_ms FROM foreground_app_daily")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(duration, 500);
+    }
+
+    #[tokio::test]
     async fn expiry_out_of_order_and_retry_do_not_change_daily_usage() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::raw_sql(include_str!(
@@ -417,11 +474,11 @@ mod tests {
             start_ms: first.start_ms,
             end_ms: first.end_ms,
         };
-        project_span(&pool, pc, Uuid::new_v4(), next, midnight + 1_500)
+        project_span(&pool, pc, Uuid::new_v4(), next, || midnight + 1_500)
             .await
             .unwrap();
         for _ in 0..2 {
-            project_span(&pool, pc, id, first.clone(), midnight + 1_500)
+            project_span(&pool, pc, id, first.clone(), || midnight + 1_500)
                 .await
                 .unwrap();
             titles
@@ -443,7 +500,7 @@ mod tests {
         assert_eq!(title_count().await.unwrap(), 0);
         let expired = DateTime::from_timestamp_millis(first.end_ms + APP_MAX_AGE_MS).unwrap();
         prune_apps(&pool, expired).await.unwrap();
-        project_span(&pool, pc, id, first, expired.timestamp_millis())
+        project_span(&pool, pc, id, first, || expired.timestamp_millis())
             .await
             .unwrap();
         let totals = sqlx::query_as::<_, (String, i64)>(

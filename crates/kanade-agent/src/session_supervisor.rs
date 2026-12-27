@@ -3,8 +3,8 @@
 //! changing the policy replaces the child and discards its queued samples.
 
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -220,14 +220,13 @@ async fn pump_one(
         .take_stdout()
         .expect("spawned session-agent has stdout");
     let (tx, mut rx) = mpsc::channel(4);
-    let reader = tokio::task::spawn_blocking(move || {
-        read_lines(stdout, |line| {
-            // Never let a wedged supervisor accumulate old samples. The
-            // boot and UTC stamps still guard the small buffered tail.
-            let _ = tx.try_send(serde_json::from_str::<Reading>(line).ok());
-        });
+    let received = Arc::new(AtomicU64::new(0));
+    let reader = tokio::task::spawn_blocking({
+        let received = received.clone();
+        move || read_lines(stdout, |line| forward_reading(&tx, &received, line))
     });
     let mut tracker = Tracker::default();
+    let mut previous = 0;
     let mut last_tick = started.tick_ms.saturating_sub(1);
     let interval = if policy.is_some() {
         USAGE_POLL
@@ -252,7 +251,9 @@ async fn pump_one(
                     if policy.is_some() || active_console_session() != Some(session)
                         || configured_policy(cfg, session).is_some()
                     {
-                        sink.emit(tracker.stop(signal.boundary));
+                        // Do not extend to the notification across unread telemetry.
+                        let boundary = signal.boundary.filter(|_| received.load(Ordering::Acquire) == previous);
+                        sink.emit(tracker.stop(boundary));
                         break false;
                     }
                 },
@@ -267,7 +268,8 @@ async fn pump_one(
                 sink.emit(tracker.expire(now()));
             },
             line = rx.recv() => {
-                let Some(reading) = line else { break true };
+                let Some((sequence, reading)) = line else { break true };
+                sink.emit(close_on_gap(&mut tracker, &mut previous, sequence));
                 set_console_idle(reading.as_ref().and_then(|reading| reading.idle_ms).map(Duration::from_millis));
                 let Some(policy) = &policy else { continue };
                 // Child identity is pinned at launch. Check that it still
@@ -302,6 +304,21 @@ async fn pump_one(
     sink.emit(tracker.stop(None));
     let _ = reader.await;
     unexpected
+}
+
+fn forward_reading(tx: &mpsc::Sender<(u64, Option<Reading>)>, received: &AtomicU64, line: &str) {
+    // Advance even for a dropped or invalid frame. The receiver must not
+    // treat the frames on either side of a drop as continuous evidence.
+    let sequence = received.fetch_add(1, Ordering::Release) + 1;
+    if let Ok(permit) = tx.try_reserve() {
+        permit.send((sequence, serde_json::from_str::<Reading>(line).ok()));
+    }
+}
+
+fn close_on_gap(tracker: &mut Tracker, previous: &mut u64, sequence: u64) -> Option<Closed> {
+    let contiguous = sequence == *previous + 1;
+    *previous = sequence;
+    if contiguous { None } else { tracker.stop(None) }
 }
 
 fn checked_sample(mut sample: Sample, mode: Mode, last_tick: u64, at: Mark) -> Option<Sample> {
@@ -350,6 +367,50 @@ mod tests {
         let failed: Reading = serde_json::from_str(r#"{"idle_ms":null}"#).unwrap();
         assert_eq!(failed.idle_ms, None);
         assert!(serde_json::from_str::<Reading>("not json").is_err());
+    }
+
+    #[test]
+    fn full_queue_ends_usage_at_last_confirmation_before_a_dropped_unknown() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let received = AtomicU64::new(0);
+        let send = |ms, foreground| {
+            let frame = Reading {
+                idle_ms: None,
+                usage: Some(Sample {
+                    mark: mark(ms),
+                    foreground,
+                }),
+            };
+            forward_reading(&tx, &received, &serde_json::to_string(&frame).unwrap());
+        };
+        let app = || Foreground::App {
+            app: "editor.exe".into(),
+            title: None,
+        };
+        for ms in [1000, 2000, 3000, 4000] {
+            send(ms, app());
+        }
+        send(4500, Foreground::Unknown); // Queue is still full.
+        let mut tracker = Tracker::default();
+        let mut previous = 0;
+        let mut ended = Vec::new();
+        let mut drain = |rx: &mut mpsc::Receiver<(u64, Option<Reading>)>| {
+            while let Ok((sequence, frame)) = rx.try_recv() {
+                ended.extend(close_on_gap(&mut tracker, &mut previous, sequence));
+                ended.extend(tracker.sample(frame.unwrap().usage.unwrap()));
+            }
+        };
+        drain(&mut rx);
+        send(5000, app());
+        send(6000, app());
+        drain(&mut rx);
+        let tail = tracker.stop(None).unwrap().span;
+        let ranges: Vec<_> = ended
+            .into_iter()
+            .map(|c| (c.span.start_ms, c.span.end_ms))
+            .collect();
+        assert_eq!(ranges, [(1000, 4000)]);
+        assert_eq!((tail.start_ms, tail.end_ms), (5000, 6000));
     }
 
     #[test]
