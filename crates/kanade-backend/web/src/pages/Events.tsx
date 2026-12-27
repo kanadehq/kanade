@@ -35,6 +35,8 @@ import { apiFetch, apiFetchPaged } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { escapeRegExp, fmtIsoLocal } from '@/lib/utils';
 
+import { loadForegroundTitles } from './foregroundTitleDetails';
+
 type EventRow = {
   id: number;
   pc_id: string;
@@ -1633,7 +1635,7 @@ function EventsOperational({
                 lastHeartbeat={heartbeats.get(pc)}
                 foreground={spans ? {
                   spans,
-                  canReadTitles: hasRole('admin'),
+                  loadTitles: hasRole('admin') ? loadForegroundTitles : undefined,
                   scope: `${username}:${role}`,
                 } : undefined}
               />

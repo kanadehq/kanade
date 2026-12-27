@@ -2,7 +2,6 @@ import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'rea
 import { useTranslation } from 'react-i18next';
 
 import { Select } from '@/components/ui/select';
-import { ApiError, apiFetch } from '@/lib/api';
 import { fmtIsoLocal } from '@/lib/utils';
 
 export type AppSpan = {
@@ -13,12 +12,13 @@ export type AppSpan = {
   end_ms: number;
 };
 
-type TitleSpan = { title: string; start_ms: number; end_ms: number; expires_ms: number };
+export type TitleSpan = { title: string; start_ms: number; end_ms: number; expires_ms: number };
+export type LoadTitles = (pc: string, id: string, signal: AbortSignal) => Promise<TitleSpan[]>;
 type Selection = { id: string; mode: 'hover' | 'focus' | 'pinned' };
 
 const localTime = (ms: number) => fmtIsoLocal(new Date(ms).toISOString());
 
-function WindowTitles({ pc, id }: { pc: string; id: string }) {
+function WindowTitles({ pc, id, loadTitles }: { pc: string; id: string; loadTitles: LoadTitles }) {
   const { t } = useTranslation('events');
   // Deliberately not a query: window titles belong only to this open detail.
   const [titles, setTitles] = useState<TitleSpan[] | 'error' | null>(null);
@@ -36,24 +36,19 @@ function WindowTitles({ pc, id }: { pc: string; id: string }) {
       }
     }
 
-    apiFetch<{ titles: TitleSpan[] }>(
-      `/api/app_usage/titles/${encodeURIComponent(pc)}/${encodeURIComponent(id)}`,
-      { signal: ctl.signal, cache: 'no-store' },
-    ).then(
-      ({ titles: rows }) => {
+    loadTitles(pc, id, ctl.signal).then(
+      (rows) => {
         if (!ctl.signal.aborted) showUnexpired(rows);
       },
-      (error: unknown) => {
-        if (!ctl.signal.aborted) {
-          setTitles(error instanceof ApiError && error.status === 404 ? [] : 'error');
-        }
+      () => {
+        if (!ctl.signal.aborted) setTitles('error');
       },
     );
     return () => {
       ctl.abort();
       clearTimeout(timer);
     };
-  }, [pc, id]);
+  }, [pc, id, loadTitles]);
 
   if (!titles) return <p>{t('foreground.loadingTitles')}</p>;
   if (titles === 'error') return <p>{t('foreground.titleError')}</p>;
@@ -77,7 +72,7 @@ export function ForegroundLane({
   to,
   labelWidth,
   gap,
-  canReadTitles,
+  loadTitles,
   overlays,
   axis,
 }: {
@@ -86,7 +81,7 @@ export function ForegroundLane({
   to: number;
   labelWidth: number;
   gap: number;
-  canReadTitles: boolean;
+  loadTitles?: LoadTitles;
   overlays: ReactNode;
   axis: ReactNode;
 }) {
@@ -218,7 +213,7 @@ export function ForegroundLane({
                 <strong className="text-fg">{current.app}</strong>{' '}
                 {t('foreground.interval', current.times)}
               </p>
-              {canReadTitles && <WindowTitles key={current.id} pc={current.pc} id={current.id} />}
+              {loadTitles && <WindowTitles key={current.id} pc={current.pc} id={current.id} loadTitles={loadTitles} />}
             </div>
             {selection?.mode === 'pinned' && (
               <button

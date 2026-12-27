@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/experimental-ct-react';
 
+import { ForegroundLaneWithTitles } from './ForegroundLane.ct.harness';
 import { OperationalTimeline } from './OperationalTimeline';
 
 const now = Date.now();
@@ -8,7 +9,7 @@ const to = now - 60_000;
 const bounds = { from: new Date(from).toISOString(), to: new Date(to).toISOString() };
 const wide = { id: 'wide', pc_id: 'synthetic-pc', app: 'Sample editor', start_ms: from + 1000, end_ms: from + 31_000 };
 const narrow = { id: 'narrow', pc_id: 'synthetic-pc', app: 'Sample terminal', start_ms: from + 35_000, end_ms: from + 35_001 };
-const foreground = { spans: [wide, narrow], canReadTitles: true, scope: 'synthetic-admin' };
+const foreground = { spans: [wide, narrow], scope: 'synthetic-admin' };
 const syntheticTitle = 'Synthetic window title';
 const expiredTitle = 'Expired synthetic title';
 const titleRoute = '**/api/app_usage/titles/synthetic-pc/*';
@@ -26,7 +27,7 @@ test('titles are requested on hover or keyboard focus and discarded when the det
     ] } });
   });
 
-  const timeline = await mount(<OperationalTimeline events={[]} {...bounds} foreground={foreground} />);
+  const timeline = await mount(<ForegroundLaneWithTitles {...bounds} foreground={foreground} />);
   const bar = timeline.getByRole('button', { name: /^Sample editor:/ });
   const title = timeline.getByText(syntheticTitle, { exact: true });
   await expect(bar).toBeVisible();
@@ -64,7 +65,7 @@ test.describe('touch', () => {
       return route.fulfill({ json: { titles: [] } });
     });
     const timeline = await mount(
-      <OperationalTimeline events={[]} {...bounds} foreground={{ ...foreground, canReadTitles: false }} />,
+      <OperationalTimeline events={[]} {...bounds} foreground={foreground} />,
     );
     const detail = timeline.getByRole('status');
     await timeline.getByRole('button', { name: /^Sample editor:/ }).tap();

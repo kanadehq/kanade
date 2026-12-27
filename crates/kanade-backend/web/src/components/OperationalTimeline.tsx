@@ -77,7 +77,7 @@
 import { type MouseEvent as ReactMouseEvent, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { type AppSpan, ForegroundLane } from '@/components/ForegroundLane';
+import { type AppSpan, ForegroundLane, type LoadTitles } from '@/components/ForegroundLane';
 import { AGENT_ACTIVE_THRESHOLD_MS, fmtIsoLocal } from '@/lib/utils';
 
 // One raw operational event. Mirrors the backend `OpEvent`
@@ -1732,7 +1732,7 @@ export function OperationalTimeline({
   events: OpEvent[];
   from?: string;
   to?: string;
-  foreground?: { spans: readonly AppSpan[]; canReadTitles: boolean; scope: string };
+  foreground?: { spans: readonly AppSpan[]; loadTitles?: LoadTitles; scope: string };
   // Oldest instant the event set actually covers (ISO), when the fetch was
   // truncated by `limit`. The window before it renders as "no data" instead
   // of being extrapolated from the oldest surviving event.
@@ -2054,7 +2054,7 @@ export function OperationalTimeline({
         <ForegroundLane
           key={`${foreground.scope}:${t0}:${t1}`}
           spans={foreground.spans}
-          canReadTitles={foreground.canReadTitles}
+          loadTitles={foreground.loadTitles}
           from={t0}
           to={t1}
           labelWidth={LANE_LABEL_WIDTH_PX}
