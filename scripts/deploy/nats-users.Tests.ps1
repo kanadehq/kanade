@@ -29,9 +29,12 @@ function Check($name, $ok, $detail = '') {
     if ($ok) { Write-Host "  PASS  $name" }
     else { Write-Host "  FAIL  $name $detail"; $script:fail++ }
 }
-function Throws($block) { try { & $block; $false } catch { $true } }
+function Throws($block) { try { $null = & $block; $false } catch { $true } }
 
 $natsServer = if ($env:NATS_SERVER_BIN) { $env:NATS_SERVER_BIN } else { (Get-Command nats-server -ErrorAction SilentlyContinue).Source }
+if ($AclFixtures -and ($env:OS -ne 'Windows_NT' -or -not $natsServer)) {
+    throw '-AclFixtures requires the Windows installer test with nats-server available.'
+}
 function Parse-Conf($path) {
     $out = & $natsServer -t -c $path 2>&1 | Out-String
     return @{ Ok = ($LASTEXITCODE -eq 0); Out = $out }
@@ -72,6 +75,15 @@ $uf = Join-Path $tmp 'users-only.conf'
 [System.IO.File]::WriteAllText($uf, $users)
 Parse-Check 'substituted users file parses on a real nats-server' $uf
 
+$result = Throws { Resolve-NatsTrustAcl -InstalledUsers $uf -Users }
+Check 'Throws: a resolver returning disabled does not satisfy rejection' ($result -is [bool] -and -not $result)
+$result = Throws {}
+Check 'Throws: no output does not satisfy rejection' ($result -is [bool] -and -not $result)
+$result = Throws { 'first'; $true }
+Check 'Throws: multiple outputs do not satisfy rejection' ($result -is [bool] -and -not $result)
+$result = Throws { 'output before exception'; throw 'test exception' }
+Check 'Throws: only the exception satisfies rejection, even after output' ($result -is [bool] -and $result)
+
 # Exercise the production resolver, renderer and record lifecycle. The test
 # registry key is disposable HKCU; it never opens the deployment key.
 if ($env:OS -eq 'Windows_NT') {
@@ -93,7 +105,6 @@ if ($env:OS -eq 'Windows_NT') {
             [System.IO.File]::WriteAllText($installed, $rendered)
             Parse-Check "trust ACL ($case): rendered file parses" $installed
             if ($requested) { Set-NatsTrustAclRecord $root $record $effective }
-            if ($AclFixtures) { Copy-Item -LiteralPath $installed -Destination (Join-Path $AclFixtures "$case.conf") }
             if ($case -eq 'enabled') {
                 $prior = Get-NatsTrustAclRecord $root $record
                 Check 'trust ACL: legacy grants block an unrecorded rewrite' (Throws {
@@ -116,8 +127,8 @@ if ($env:OS -eq 'Windows_NT') {
         if ($natsServer) {
             # Exercise real install ordering with a disposable config and HKCU key.
             # Stub service and filesystem ACL calls, not rendering or persistence.
+            $root.DeleteSubKeyTree($record, $false)
             & {
-                $testBinRoot = Join-Path $tmp 'bin-root'
                 $testDataRoot = Join-Path $tmp 'data-root'
                 $source = New-Item -ItemType Directory -Path (Join-Path $tmp 'source')
                 Copy-Item -LiteralPath $natsServer -Destination (Join-Path $source.FullName 'nats-server.exe')
@@ -138,13 +149,30 @@ if ($env:OS -eq 'Windows_NT') {
                     AgentPasswordHash = $hashes.AGENT; BackendPasswordHash = $hashes.BACKEND
                     BreakglassPasswordHash = $hashes.BREAKGLASS
                 }
+                function Install-TestNats {
+                    param([string]$PublisherTrustSync, [switch]$NoStart)
+                    # Keep config and registry across installs, but avoid writing over a recently run exe.
+                    $testBinRoot = Join-Path $tmp "bin-root-$([guid]::NewGuid())"
+                    & $deploy @argsForUsers @PSBoundParameters | Out-Null
+                }
                 $usersPath = Join-Path $testDataRoot "Kanade/config/$UsersConfName"
-                & $deploy @argsForUsers -PublisherTrustSync enabled -NoStart | Out-Null
-                $failure = try { & $deploy @argsForUsers -PublisherTrustSync disabled | Out-Null }
+                foreach ($case in 'default', 'enabled', 'redeployed', 'disabled') {
+                    $optIn = @{}
+                    if ($case -in 'enabled', 'disabled') { $optIn.PublisherTrustSync = $case }
+                    Install-TestNats @optIn -NoStart
+                    $expected = if ($case -in 'enabled', 'redeployed') { $users.Replace($TrustMarker, '') } else { $users }
+                    Check "trust ACL ($case): installer writes the expected users config" (
+                        [System.IO.File]::ReadAllText($usersPath) -ceq $expected)
+                    if ($AclFixtures) {
+                        Copy-Item -LiteralPath $usersPath -Destination (Join-Path $AclFixtures "$case.conf")
+                    }
+                }
+                Install-TestNats -PublisherTrustSync enabled -NoStart
+                $failure = try { Install-TestNats -PublisherTrustSync disabled }
                            catch { $_.Exception.Message }
                 Check 'trust ACL: disable installs the disabled config before the injected start failure' (
                     $failure -eq 'injected broker start failure' -and [System.IO.File]::ReadAllText($usersPath) -ceq $users)
-                & $deploy @argsForUsers -NoStart | Out-Null
+                Install-TestNats -NoStart
                 Check 'trust ACL: redeploy after a failed disable must not restore the grants' (
                     [System.IO.File]::ReadAllText($usersPath) -ceq $users)
             }

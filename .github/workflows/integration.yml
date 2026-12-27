@@ -214,6 +214,27 @@ jobs:
       - name: Build the role conformance test once
         run: cargo test -p kanade-agent --test nats_role_conformance --no-run
 
+      - name: Broker auth-mode deploy scripts (Linux setup.sh, hash helper)
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        run: |
+          fixtures="$(mktemp -d "$RUNNER_TEMP/publisher-trust-acl.XXXXXX")"
+          bash deploy/test-nats-auth-mode.sh "$fixtures"
+          echo "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES=$fixtures" >> "$GITHUB_ENV"
+
+      - name: Broker auth-mode deploy script (deploy-nats.ps1 users config)
+        if: always()
+        shell: pwsh
+        run: |
+          if ($IsWindows) {
+            $fixtures = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "publisher-trust-acl-$([guid]::NewGuid())")
+            ./scripts/deploy/nats-users.Tests.ps1 -AclFixtures $fixtures.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES=$($fixtures.FullName)" >> $env:GITHUB_ENV
+          } else {
+            ./scripts/deploy/nats-users.Tests.ps1
+          }
+
       - name: NATS role-level authorization conformance
         # Runs the suite `conformance_repeat` times (1 unless dispatched by
         # hand) without rebuilding, keeps going after a failed run so the
@@ -265,12 +286,3 @@ jobs:
             status=1
           fi
           exit "$status"
-
-      - name: Broker auth-mode deploy scripts (Linux setup.sh, hash helper)
-        if: always() && runner.os != 'Windows'
-        run: bash deploy/test-nats-auth-mode.sh
-
-      - name: Broker auth-mode deploy script (deploy-nats.ps1 users config)
-        if: always()
-        shell: pwsh
-        run: ./scripts/deploy/nats-users.Tests.ps1
