@@ -594,7 +594,6 @@ async fn delivery_canary() {
             &mut heartbeats,
             &AGENT_FIRST_HEARTBEAT,
             "disabled Agent heartbeat",
-            "",
             Instant::now(),
         )
         .await;
