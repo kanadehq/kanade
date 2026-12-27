@@ -21,6 +21,9 @@
 //! (`CI` set) a missing prerequisite is a failure, not a skip, and the broker
 //! version must equal `NATS_SERVER_VERSION` when that is set — a gate that
 //! skips is not a gate.
+//! The publisher trust ACL test also requires installer-rendered fixtures in
+//! CI (`KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES`); its local template fallback
+//! exercises broker permissions, not installer rendering.
 //!
 //! What runs, and what each part is evidence of:
 //!
@@ -2547,14 +2550,78 @@ async fn trust_denial(
     drop(subscription);
 }
 
+// Compare active config against the shipped default, including every role's
+// permissions. Windows embeds the hashes; Unix supplies them at broker startup.
+fn active_users_conf(conf: &str) -> Vec<&str> {
+    conf.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            if line.starts_with("password: ") {
+                "password:"
+            } else {
+                line
+            }
+        })
+        .collect()
+}
+
+fn assert_trust_acl_delta(name: &str, enabled: bool, conf: &str, default: &[&str]) {
+    let mut active = active_users_conf(conf);
+    let agent_publish = active
+        .windows(5)
+        .position(|lines| {
+            lines
+                == [
+                    r#"user: "agent""#,
+                    "password:",
+                    "permissions: {",
+                    "publish: {",
+                    "allow: [",
+                ]
+        })
+        .expect("Agent publish allow list")
+        + 5;
+    let end = agent_publish
+        + active[agent_publish..]
+            .iter()
+            .position(|line| *line == "]")
+            .expect("end of Agent publish allow list");
+    let mut grants = [0, 0];
+    let mut index = 0;
+    active.retain(|line| {
+        let in_agent_publish = (agent_publish..end).contains(&index);
+        index += 1;
+        if !in_agent_publish {
+            return true;
+        }
+        match line
+            .strip_prefix('"')
+            .and_then(|line| line.strip_suffix('"'))
+        {
+            Some(TRUST_INFO) => grants[0] += 1,
+            Some(TRUST_GET) => grants[1] += 1,
+            _ => return true,
+        }
+        false
+    });
+    assert_eq!(
+        grants,
+        [usize::from(enabled); 2],
+        "{name}: exact Agent read grants"
+    );
+    assert_eq!(active, default, "{name}: other config must stay unchanged");
+}
+
 #[tokio::test]
 #[ignore = "requires pinned nats-server 2.14.3 in PATH"]
 async fn publisher_trust_acl_is_an_exact_two_grant_opt_in() {
     use kanade_shared::publisher_trust_broker::STREAM;
 
-    let fixtures = if let Some(path) = std::env::var_os("KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES")
-    {
+    const FIXTURES_ENV: &str = "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES";
+    let fixtures = if let Some(path) = std::env::var_os(FIXTURES_ENV) {
         let dir = PathBuf::from(path);
+        assert!(dir.is_absolute(), "{FIXTURES_ENV} must be an absolute path");
         [
             ("default", false),
             ("enabled", true),
@@ -2563,18 +2630,25 @@ async fn publisher_trust_acl_is_an_exact_two_grant_opt_in() {
         ]
         .into_iter()
         .map(|(name, enabled)| {
-            let conf = std::fs::read_to_string(dir.join(format!("{name}.conf"))).unwrap();
+            let path = dir.join(format!("{name}.conf"));
+            let conf = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!("cannot read installer fixture {}: {e}", path.display())
+            });
             (name, enabled, conf)
         })
         .collect()
     } else {
+        assert!(!in_ci(), "{FIXTURES_ENV} is required in CI");
+        eprintln!("no installer fixtures supplied; testing the template only");
         vec![
             ("template default", false, USERS_CONF.to_owned()),
             ("template opt-in", true, trust_sync_users_conf()),
         ]
     };
+    let default = active_users_conf(USERS_CONF);
     for (name, enabled, conf) in fixtures {
         eprintln!("checking publisher trust ACL: {name}");
+        assert_trust_acl_delta(name, enabled, &conf, &default);
         let b = Broker::start_with_users_conf(Auth::Users, &conf).await;
         let backend = trust_stream_writer(&b).await;
         let mut headers = async_nats::HeaderMap::new();
