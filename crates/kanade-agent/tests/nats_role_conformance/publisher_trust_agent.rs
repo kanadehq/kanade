@@ -223,7 +223,7 @@ mod unix {
         let next = signed(2);
         publish(&writer, &next).await;
 
-        let mut agent = start_agent(
+        let agent = start_agent(
             &format!("nats://127.0.0.1:{}", proxy.port),
             dir.path(),
             &path,
@@ -273,7 +273,16 @@ mod unix {
         wait_for_new_primary(&broker, &agent, primary).await;
         wait_for_log(&broker, &agent, &["durable_advanced", "sequence=3"]).await;
         assert_ne!(connection_ids(&broker).await.1, auxiliary);
-        agent.stop().await;
+        // Let the worker drain and the instrumented Agent flush its profile.
+        let mut child = agent.sentinel.take().expect("running trust Agent");
+        let pid = child.id().expect("trust Agent pid") as libc::pid_t;
+        // SAFETY: the child handle keeps the PID assigned until it is reaped.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("trust Agent did not shut down")
+            .expect("wait for trust Agent");
+        assert!(status.success(), "trust Agent exited with {status}");
         broker.stop().await;
         assert_readback(&path, 3, &latest);
     }

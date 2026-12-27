@@ -134,9 +134,11 @@ jobs:
       - name: Agent publisher trust coverage (real NATS)
         if: runner.os == 'Linux'
         run: >-
-          cargo llvm-cov --locked -p kanade-agent --bin kanade-agent
+          cargo llvm-cov --locked -p kanade-agent --bin kanade-agent --test nats_role_conformance
           --lcov --output-path publisher-trust-agent-lcov.info --
-          publisher_trust_sync::tests:: --ignored
+          publisher_trust_sync::tests::
+          publisher_trust_agent::unix::reconnect_checks_the_store_and_commits_without_backend
+          --ignored
 
       - uses: codecov/codecov-action@v5
         if: runner.os == 'Linux'
