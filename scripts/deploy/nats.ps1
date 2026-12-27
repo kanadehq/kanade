@@ -148,6 +148,12 @@
   its own, and a failure while installing the users files restores the
   previous files in memory before rethrowing, leaving the service stopped.
 
+.PARAMETER PublisherTrustSync
+  Set to enabled or disabled when rendering the users ACL with -UseNatsUsers.
+  Omit on redeploy to keep the administrator's recorded choice (default off).
+  To switch an enabled broker to token mode, explicitly pass disabled with
+  -UseNatsToken. Agent-mode binary updates do not change this setting.
+
 .EXAMPLE
   PS> $env:KANADE_NATS_AGENT_PASSWORD_HASH = '<hash>'   # likewise BACKEND, BREAKGLASS
   PS> .\deploy-nats.ps1 -UseNatsUsers
@@ -186,6 +192,7 @@ param(
     [string]$NatsToken   = '',
     [switch]$UseNatsUsers,
     [switch]$UseNatsToken,
+    [ValidateSet('enabled', 'disabled')][string]$PublisherTrustSync,
     [string]$AgentPasswordHash,
     [string]$BackendPasswordHash,
     [string]$BreakglassPasswordHash
@@ -276,11 +283,58 @@ and re-run without -NatsToken.
 }
 
 # >>> nats-users
-# Opt-in role-level users configuration. Everything here is only reached with
-# -UseNatsUsers / -UseNatsToken; the default install never calls it.
+# Opt-in role-level users configuration.
 $UsersConfName = 'nats-server.users.conf'
 $UsersInclude  = 'include "nats-server.users.conf"'
 $UsersRoles    = @('AGENT', 'BACKEND', 'BREAKGLASS')
+$TrustInfo     = '"$JS.API.STREAM.INFO.KV_publisher_trust"'
+$TrustGet      = '"$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.current"'
+$TrustMarker   = '# PUBLISHER_TRUST_SYNC: '
+$TrustValue    = 'PublisherTrustSync'
+
+function Get-NatsTrustAclRecord($Root, [string]$Path) {
+    $key = $Root.OpenSubKey($Path)
+    if ($null -eq $key) { return }
+    try {
+        if ($key.GetValueNames() -notcontains $TrustValue) { return }
+        $value = $key.GetValue($TrustValue, $null, 'DoNotExpandEnvironmentNames')
+        if ($key.GetValueKind($TrustValue) -ne 'String' -or $value -cnotin @('enabled', 'disabled')) {
+            throw 'Invalid publisher trust ACL record; inspect the broker deployment registry key.'
+        }
+        return $value
+    } finally { $key.Dispose() }
+}
+
+function Set-NatsTrustAclRecord($Root, [string]$Path, [string]$Value) {
+    $key = $Root.CreateSubKey($Path)
+    try { $key.SetValue($TrustValue, $Value, 'String') }
+    finally { $key.Dispose() }
+}
+
+function Resolve-NatsTrustAcl {
+    param([string]$Requested, [string]$Recorded, [string]$InstalledUsers,
+          [switch]$Users, [switch]$Token, [switch]$Force)
+    if ($Requested -and -not ($Users -or $Token)) {
+        throw '-PublisherTrustSync requires -UseNatsUsers or -UseNatsToken.'
+    }
+    $effective = if ($Requested) { $Requested.ToLowerInvariant() } elseif ($Recorded) { $Recorded } else { 'disabled' }
+    if ($Token -and $effective -eq 'enabled') {
+        throw 'Publisher trust ACL requires users mode; switch to token with -PublisherTrustSync disabled.'
+    }
+    if ($Force -and -not ($Users -or $Token) -and $effective -eq 'enabled') {
+        throw '-ForceConfig would replace the enabled publisher trust ACL; specify the authentication mode.'
+    }
+    # Detect the old manual procedure only when replacing config; never infer approval from it.
+    if (-not ($Requested -or $Recorded) -and ($Users -or $Token -or $Force) -and (Test-Path -LiteralPath $InstalledUsers)) {
+        $installed = [System.IO.File]::ReadAllText($InstalledUsers)
+        foreach ($grant in $TrustInfo, $TrustGet) {
+            if ($installed -cmatch ('(?m)^[ \t]*' + [regex]::Escape($grant) + '[, \t\r]*$')) {
+                throw 'Unrecorded publisher trust ACL; specify the auth mode and -PublisherTrustSync enabled or disabled explicitly.'
+            }
+        }
+    }
+    return $effective
+}
 
 # `nats server passwd` mints `$2a$`. nats-server only recognises that prefix as
 # a hash: a `$2b$` / `$2y$` string would silently be taken as a plaintext
@@ -343,15 +397,32 @@ function Restore-NatsServerTokenBlock {
 function Format-NatsUsersConf {
     param(
         [Parameter(Mandatory)][string]$Template,
-        [Parameter(Mandatory)][hashtable]$Hashes
+        [Parameter(Mandatory)][hashtable]$Hashes,
+        [switch]$PublisherTrustEnabled
     )
     $out = $Template
+    $agentPublish = [regex]::Matches($Template, '(?ms)^      user: "agent"\r?\n[^\r\n]+\r?\n      permissions: \{\r?\n        publish: \{\r?\n          allow: \[\r?\n.*?^          \]')
+    if ($agentPublish.Count -ne 1 -or [regex]::Matches($Template, '# PUBLISHER_TRUST_SYNC:').Count -ne 2 -or
+        $Template -cmatch '(?m)^[ \t]*"\$JS\.API\.(STREAM\.INFO|DIRECT\.GET)\.KV_publisher_trust[." ]') {
+        throw 'Expected two exact, commented publisher trust grants in the Agent publish allow list.'
+    }
+    foreach ($grant in $TrustInfo, $TrustGet) {
+        $pattern = '(?m)^( {12})' + [regex]::Escape($TrustMarker + $grant) + '(?=\r?$)'
+        if ([regex]::Matches($agentPublish[0].Value, $pattern).Count -ne 1) {
+            throw 'Expected two exact, commented publisher trust grants in the Agent publish allow list.'
+        }
+        if ($PublisherTrustEnabled) {
+            $out = [regex]::Replace($out, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{
+                param($m) $m.Groups[1].Value + $grant
+            })
+        }
+    }
     foreach ($role in $UsersRoles) {
         $hash = $Hashes[$role]
         if (-not (Test-NatsPasswordHash $hash)) {
             throw "The $role password hash is not a bcrypt `$2a`$ hash (mint one with scripts/ops/nats-password-hash.sh)."
         }
-        $pattern = '(?m)^([^\S\r\n]*password:[^\S\r\n]*)\$KANADE_NATS_' + $role + '_PASSWORD_HASH[^\S\r\n]*$'
+        $pattern = '(?m)^([ \t]*password:[ \t]*)\$KANADE_NATS_' + $role + '_PASSWORD_HASH[ \t]*(?=\r?$)'
         $n = [regex]::Matches($out, $pattern).Count
         if ($n -ne 1) {
             throw "Expected exactly one password reference for $role in the users template, found $n."
@@ -421,6 +492,9 @@ trap {
 }
 
 if ($AgentSourceUrl) {
+    if ($UseNatsUsers -or $UseNatsToken -or $PublisherTrustSync -or $ForceConfig -or $NatsToken) {
+        throw 'Agent-mode NATS deployment is binary-only; change broker configuration using the folder installer.'
+    }
     if (-not $AgentSourceVersion) {
         throw 'deploy-nats (agent mode): $AgentSourceVersion must be set alongside $AgentSourceUrl.'
     }
@@ -519,6 +593,14 @@ $usersHashes      = @{}
 if ($UseNatsUsers -and $UseNatsToken) {
     throw '-UseNatsUsers and -UseNatsToken are mutually exclusive.'
 }
+# Standard HKLM SOFTWARE permissions restrict writes to administrators/SYSTEM.
+# Use the same registry view regardless of the bitness of the invoking shell.
+$trustRegistryPath = 'SOFTWARE\Kanade\Nats'
+$trustRegistry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+try { $trustRecorded = Get-NatsTrustAclRecord $trustRegistry $trustRegistryPath }
+finally { $trustRegistry.Dispose() }
+$trustAcl = Resolve-NatsTrustAcl -Requested $PublisherTrustSync -Recorded $trustRecorded `
+    -InstalledUsers $usersConfDst -Users:$UseNatsUsers -Token:$UseNatsToken -Force:$ForceConfig
 if ($UseNatsUsers) {
     if ($NatsToken) {
         throw '-NatsToken has no meaning with -UseNatsUsers (the users configuration carries no token). Use -UseNatsToken -NatsToken to go back.'
@@ -542,6 +624,8 @@ if ($UseNatsUsers) {
     if (-not (Test-Path $usersTemplateSrc)) {
         throw "Missing '$UsersConfName' in '$SourceDir'. Re-stage with build-release.ps1 -Roles nats. Nothing was changed."
     }
+    $usersText = Format-NatsUsersConf -Template ([System.IO.File]::ReadAllText($usersTemplateSrc)) `
+        -Hashes $usersHashes -PublisherTrustEnabled:($trustAcl -eq 'enabled')
 }
 if ($UseNatsToken) {
     if (-not $NatsToken) {
@@ -611,7 +695,6 @@ if ($UseNatsUsers) {
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     try {
         Write-Host "Installing users configuration -> $usersConfDst"
-        $usersText = Format-NatsUsersConf -Template ([System.IO.File]::ReadAllText($usersTemplateSrc)) -Hashes $usersHashes
         if (-not (Test-Path $usersConfDst)) { New-Item -ItemType File -Path $usersConfDst | Out-Null }
         $aclOut = & icacls $usersConfDst /inheritance:r /grant:r '*S-1-5-18:F' /grant:r '*S-1-5-32-544:F' 2>&1
         if ($LASTEXITCODE -ne 0) { throw "icacls failed on ${usersConfDst} (exit $LASTEXITCODE)" }
@@ -811,6 +894,12 @@ token. The binary and the service are installed -- finish the job with:
     Write-Host "Starting $ServiceName"
     Start-Service -Name $ServiceName
     (Get-Service -Name $ServiceName).WaitForStatus('Running', '00:00:30')
+}
+
+if ($PublisherTrustSync) {
+    $trustRegistry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try { Set-NatsTrustAclRecord $trustRegistry $trustRegistryPath $trustAcl }
+    finally { $trustRegistry.Dispose() }
 }
 
 Write-Host ''

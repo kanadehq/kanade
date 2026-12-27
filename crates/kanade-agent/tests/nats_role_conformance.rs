@@ -2552,9 +2552,30 @@ async fn trust_denial(
 async fn publisher_trust_acl_is_an_exact_two_grant_opt_in() {
     use kanade_shared::publisher_trust_broker::STREAM;
 
-    let opt_in = trust_sync_users_conf();
-    for (enabled, conf) in [(false, USERS_CONF), (true, opt_in.as_str())] {
-        let b = Broker::start_with_users_conf(Auth::Users, conf).await;
+    let fixtures = if let Some(path) = std::env::var_os("KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES")
+    {
+        let dir = PathBuf::from(path);
+        [
+            ("default", false),
+            ("enabled", true),
+            ("redeployed", true),
+            ("disabled", false),
+        ]
+        .into_iter()
+        .map(|(name, enabled)| {
+            let conf = std::fs::read_to_string(dir.join(format!("{name}.conf"))).unwrap();
+            (name, enabled, conf)
+        })
+        .collect()
+    } else {
+        vec![
+            ("template default", false, USERS_CONF.to_owned()),
+            ("template opt-in", true, trust_sync_users_conf()),
+        ]
+    };
+    for (name, enabled, conf) in fixtures {
+        eprintln!("checking publisher trust ACL: {name}");
+        let b = Broker::start_with_users_conf(Auth::Users, &conf).await;
         let backend = trust_stream_writer(&b).await;
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
@@ -2569,8 +2590,26 @@ async fn publisher_trust_acl_is_an_exact_two_grant_opt_in() {
         assert_eq!(ack.sequence, 1);
         let agent = RoleClient::open_fast(&b.url(), Role::Agent).await;
         let glass = RoleClient::open_fast(&b.url(), Role::Breakglass).await;
+        backend
+            .js
+            .create_key_value(kv::Config {
+                bucket: "jobs".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        guarded(
+            &OPERATION,
+            "existing Agent jobs stream-info grant",
+            vec![b.sentinel.clone()],
+            agent.js.get_key_value("jobs"),
+        )
+        .await
+        .expect("Agent must retain its normal jobs read grant");
+        trust_denial(&b, &agent, Op::Publish("commands.all"), b"", None).await;
         for (c, can_read) in [(&agent, enabled), (&glass, false)] {
             if can_read {
+                let mark = c.errors.lock().unwrap().len();
                 use kanade_shared::publisher_trust_broker::{StreamEpoch, read_current};
 
                 let (info, current) = guarded(
@@ -2585,7 +2624,7 @@ async fn publisher_trust_acl_is_an_exact_two_grant_opt_in() {
                 let current = current.expect("backend's CAS must be visible");
                 assert_eq!(current.revision, ack.sequence);
                 assert_eq!(current.payload(), b"fixture");
-                assert!(c.any_violation().is_empty());
+                assert!(c.violations_since(mark).is_empty());
             } else {
                 for s in [TRUST_INFO, TRUST_GET] {
                     trust_denial(&b, c, Op::Request(s), b"", None).await;
