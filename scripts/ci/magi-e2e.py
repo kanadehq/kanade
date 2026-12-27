@@ -269,9 +269,7 @@ def gate3_command(command, env, work, cancelled, seconds):
             raise RuntimeError("Gate 3 was interrupted")
         child = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                  stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        marker = work / "process-group"
         try:
-            marker.write_text(str(child.pid), encoding="ascii")
             while True:
                 if cancelled() or time.monotonic() >= end:
                     raise RuntimeError("Gate 3 command interrupted or timed out")
@@ -289,7 +287,6 @@ def gate3_command(command, env, work, cancelled, seconds):
             signal_group(child.pid, signal.SIGKILL)
             child.wait()
             reap_adopted_children()
-            marker.unlink(missing_ok=True)
         log.seek(0)
         if status:
             locations = re.findall(

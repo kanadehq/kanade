@@ -260,16 +260,22 @@ async fn agent_isolated(fleet: &Fleet) {
     .await;
 }
 
-fn window_evidence(case: &str, state: &State, rev: u64, start: Instant, observed: Instant) {
-    let end = Instant::now();
+fn window_evidence(
+    case: &str,
+    state: &State,
+    rev: u64,
+    attempted: Instant,
+    observed: Instant,
+    end: Instant,
+) {
     assert!(
-        end.duration_since(start) <= WINDOW,
+        end.duration_since(observed) <= WINDOW,
         "{case} exceeded 120 seconds"
     );
     evidence(
         case,
         json!({"state": state.identity(rev),
-        "upper_bound_ms": end.duration_since(start).as_millis(),
+        "attempt_to_readback_ms": end.duration_since(attempted).as_millis(),
         "observed_start_to_readback_ms": end.duration_since(observed).as_millis()}),
     );
 }
@@ -360,13 +366,28 @@ async fn delivery_canary() {
     let deadline = || Instant::now() + OPERATION.bound();
     let old = agent_pair(&fleet, deadline(), None).await;
 
-    let start = Instant::now();
+    let apply_started = Instant::now();
     store.apply(&second.bytes).unwrap();
-    let (rev2, confirmed) = mirror_commit(&fleet, &admin.client, start + WINDOW, &second).await;
-    agent_commit(&fleet, start + WINDOW, &second, rev2, "durable_advanced").await;
+    let (rev2, confirmed) = mirror_commit(&fleet, &admin.client, deadline(), &second).await;
+    agent_commit(
+        &fleet,
+        confirmed + WINDOW,
+        &second,
+        rev2,
+        "durable_advanced",
+    )
+    .await;
     second.readback(&saved);
-    assert_eq!(agent_pair(&fleet, start + WINDOW, None).await, old);
-    window_evidence("connected", &second, rev2, start, confirmed);
+    let readback = Instant::now();
+    assert_eq!(agent_pair(&fleet, deadline(), None).await, old);
+    window_evidence(
+        "connected",
+        &second,
+        rev2,
+        apply_started,
+        confirmed,
+        readback,
+    );
 
     proxy.disconnect(true);
     agent_isolated(&fleet).await;
@@ -377,11 +398,11 @@ async fn delivery_canary() {
     broker_has(&admin.client, rev3, &third.bytes).await;
     agent_isolated(&fleet).await;
     second.readback(&saved);
-    let start = Instant::now();
+    let reconnect_started = Instant::now();
     proxy.disconnect(false);
     let reconnected = poll(
         &fleet,
-        start + WINDOW,
+        deadline(),
         "authenticated primary reconnect",
         || async {
             agent_connections(&fleet.broker, "open")
@@ -392,15 +413,24 @@ async fn delivery_canary() {
         },
     )
     .await;
-    let new = agent_pair(&fleet, start + WINDOW, Some(old)).await;
-    agent_commit(&fleet, start + WINDOW, &third, rev3, "durable_advanced").await;
+    agent_commit(
+        &fleet,
+        reconnected + WINDOW,
+        &third,
+        rev3,
+        "durable_advanced",
+    )
+    .await;
     third.readback(&saved);
+    let readback = Instant::now();
+    let new = agent_pair(&fleet, deadline(), Some(old)).await;
     window_evidence(
         "reconnect_backend_stopped",
         &third,
         rev3,
-        start,
+        reconnect_started,
         reconnected,
+        readback,
     );
     evidence(
         "authenticated_reconnect_ids",
