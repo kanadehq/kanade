@@ -59,3 +59,40 @@ invalidate pending ceremonies across backend instances. See [configuration
 reference](../reference/config.md#passkeys-webauthn) for validation rules,
 credential management and multi-instance routing requirements. Existing
 password/TOTP login and recovery continue to work.
+
+## Windows foreground app usage
+
+Upgrades leave collection off. Only enable it on a Windows test endpoint with
+the console user's consent. Set `app_usage_mode` and `app_usage_accounts` on
+that PC's Config scope (`pcs.<pc>`), never on a group or global scope. For
+example, using a **synthetic** endpoint and SID:
+
+```sh
+kanade config set --pc synthetic-endpoint 'app_usage_mode=app+duration'
+kanade config set --pc synthetic-endpoint 'app_usage_accounts={"S-1-5-21-1-2-3-1001":"app+duration"}'
+```
+
+Use the consenting Windows account's SID, not its display or logon name.
+An endpoint ceiling and an explicit matching SID are both required. Each
+accepts `off`, `app+duration`, or `app+duration+title`; the more restrictive
+value wins. To stop collection for the endpoint, unset `app_usage_mode`.
+To revoke a single account, delete it from `app_usage_accounts`.
+
+- **Events → Operational timeline** shows confirmed foreground intervals.
+  Unobserved intervals are gaps, not idle time. Short-lived window changes
+  between confirmations may be missed. The agent does not inspect background
+  windows or read browser URLs, screenshots, or input.
+- **Analytics → Daily foreground app usage** adds observed duration by
+  executable basename and UTC calendar day. Title changes do not affect
+  totals. Existing `app_sample` reports are still point-sample estimates;
+  ProcessPerf is still time-boxed CPU, memory, and I/O telemetry.
+- **Window titles** require named NATS roles with the supplied ACLs, not
+  shared-token mode. They are available only through an Events detail to an
+  administrator and only while the PC still permits title collection. They
+  expire within 24 hours of the observed title interval, including offline
+  retries. Empty details do not indicate a title was collected. Keep the
+  volatile `OBS_APP_TITLES` stream and the expiring agent title outbox out of
+  backups. This data is not available through Events export, SQL, Views, or
+  Analytics.
+- App spans are retained for 90 days and app-only daily totals for 365 days.
+  Projector rebuilds can replay only the app history still on the broker.

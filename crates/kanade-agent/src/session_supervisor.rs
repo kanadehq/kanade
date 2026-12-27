@@ -1,156 +1,380 @@
-//! #855 session supervisor — keeps a `--session-agent` child alive in the
-//! active console session and feeds its in-session idle reading into
-//! `env_gate`'s console-idle cache.
-//!
-//! Why: a SYSTEM service can't read truthful per-session idle. WTS
-//! `LastInputTime` is stale for an active console session (a working user reads
-//! as days-idle), and `GetLastInputInfo` is session-affine. So the agent
-//! launches a tiny `--session-agent` child *inside* the user session (via the
-//! `RunAs::User` token dance in `process_as_user`); the child reads
-//! `GetLastInputInfo` and prints `{"idle_ms":N}` lines, which this supervisor
-//! reads back into `env_gate::set_console_idle`. Both consumers
-//! (`idle_sampler` and the #418 `require:` gate) then read the right idle via
-//! the unchanged `console_idle()`.
-//!
-//! Polling `WTSGetActiveConsoleSessionId` is the source of truth — the SCM
-//! `SessionChange` callback only fires in service mode and never for a user
-//! already logged on at agent start, so a poll loop is the robust base.
-//! The child's Job is `KILL_ON_JOB_CLOSE`, so it dies with this agent (no
-//! orphan across self-update / crash). A user *can* kill the child (it runs
-//! with their token); the supervisor respawns it with capped backoff, and
-//! while it's down the cache goes stale → `console_idle()` returns MAX (idle).
-
-#![cfg(target_os = "windows")]
+//! Keeps the idle sensor in the active console session. Foreground sampling
+//! is opt-in for the current token and uses the same child/pipe lifetime;
+//! changing the policy replaces the child and discards its queued samples.
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use anyhow::{Context, Result};
+use kanade_shared::app_usage::{KIND, Mode, SOURCE, TitleSpan, clean_title, valid_app};
+use kanade_shared::wire::{EffectiveConfig, ObsEvent};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
+use uuid::Uuid;
 
+use crate::app_usage::{Closed, Foreground, Mark, Sample, Tracker};
 use crate::env_gate::set_console_idle;
+use crate::obs_outbox;
 use crate::process_as_user::{active_console_session, read_lines, spawn_session_agent_child};
+use crate::session_sensor::{Access, Reading, console_access, console_account, now};
 
-/// Re-check the console session id at this cadence (logon/switch latency floor)
-/// both while idle-waiting and while a child runs.
-const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const IDLE_POLL: Duration = Duration::from_secs(3);
+const USAGE_POLL: Duration = Duration::from_secs(1);
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-/// Run forever (spawned once at agent start). `exe` is the agent binary,
-/// relaunched as `--session-agent` inside the user session.
-pub async fn run(exe: PathBuf) {
+#[derive(Clone, Copy)]
+struct Signal {
+    session: Option<u32>,
+    boundary: Option<Mark>,
+}
+
+static SIGNALS: LazyLock<broadcast::Sender<Signal>> = LazyLock::new(|| broadcast::channel(32).0);
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+static BLOCKED_SESSION: AtomicU32 = AtomicU32::new(u32::MAX);
+
+pub(crate) fn session_changed(session: u32, closes_usage: bool) {
+    if closes_usage && active_console_session() == Some(session) {
+        // Do not immediately relaunch a collecting child while WTS still
+        // reports the state from before a lock/disconnect notification.
+        BLOCKED_SESSION.store(session, Ordering::Release);
+    } else if !closes_usage {
+        clear_session_block(session);
+    }
+    let _ = SIGNALS.send(Signal {
+        session: Some(session),
+        boundary: closes_usage.then(now),
+    });
+}
+
+pub(crate) fn power_changed(suspended: bool) {
+    SUSPENDED.store(suspended, Ordering::Release);
+    let _ = SIGNALS.send(Signal {
+        session: None,
+        boundary: suspended.then(now),
+    });
+}
+
+#[derive(PartialEq, Eq)]
+struct Policy {
+    sid: String,
+    mode: Mode,
+}
+
+fn clear_session_block(session: u32) {
+    let _ =
+        BLOCKED_SESSION.compare_exchange(session, u32::MAX, Ordering::AcqRel, Ordering::Acquire);
+}
+
+fn configured_policy(cfg: &watch::Receiver<EffectiveConfig>, session: u32) -> Option<Policy> {
+    if !cfg.borrow().app_usage_enabled() || SUSPENDED.load(Ordering::Acquire) {
+        return None;
+    }
+    match console_access(session) {
+        Access::Unavailable => {
+            // WTS caught up: polling alone can now detect the return to
+            // a usable console, even if the matching notification is lost.
+            clear_session_block(session);
+            return None;
+        }
+        Access::Ready if BLOCKED_SESSION.load(Ordering::Acquire) != session => (),
+        _ => return None,
+    }
+    let sid = console_account(session)?;
+    let mode = match cfg.borrow().app_usage_mode_for(&sid) {
+        Mode::Title if !obs_outbox::title_transport_allowed() => Mode::App,
+        mode => mode,
+    };
+    (mode != Mode::Off).then_some(Policy { sid, mode })
+}
+
+struct Sink {
+    pc_id: String,
+    outbox: PathBuf,
+}
+
+impl Sink {
+    fn emit(&self, closed: Option<Closed>) {
+        if let Some(closed) = closed
+            && self.enqueue(closed).is_err()
+        {
+            warn!("session-agent: could not enqueue foreground usage");
+        }
+    }
+
+    fn enqueue(&self, closed: Closed) -> Result<()> {
+        let app_span_id = Uuid::new_v4();
+        let at = chrono::DateTime::from_timestamp_millis(closed.span.start_ms)
+            .context("invalid usage timestamp")?;
+        let event = ObsEvent {
+            pc_id: self.pc_id.clone(),
+            at,
+            kind: KIND.into(),
+            source: SOURCE.into(),
+            event_record_id: Some(app_span_id.to_string()),
+            payload: serde_json::to_value(closed.span)?,
+        };
+        obs_outbox::ensure_outbox_dir(&self.outbox)?;
+        obs_outbox::enqueue(&self.outbox, &event)?;
+        for title in closed.titles {
+            if obs_outbox::enqueue_title(
+                &self.outbox,
+                &TitleSpan {
+                    pc_id: self.pc_id.clone(),
+                    id: Uuid::new_v4(),
+                    app_span_id,
+                    title: title.text,
+                    start_ms: title.start_ms,
+                    end_ms: title.end_ms,
+                },
+            )
+            .is_err()
+            {
+                warn!("session-agent: could not enqueue foreground title");
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn run(
+    exe: PathBuf,
+    pc_id: String,
+    outbox: PathBuf,
+    mut cfg: watch::Receiver<EffectiveConfig>,
+) {
+    let sink = Sink { pc_id, outbox };
+    let mut signals = SIGNALS.subscribe();
     let mut backoff = BACKOFF_MIN;
     loop {
-        match active_console_session() {
-            None => {
-                // No console user → cache stale → console_idle() returns MAX.
-                set_console_idle(None);
-                tokio::time::sleep(POLL_INTERVAL).await;
+        if cfg.has_changed().is_err() {
+            return;
+        }
+        drop(cfg.borrow_and_update());
+        let delay = if let Some(session) = active_console_session() {
+            let policy = configured_policy(&cfg, session);
+            let unexpected = pump_one(&exe, session, policy, &mut cfg, &mut signals, &sink).await;
+            set_console_idle(None);
+            if !unexpected {
+                backoff = BACKOFF_MIN;
+                continue;
             }
-            Some(session) => {
-                let clean = pump_one(&exe, session).await;
-                // Child gone: the freshness guard returns MAX until the next
-                // child reports, so clearing now is belt-and-suspenders.
-                set_console_idle(None);
-                if clean {
-                    backoff = BACKOFF_MIN; // session ended cleanly → reset
-                } else {
-                    warn!(
-                        target: "kanade_agent::session_supervisor",
-                        backoff_s = backoff.as_secs(),
-                        "session-agent ended unexpectedly — backing off before respawn",
-                    );
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(BACKOFF_MAX);
-                }
-            }
+            warn!(
+                backoff_s = backoff.as_secs(),
+                "session-agent exited; backing off before respawn"
+            );
+            let delay = backoff;
+            backoff = (backoff * 2).min(BACKOFF_MAX);
+            delay
+        } else {
+            set_console_idle(None);
+            IDLE_POLL
+        };
+        tokio::select! {
+            _ = cfg.changed() => (),
+            _ = signals.recv() => (),
+            _ = tokio::time::sleep(delay) => (),
         }
     }
 }
 
-/// Spawn one session-agent for `session` and pump its stdout until it dies or
-/// the console session changes/ends. Returns `true` when it stopped because the
-/// session went away/changed (expected), `false` on an unexpected child death
-/// (the caller then backs off before respawning).
-async fn pump_one(exe: &Path, session: u32) -> bool {
-    let exe_owned = exe.to_path_buf();
-    let mut child = match tokio::task::spawn_blocking(move || spawn_session_agent_child(&exe_owned))
-        .await
+// Returns true on a failed spawn or unexpected EOF. A policy change,
+// console switch, or physical-session boundary restarts without backoff.
+async fn pump_one(
+    exe: &Path,
+    session: u32,
+    policy: Option<Policy>,
+    cfg: &mut watch::Receiver<EffectiveConfig>,
+    signals: &mut broadcast::Receiver<Signal>,
+    sink: &Sink,
+) -> bool {
+    let exe = exe.to_path_buf();
+    let started = now();
+    let sid = policy.as_ref().map(|p| p.sid.clone());
+    let allow_title = policy.as_ref().is_some_and(|p| p.mode == Mode::Title);
+    let mut child = match tokio::task::spawn_blocking(move || {
+        spawn_session_agent_child(&exe, session, sid.as_deref(), allow_title)
+    })
+    .await
     {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => {
-            warn!(target: "kanade_agent::session_supervisor", error = %e, "spawn session-agent failed");
-            return false;
+        Ok(Ok(child)) => child,
+        Ok(Err(error)) => {
+            warn!(%error, "spawn session-agent failed");
+            return true;
         }
-        Err(e) => {
-            warn!(target: "kanade_agent::session_supervisor", error = %e, "spawn join failed");
-            return false;
+        Err(error) => {
+            warn!(%error, "spawn session-agent join failed");
+            return true;
         }
     };
-    info!(target: "kanade_agent::session_supervisor", session, "session-agent started");
+    info!(session, "session-agent started");
 
-    // Reader thread: stdout lines → channel. read_lines blocks on ReadFile;
-    // it returns (closing the channel) when the child exits / is killed.
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let Some(stdout) = child.take_stdout() else {
-        return false;
-    };
+    let stdout = child
+        .take_stdout()
+        .expect("spawned session-agent has stdout");
+    let (tx, mut rx) = mpsc::channel(4);
     let reader = tokio::task::spawn_blocking(move || {
         read_lines(stdout, |line| {
-            let _ = tx.send(line.to_string());
+            // Never let a wedged supervisor accumulate old samples. The
+            // boot and UTC stamps still guard the small buffered tail.
+            let _ = tx.try_send(serde_json::from_str::<Reading>(line).ok());
         });
     });
+    let mut tracker = Tracker::default();
+    let mut last_tick = started.tick_ms.saturating_sub(1);
+    let interval = if policy.is_some() {
+        USAGE_POLL
+    } else {
+        IDLE_POLL
+    };
+    let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut ended_cleanly = false;
-    loop {
+    let unexpected = loop {
         tokio::select! {
-            line = rx.recv() => match line {
-                // Forward the reading unconditionally — including a `null`
-                // (GetLastInputInfo failed → unparseable), which clears the
-                // cache so console_idle() falls back to MAX immediately
-                // instead of holding the last value fresh for ~35s.
-                Some(l) => set_console_idle(parse_idle_ms(&l).map(Duration::from_millis)),
-                None => break, // reader EOF → child died (unexpected)
-            },
-            _ = tokio::time::sleep(POLL_INTERVAL) => {
-                if active_console_session() != Some(session) {
-                    info!(
-                        target: "kanade_agent::session_supervisor",
-                        "console session changed/ended — stopping session-agent",
-                    );
-                    ended_cleanly = true;
-                    break;
+            biased;
+            changed = cfg.changed() => {
+                // A watch version may coalesce a revoke + re-enable. Never
+                // reuse an opted-in child across any new config version.
+                if changed.is_err() || policy.is_some() || configured_policy(cfg, session).is_some() {
+                    break false;
                 }
-            }
+            },
+            signal = signals.recv() => match signal {
+                Ok(signal) if signal.session.is_none_or(|id| id == session) => {
+                    if policy.is_some() || active_console_session() != Some(session)
+                        || configured_policy(cfg, session).is_some()
+                    {
+                        sink.emit(tracker.stop(signal.boundary));
+                        break false;
+                    }
+                },
+                Err(broadcast::error::RecvError::Lagged(_)) => break false,
+                _ => (),
+            },
+            _ = poll.tick() => {
+                if active_console_session() != Some(session) || configured_policy(cfg, session) != policy {
+                    // Polls know that eligibility ended, not when it ended.
+                    break false;
+                }
+                sink.emit(tracker.expire(now()));
+            },
+            line = rx.recv() => {
+                let Some(reading) = line else { break true };
+                set_console_idle(reading.as_ref().and_then(|reading| reading.idle_ms).map(Duration::from_millis));
+                let Some(policy) = &policy else { continue };
+                // Child identity is pinned at launch. Check that it still
+                // belongs to the current physical session before every use.
+                if console_access(session) != Access::Ready
+                    || SUSPENDED.load(Ordering::Acquire)
+                    || BLOCKED_SESSION.load(Ordering::Acquire) == session
+                    || console_account(session).as_ref() != Some(&policy.sid)
+                {
+                    break false;
+                }
+                if !matches!(cfg.has_changed(), Ok(false))
+                    || (policy.mode == Mode::Title && !obs_outbox::title_transport_allowed())
+                {
+                    break false;
+                }
+                let sample = reading.and_then(|r| r.usage)
+                    .and_then(|sample| checked_sample(sample, policy.mode, last_tick, now()));
+                if let Some(sample) = sample {
+                    last_tick = sample.mark.tick_ms;
+                    sink.emit(tracker.sample(sample));
+                } else {
+                    sink.emit(tracker.stop(None));
+                }
+            },
         }
-    }
-    // Kill the child (whole tree) so its read/write threads unblock via pipe
-    // EOF, then join the reader. KILL_ON_JOB_CLOSE also covers agent exit.
+    };
+    // Close the pipe and kill before writing out any remaining intervals;
+    // no old child data survives a policy, account or generation change.
     child.terminate();
+    drop(rx);
+    sink.emit(tracker.stop(None));
     let _ = reader.await;
-    ended_cleanly
+    unexpected
 }
 
-/// Parse a `{"idle_ms":N}` line into milliseconds. Returns `None` for the
-/// `null` form or anything unparseable (kept lenient — the child only ever
-/// prints this one shape).
-fn parse_idle_ms(line: &str) -> Option<u64> {
-    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-    v.get("idle_ms")?.as_u64()
+fn checked_sample(mut sample: Sample, mode: Mode, last_tick: u64, at: Mark) -> Option<Sample> {
+    if mode == Mode::Off || sample.mark.tick_ms <= last_tick || !at.follows(sample.mark) {
+        return None;
+    }
+    if let Foreground::App { app, title } = &mut sample.foreground {
+        if !valid_app(app) {
+            sample.foreground = Foreground::Unknown;
+        } else {
+            *title = title
+                .take()
+                .filter(|_| mode == Mode::Title)
+                .and_then(|title| clean_title(&title));
+        }
+    }
+    Some(sample)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_idle_ms;
+    use super::*;
+
+    fn mark(ms: u64) -> Mark {
+        Mark {
+            at_ms: ms as i64,
+            tick_ms: ms,
+        }
+    }
+
+    fn sample(title: &str) -> Sample {
+        Sample {
+            mark: mark(5000),
+            foreground: Foreground::App {
+                app: "editor.exe".into(),
+                title: Some(title.into()),
+            },
+        }
+    }
 
     #[test]
-    fn parses_idle_ms_and_ignores_junk() {
-        assert_eq!(parse_idle_ms(r#"{"idle_ms":2500}"#), Some(2500));
-        assert_eq!(parse_idle_ms(r#"  {"idle_ms":0}  "#), Some(0));
-        assert_eq!(parse_idle_ms(r#"{"idle_ms":null}"#), None);
-        assert_eq!(parse_idle_ms("not json"), None);
-        assert_eq!(parse_idle_ms(""), None);
-        assert_eq!(parse_idle_ms(r#"{"other":1}"#), None);
+    fn idle_sensor_still_reports_with_no_foreground_payload() {
+        let idle: Reading = serde_json::from_str(r#"{"idle_ms":2500}"#).unwrap();
+        assert_eq!(idle.idle_ms, Some(2500));
+        assert!(idle.usage.is_none());
+        let failed: Reading = serde_json::from_str(r#"{"idle_ms":null}"#).unwrap();
+        assert_eq!(failed.idle_ms, None);
+        assert!(serde_json::from_str::<Reading>("not json").is_err());
+    }
+
+    #[test]
+    fn caption_is_stripped_at_the_parent_even_if_child_sent_it() {
+        let app_only = checked_sample(sample("hello"), Mode::App, 4000, mark(5000)).unwrap();
+        assert!(matches!(
+            app_only.foreground,
+            Foreground::App { title: None, .. }
+        ));
+        let title = checked_sample(
+            sample("https://example.test"),
+            Mode::Title,
+            4000,
+            mark(5000),
+        )
+        .unwrap();
+        assert!(matches!(
+            title.foreground,
+            Foreground::App { title: None, .. }
+        ));
+        let title = checked_sample(sample("hello"), Mode::Title, 4000, mark(5000)).unwrap();
+        assert!(
+            matches!(title.foreground, Foreground::App { title: Some(caption), .. } if caption == "hello")
+        );
+    }
+
+    #[test]
+    fn disabled_stale_and_replayed_frames_do_not_confirm_usage() {
+        assert!(checked_sample(sample("hello"), Mode::Off, 4000, mark(5000)).is_none());
+        assert!(checked_sample(sample("hello"), Mode::Title, 4000, mark(9000)).is_none());
+        assert!(checked_sample(sample("hello"), Mode::Title, 5000, mark(5000)).is_none());
     }
 }

@@ -2868,6 +2868,18 @@ fn expectations() -> Vec<(Role, Op, Expect)> {
             Denied,
         ),
         // ── agent: allowed ──
+        (Agent, Subscribe("obs_title.>"), Denied),
+        (
+            Agent,
+            Request("$JS.API.STREAM.MSG.GET.OBS_APP_TITLES"),
+            Denied,
+        ),
+        (
+            Agent,
+            Request("$JS.API.CONSUMER.CREATE.OBS_APP_TITLES"),
+            Denied,
+        ),
+        (Agent, Publish("obs_title.x"), Allowed),
         (Agent, Publish("heartbeat.x"), Allowed),
         (Agent, Publish("results.x"), Allowed),
         (Agent, Publish("$KV.notifications_read.x"), Allowed),
@@ -3854,6 +3866,13 @@ const PC_SUBJECTS: &[PcSubject] = &[
     ),
     entry("obs", Role::Agent, Dir::Publish, "obs.{pc}", false),
     entry("obs", Role::Backend, Dir::Publish, "obs.{pc}", false),
+    entry(
+        "obs_title",
+        Role::Agent,
+        Dir::Publish,
+        "obs_title.{pc}",
+        false,
+    ),
     entry(
         "events_started",
         Role::Agent,

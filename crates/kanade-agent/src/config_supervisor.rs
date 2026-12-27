@@ -164,19 +164,47 @@ impl State {
                         ChangeOutcome::Ignored
                     }
                 } else {
-                    match serde_json::from_slice::<ConfigScope>(value) {
-                        Ok(s) => {
-                            self.pc = Some(s);
-                            ChangeOutcome::Touched
-                        }
-                        Err(e) => {
-                            warn!(error = %e, key, "decode pc ConfigScope");
-                            ChangeOutcome::Ignored
-                        }
-                    }
+                    self.apply_pc_put(key, value, None)
                 }
             }
             CfgKeyKind::PcOther | CfgKeyKind::Unknown => ChangeOutcome::Ignored,
+        }
+    }
+
+    fn apply_pc_put(
+        &mut self,
+        key: &str,
+        value: &[u8],
+        previous: Option<&ConfigScope>,
+    ) -> ChangeOutcome {
+        match serde_json::from_slice::<ConfigScope>(value) {
+            Ok(scope) => {
+                self.pc = Some(scope);
+                ChangeOutcome::Touched
+            }
+            Err(e) => {
+                // An unreadable replacement cannot authorize collection.
+                // Preserve unrelated settings, including on reconnect, but
+                // don't log row contents such as the account allowlist.
+                warn!(
+                    line = e.line(),
+                    column = e.column(),
+                    key,
+                    "decode pc ConfigScope"
+                );
+                if self.pc.is_none() {
+                    self.pc = previous.cloned();
+                }
+                if let Some(pc) = &mut self.pc
+                    && (pc.app_usage_mode.is_some() || pc.app_usage_accounts.is_some())
+                {
+                    pc.app_usage_mode = None;
+                    pc.app_usage_accounts = None;
+                    ChangeOutcome::Touched
+                } else {
+                    ChangeOutcome::Ignored
+                }
+            }
         }
     }
 
@@ -237,12 +265,6 @@ async fn run(
     // walk failure can't briefly publish `builtin_defaults` to
     // subscribers (which would revert heartbeat / inventory cadences
     // to defaults until the next watch event).
-    //
-    // The initial `State::default()` value is never read (every
-    // execution path that reaches `publish` first does
-    // `state = new_state`), but the binding must exist for the swap
-    // and the inner watch loop's `state.apply_*_change` calls.
-    #[allow(unused_assignments)]
     let mut state = State::default();
 
     loop {
@@ -263,6 +285,7 @@ async fn run(
             &cfg_kv,
             &groups_kv,
             &pc_id,
+            state.pc.as_ref(),
             &mut new_state,
         )
         .await
@@ -452,6 +475,7 @@ async fn initial_sync(
     cfg_kv: &jetstream::kv::Store,
     groups_kv: &jetstream::kv::Store,
     pc_id: &str,
+    previous_pc: Option<&ConfigScope>,
     state: &mut State,
 ) -> Result<(BTreeMap<String, u64>, u64), ()> {
     use async_nats::jetstream::kv::Operation;
@@ -490,7 +514,11 @@ async fn initial_sync(
             Ok(Some(entry)) => {
                 cfg_hwms.insert(entry.key.clone(), entry.revision);
                 let is_delete = matches!(entry.operation, Operation::Delete | Operation::Purge);
-                state.apply_cfg_change(&entry.key, &entry.value, is_delete, pc_id);
+                if !is_delete && classify_cfg_key(&entry.key, pc_id) == CfgKeyKind::PcSelf {
+                    state.apply_pc_put(&entry.key, &entry.value, previous_pc);
+                } else {
+                    state.apply_cfg_change(&entry.key, &entry.value, is_delete, pc_id);
+                }
             }
             Ok(None) => {}
             Err(e) => {
@@ -513,7 +541,10 @@ fn publish(tx: &watch::Sender<EffectiveConfig>, state: &State) {
         if *current == eff {
             false
         } else {
-            info!(?eff, "effective config updated");
+            info!(
+                app_usage_enabled = eff.app_usage_enabled(),
+                "effective config updated"
+            );
             *current = eff.clone();
             true
         }
@@ -661,6 +692,33 @@ mod tests {
             ChangeOutcome::Ignored,
         );
         assert!(s.global.is_none());
+    }
+
+    #[test]
+    fn malformed_pc_put_revokes_usage_without_erasing_other_settings() {
+        use kanade_shared::app_usage::Mode;
+        const SID: &str = "S-1-5-21-1-2-3-1001";
+        let mut s = State::default();
+        let scope = ConfigScope {
+            heartbeat_interval: Some("15s".into()),
+            app_usage_mode: Some(Mode::Title),
+            app_usage_accounts: Some(BTreeMap::from([(SID.into(), Mode::Title)])),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&scope).unwrap();
+        s.apply_cfg_change("pcs.PC-01", &bytes, false, "PC-01");
+        assert_eq!(s.resolved().0.app_usage_mode_for(SID), Mode::Title);
+        let invalid = b"{\"app_usage_mode\":";
+        let mut reconnected = State::default();
+        reconnected.apply_pc_put("pcs.PC-01", invalid, s.pc.as_ref());
+        assert_eq!(
+            s.apply_cfg_change("pcs.PC-01", invalid, false, "PC-01"),
+            ChangeOutcome::Touched,
+        );
+        for state in [s, reconnected] {
+            assert_eq!(state.resolved().0.app_usage_mode_for(SID), Mode::Off);
+            assert_eq!(state.pc.unwrap().heartbeat_interval.as_deref(), Some("15s"));
+        }
     }
 
     #[test]

@@ -30,6 +30,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use kanade_shared::app_usage::TITLE_TTL_MS;
+#[cfg(any(target_os = "windows", test))]
+use kanade_shared::app_usage::TitleSpan;
 use kanade_shared::subject;
 use kanade_shared::wire::ObsEvent;
 use tracing::{debug, warn};
@@ -227,6 +230,284 @@ async fn publish_one(js: &async_nats::jetstream::Context, path: &Path) -> Result
     Ok(())
 }
 
+// A separate lane in the existing outbox: scripts cannot enter it through
+// ObsEvent, and its drain never moves title bytes into a quarantine.
+const TITLE_DIR: &str = "titles";
+const TITLE_SUFFIX: &str = ".title";
+const TITLE_TMP_SUFFIX: &str = ".title.tmp";
+const TEMP_GRACE: Duration = Duration::from_secs(60);
+
+#[cfg(target_os = "windows")]
+pub(crate) fn enqueue_title(obs_outbox_dir: &Path, title: &TitleSpan) -> Result<()> {
+    enqueue_title_at(obs_outbox_dir, title, chrono::Utc::now().timestamp_millis())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn enqueue_title_at(obs_outbox_dir: &Path, title: &TitleSpan, now_ms: i64) -> Result<()> {
+    if remaining_title_seconds(title.end_ms, now_ms).is_none() {
+        return Ok(());
+    }
+    let dir = obs_outbox_dir.join(TITLE_DIR);
+    std::fs::create_dir_all(&dir).context("create title outbox directory")?;
+    let stem = format!("{}_{}", title.end_ms, title.id.simple());
+    let tmp = dir.join(format!("{stem}{TITLE_TMP_SUFFIX}"));
+    let dest = dir.join(format!("{stem}{TITLE_SUFFIX}"));
+    let mut file = create_title_file(&tmp).context("create title outbox temp file")?;
+    let result = (|| {
+        serde_json::to_writer(&mut file, title).context("write title outbox file")?;
+        drop(file);
+        std::fs::rename(&tmp, dest).context("commit title outbox file")
+    })();
+    if result.is_err() {
+        remove_title_file(&tmp);
+    }
+    result
+}
+
+#[cfg(target_os = "windows")]
+fn create_title_file(path: &Path) -> Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::Foundation::{GENERIC_WRITE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE,
+    };
+    use windows::core::{HSTRING, w};
+
+    // ProgramData can allow ordinary users to read inherited files.
+    // Apply the protected DACL at creation, before writing any title.
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)"),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let file = CreateFileW(
+            &HSTRING::from(path.as_os_str()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_MODE(0),
+            Some(&attrs),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        );
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        Ok(std::fs::File::from_raw_handle(file?.0))
+    }
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+fn create_title_file(path: &Path) -> Result<std::fs::File> {
+    Ok(std::fs::File::create_new(path)?)
+}
+
+fn title_file_end(path: &Path, suffix: &str) -> Option<i64> {
+    let (end, id) = path
+        .file_name()?
+        .to_str()?
+        .strip_suffix(suffix)?
+        .split_once('_')?;
+    Uuid::parse_str(id).ok()?;
+    end.parse().ok()
+}
+
+fn remaining_title_seconds(end_ms: i64, now_ms: i64) -> Option<i64> {
+    let seconds = end_ms.saturating_add(TITLE_TTL_MS).saturating_sub(now_ms) / 1000;
+    (seconds > 0 && seconds <= TITLE_TTL_MS / 1000).then_some(seconds)
+}
+
+fn delete_title_file(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn remove_title_file(path: &Path) {
+    if let Err(error) = delete_title_file(path) {
+        warn!(%error, "obs_outbox: could not remove title file");
+    }
+}
+
+/// Run even before NATS connects and independently of the title drain's
+/// backoff and in-flight publish/ack waits.
+pub(crate) fn spawn_title_cleanup(obs_outbox_dir: &Path) {
+    let dir = obs_outbox_dir.join(TITLE_DIR);
+    tokio::spawn(async move {
+        loop {
+            purge_expired_titles(&dir, chrono::Utc::now());
+            tokio::time::sleep(DRAIN_INTERVAL).await;
+        }
+    });
+}
+
+fn purge_expired_titles(dir: &Path, now: chrono::DateTime<chrono::Utc>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.ends_with(TITLE_SUFFIX) {
+            if title_file_end(&path, TITLE_SUFFIX)
+                .is_none_or(|end| remaining_title_seconds(end, now.timestamp_millis()).is_none())
+            {
+                remove_title_file(&path);
+            }
+        } else if name.ends_with(TITLE_TMP_SUFFIX) {
+            let abandoned = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|modified| {
+                    std::time::SystemTime::from(now)
+                        .duration_since(modified)
+                        .is_ok_and(|age| age >= TEMP_GRACE)
+                });
+            if abandoned {
+                remove_title_file(&path);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn title_transport_allowed() -> bool {
+    use kanade_shared::nats_client::{CredentialKind, CredentialProbe, NatsRole};
+    static PROBE: std::sync::LazyLock<CredentialProbe> =
+        std::sync::LazyLock::new(|| CredentialProbe::for_role(NatsRole::Agent));
+    PROBE.kind() == CredentialKind::User
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_title_drain(url: String, obs_outbox_dir: &Path) {
+    use async_nats::connection::State;
+    use kanade_shared::nats_client::{NatsRole, connect_role_user_once};
+
+    let dir = obs_outbox_dir.join(TITLE_DIR);
+    tokio::spawn(async move {
+        let mut private_client: Option<async_nats::Client> = None;
+        let mut ledger = crate::outbox_retry::RetryLedger::new();
+        let mut poll = tokio::time::interval(DRAIN_INTERVAL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            poll.tick().await;
+            if !title_transport_allowed() {
+                private_client = None;
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let files: Vec<_> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "title"))
+                .collect();
+            ledger.retain_present(&files);
+            let now = std::time::Instant::now();
+            if !files.iter().any(|p| ledger.is_due(p, now)) {
+                continue;
+            }
+            if private_client
+                .as_ref()
+                .is_none_or(|c| c.connection_state() != State::Connected)
+            {
+                // Do not use the agent's fallback-capable client. Checking
+                // the probe alone would not stop an enqueued publish from
+                // crossing a reconnect to the shared token.
+                private_client = connect_role_user_once(NatsRole::Agent, &url, |_| async {})
+                    .await
+                    .ok();
+            }
+            let Some(client) = &private_client else {
+                continue;
+            };
+            let js = async_nats::jetstream::new(client.clone());
+            for path in files {
+                if !title_transport_allowed() || client.connection_state() != State::Connected {
+                    break;
+                }
+                let now = std::time::Instant::now();
+                if !ledger.is_due(&path, now) {
+                    continue;
+                }
+                match publish_title(&js, &path).await {
+                    Ok(()) => ledger.record_success(&path),
+                    Err(_) => {
+                        // These files are never quarantined, and errors
+                        // that could contain title bytes are never logged.
+                        ledger.record_failure(&path, now);
+                        if ledger.should_warn(&path) {
+                            warn!(
+                                failures = ledger.failures(&path),
+                                "obs_outbox: title publish failed; retrying before expiry"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+async fn publish_title(js: &async_nats::jetstream::Context, path: &Path) -> Result<()> {
+    let Some(end_ms) = title_file_end(path, TITLE_SUFFIX) else {
+        remove_title_file(path);
+        return Ok(());
+    };
+    if remaining_title_seconds(end_ms, chrono::Utc::now().timestamp_millis()).is_none() {
+        remove_title_file(path);
+        return Ok(());
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let Ok(title) = serde_json::from_slice::<TitleSpan>(&bytes) else {
+        remove_title_file(path);
+        return Ok(());
+    };
+    if title.end_ms != end_ms {
+        remove_title_file(path);
+        return Ok(());
+    }
+    let Some(seconds) = remaining_title_seconds(end_ms, chrono::Utc::now().timestamp_millis())
+    else {
+        remove_title_file(path);
+        return Ok(());
+    };
+    if !title_transport_allowed() {
+        return Ok(());
+    }
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert(async_nats::header::NATS_MESSAGE_TTL, format!("{seconds}s"));
+    headers.insert(async_nats::header::NATS_MESSAGE_ID, title.id.to_string());
+    tokio::time::timeout(
+        ACK_TIMEOUT.min(Duration::from_secs(seconds as u64)),
+        async {
+            js.publish_with_headers(subject::obs_title(&title.pc_id), headers, bytes.into())
+                .await?
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        },
+    )
+    .await??;
+    Ok(delete_title_file(path)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +541,53 @@ mod tests {
         let back: ObsEvent = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(back.pc_id, "pc-01");
         assert_eq!(back.event_record_id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn title_ttl_uses_whole_seconds_remaining_since_observation() {
+        let end = 1_000_000;
+        assert_eq!(
+            remaining_title_seconds(end, end + TITLE_TTL_MS - 1650),
+            Some(1)
+        );
+        assert_eq!(remaining_title_seconds(end, end + TITLE_TTL_MS - 999), None);
+        assert_eq!(remaining_title_seconds(end, end + TITLE_TTL_MS), None);
+    }
+
+    #[test]
+    fn sweep_removes_expired_and_abandoned_titles_without_touching_app_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = enqueue(dir.path(), &sample("pc-01", "2")).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 5, 28, 10, 42, 0).unwrap();
+        let title = TitleSpan {
+            pc_id: "pc-01".into(),
+            id: Uuid::new_v4(),
+            app_span_id: Uuid::new_v4(),
+            title: "Test caption".into(),
+            start_ms: now.timestamp_millis() - 1000,
+            end_ms: now.timestamp_millis(),
+        };
+        enqueue_title_at(dir.path(), &title, now.timestamp_millis()).unwrap();
+        let titles = dir.path().join(TITLE_DIR);
+        let stem = format!("{}_{}", title.end_ms, title.id.simple());
+        let fresh = titles.join(format!("{stem}{TITLE_SUFFIX}"));
+        let tmp = titles.join(format!("{stem}{TITLE_TMP_SUFFIX}"));
+        let file = create_title_file(&tmp).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::from(now) - TEMP_GRACE - Duration::from_secs(1),
+            ),
+        )
+        .unwrap();
+        drop(file);
+
+        purge_expired_titles(&titles, now);
+        assert!(fresh.exists());
+        assert!(!tmp.exists());
+
+        purge_expired_titles(&titles, now + chrono::Duration::milliseconds(TITLE_TTL_MS));
+        assert!(!fresh.exists());
+        assert!(app.exists());
     }
 
     #[test]

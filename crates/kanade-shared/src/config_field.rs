@@ -100,15 +100,39 @@ pub fn apply_field(scope: &mut ConfigScope, field: &str, value: Option<&str>) ->
                 })?),
             };
         }
+        "app_usage_mode" => {
+            scope.app_usage_mode = value
+                .map(|v| crate::app_usage::Mode::parse(v).context("invalid app_usage_mode"))
+                .transpose()?;
+        }
+        "app_usage_accounts" => {
+            scope.app_usage_accounts = value.map(parse_app_usage_accounts).transpose()?;
+        }
         // Free-form product name (e.g. "端末管理支援ツール") — no
         // format validation; any non-empty string is a valid brand.
         // The agent/client trim + treat blank as "unset" downstream.
         "client_display_name" => scope.client_display_name = value.map(String::from),
         other => bail!(
-            "unknown field '{other}' — supported: max_local_concurrent, target_version, target_version_jitter, heartbeat_interval, host_perf_interval, process_perf_enabled, process_perf_expires_at, process_perf_top_n, client_display_name"
+            "unknown field '{other}' — supported: max_local_concurrent, target_version, target_version_jitter, heartbeat_interval, host_perf_interval, process_perf_enabled, process_perf_expires_at, process_perf_top_n, client_display_name, app_usage_mode, app_usage_accounts"
         ),
     }
     Ok(())
+}
+
+fn parse_app_usage_accounts(
+    value: &str,
+) -> Result<std::collections::BTreeMap<String, crate::app_usage::Mode>> {
+    use crate::app_usage::{Mode, is_account_sid};
+    let entries: std::collections::BTreeMap<String, String> = serde_json::from_str(value)
+        .map_err(|_| anyhow::anyhow!("app_usage_accounts must be a JSON object of SID to mode"))?;
+    entries
+        .into_iter()
+        .map(|(sid, mode)| {
+            anyhow::ensure!(is_account_sid(&sid), "invalid app_usage_accounts SID");
+            let mode = Mode::parse(&mode).context("invalid app_usage_accounts mode")?;
+            Ok((sid, mode))
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 pub mod agent_meta;
+pub mod app_usage;
 pub mod audit;
 pub mod check_alert;
 pub mod consumer_reset;

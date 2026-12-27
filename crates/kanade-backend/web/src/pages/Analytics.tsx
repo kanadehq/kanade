@@ -7,11 +7,18 @@ import { WidgetCard, type Widget } from '@/components/AnalyticsWidget';
 import { ErrorCard } from '@/components/ErrorCard';
 import { PcPicker } from '@/components/PcPicker';
 import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { apiFetch } from '@/lib/api';
+import { useAuth } from '@/lib/auth';
 
 type Scope = 'fleet' | 'pc';
+type DailyTotal = { day: string; app: string; duration_ms: number };
+
+const DAY_MS = 86_400_000;
+const MAX_DAILY_DAYS = 366;
 
 // Local calendar range → UTC [from, to) bounds: `to` is the inclusive
 // last day, so the exclusive upper bound is its midnight + 1.
@@ -218,6 +225,81 @@ export function Analytics() {
           ))}
         </div>
       )}
+
+      {ready && <DailyAppUsage from={fromDate} to={toDate} pc={scope === 'pc' ? pcId : undefined} />}
     </div>
+  );
+}
+
+function DailyAppUsage({ from, to, pc }: { from: string; to: string; pc?: string }) {
+  const { t, i18n } = useTranslation('analytics');
+  const { username, role } = useAuth();
+  // These calendar keys are interpreted in UTC by the app-usage rollup.
+  // The configured dashboards above still use local calendar boundaries.
+  const end = Date.parse(to) + DAY_MS;
+  const tooLong = end - Date.parse(from) > MAX_DAILY_DAYS * DAY_MS;
+  const exclusiveTo = new Date(end).toISOString().slice(0, 10);
+  const dailyQ = useQuery({
+    queryKey: ['app-usage-daily', username, role, from, exclusiveTo, pc],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({ from, to: exclusiveTo });
+      if (pc) params.set('pc_id', pc);
+      return apiFetch<{ totals: DailyTotal[]; truncated: boolean }>(`/api/app_usage/daily?${params}`, { signal });
+    },
+    enabled: !tooLong,
+  });
+  const [hours, minutes, seconds] = useMemo(
+    () => ['hour', 'minute', 'second'].map((unit) =>
+      new Intl.NumberFormat(i18n.language, { style: 'unit', unit, maximumFractionDigits: 3 }),
+    ),
+    [i18n.language],
+  );
+
+  if (!tooLong && !dailyQ.isError && !dailyQ.data?.totals.length) return null;
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-sm">{t('appUsage.title')}</CardTitle>
+        <p className="text-muted text-xs">{t('appUsage.subtitle')}</p>
+      </CardHeader>
+      <CardContent>
+        {dailyQ.data?.truncated && <p className="mb-2 text-amber text-xs">{t('appUsage.truncated')}</p>}
+        {tooLong ? (
+          <p className="text-muted text-sm">{t('appUsage.range', { max: MAX_DAILY_DAYS })}</p>
+        ) : dailyQ.isError ? (
+          <ErrorCard title={t('appUsage.error')} error={dailyQ.error} />
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t('appUsage.day')}</TableHead>
+                <TableHead>{t('appUsage.app')}</TableHead>
+                <TableHead>{t('appUsage.duration')}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {dailyQ.data?.totals.map(({ day, app, duration_ms }) => {
+                const h = Math.floor(duration_ms / 3_600_000);
+                const m = Math.floor((duration_ms % 3_600_000) / 60_000);
+                const s = (duration_ms % 60_000) / 1000;
+                const duration = [
+                  h ? hours.format(h) : '',
+                  m ? minutes.format(m) : '',
+                  s || (!h && !m) ? seconds.format(s) : '',
+                ].filter(Boolean).join(' ');
+                return (
+                  <TableRow key={`${day}:${app}`}>
+                    <TableCell label={t('appUsage.day')} className="tabular-nums">{day}</TableCell>
+                    <TableCell label={t('appUsage.app')} className="break-words">{app}</TableCell>
+                    <TableCell label={t('appUsage.duration')} className="tabular-nums">{duration}</TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        )}
+      </CardContent>
+    </Card>
   );
 }

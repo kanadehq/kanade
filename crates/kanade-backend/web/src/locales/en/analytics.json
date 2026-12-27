@@ -19,6 +19,16 @@
   "errorTitle": "Failed to load analytics",
   "empty": "No dashboards declared for this scope yet. Add an `aggregate:` block to a job manifest.",
   "noData": "No data in this window.",
+  "appUsage": {
+    "title": "Daily foreground app usage",
+    "subtitle": "Days are in UTC. All-PC totals add the recorded foreground time across PCs.",
+    "day": "Day (UTC)",
+    "app": "App",
+    "duration": "Foreground time",
+    "range": "Choose a range of {{max}} days or fewer to see daily app totals.",
+    "error": "Couldn't load daily app totals.",
+    "truncated": "Not all totals are shown. Narrow the date range or select a PC."
+  },
   "gauge": {
     "ratio": "Ratio",
     "estTime": "Est. time",

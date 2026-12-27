@@ -81,6 +81,7 @@ pub async fn put_global(
     Json(scope): Json<ConfigScope>,
 ) -> Result<Json<ConfigScope>, (StatusCode, String)> {
     let kv = open_cfg(&state).await?;
+    reject_non_pc_usage_policy(KEY_AGENT_CONFIG_GLOBAL, scope.has_app_usage_policy())?;
     write_scope(&kv, KEY_AGENT_CONFIG_GLOBAL, &scope).await?;
     info!(scope = ?scope, "agent_config.global replaced");
     audit_scope_put(&state, &caller, KEY_AGENT_CONFIG_GLOBAL, &scope).await;
@@ -148,6 +149,7 @@ pub async fn put_group(
 ) -> Result<Json<ConfigScope>, (StatusCode, String)> {
     let kv = open_cfg(&state).await?;
     let key = agent_config_group_key(&name);
+    reject_non_pc_usage_policy(&key, scope.has_app_usage_policy())?;
     write_scope(&kv, &key, &scope).await?;
     info!(group = %name, scope = ?scope, "agent_config.groups.<name> replaced");
     audit_scope_put(&state, &caller, &key, &scope).await;
@@ -213,7 +215,7 @@ pub async fn put_pc(
     let kv = open_cfg(&state).await?;
     let key = agent_config_pc_key(&pc_id);
     write_scope(&kv, &key, &scope).await?;
-    info!(pc_id = %pc_id, scope = ?scope, "agent_config.pcs.<pc_id> replaced");
+    info!(pc_id = %pc_id, "agent_config.pcs.<pc_id> replaced");
     audit_scope_put(&state, &caller, &key, &scope).await;
     Ok(Json(scope))
 }
@@ -279,7 +281,11 @@ async fn set_field(
         "config_field_set",
         Some(key),
         Some(caller),
-        serde_json::json!({ "field": field, "value": value, "changed": update.changed }),
+        serde_json::json!({
+            "field": field,
+            "value": if field == "app_usage_accounts" { "[redacted]" } else { &value },
+            "changed": update.changed
+        }),
     )
     .await;
     Ok(Json(update))
@@ -326,6 +332,10 @@ async fn update_field(
     field: &str,
     value: Option<&str>,
 ) -> Result<FieldUpdate, (StatusCode, String)> {
+    reject_non_pc_usage_policy(
+        key,
+        value.is_some() && matches!(field, "app_usage_mode" | "app_usage_accounts"),
+    )?;
     validate_field(field, value)?;
     let mut changed = false;
     let scope = kanade_shared::kv_cas::read_modify_write(kv, key, |scope: &mut ConfigScope| {
@@ -355,14 +365,31 @@ fn validate_field(field: &str, value: Option<&str>) -> Result<(), (StatusCode, S
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))
 }
 
+fn reject_non_pc_usage_policy(key: &str, sets_policy: bool) -> Result<(), (StatusCode, String)> {
+    if sets_policy && !key.starts_with("pcs.") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "app usage requires a PC-specific config".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn audit_scope_put(state: &AppState, caller: &Caller, key: &str, scope: &ConfigScope) {
+    let mut payload = serde_json::json!({ "scope": scope });
+    if let Some(scope) = payload
+        .get_mut("scope")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        scope.remove("app_usage_accounts");
+    }
     audit::record(
         &state.nats,
         "operator",
         "config_scope_put",
         Some(key),
         Some(caller),
-        serde_json::json!({ "scope": scope }),
+        payload,
     )
     .await;
 }
@@ -823,6 +850,8 @@ mod tests {
 
     struct App {
         router: Router,
+        pool: sqlx::SqlitePool,
+        title_db: crate::projector::app_usage::TitleDb,
         nats: async_nats::Client,
         kv: async_nats::jetstream::kv::Store,
         groups_kv: async_nats::jetstream::kv::Store,
@@ -872,6 +901,8 @@ mod tests {
             ("op", "operator", None),
             ("view", "viewer", None),
             ("locked", "operator", Some("[]")),
+            ("events-admin", "admin", Some(r#"["events"]"#)),
+            ("no-events-admin", "admin", Some("[]")),
         ] {
             sqlx::query(
                 "INSERT INTO users (username, password_hash, role, allowed_features) VALUES (?, 'x', ?, ?)",
@@ -903,12 +934,17 @@ mod tests {
             login_throttle: Default::default(),
             app_artifact_publisher_trust: None,
         };
-        let router = crate::api::router(state).layer(axum::middleware::from_fn_with_state(
-            pool,
-            crate::auth::verify,
-        ));
+        let title_db = crate::projector::app_usage::TitleDb::open().await.unwrap();
+        let router = crate::api::router(state)
+            .layer(axum::Extension(title_db.clone()))
+            .layer(axum::middleware::from_fn_with_state(
+                pool.clone(),
+                crate::auth::verify,
+            ));
         App {
             router,
+            pool,
+            title_db,
             nats,
             kv,
             groups_kv,
@@ -946,6 +982,112 @@ mod tests {
             .await
             .unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+    async fn foreground_titles_require_events_admin_and_the_specific_pc_policy() {
+        use kanade_shared::app_usage::{KIND, SOURCE, TitleSpan};
+        use kanade_shared::subject::{obs, obs_title};
+        use kanade_shared::wire::ObsEvent;
+
+        let app = app().await;
+        let pc_id = "synthetic-endpoint";
+        let id = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now().timestamp_millis();
+        let from = now - 1_000;
+        let event = ObsEvent {
+            pc_id: pc_id.into(),
+            at: chrono::DateTime::from_timestamp_millis(from).unwrap(),
+            kind: KIND.into(),
+            source: SOURCE.into(),
+            event_record_id: Some(id.to_string()),
+            payload: serde_json::json!({"app": "synthetic.exe", "start_ms": from, "end_ms": now}),
+        };
+        crate::projector::app_usage::insert_app(&app.pool, event, &obs(pc_id))
+            .await
+            .unwrap();
+        app.title_db
+            .insert(
+                TitleSpan {
+                    pc_id: pc_id.into(),
+                    id: uuid::Uuid::new_v4(),
+                    app_span_id: id,
+                    title: "Synthetic draft".into(),
+                    start_ms: from,
+                    end_ms: now,
+                },
+                &obs_title(pc_id),
+                now,
+            )
+            .await
+            .unwrap();
+
+        let detail = format!("/api/app_usage/titles/{pc_id}/{id}");
+        let policy = serde_json::json!({
+            "app_usage_mode": "app+duration+title",
+            "app_usage_accounts": {"S-1-5-21-1-2-3-1001": "app+duration+title"}
+        });
+        for scope in ["/api/config", "/api/groups/synthetic/config"] {
+            let (status, _) = call(&app, "PUT", scope, Some("op"), Some(policy.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let (status, _) = call(&app, "GET", &detail, Some("events-admin"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/pcs/{pc_id}/config"),
+            Some("op"),
+            Some(policy),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for caller in ["view", "no-events-admin"] {
+            let (status, body) = call(&app, "GET", &detail, Some(caller), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(!body.contains("Synthetic draft"));
+        }
+        let (status, body) = call(&app, "GET", &detail, Some("events-admin"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Synthetic draft"));
+
+        let query = format!("/api/app_usage?from_ms={}&to_ms={}", from + 100, now + 100);
+        let (status, body) = call(&app, "GET", &query, Some("view"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("synthetic.exe"));
+        assert!(!body.contains("Synthetic draft"));
+
+        let day = |ms| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .unwrap()
+                .date_naive()
+        };
+        let daily = format!(
+            "/api/app_usage/daily?pc_id={pc_id}&from={}&to={}",
+            day(from),
+            day(now).succ_opt().unwrap(),
+        );
+        let (status, _) = call(&app, "GET", &daily, Some("events-admin"), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, body) = call(&app, "GET", &daily, Some("view"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let observed_ms: i64 = json["totals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert_eq!(row["app"], "synthetic.exe");
+                row["duration_ms"].as_i64().unwrap()
+            })
+            .sum();
+        assert_eq!(observed_ms, now - from);
+        assert!(!body.contains("Synthetic draft"));
+
+        let wrong_pc = format!("/api/app_usage/titles/other-endpoint/{id}");
+        let (status, _) = call(&app, "GET", &wrong_pc, Some("events-admin"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     fn field_url(scope: &str, field: &str) -> String {

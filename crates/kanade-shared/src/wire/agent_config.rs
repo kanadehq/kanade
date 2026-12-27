@@ -40,6 +40,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::app_usage::{Mode, is_account_sid};
+
 /// Per-scope partial config. Every field is `Option<T>`: `Some` =
 /// set, `None` = inherit from the next-less-specific scope. Serde
 /// `default` + `skip_serializing_if` keeps the wire JSON tight —
@@ -104,9 +106,27 @@ pub struct ConfigScope {
     /// the built-in default name when nothing sets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_display_name: Option<String>,
+    /// Windows foreground usage ceiling; only a per-PC row can set it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_usage_mode: Option<Mode>,
+    /// Explicit account consent, keyed by canonical Windows account SID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_usage_accounts: Option<BTreeMap<String, Mode>>,
 }
 
 impl ConfigScope {
+    pub fn has_app_usage_policy(&self) -> bool {
+        self.app_usage_mode.is_some() || self.app_usage_accounts.is_some()
+    }
+
+    pub fn app_usage_title_enabled(&self) -> bool {
+        self.app_usage_mode == Some(Mode::Title)
+            && self
+                .app_usage_accounts
+                .iter()
+                .flatten()
+                .any(|(sid, mode)| *mode == Mode::Title && is_account_sid(sid))
+    }
     pub fn is_empty(&self) -> bool {
         self.max_local_concurrent.is_none()
             && self.target_version.is_none()
@@ -117,6 +137,7 @@ impl ConfigScope {
             && self.process_perf_expires_at.is_none()
             && self.process_perf_top_n.is_none()
             && self.client_display_name.is_none()
+            && !self.has_app_usage_policy()
     }
 }
 
@@ -147,9 +168,37 @@ pub struct EffectiveConfig {
     /// state: the client then falls back to its built-in default name
     /// rather than the agent inventing one here.
     pub client_display_name: Option<String>,
+    #[serde(skip)]
+    pub app_usage_mode: Mode,
+    #[serde(skip)]
+    pub app_usage_accounts: BTreeMap<String, Mode>,
 }
 
 impl EffectiveConfig {
+    pub fn app_usage_enabled(&self) -> bool {
+        self.app_usage_mode != Mode::Off
+            && self
+                .app_usage_accounts
+                .iter()
+                .any(|(sid, mode)| *mode != Mode::Off && is_account_sid(sid))
+    }
+
+    pub fn app_usage_mode_for(&self, sid: &str) -> Mode {
+        if self.app_usage_mode == Mode::Off || !is_account_sid(sid) {
+            return Mode::Off;
+        }
+        match (
+            self.app_usage_mode,
+            self.app_usage_accounts
+                .get(sid)
+                .copied()
+                .unwrap_or_default(),
+        ) {
+            (_, Mode::Off) | (Mode::Off, _) => Mode::Off,
+            (Mode::Title, Mode::Title) => Mode::Title,
+            _ => Mode::App,
+        }
+    }
     /// Floor values used when no KV scope sets a given field.
     pub fn builtin_defaults() -> Self {
         Self {
@@ -185,6 +234,8 @@ impl EffectiveConfig {
             // default product name. The agent does not invent one here
             // so "unset" stays distinguishable from "explicitly named".
             client_display_name: None,
+            app_usage_mode: Mode::Off,
+            app_usage_accounts: BTreeMap::new(),
         }
     }
 
@@ -362,6 +413,10 @@ pub fn resolve(
 
     if let Some(p) = pc_scope {
         apply_scope(&mut out, p);
+        out.app_usage_mode = p.app_usage_mode.unwrap_or_default();
+        if out.app_usage_mode != Mode::Off {
+            out.app_usage_accounts = p.app_usage_accounts.clone().unwrap_or_default();
+        }
     }
 
     (out, warnings)
@@ -422,6 +477,40 @@ mod tests {
         let (eff, warns) = resolve(None, &BTreeMap::new(), None, &[]);
         assert_eq!(eff, EffectiveConfig::builtin_defaults());
         assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn app_usage_requires_an_endpoint_and_matching_account() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let policy: ConfigScope = serde_json::from_value(serde_json::json!({
+            "app_usage_mode": "app+duration",
+            "app_usage_accounts": {
+                (sid): "app+duration+title",
+                "S-1-5-21-1-2-3-1002": "typo"
+            }
+        }))
+        .unwrap();
+        let groups = BTreeMap::from([("synthetic".into(), policy.clone())]);
+        let inherited = resolve(Some(&policy), &groups, None, &["synthetic".into()]).0;
+        assert!(!inherited.app_usage_enabled());
+        let old: ConfigScope = serde_json::from_str(r#"{"heartbeat_interval":"30s"}"#).unwrap();
+        assert!(
+            !resolve(None, &groups, Some(&old), &[])
+                .0
+                .app_usage_enabled()
+        );
+        let on = resolve(None, &groups, Some(&policy), &[]).0;
+        assert_eq!(on.app_usage_mode_for(sid), Mode::App);
+        assert_eq!(on.app_usage_mode_for("S-1-5-21-1-2-3-1002"), Mode::Off);
+        assert_eq!(on.app_usage_mode_for("S-1-5-21-1-2-3-1003"), Mode::Off);
+
+        let mut pc = policy;
+        pc.app_usage_mode = Some(Mode::Title);
+        let accounts = pc.app_usage_accounts.as_mut().unwrap();
+        accounts.insert("S-1-5-21-1-2-3-1003".into(), Mode::App);
+        let on = resolve(None, &groups, Some(&pc), &[]).0;
+        assert_eq!(on.app_usage_mode_for(sid), Mode::Title);
+        assert_eq!(on.app_usage_mode_for("S-1-5-21-1-2-3-1003"), Mode::App);
     }
 
     #[test]

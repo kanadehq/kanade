@@ -77,6 +77,7 @@
 import { type MouseEvent as ReactMouseEvent, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { type AppSpan, ForegroundLane } from '@/components/ForegroundLane';
 import { AGENT_ACTIVE_THRESHOLD_MS, fmtIsoLocal } from '@/lib/utils';
 
 // One raw operational event. Mirrors the backend `OpEvent`
@@ -1726,10 +1727,12 @@ export function OperationalTimeline({
   to,
   lastHeartbeat,
   coverageFrom,
+  foreground,
 }: {
   events: OpEvent[];
   from?: string;
   to?: string;
+  foreground?: { spans: readonly AppSpan[]; canReadTitles: boolean; scope: string };
   // Oldest instant the event set actually covers (ISO), when the fetch was
   // truncated by `limit`. The window before it renders as "no data" instead
   // of being extrapolated from the oldest surviving event.
@@ -1834,7 +1837,7 @@ export function OperationalTimeline({
     // Off to the side of the tracks (over the labels, or past the right edge):
     // no meaningful instant, so drop the crosshair rather than clamp it to an
     // edge time the pointer isn't actually on.
-    setHoverTs(frac < 0 || frac > 1 ? null : t0 + frac * (t1 - t0));
+    setHoverTs(frac < 0 || frac > 1 || e.clientY > rect.bottom ? null : t0 + frac * (t1 - t0));
   };
 
   if (t1 <= t0) {
@@ -1867,6 +1870,51 @@ export function OperationalTimeline({
             unknown: blind,
           };
         });
+
+  const trackOverlays = (
+    <>
+      {gridlines.map((g) => (
+        <div
+          key={g.ts}
+          className={`pointer-events-none absolute top-0 h-full w-px ${
+            g.isDay ? 'bg-fg/40' : 'bg-fg/15'
+          }`}
+          style={{ left: `${pct(g.ts)}%` }}
+        />
+      ))}
+      {hoverTs !== null && (
+        <div
+          className="pointer-events-none absolute top-0 h-full w-px bg-fg/80"
+          style={{ left: `${pct(hoverTs)}%` }}
+        />
+      )}
+    </>
+  );
+
+  // The axis and each lane share a track rect for pointer-to-time mapping.
+  const axis = (
+    <div
+      ref={trackRef}
+      className="relative h-4 text-[9px] text-muted"
+      style={{ marginLeft: TRACK_OFFSET_PX }}
+    >
+      {ticks.map((tick) => {
+        const p = pct(tick.ts);
+        return (
+          <span
+            key={tick.ts}
+            className={`absolute whitespace-nowrap ${tick.isDay ? 'font-medium text-fg/80' : ''}`}
+            style={{
+              left: `${p}%`,
+              transform: p < 4 ? 'translateX(0)' : p > 96 ? 'translateX(-100%)' : 'translateX(-50%)',
+            }}
+          >
+            {tick.label}
+          </span>
+        );
+      })}
+    </div>
+  );
 
   return (
     <div
@@ -1997,52 +2045,24 @@ export function OperationalTimeline({
                 against. Day boundaries are stronger than the hour ticks, so
                 the date structure still reads at a glance without the
                 intermediate lines competing with the spans. */}
-            {gridlines.map((g, i) => (
-              <div
-                key={`g-${i}`}
-                className={`pointer-events-none absolute top-0 h-full w-px ${
-                  g.isDay ? 'bg-fg/40' : 'bg-fg/15'
-                }`}
-                style={{ left: `${pct(g.ts)}%` }}
-              />
-            ))}
-            {hoverTs !== null && (
-              <div
-                className="pointer-events-none absolute top-0 h-full w-px bg-fg/80"
-                style={{ left: `${pct(hoverTs)}%` }}
-              />
-            )}
+            {trackOverlays}
           </div>
         </div>
       ))}
 
-      {/* Time axis. Also the measuring stick for the crosshair: it shares the
-          lanes' left offset and width, so its rect converts pointer x to a
-          time without threading a ref through every lane track. */}
-      <div
-        ref={trackRef}
-        className="relative h-4 text-[9px] text-muted"
-        style={{ marginLeft: TRACK_OFFSET_PX }}
-      >
-        {ticks.map((tick, i) => {
-          const p = pct(tick.ts);
-          return (
-            <span
-              key={i}
-              className={`absolute whitespace-nowrap ${tick.isDay ? 'font-medium text-fg/80' : ''}`}
-              style={{
-                left: `${p}%`,
-                // Centre the label on its tick, except near the edges where a
-                // centred label would spill outside the strip.
-                transform:
-                  p < 4 ? 'translateX(0)' : p > 96 ? 'translateX(-100%)' : 'translateX(-50%)',
-              }}
-            >
-              {tick.label}
-            </span>
-          );
-        })}
-      </div>
+      {foreground ? (
+        <ForegroundLane
+          key={`${foreground.scope}:${t0}:${t1}`}
+          spans={foreground.spans}
+          canReadTitles={foreground.canReadTitles}
+          from={t0}
+          to={t1}
+          labelWidth={LANE_LABEL_WIDTH_PX}
+          gap={LANE_LABEL_GAP_PX}
+          overlays={trackOverlays}
+          axis={axis}
+        />
+      ) : axis}
 
       {/* Crosshair readout: every lane's state at one instant, so the four
           tracks can be read as a single moment instead of by eye across four

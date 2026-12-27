@@ -69,6 +69,15 @@ pub async fn run(js: jetstream::Context, pool: SqlitePool) -> Result<()> {
             }
         };
         match serde_json::from_slice::<ObsEvent>(&msg.payload) {
+            Ok(e) if super::app_usage::is_app_usage(&e) => {
+                if super::app_usage::insert_app(&pool, e, msg.subject.as_str())
+                    .await
+                    .is_err()
+                {
+                    warn!("foreground app insert failed — skipping ack so JetStream redelivers");
+                    continue;
+                }
+            }
             Ok(e) => {
                 if let Err(err) = insert_event(&pool, &e).await {
                     warn!(

@@ -129,6 +129,20 @@
     "truncated": "row limit ({{limit}}) reached — nothing before {{from}} was fetched; the hatched part of each lane is window with no data",
     "empty": "No power / session / sleep / active events in this window for this PC."
   },
+  "foreground": {
+    "lane": "Foreground app",
+    "description": "Foreground app activity follows the date and PC filters. Blank intervals mean no app activity was recorded.",
+    "loading": "Loading foreground app activity…",
+    "error": "Couldn't load foreground app activity.",
+    "truncated": "Some foreground app activity is omitted. Choose a shorter period or filter by PC.",
+    "pick": "Choose a foreground interval",
+    "span": "{{app}}: {{from}} → {{to}}",
+    "interval": "{{from}} → {{to}}",
+    "close": "Close details",
+    "loadingTitles": "Loading window titles…",
+    "noTitles": "No retained window titles for this interval.",
+    "titleError": "Couldn't load window titles."
+  },
   "heatmap": {
     "title": "PC × time activity",
     "bucketHint": "(bucket: {{bucket}})",

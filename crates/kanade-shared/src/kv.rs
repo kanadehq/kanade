@@ -431,6 +431,7 @@ pub const ALL_STREAMS: &[&str] = &[
     STREAM_EVENTS,
     STREAM_AUDIT,
     STREAM_OBS_EVENTS,
+    crate::app_usage::TITLE_STREAM,
     STREAM_NOTIFICATIONS,
 ];
 
@@ -526,6 +527,7 @@ mod tests {
             STREAM_EVENTS,
             STREAM_AUDIT,
             STREAM_OBS_EVENTS,
+            crate::app_usage::TITLE_STREAM,
             STREAM_NOTIFICATIONS,
         ];
         let mut deduped = names.to_vec();
