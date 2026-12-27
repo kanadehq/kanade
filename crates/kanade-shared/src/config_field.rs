@@ -177,6 +177,63 @@ mod tests {
     }
 
     #[test]
+    fn foreground_field_updates_require_both_pc_and_account_opt_in() {
+        use crate::app_usage::Mode;
+        use crate::wire::resolve;
+
+        let sid = "S-1-5-21-1-2-3-1001";
+        let other_sid = "S-1-5-21-1-2-3-1002";
+        let mut scope = ConfigScope::default();
+        let effective =
+            |scope: &ConfigScope| resolve(None, &Default::default(), Some(scope), &[]).0;
+        let accounts = serde_json::json!({ (sid): "app+duration+title" }).to_string();
+
+        apply_field(&mut scope, "app_usage_accounts", Some(&accounts)).unwrap();
+        assert_eq!(effective(&scope).app_usage_mode_for(sid), Mode::Off);
+
+        apply_field(&mut scope, "app_usage_mode", Some("app+duration")).unwrap();
+        assert_eq!(effective(&scope).app_usage_mode_for(sid), Mode::App);
+        assert_eq!(effective(&scope).app_usage_mode_for(other_sid), Mode::Off);
+
+        apply_field(&mut scope, "app_usage_mode", Some("app+duration+title")).unwrap();
+        assert_eq!(effective(&scope).app_usage_mode_for(sid), Mode::Title);
+
+        apply_field(&mut scope, "app_usage_mode", None).unwrap();
+        assert_eq!(effective(&scope).app_usage_mode_for(sid), Mode::Off);
+        apply_field(&mut scope, "app_usage_mode", Some("app+duration+title")).unwrap();
+        apply_field(&mut scope, "app_usage_accounts", None).unwrap();
+        assert_eq!(effective(&scope).app_usage_mode_for(sid), Mode::Off);
+    }
+
+    #[test]
+    fn invalid_foreground_field_updates_leave_existing_policy_intact() {
+        let mut scope = ConfigScope::default();
+        apply_field(&mut scope, "app_usage_mode", Some("app+duration")).unwrap();
+        apply_field(
+            &mut scope,
+            "app_usage_accounts",
+            Some(r#"{"S-1-5-21-1-2-3-1001":"app+duration"}"#),
+        )
+        .unwrap();
+        let original = scope.clone();
+        for (field, value) in [
+            ("app_usage_mode", "app+title"),
+            ("app_usage_accounts", "[]"),
+            (
+                "app_usage_accounts",
+                r#"{"synthetic-account":"app+duration"}"#,
+            ),
+            (
+                "app_usage_accounts",
+                r#"{"S-1-5-21-1-2-3-1002":"app+title"}"#,
+            ),
+        ] {
+            assert!(apply_field(&mut scope, field, Some(value)).is_err());
+            assert_eq!(scope, original, "{field} changed after rejecting an update");
+        }
+    }
+
+    #[test]
     fn apply_field_rejects_unknown() {
         let mut s = ConfigScope::default();
         let err = apply_field(&mut s, "nope", Some("x")).unwrap_err();
