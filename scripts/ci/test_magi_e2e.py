@@ -21,6 +21,13 @@ def output(running, passed, ignored=0):
 
 
 class E2eTests(unittest.TestCase):
+    def test_gate3_counts_require_exactly_one_executed_test(self):
+        self.assertTrue(e2e.gate3_counts(output(1, 1)))
+        for result in (output(0, 0), output(1, 0, 1), output(2, 2),
+                       output(1, 1) * 2):
+            with self.subTest(result=result):
+                self.assertFalse(e2e.gate3_counts(result))
+
     def test_empty_ignored_only_and_mismatched_counts_fail(self):
         for text in ("", output(0, 0), output(5, 0, 5), output(5, 4),
                      output(2, 3), output(1, 1) + "running 2 tests\n",

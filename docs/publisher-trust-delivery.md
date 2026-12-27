@@ -241,4 +241,14 @@ CI の対象だが、この集中検証では実行していない。これら�
 | 4: root 交代 | 旧 `current` 残存、キー削除だけ、旧 CAS の応答喪失を試した後、管理切替で旧送信を解消し、適合した新ストリームへ新 root の基準を投入。 | 旧値残存・キー削除だけでは通常ミラーは再開せず、旧 CAS 未解決の間は切替を止める。交代後も観測済み下限と累積失効を維持し、旧署名を拒否する。新 root の基準の一致と、その後の通常 CAS および Agent の耐久確定を確認する。 |
 | 後続: Windows | 実 NTFS における保護ハンドル検査、CLI 排他、耐久性、再起動と共有違反試験。 | 上記 Windows 条件を満たすまでは取得・書込とも無効。Unix 合格を代用しない。 |
 
+Linux Gate 3 の使い捨て検証は、対象パスを含む同一リポジトリ内から `main` 宛ての
+ドラフト PR で **Publisher trust Gate 3 / Linux delivery canary** を実行する。
+ローカルのネイティブ Linux では `python3 scripts/ci/magi-e2e.py --publisher-trust-gate3 gate3.json`
+で同じシナリオを実行できる。固定版 broker の入手元は既存の CI ピンと同じで、
+必要なら `KANADE_TEST_NATS_SERVER` で取得済みの同版を指定する。
+Actions の合格証跡は、ジョブサマリーと artifact の `tested_sha`・`pr_head_sha`・
+`job_url`・`run_attempt`、1 件成功かつ ignored 0、および両窓の単調時計による
+120 秒以内の上限とケース別判定を照合する。ドラフトの成功は Linux の使い捨て
+構成での証跡であり、実機カナリアや他のゲートの承認ではない。
+
 実機 Linux/macOS の 120 秒カナリア、publisher の重複・失効、root の管理切替は未通過。集中試験でこれらのゲートを代用しない。最初の正常観測を含め欠落、期限接近（残り 24 時間未満）、sequence/digest 不一致、保存未確定、または 120 秒超過があれば拡大しない。配送だけを停止できることを確認し、停止しても確定値と root pin は保持する。この実装では配備・信頼の登録・本番 broker の操作を行わない。

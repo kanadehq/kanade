@@ -1,0 +1,85 @@
+name: Publisher trust Gate 3
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, converted_to_draft]
+    paths:
+      - '.github/workflows/publisher-trust-gate3.yml'
+      - '.github/workflows/integration.yml'
+      - 'scripts/ci/magi-e2e.py'
+      - 'crates/kanade-agent/tests/nats_role_conformance.rs'
+      - 'crates/kanade-agent/tests/nats_role_conformance/publisher_trust_*.rs'
+      - 'crates/kanade-agent/src/publisher_trust_sync.rs'
+      - 'crates/kanade-backend/src/publisher_trust_mirror*/**'
+      - 'crates/kanade-backend/src/publisher_trust_mirror.rs'
+      - 'crates/kanade-shared/src/publisher_trust*.rs'
+      - 'crates/kanade-shared/src/publisher_trust/**'
+      - 'deploy/test-nats-auth-mode.sh'
+      - 'deploy/linux/setup.sh'
+      - 'configs/nats-server.users.conf'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: publisher-trust-gate3-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux delivery canary
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      GATE3_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: 'false'
+      - name: Identify this job and run attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          job_url=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.name == "Linux delivery canary") | .html_url')
+          [[ "$job_url" =~ ^https://github\.com/[^/]+/[^/]+/actions/runs/[0-9]+/job/[0-9]+$ ]]
+          echo "GATE3_JOB_URL=$job_url" >> "$GITHUB_ENV"
+          echo "GATE3_WORK_PARENT=$RUNNER_TEMP/publisher-trust-gate3" >> "$GITHUB_ENV"
+      - name: Run Gate 3 with the pinned users broker
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$GATE3_WORK_PARENT"
+          python3 scripts/ci/magi-e2e.py --publisher-trust-gate3 "$RUNNER_TEMP/publisher-trust-gate3.json"
+      - name: Remove disposable state
+        if: always()
+        run: |
+          set -euo pipefail
+          # Fallback if the supervised runner was forcibly killed before reaping.
+          root="$RUNNER_TEMP/publisher-trust-gate3"
+          for marker in "$root"/gate3-*/process-group; do
+            [[ -f "$marker" ]] || continue
+            group=$(cat "$marker")
+            [[ "$group" =~ ^[1-9][0-9]+$ ]] || continue
+            kill -TERM -- "-$group" 2>/dev/null || continue
+            sleep 2
+            kill -KILL -- "-$group" 2>/dev/null || true
+          done
+          rm -rf -- "$root"
+      - name: Upload only sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: publisher-trust-gate3-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/publisher-trust-gate3.json
+          if-no-files-found: error
+          retention-days: 14

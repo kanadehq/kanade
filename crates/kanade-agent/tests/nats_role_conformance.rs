@@ -14,7 +14,7 @@
 //!
 //! ```text
 //! cargo build -p kanade-backend -p kanade-agent -p kanade
-//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored
+//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3::delivery_canary
 //! ```
 //!
 //! Locally it skips cleanly when `nats-server` or a binary is absent. Under CI
@@ -66,6 +66,9 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[cfg(target_os = "linux")]
+#[path = "nats_role_conformance/publisher_trust_gate3.rs"]
+mod gate3;
 #[path = "nats_role_conformance/publisher_trust_agent.rs"]
 mod publisher_trust_agent;
 
@@ -150,7 +153,8 @@ fn backend_exe() -> PathBuf {
 }
 
 fn agent_exe() -> PathBuf {
-    env!("CARGO_BIN_EXE_kanade-agent").into()
+    std::env::var_os("KANADE_GATE3_AGENT_BIN")
+        .map_or_else(|| env!("CARGO_BIN_EXE_kanade-agent").into(), PathBuf::from)
 }
 
 /// `false` means "skip this test". Panics under CI.
@@ -1248,8 +1252,11 @@ struct Fleet {
 
 impl Fleet {
     async fn new(auth: Auth, with_token: bool, dial_url: Option<String>) -> Self {
+        Self::with_broker(Broker::start(auth).await, with_token, dial_url)
+    }
+
+    fn with_broker(broker: Broker, with_token: bool, dial_url: Option<String>) -> Self {
         let active = ActiveGuard::enter();
-        let broker = Broker::start(auth).await;
         let dial_url = dial_url.unwrap_or_else(|| broker.url());
         Self {
             broker,
@@ -1288,11 +1295,11 @@ impl Fleet {
         self.agent_dir.path().join("data")
     }
 
-    async fn start_backend(&mut self) {
+    fn backend_command(&self, extra_config: &str) -> Command {
         let dir = self.backend_dir.path();
         let toml = format!(
             "[server]\nbind = '127.0.0.1:{}'\n\n[nats]\nurl = '{}'\nmonitor_url = 'http://127.0.0.1:{}'\n\n\
-             [db]\nsqlite_path = '{}'\n\n[log]\npath = '{}'\nlevel = 'info'\nkeep_days = 0\n",
+             [db]\nsqlite_path = '{}'\n\n[log]\npath = '{}'\nlevel = 'info'\nkeep_days = 0\n{extra_config}",
             self.http_port,
             self.dial_url,
             self.broker.http_port,
@@ -1310,6 +1317,14 @@ impl Fleet {
             .env("KANADE_AUTH_DISABLE", "1")
             .env("RUST_LOG", "info");
         creds_env(&mut cmd, Role::Backend, self.with_token);
+        cmd
+    }
+
+    async fn start_backend(&mut self) {
+        self.start_backend_command(self.backend_command("")).await;
+    }
+
+    async fn start_backend_command(&mut self, cmd: Command) {
         let spawned = Instant::now();
         self.backend = Some(Proc::spawn(cmd, "[backend]"));
         let port = self.http_port;
@@ -3292,8 +3307,15 @@ async fn denied_operations_are_denied_per_role() {
 #[cfg(unix)]
 struct Proxy {
     port: u16,
-    conns: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    state: Arc<Mutex<ProxyState>>,
     accept: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ProxyState {
+    blocked: bool,
+    conns: Vec<tokio::task::AbortHandle>,
 }
 
 #[cfg(unix)]
@@ -3303,31 +3325,42 @@ impl Proxy {
             .await
             .expect("proxy bind");
         let port = l.local_addr().unwrap().port();
-        let conns: Arc<Mutex<Vec<tokio::task::AbortHandle>>> = Arc::default();
-        let reg = conns.clone();
+        let state = Arc::new(Mutex::new(ProxyState::default()));
+        let reg = state.clone();
         let accept = tokio::spawn(async move {
             loop {
                 let Ok((mut inbound, _)) = l.accept().await else {
                     return;
                 };
+                let mut state = reg.lock().unwrap();
+                if state.blocked {
+                    continue;
+                }
+                state.conns.retain(|conn| !conn.is_finished());
                 let h = tokio::spawn(async move {
                     if let Ok(mut out) = tokio::net::TcpStream::connect(("127.0.0.1", target)).await
                     {
                         let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
                     }
                 });
-                reg.lock().unwrap().push(h.abort_handle());
+                state.conns.push(h.abort_handle());
             }
         });
         Self {
             port,
-            conns,
+            state,
             accept,
         }
     }
 
     fn cut(&self) {
-        for h in self.conns.lock().unwrap().drain(..) {
+        self.disconnect(false);
+    }
+
+    fn disconnect(&self, blocked: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.blocked = blocked;
+        for h in state.conns.drain(..) {
             h.abort();
         }
     }
