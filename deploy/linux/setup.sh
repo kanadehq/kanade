@@ -320,6 +320,18 @@ echo "==> NATS config + Caddyfile + systemd units (from bundle)"
 # >>> nats-auth-install
 # The recorded mode, not the script, decides which broker config is installed,
 # so a re-run no longer puts the token configuration back over a users one.
+record_trust_acl() {
+	env_stage="$(mktemp /etc/kanade/.nats-publisher-trust-sync.XXXXXX)"
+	printf '%s\n' "$trust_acl" > "$env_stage"
+	mv -f "$env_stage" "$trust_acl_file"
+	env_stage=""
+}
+
+# Record revocation before replacing either config so an interrupted disable
+# cannot restore the grants on the next redeploy.
+if [ "$trust_acl_input" = disabled ]; then
+	record_trust_acl
+fi
 if [ "$auth_mode" = users ]; then
 	# The broker's env file: every line but the old hashes is kept (the token
 	# above all), the three hashes are appended, mode 0600, in one rename.
@@ -370,11 +382,8 @@ if [ -n "$auth_mode_set" ] && [ "$auth_mode_set" != "$recorded_mode" ]; then
 	mv -f "$auth_mode_file.tmp" "$auth_mode_file"
 	[ "$auth_mode" = "${recorded_mode:-token}" ] || auth_switched=1
 fi
-if [ -n "$trust_acl_input" ]; then
-	env_stage="$(mktemp /etc/kanade/.nats-publisher-trust-sync.XXXXXX)"
-	printf '%s\n' "$trust_acl" > "$env_stage"
-	mv -f "$env_stage" "$trust_acl_file"
-	env_stage=""
+if [ "$trust_acl_input" = enabled ]; then
+	record_trust_acl
 fi
 # <<< nats-auth-install
 sed "s|__KANADE_DOMAIN__|${KANADE_DOMAIN}|g" "$bundle/etc/Caddyfile" > /etc/caddy/Caddyfile

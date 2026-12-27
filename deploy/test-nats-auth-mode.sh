@@ -53,6 +53,14 @@ run() { # env assignments...: validate then install; exit status is the script's
 		bundle="$1"
 		eval "$(cat "$2")"
 		eval "$(cat "$3")"
+		if [ "${INTERRUPT_AFTER_USERS_CONFIG:-}" = 1 ]; then
+			install() {
+				command install "$@" || return
+				case "${!#}" in
+					*/nats-server.users.conf) exit 73 ;;
+				esac
+			}
+		fi
 		eval "$(cat "$4")"
 	' _ "$tmp/bundle" <(region nats-auth-input) <(region nats-auth-stage) <(region nats-auth-install) ) >"$tmp/out" 2>"$tmp/err"
 }
@@ -141,6 +149,12 @@ run; rc=$?
 chmod 0600 "$aclf"
 run KANADE_NATS_AUTH_MODE=token; rc=$?
 [ "$rc" -ne 0 ] && [ "$snap" = "$(snapshot)" ]; check "trust ACL: token switch requires explicit disable" $?
+run "$disable" INTERRUPT_AFTER_USERS_CONFIG=1; rc=$?
+[ "$rc" -eq 73 ] && cmp -s "$usersf" "$tmp/bundle/etc/nats-server.users.conf"; check "trust ACL: interrupt after installing the disabled users config" $?
+run; rc=$?
+[ "$rc" -eq 0 ] && [ "$(cat "$aclf")" = disabled ] && cmp -s "$usersf" "$tmp/bundle/etc/nats-server.users.conf"; check "trust ACL: redeploy after an interrupted disable must not restore grants" $?
+run "$enable"; rc=$?
+check "trust ACL: re-enable before testing unrecorded manual grants" $rc
 rm "$aclf"
 snap="$(snapshot)"
 run; rc=$?
