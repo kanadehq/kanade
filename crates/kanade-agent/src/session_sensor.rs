@@ -334,3 +334,55 @@ fn window_title(window: HWND) -> Option<String> {
     }
     clean_title(&String::from_utf16(&buffer[..len]).ok()?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_changed_caption_on_the_same_native_window() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SetWindowTextW, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::w;
+
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        // This window stays hidden; no existing window is inspected or activated.
+        let window = Window(
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!("Synthetic caption A"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create hidden caption fixture"),
+        );
+        assert_eq!(
+            window_title(window.0).as_deref(),
+            Some("Synthetic caption A")
+        );
+        unsafe { SetWindowTextW(window.0, w!("Synthetic caption B")) }.unwrap();
+        assert_eq!(
+            window_title(window.0).as_deref(),
+            Some("Synthetic caption B")
+        );
+        unsafe { SetWindowTextW(window.0, w!("data:,")) }.unwrap();
+        assert!(window_title(window.0).is_none());
+    }
+}

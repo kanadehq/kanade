@@ -93,6 +93,7 @@ fn configured_policy(cfg: &watch::Receiver<EffectiveConfig>, session: u32) -> Op
 struct Sink {
     pc_id: String,
     outbox: PathBuf,
+    titles: mpsc::Sender<TitleSpan>,
 }
 
 impl Sink {
@@ -119,20 +120,19 @@ impl Sink {
         obs_outbox::ensure_outbox_dir(&self.outbox)?;
         obs_outbox::enqueue(&self.outbox, &event)?;
         for title in closed.titles {
-            if obs_outbox::enqueue_title(
-                &self.outbox,
-                &TitleSpan {
+            if self
+                .titles
+                .try_send(TitleSpan {
                     pc_id: self.pc_id.clone(),
                     id: Uuid::new_v4(),
                     app_span_id,
                     title: title.text,
                     start_ms: title.start_ms,
                     end_ms: title.end_ms,
-                },
-            )
-            .is_err()
+                })
+                .is_err()
             {
-                warn!("session-agent: could not enqueue foreground title");
+                warn!("session-agent: foreground title buffer unavailable");
             }
         }
         Ok(())
@@ -143,9 +143,14 @@ pub(crate) async fn run(
     exe: PathBuf,
     pc_id: String,
     outbox: PathBuf,
+    titles: mpsc::Sender<TitleSpan>,
     mut cfg: watch::Receiver<EffectiveConfig>,
 ) {
-    let sink = Sink { pc_id, outbox };
+    let sink = Sink {
+        pc_id,
+        outbox,
+        titles,
+    };
     let mut signals = SIGNALS.subscribe();
     let mut backoff = BACKOFF_MIN;
     loop {

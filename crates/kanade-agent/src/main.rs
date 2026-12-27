@@ -722,7 +722,6 @@ pub(crate) async fn run_agent() -> Result<()> {
     );
 
     let obs_outbox_dir = obs_outbox::default_dir();
-    obs_outbox::spawn_title_cleanup(&obs_outbox_dir);
 
     // v0.26: build the staleness tracker BEFORE the NATS client so we
     // can hand its event_callback closure to the connect path. Every
@@ -1110,8 +1109,6 @@ pub(crate) async fn run_agent() -> Result<()> {
     // lifecycle events) — `obs-outbox/` carries the timeline
     // `ObsEvent`s a script emits via `emit.type: events` manifests.
     let _obs_outbox_handle = obs_outbox::spawn_drain(client.clone(), obs_outbox_dir.clone());
-    #[cfg(target_os = "windows")]
-    obs_outbox::spawn_title_drain(cfg.agent.nats_url.clone(), &obs_outbox_dir);
     // #1089 / #970: record the restart itself. The backend infers outages from
     // heartbeat gaps, but cannot see a restart shorter than its staleness
     // threshold, cannot know the true recovery instant (only whatever its
@@ -1133,6 +1130,7 @@ pub(crate) async fn run_agent() -> Result<()> {
             self_exe.clone(),
             pc_id.clone(),
             obs_outbox_dir.clone(),
+            obs_outbox::spawn_title_drain(cfg.agent.nats_url.clone()),
             cfg_rx.clone(),
         ));
         // #1140 PR3b: serve `remote.ctrl.<pc_id>`. Subscribing unconditionally

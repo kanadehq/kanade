@@ -89,10 +89,23 @@ To revoke a single account, delete it from `app_usage_accounts`.
 - **Window titles** require named NATS roles with the supplied ACLs, not
   shared-token mode. They are available only through an Events detail to an
   administrator and only while the PC still permits title collection. They
-  expire within 24 hours of the observed title interval, including offline
-  retries. Empty details do not indicate a title was collected. Keep the
-  volatile `OBS_APP_TITLES` stream and the expiring agent title outbox out of
-  backups. This data is not available through Events export, SQL, Views, or
-  Analytics.
+  expire within 24 hours of the observed title interval. Offline title retries
+  use a bounded in-memory queue; stopping the agent or filling that queue can
+  lose title details, not app durations. Empty details do not indicate a title
+  was collected. Keep the volatile `OBS_APP_TITLES` stream out of backups.
+  Titles are not available through Events export, SQL, Views, or Analytics.
 - App spans are retained for 90 days and app-only daily totals for 365 days.
   Projector rebuilds can replay only the app history still on the broker.
+
+For native smoke testing, use a disposable local account on the physical
+console of an isolated Windows VM with no private windows open. Set
+`KANADE_ISOLATED_CONSOLE_TEST=1` in that VM and run:
+
+```sh
+cargo test -p kanade-agent --test session_sensor running_console_sensor -- --ignored --nocapture
+```
+
+Leave the synthetic dialog open. At the prompt, lock the VM console for at
+least five seconds, then unlock and refocus the dialog. This runs the actual
+session-agent child without starting a service or contacting a broker, and
+checks same-window captions, app-only frames, and the locked-console gap.

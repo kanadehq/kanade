@@ -93,15 +93,21 @@ pub fn clean_title(raw: &str) -> Option<String> {
     let lower = title.to_ascii_lowercase();
     if lower.contains(['/', '\\', '@'])
         || lower.contains("www.")
+        // Check the scheme before trimming punctuation. Opaque URLs can
+        // have no alphanumeric payload at all (for example `data:,`).
+        || lower.match_indices(':').any(|(i, _)| {
+            let scheme = lower[..i].rsplit(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            }).next().unwrap_or_default();
+            scheme.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        })
         || lower.split_whitespace().any(|word| {
             let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            word.split_once(':')
-                .is_some_and(|(_, value)| !value.is_empty())
-                || word.rsplit_once('.').is_some_and(|(host, suffix)| {
-                    !host.is_empty()
-                        && (2..=63).contains(&suffix.len())
-                        && suffix.bytes().all(|c| c.is_ascii_alphabetic())
-                })
+            word.rsplit_once('.').is_some_and(|(host, suffix)| {
+                !host.is_empty()
+                    && (2..=63).contains(&suffix.len())
+                    && suffix.bytes().all(|c| c.is_ascii_alphabetic())
+            })
         })
     {
         return None;
@@ -120,6 +126,9 @@ mod tests {
             "synthetic www.example.invalid",
             "synthetic (example.invalid)",
             "mailto:synthetic",
+            "data:,",
+            "Synthetic (DaTa:,)",
+            "[x-demo+test:]",
             "ht\ntps://example.invalid",
         ] {
             assert_eq!(clean_title(candidate), None, "{candidate}");
