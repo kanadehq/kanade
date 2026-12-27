@@ -30,9 +30,10 @@ impl Worker {
 
 pub(crate) fn spawn(url: String, dir: PathBuf, tracker: Tracker) -> Worker {
     let (stop, rx) = watch::channel(false);
+    let reconnect = tracker.connection_generation();
     let task = tokio::spawn(async move {
         let store = Arc::new(PublisherTrustStore::open_system(dir));
-        run(store, tracker, rx, || {
+        run(store, reconnect, rx, || {
             connect_role_user_once(NatsRole::Agent, &url, |_| std::future::ready(()))
         })
         .await;
@@ -126,16 +127,60 @@ async fn cycle<Fut: Future<Output = anyhow::Result<Client>>>(
     Ok(commit)
 }
 
-async fn run<Fut: Future<Output = anyhow::Result<Client>>>(
+trait SyncCycle {
+    fn sync(
+        &mut self,
+        stop: &mut watch::Receiver<bool>,
+    ) -> impl Future<Output = Result<(), &'static str>> + Send;
+}
+
+struct RoleSync<Connect> {
     store: Arc<PublisherTrustStore>,
-    tracker: Tracker,
-    mut stop: watch::Receiver<bool>,
-    connect: impl Fn() -> Fut,
+    session: Session,
+    connect: Connect,
+}
+
+impl<Connect, Fut> SyncCycle for RoleSync<Connect>
+where
+    Connect: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = anyhow::Result<Client>> + Send,
+{
+    async fn sync(&mut self, stop: &mut watch::Receiver<bool>) -> Result<(), &'static str> {
+        cycle(&self.store, stop, &mut self.session, &self.connect)
+            .await
+            .map(|_| ())
+    }
+}
+
+async fn run<Fut: Future<Output = anyhow::Result<Client>> + Send>(
+    store: Arc<PublisherTrustStore>,
+    reconnect: watch::Receiver<u64>,
+    stop: watch::Receiver<bool>,
+    connect: impl Fn() -> Fut + Send + Sync,
 ) {
-    let mut session = Session::default();
+    run_cycles(
+        reconnect,
+        stop,
+        RoleSync {
+            store,
+            session: Session::default(),
+            connect,
+        },
+    )
+    .await;
+}
+
+async fn run_cycles(
+    mut reconnect: watch::Receiver<u64>,
+    mut stop: watch::Receiver<bool>,
+    mut cycle: impl SyncCycle,
+) {
     let mut ceiling = 4;
     while !stopped(&stop) {
-        let delay = match cycle(&store, &mut stop, &mut session, &connect).await {
+        // Cover connection events up to the start of this cycle, including
+        // events during reconnect jitter. Events during sync stay pending.
+        reconnect.borrow_and_update();
+        let delay = match cycle.sync(&mut stop).await {
             Ok(_) => {
                 ceiling = 4;
                 Duration::from_secs(rand::random_range(25..=35))
@@ -151,9 +196,14 @@ async fn run<Fut: Future<Output = anyhow::Result<Client>>>(
         tokio::select! {
             biased;
             _ = stop.changed() => break,
-            _ = tracker.wait_connected() => {
+            _ = async {
+                if reconnect.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => {
                 ceiling = 4;
                 tokio::select! {
+                    biased;
                     _ = stop.changed() => break,
                     _ = tokio::time::sleep(Duration::from_millis(rand::random_range(0..=1000))) => {},
                 }

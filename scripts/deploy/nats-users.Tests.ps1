@@ -8,6 +8,10 @@
 #
 #   pwsh scripts/deploy/nats-users.Tests.ps1
 
+# Use -AclFixtures <existing scratch directory> to save the rendered configs
+# for the pinned broker role-conformance test.
+param([string]$AclFixtures)
+
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $src = Join-Path $PSScriptRoot 'nats.ps1'
@@ -67,6 +71,100 @@ Check 'only the three password lines differ' ($a.Count -eq $b.Count -and $change
 $uf = Join-Path $tmp 'users-only.conf'
 [System.IO.File]::WriteAllText($uf, $users)
 Parse-Check 'substituted users file parses on a real nats-server' $uf
+
+# Exercise the production resolver, renderer and record lifecycle. The test
+# registry key is disposable HKCU; it never opens the deployment key.
+if ($env:OS -eq 'Windows_NT') {
+    $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry64')
+    $record = 'SOFTWARE\kanade-nats-test-' + [guid]::NewGuid().ToString('N')
+    try {
+        $installed = Join-Path $tmp 'acl-users.conf'
+        foreach ($case in 'default', 'enabled', 'redeployed', 'disabled') {
+            $requested = switch ($case) {
+                enabled { 'enabled' }
+                disabled { 'disabled' }
+                default { '' }
+            }
+            $prior = Get-NatsTrustAclRecord $root $record
+            $effective = Resolve-NatsTrustAcl -Requested $requested -Recorded $prior -InstalledUsers $installed -Users
+            $rendered = Format-NatsUsersConf -Template $template -Hashes $hashes -PublisherTrustEnabled:($effective -eq 'enabled')
+            $expected = if ($case -in 'enabled', 'redeployed') { $users.Replace($TrustMarker, '') } else { $users }
+            Check "trust ACL ($case): only the two exact grants differ from the default" ($rendered -ceq $expected)
+            [System.IO.File]::WriteAllText($installed, $rendered)
+            Parse-Check "trust ACL ($case): rendered file parses" $installed
+            if ($requested) { Set-NatsTrustAclRecord $root $record $effective }
+            if ($AclFixtures) { Copy-Item -LiteralPath $installed -Destination (Join-Path $AclFixtures "$case.conf") }
+            if ($case -eq 'enabled') {
+                $prior = Get-NatsTrustAclRecord $root $record
+                Check 'trust ACL: legacy grants block an unrecorded rewrite' (Throws {
+                    Resolve-NatsTrustAcl -InstalledUsers $installed -Users
+                })
+                Check 'trust ACL: binary-only preserves a legacy config without adopting it' (
+                    (Resolve-NatsTrustAcl -InstalledUsers $installed) -eq 'disabled')
+                Check 'trust ACL: token switch requires explicit disable' (Throws {
+                    Resolve-NatsTrustAcl -Recorded $prior -InstalledUsers $installed -Token
+                })
+                Check 'trust ACL: forced overwrite requires an auth mode' (Throws {
+                    Resolve-NatsTrustAcl -Recorded $prior -InstalledUsers $installed -Force
+                })
+                Check 'trust ACL: explicit disable permits token switch' (
+                    (Resolve-NatsTrustAcl -Requested disabled -Recorded $prior -InstalledUsers $installed -Token) -eq 'disabled')
+            }
+        }
+        Check 'trust ACL: returning to users after disable stays disabled' (
+            (Resolve-NatsTrustAcl -Recorded (Get-NatsTrustAclRecord $root $record) -InstalledUsers $installed -Users) -eq 'disabled')
+        if ($natsServer) {
+            # Exercise real install ordering with a disposable config and HKCU key.
+            # Stub service and filesystem ACL calls, not rendering or persistence.
+            & {
+                $testBinRoot = Join-Path $tmp 'bin-root'
+                $testDataRoot = Join-Path $tmp 'data-root'
+                $source = New-Item -ItemType Directory -Path (Join-Path $tmp 'source')
+                Copy-Item -LiteralPath $natsServer -Destination (Join-Path $source.FullName 'nats-server.exe')
+                [System.IO.File]::WriteAllText((Join-Path $source.FullName $UsersConfName), $template)
+                [System.IO.File]::WriteAllText((Join-Path $source.FullName 'nats-server.conf'),
+                    "authorization {`n  token: `"fixture`"`n}`n")
+                $deploy = [scriptblock]::Create($text.Replace('$env:ProgramFiles', '$testBinRoot').
+                    Replace('$env:ProgramData', '$testDataRoot').
+                    Replace("'LocalMachine', 'Registry64'", "'CurrentUser', 'Registry64'").
+                    Replace("'SOFTWARE\Kanade\Nats'", '$record'))
+                function Get-Service {}
+                function New-Service {}
+                function icacls { Set-Variable -Name LASTEXITCODE -Value 0 -Scope 1 }
+                function sc.exe { Set-Variable -Name LASTEXITCODE -Value 0 -Scope 1 }
+                function Start-Service { throw 'injected broker start failure' }
+                $argsForUsers = @{
+                    SourceDir = $source.FullName; UseNatsUsers = $true; NoFirewall = $true
+                    AgentPasswordHash = $hashes.AGENT; BackendPasswordHash = $hashes.BACKEND
+                    BreakglassPasswordHash = $hashes.BREAKGLASS
+                }
+                $usersPath = Join-Path $testDataRoot "Kanade/config/$UsersConfName"
+                & $deploy @argsForUsers -PublisherTrustSync enabled -NoStart | Out-Null
+                $failure = try { & $deploy @argsForUsers -PublisherTrustSync disabled | Out-Null }
+                           catch { $_.Exception.Message }
+                Check 'trust ACL: disable installs the disabled config before the injected start failure' (
+                    $failure -eq 'injected broker start failure' -and [System.IO.File]::ReadAllText($usersPath) -ceq $users)
+                & $deploy @argsForUsers -NoStart | Out-Null
+                Check 'trust ACL: redeploy after a failed disable must not restore the grants' (
+                    [System.IO.File]::ReadAllText($usersPath) -ceq $users)
+            }
+        }
+        Set-NatsTrustAclRecord $root $record 'malformed'
+        Check 'trust ACL: malformed record is rejected' (Throws { Get-NatsTrustAclRecord $root $record })
+    } finally {
+        $root.DeleteSubKeyTree($record, $false)
+        $root.Dispose()
+    }
+}
+$infoMarker = $TrustMarker + $TrustInfo
+foreach ($bad in @(
+        $template.Replace($infoMarker, ''),
+        $template.Replace($infoMarker, "$infoMarker`n            $infoMarker"),
+        $template.Replace($infoMarker, '').Replace('      user: "breakglass"', "      user: `"breakglass`"`n            $infoMarker"))) {
+    Check 'trust ACL: missing, duplicate or misplaced marker is rejected' (Throws {
+        Format-NatsUsersConf -Template $bad -Hashes $hashes -PublisherTrustEnabled
+    })
+}
 
 # 2. Rejections, before anything is written.
 foreach ($bad in @(

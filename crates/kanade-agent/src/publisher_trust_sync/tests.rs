@@ -10,7 +10,8 @@ use kanade_shared::{
     nats_client::{NatsCredentials, connect_role_user_once_for_test},
     package_manifest::PublisherSigningKey,
     publisher_trust::{
-        MAX_DELIVERY_STATE_BYTES, TrustRoot, TrustStateClaims, sign_trust_state, verify_trust_state,
+        MAX_DELIVERY_STATE_BYTES, TrustRoot, TrustStateClaims, WallClock, sign_trust_state,
+        verify_trust_state,
     },
     publisher_trust_broker::{CURRENT, MAX_MESSAGE_BYTES, STREAM},
 };
@@ -366,7 +367,8 @@ async fn normal_reconnect_reads_persisted_current_with_writer_stopped() {
         task: tokio::spawn({
             let broker = broker.clone();
             let store = f.store.clone();
-            async move { run(store, tracker, rx, || broker.agent()).await }
+            let reconnect = tracker.connection_generation();
+            async move { run(store, reconnect, rx, || broker.agent()).await }
         }),
     };
     await_sequence(&f.path, 2).await;
@@ -386,4 +388,214 @@ async fn normal_reconnect_reads_persisted_current_with_writer_stopped() {
     await_sequence(&f.path, 3).await;
     worker.shutdown().await;
     f.assert_readback(3);
+}
+
+struct TestCycle<F>(F);
+
+impl<F, Fut> SyncCycle for TestCycle<F>
+where
+    F: FnMut(watch::Receiver<bool>) -> Fut,
+    Fut: Future<Output = Result<(), &'static str>> + Send,
+{
+    fn sync(
+        &mut self,
+        stop: &mut watch::Receiver<bool>,
+    ) -> impl Future<Output = Result<(), &'static str>> + Send {
+        (self.0)(stop.clone())
+    }
+}
+
+async fn signal_reconnect(tracker: &Tracker) {
+    tracker.on_event()(async_nats::Event::Connected).await;
+    tracker.on_event()(async_nats::Event::Connected).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_during_fetch_coalesces_after_it_completes() {
+    let tracker = Tracker::new();
+    let (stop, stop_rx) = watch::channel(false);
+    let (release, fetch) = tokio::sync::oneshot::channel();
+    let mut fetch = Some(fetch);
+    let (starts, mut cycles) = tokio::sync::mpsc::unbounded_channel();
+    let cycle = TestCycle(|_| {
+        starts.send(()).unwrap();
+        let fetch = fetch.take();
+        async move {
+            if let Some(fetch) = fetch {
+                fetch.await.unwrap();
+            }
+            Ok(())
+        }
+    });
+    let worker = run_cycles(tracker.connection_generation(), stop_rx, cycle);
+    tokio::pin!(worker);
+
+    assert!(futures::poll!(&mut worker).is_pending());
+    cycles.try_recv().unwrap();
+    signal_reconnect(&tracker).await;
+    assert!(futures::poll!(&mut worker).is_pending());
+    assert!(cycles.try_recv().is_err(), "must not interrupt the fetch");
+
+    release.send(()).unwrap();
+    assert!(futures::poll!(&mut worker).is_pending());
+    signal_reconnect(&tracker).await; // During the jitter, still one follow-up.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(futures::poll!(&mut worker).is_pending());
+    cycles
+        .try_recv()
+        .expect("retry before the healthy poll interval");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(futures::poll!(&mut worker).is_pending());
+    assert!(cycles.try_recv().is_err(), "reconnects must coalesce");
+
+    stop.send_replace(true);
+    worker.await;
+}
+
+// apply_synchronized calls the clock under its store lock. Block the first
+// observation there instead of holding the store lock before commit starts.
+struct CommitGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+struct CommitClock {
+    now: u64,
+    gate: std::sync::Mutex<Option<CommitGate>>,
+}
+
+impl WallClock for CommitClock {
+    fn unix_now(&self) -> u64 {
+        if let Some(gate) = self.gate.lock().unwrap().take() {
+            gate.entered.send(()).unwrap();
+            gate.release.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        self.now
+    }
+
+    fn monotonic(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+async fn reconnect_during_commit(shutdown: bool) {
+    let f = Fixture::provisioned();
+    let tracker = Tracker::new();
+    let (stop, stop_rx) = watch::channel(false);
+    let (inside, entered) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let clock = Arc::new(CommitClock {
+        now: f.now,
+        gate: std::sync::Mutex::new(None),
+    });
+    let store = Arc::new(PublisherTrustStore::open(&f.path, clock.clone()));
+    *clock.gate.lock().unwrap() = Some(CommitGate {
+        entered: inside,
+        release: gate,
+    });
+    let mut bytes = Some(f.state(2));
+    let (starts, mut cycles) = tokio::sync::mpsc::unbounded_channel();
+    let cycle = TestCycle(|stop_rx| {
+        starts.send(()).unwrap();
+        let bytes = bytes.take();
+        let store = &store;
+        async move {
+            if let Some(bytes) = bytes {
+                let commit = local(store, &stop_rx, move |s| s.apply_synchronized(&bytes)).await?;
+                assert_eq!(commit.outcome, ApplyOutcome::Advanced);
+            }
+            Ok(())
+        }
+    });
+    let worker = run_cycles(tracker.connection_generation(), stop_rx, cycle);
+    tokio::pin!(worker);
+
+    assert!(futures::poll!(&mut worker).is_pending());
+    cycles.try_recv().unwrap();
+    entered.await.unwrap();
+    signal_reconnect(&tracker).await;
+    if shutdown {
+        stop.send_replace(true);
+    }
+    assert!(futures::poll!(&mut worker).is_pending());
+    assert!(
+        cycles.try_recv().is_err(),
+        "must neither overlap nor cancel a commit"
+    );
+
+    release.send(()).unwrap();
+    if shutdown {
+        worker.await;
+    } else {
+        tokio::select! {
+            _ = &mut worker => panic!("worker stopped before the reconnect cycle"),
+            next = timeout(Duration::from_secs(5), cycles.recv()) => {
+                next.expect("reconnect must not wait for the healthy poll interval").unwrap();
+            }
+        }
+        tokio::select! {
+            _ = &mut worker => panic!("worker stopped after the reconnect cycle"),
+            next = timeout(Duration::from_secs(2), cycles.recv()) => assert!(next.is_err()),
+        }
+        stop.send_replace(true);
+        worker.await;
+    }
+    assert!(cycles.try_recv().is_err());
+    f.assert_readback(2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_during_local_commit_runs_once_after_durability() {
+    reconnect_during_commit(false).await;
+}
+
+#[tokio::test]
+async fn shutdown_beats_pending_reconnect_and_joins_local_commit() {
+    reconnect_during_commit(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_resets_retry_and_closed_sender_keeps_timer() {
+    let (reconnect, rx) = watch::channel(0_u64);
+    let (stop, stop_rx) = watch::channel(false);
+    let (starts, mut cycles) = tokio::sync::mpsc::unbounded_channel();
+    let worker = run_cycles(
+        rx,
+        stop_rx,
+        TestCycle(|_| {
+            starts.send(()).unwrap();
+            std::future::ready(Err("network_timeout"))
+        }),
+    );
+    tokio::pin!(worker);
+    for delay in [0, 4, 8] {
+        if delay > 0 {
+            tokio::time::advance(Duration::from_secs(delay)).await;
+        }
+        assert!(futures::poll!(&mut worker).is_pending());
+        cycles
+            .try_recv()
+            .expect("retry due within its backoff ceiling");
+    }
+    reconnect.send_replace(1);
+    assert!(futures::poll!(&mut worker).is_pending());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(futures::poll!(&mut worker).is_pending());
+    cycles
+        .try_recv()
+        .expect("reconnect bypasses growing backoff");
+
+    drop(reconnect);
+    assert!(futures::poll!(&mut worker).is_pending());
+    assert!(
+        cycles.try_recv().is_err(),
+        "closing the sender must not wake a cycle"
+    );
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(futures::poll!(&mut worker).is_pending());
+    cycles
+        .try_recv()
+        .expect("timer still works with the reset ceiling");
+    stop.send_replace(true);
+    worker.await;
 }

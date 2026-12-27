@@ -124,10 +124,42 @@ CAS の条件にはできないため、事前確認と CAS は不可分では�
 
 ## Agent 同期、保存、復旧
 
-users モードの管理者が、設置済みの `configs/nats-server.users.conf` の写しで
-`# PUBLISHER_TRUST_SYNC: ` を取り除くのは、Agent の publish allow にある
-INFO と subject 指定 direct GET の二行だけ。subscribe・breakglass に変更はない。
-この grant と別に、対象の `agent.toml` で明示的に有効化する。
+取得またはローカル確定中の再接続通知は次の一巡にまとめる。処理は重ねず、
+完了後に再接続ジッターを経て通常周期や再試行の待ち時間を短縮する。停止要求を
+優先し、既に開始したローカル確定が終わるまで待つ。
+
+### broker 側の明示 opt-in
+
+正本は `configs/nats-server.users.conf` の Agent publish allow にある二行。
+配備スクリプトだけが配備時にその二行のコメントを外す。既定は無効。
+有効・無効の決定順は明示指定、配備先の管理者用記録、既定値の順で、稼働中の
+設定から承認を推測しない。旧手順で二行のいずれかを有効にしたまま記録がない
+場合は上書きを拒否する。内容を確認し、明示的に有効化または無効化する。
+
+| 操作 | Linux バンドル（OCI を含む） | Windows フォルダ配備 |
+| --- | --- | --- |
+| 有効化 | users モードで `KANADE_NATS_PUBLISHER_TRUST_SYNC=enabled` を付けて `setup.sh` | `deploy-nats.ps1 -UseNatsUsers -PublisherTrustSync enabled` |
+| 維持 | `KANADE_NATS_PUBLISHER_TRUST_SYNC` を指定せず再配備 | 通常のバイナリ更新は設定を保持。`-UseNatsUsers` で再生成する場合も `-PublisherTrustSync` を省略すれば記録を再利用 |
+| 無効化 | `KANADE_NATS_PUBLISHER_TRUST_SYNC=disabled` を付けて `setup.sh` | `deploy-nats.ps1 -UseNatsUsers -PublisherTrustSync disabled` |
+| 有効な状態から token モードへ変更 | `KANADE_NATS_AUTH_MODE=token` と `KANADE_NATS_PUBLISHER_TRUST_SYNC=disabled` を同じ実行で指定 | `-UseNatsToken -PublisherTrustSync disabled -NatsToken <token>` を同じ実行で指定 |
+
+Linux は `/etc/kanade/nats-publisher-trust-sync`（root 所有、`0600`）、
+Windows は 64-bit `HKLM\SOFTWARE\Kanade\Nats` の `PublisherTrustSync` に
+明示設定を記録する。無効化を記録するので、後で users モードに戻しても
+権限は復活しない。Linux、Windows ともに入力の検証後、broker の設定を
+置き換える前に無効化を記録する。配備に失敗した場合、記録は無効のままだが、
+稼働中の broker では旧設定が残り得る。配備をやり直し、権限が取り消されたことを
+確認する。
+既存の users 資格情報を配備する手順と Windows 再生成時のハッシュ指定は従来どおり。
+Linux では稼働中の broker を自動再起動しないため、
+設定を反映するには管理者が `sudo systemctl restart nats-server` を実行する。
+Linux SSH 一括配備は記録を維持するだけで、切替入力は転送しない。
+Windows の Agent 経由 NATS 更新はバイナリ専用で、切替には使わない。
+有効な状態で認証方式未指定の Windows `-ForceConfig` は拒否する。
+手書きの broker 設定やデモ配備はこの opt-in の対象外。
+
+この操作は breakglass、token モード、subscribe、trust store を変更しない。
+broker 側の許可と別に、対象の `agent.toml` で明示的に有効化する。
 
 ```toml
 [publisher_trust_sync]
@@ -159,6 +191,15 @@ root rotation/侵害対応は自動配送外の管理作業。古い `current` �
 3. broker 管理者は旧ストリームを退役させ、同名・同じ完全一致 ACL で、書込履歴のない適合ストリームを新設する。明示的な初期化でだけ新 root の基準を revision 0 CAS で投入し、読戻しで root ID / trust set / sequence / digest がローカルの基準と一致することを確認する。初期化を解除して通常のミラーと準備済み Agent を再開し、新 root の後継が非ゼロ revision の CAS で公開され、Agent に耐久確定することを拡大前に確認する。失敗しても旧 root に戻したり、古い state や失効済み鍵を復活させたりしない。
 
 ## 受入マトリクスと段階ゲート
+
+配備 ACL の回帰は、本番環境ではなく使い捨ての設定で検証する。
+Linux は `bash deploy/test-nats-auth-mode.sh <fixture-dir>`、Windows は
+`pwsh -File scripts/deploy/nats-users.Tests.ps1 -AclFixtures <fixture-dir>` で、
+既存の空ディレクトリに既定・有効化・再配備・無効化の描画結果を保存する。
+それぞれのディレクトリの絶対パスを `KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES` に指定し、
+`PATH` に NATS 2.14.3 を置いて
+`cargo test --locked -p kanade-agent --test nats_role_conformance publisher_trust_acl_is_an_exact_two_grant_opt_in -- --ignored`
+を実行する。二つの完全一致 read の成功と、他の操作の broker 側権限拒否を照合する。
 
 以下は**合格条件**であり、マトリクス全体の試験結果ではない。観測はローカルの構造化ログと既存 CLI から行う。root ID、trust set、sequence、正規 digest、`not_after`、結果分類を出すが、payload、資格情報、秘密鍵は出さない。heartbeat/wire 変更なし。Backend の公開確認・Agent の取得・Agent の耐久確定（更新または同値）を区別する。
 

@@ -166,6 +166,9 @@ sudo KANADE_DOMAIN=kanade.example.com bash ./setup.sh
 5. installs the NATS conf, Caddyfile (with your domain) and the three
    systemd units, then enables and starts everything.
 
+For the separate publisher-trust Agent read ACL, see the
+[broker opt-in procedure](../../docs/publisher-trust-delivery.md#broker-側の明示-opt-in).
+
 Optional, and off by default: `KANADE_NATS_AUTH_MODE=users` switches the
 broker from the shared token to the three role users (`agent`, `backend`,
 `breakglass`); `token` is the default and the revert.
