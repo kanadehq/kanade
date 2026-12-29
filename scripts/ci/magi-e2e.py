@@ -298,10 +298,11 @@ def gate3_command(command, env, work, cancelled, seconds, *, canary=False):
             while True:
                 if cancelled():
                     raise Gate3Failure(Gate3Reason.INTERRUPTED)
-                if time.monotonic() >= end:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
                     raise Gate3Failure(Gate3Reason.DEADLINE_EXCEEDED)
                 try:
-                    status = child.wait(timeout=1)
+                    status = child.wait(timeout=min(1, remaining))
                     break
                 except subprocess.TimeoutExpired:
                     continue
@@ -441,11 +442,15 @@ def run_publisher_trust_gate3(record):
                 shutil.copy2(Path(source).resolve(strict=True), binary)
             else:
                 download_nats(version, nats_platform(), binary)
-            record["stage"] = "check_nats_version"
-            try:
-                check_nats(binary, version, env)
-            except ValueError:
-                raise Gate3Failure(Gate3Reason.INVALID_VERSION) from None
+
+            def run_gate(stage, command, seconds):
+                record["stage"] = stage
+                return gate3_command(command, env, work, lambda: interrupted, seconds,
+                                     canary=stage == "canary")
+
+            banner = run_gate("check_nats_version", [str(binary), "--version"], 15)
+            if banner.strip() != f"nats-server: v{version}":
+                raise Gate3Failure(Gate3Reason.INVALID_VERSION)
             record["stage"] = "prepare_fixtures"
             env["PATH"] = str(work) + os.pathsep + env["PATH"]
             fixtures = work / "acl"
@@ -454,11 +459,6 @@ def run_publisher_trust_gate3(record):
             cases_path.touch()
             env["KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES"] = str(fixtures)
             env["KANADE_GATE3_CASES"] = str(cases_path)
-
-            def run_gate(stage, command, seconds):
-                record["stage"] = stage
-                return gate3_command(command, env, work, lambda: interrupted, seconds,
-                                     canary=stage == "canary")
 
             try:
                 run_gate("render_installer_acl", ["bash", "deploy/test-nats-auth-mode.sh", str(fixtures)], 90)

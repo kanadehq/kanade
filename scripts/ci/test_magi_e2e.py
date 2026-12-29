@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,8 @@ class Gate3DiagnosticsTests(unittest.TestCase):
         for kind, stage, reason in (
             ("prepare", "prepare_nats", "operation_failed"),
             ("version", "check_nats_version", "invalid_version"),
+            ("hung_version", "check_nats_version", "deadline_exceeded"),
+            ("interrupted_version", "check_nats_version", "interrupted"),
             ("installer", "render_installer_acl", "command_failed"),
             ("test", "canary", "test_failed"),
             ("evidence", "canary", "invalid_evidence"),
@@ -47,6 +50,22 @@ class Gate3DiagnosticsTests(unittest.TestCase):
                 evidence, summary = root / "evidence.json", root / "summary.md"
                 stdout, stderr = io.StringIO(), io.StringIO()
                 real_command = e2e.gate3_command
+                real_signal_group = e2e.signal_group
+                real_popen = subprocess.Popen
+                children = {}
+
+                def spawn(*args, **kwargs):
+                    child = real_popen(*args, **kwargs)
+                    children[child.pid] = child
+                    if kind == "interrupted_version":
+                        signal.raise_signal(signal.SIGTERM)
+                    return child
+
+                def terminate(pid, sig):
+                    if os.name != "nt":
+                        real_signal_group(pid, sig)
+                    elif children[pid].poll() is None:
+                        children[pid].terminate()
 
                 def command(args, env, work, cancelled, seconds, *, canary):
                     if args[0] == "bash" and kind != "installer":
@@ -56,7 +75,15 @@ class Gate3DiagnosticsTests(unittest.TestCase):
                     if args[:2] == ["cargo", "build"]:
                         return ""
                     if args[-1] == "--version":
-                        return f"{Path(args[0]).name} 0.116.0"
+                        name = Path(args[0]).name
+                        if name == "nats-server":
+                            if kind in ("hung_version", "interrupted_version"):
+                                return real_command(
+                                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                                    env, work, cancelled, 0.1 if kind == "hung_version" else seconds,
+                                    canary=False)
+                            return secret if kind == "version" else "nats-server: v2.14.3"
+                        return f"{name} 0.116.0"
                     if canary:
                         with Path(env["KANADE_GATE3_CASES"]).open("w", encoding="utf-8") as cases:
                             cases.write(json.dumps(baseline) + "\n")
@@ -82,8 +109,8 @@ class Gate3DiagnosticsTests(unittest.TestCase):
                         patch.object(e2e.subprocess, "check_output", return_value=sha), \
                         patch.object(e2e, "download_nats", side_effect=OSError(secret) if kind == "prepare" else None), \
                         patch.object(e2e, "nats_platform"), \
-                        patch.object(e2e, "check_nats", side_effect=ValueError(secret) if kind == "version" else None), \
-                        patch.object(Path, "symlink_to"), patch.object(e2e, "signal_group"), \
+                        patch.object(Path, "symlink_to"), patch.object(e2e, "signal_group", side_effect=terminate), \
+                        patch.object(e2e.subprocess, "Popen", side_effect=spawn), \
                         patch.object(e2e.signal, "SIGKILL", 9, create=True), \
                         patch.object(e2e, "reap_adopted_children"), \
                         patch.object(e2e, "gate3_command", side_effect=command), \
@@ -91,6 +118,9 @@ class Gate3DiagnosticsTests(unittest.TestCase):
                     libc.return_value.prctl.return_value = 0
                     self.assertEqual(e2e.publisher_trust_gate3(evidence), 1)
 
+                if kind in ("hung_version", "interrupted_version"):
+                    self.assertEqual(len(children), 1)
+                    self.assertIsNotNone(next(iter(children.values())).returncode)
                 artifact_text = evidence.read_text(encoding="utf-8")
                 summary_text = summary.read_text(encoding="utf-8")
                 report = json.loads(artifact_text)
