@@ -8,6 +8,7 @@ on:
       - '.github/workflows/publisher-trust-gate3.yml'
       - '.github/workflows/integration.yml'
       - 'scripts/ci/magi-e2e.py'
+      - 'scripts/ci/test_magi_e2e.py'
       - 'scripts/ci/publisher-trust-gate3-scope.sh'
       - 'crates/kanade-agent/tests/nats_role_conformance.rs'
       - 'crates/kanade-agent/tests/nats_role_conformance/publisher_trust_*.rs'
@@ -57,6 +58,8 @@ jobs:
           [[ "$job_url" =~ ^https://github\.com/[^/]+/[^/]+/actions/runs/[0-9]+/job/[0-9]+$ ]]
           echo "GATE3_JOB_URL=$job_url" >> "$GITHUB_ENV"
           echo "GATE3_WORK_PARENT=$RUNNER_TEMP/publisher-trust-gate3" >> "$GITHUB_ENV"
+      - name: Test Gate 3 failure diagnostics and non-disclosure
+        run: python3 -m unittest discover -s scripts/ci -p test_magi_e2e.py -k gate3
       - name: Verify forced cleanup of a detached process
         run: |
           set -euo pipefail
