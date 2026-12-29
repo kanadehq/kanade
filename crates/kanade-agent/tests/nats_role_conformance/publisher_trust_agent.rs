@@ -1,10 +1,10 @@
 use super::*;
 
-const PRIMARY: &str = "kanade-agent/trust-host";
-const AUXILIARY: &str = "kanade-agent";
+pub(super) const PRIMARY: &str = "kanade-agent/trust-host";
+pub(super) const AUXILIARY: &str = "kanade-agent";
 const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
-fn start_agent(url: &str, dir: &Path, store: &Path, enabled: bool) -> Proc {
+pub(super) fn start_agent(url: &str, dir: &Path, store: &Path, enabled: bool) -> Proc {
     let config = dir.join("agent.toml");
     std::fs::write(
         &config,
@@ -50,7 +50,7 @@ async fn wait_for_log(broker: &Broker, agent: &Proc, fields: &[&str]) {
     .await;
 }
 
-async fn agent_connections(broker: &Broker, state: &str) -> Vec<(String, String, u64)> {
+pub(super) async fn agent_connections(broker: &Broker, state: &str) -> Vec<(String, String, u64)> {
     broker
         .monitor(&format!("/connz?auth=1&state={state}"))
         .await["connections"]
@@ -73,7 +73,7 @@ async fn agent_connections(broker: &Broker, state: &str) -> Vec<(String, String,
         .collect()
 }
 
-async fn assert_only_primary(broker: &Broker, previous_auxiliary: &[u64]) -> u64 {
+pub(super) async fn assert_only_primary(broker: &Broker, previous_auxiliary: &[u64]) -> u64 {
     let open = agent_connections(broker, "open").await;
     assert!(
         matches!(open.as_slice(), [(name, user, _)] if name == PRIMARY && user == "agent"),

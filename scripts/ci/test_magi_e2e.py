@@ -1,8 +1,12 @@
 """外部サービスなしで空振り検出を検証する。"""
 
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,7 +24,128 @@ def output(running, passed, ignored=0):
             f"test result: ok. {passed} passed; 0 failed; {ignored} ignored;\n")
 
 
+class Gate3DiagnosticsTests(unittest.TestCase):
+    def test_gate3_injected_failures_publish_only_allowlisted_diagnostics(self):
+        sha = "a" * 40
+        secret = "private_test_password_and_payload"
+        identity = {
+            "root_id": "ed25519:" + sha + "a" * 24, "trust_set": "gate3-fixture",
+            "sequence": 1, "revision": 1, "canonical_digest": "b" * 64,
+        }
+        baseline = {"case": "independent_baseline_and_explicit_init", "passed": True,
+                    "details": identity}
+        for kind, stage, reason in (
+            ("prepare", "prepare_nats", "operation_failed"),
+            ("version", "check_nats_version", "invalid_version"),
+            ("hung_version", "check_nats_version", "deadline_exceeded"),
+            ("interrupted_version", "check_nats_version", "interrupted"),
+            ("installer", "render_installer_acl", "command_failed"),
+            ("test", "canary", "test_failed"),
+            ("evidence", "canary", "invalid_evidence"),
+        ):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "debug").mkdir()
+                (root / "debug" / "kanade-agent").touch()
+                evidence, summary = root / "evidence.json", root / "summary.md"
+                stdout, stderr = io.StringIO(), io.StringIO()
+                real_command = e2e.gate3_command
+                real_signal_group = e2e.signal_group
+                real_popen = subprocess.Popen
+                children = {}
+
+                def spawn(*args, **kwargs):
+                    child = real_popen(*args, **kwargs)
+                    children[child.pid] = child
+                    if kind == "interrupted_version":
+                        signal.raise_signal(signal.SIGTERM)
+                    return child
+
+                def terminate(pid, sig):
+                    if os.name != "nt":
+                        real_signal_group(pid, sig)
+                    elif children[pid].poll() is None:
+                        children[pid].terminate()
+
+                def command(args, env, work, cancelled, seconds, *, canary):
+                    if args[0] == "bash" and kind != "installer":
+                        return ""
+                    if args[:2] == ["cargo", "metadata"]:
+                        return json.dumps({"target_directory": str(root)})
+                    if args[:2] == ["cargo", "build"]:
+                        return ""
+                    if args[-1] == "--version":
+                        name = Path(args[0]).name
+                        if name == "nats-server":
+                            if kind in ("hung_version", "interrupted_version"):
+                                return real_command(
+                                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                                    env, work, cancelled, 0.1 if kind == "hung_version" else seconds,
+                                    canary=False)
+                            return secret if kind == "version" else "nats-server: v2.14.3"
+                        return f"{name} 0.116.0"
+                    if canary:
+                        with Path(env["KANADE_GATE3_CASES"]).open("w", encoding="utf-8") as cases:
+                            cases.write(json.dumps(baseline) + "\n")
+                            cases.write(json.dumps({"case": "connected", "passed": True,
+                                                    "details": {"payload": secret}}) + "\n")
+                        if kind == "evidence":
+                            return output(1, 1)
+                    message = f'panicked at crates/kanade-agent/tests/{secret}.rs:1:2'
+                    child = ("import sys; print(sys.argv[1]); print(sys.argv[2], file=sys.stderr); "
+                             "print(sys.argv[3]); sys.exit(101)")
+                    return real_command(
+                        [sys.executable, "-c", child, secret, message, "test result: FAILED."],
+                        env, work, cancelled, seconds, canary=canary)
+
+                overrides = {
+                    "GATE3_WORK_PARENT": tmp, "GATE3_PR_HEAD_SHA": sha,
+                    "GATE3_JOB_URL": "https://github.com/example/repo/actions/runs/1/job/2",
+                    "GITHUB_RUN_ATTEMPT": "1", "GITHUB_STEP_SUMMARY": str(summary),
+                    "KANADE_TEST_NATS_SERVER": "",
+                }
+                with patch.dict(os.environ, overrides), patch.object(e2e.sys, "platform", "linux"), \
+                        patch.object(e2e.ctypes, "CDLL") as libc, \
+                        patch.object(e2e.subprocess, "check_output", return_value=sha), \
+                        patch.object(e2e, "download_nats", side_effect=OSError(secret) if kind == "prepare" else None), \
+                        patch.object(e2e, "nats_platform"), \
+                        patch.object(Path, "symlink_to"), patch.object(e2e, "signal_group", side_effect=terminate), \
+                        patch.object(e2e.subprocess, "Popen", side_effect=spawn), \
+                        patch.object(e2e.signal, "SIGKILL", 9, create=True), \
+                        patch.object(e2e, "reap_adopted_children"), \
+                        patch.object(e2e, "gate3_command", side_effect=command), \
+                        redirect_stdout(stdout), redirect_stderr(stderr):
+                    libc.return_value.prctl.return_value = 0
+                    self.assertEqual(e2e.publisher_trust_gate3(evidence), 1)
+
+                if kind in ("hung_version", "interrupted_version"):
+                    self.assertEqual(len(children), 1)
+                    self.assertIsNotNone(next(iter(children.values())).returncode)
+                artifact_text = evidence.read_text(encoding="utf-8")
+                summary_text = summary.read_text(encoding="utf-8")
+                report = json.loads(artifact_text)
+                self.assertFalse(report["passed"])
+                self.assertEqual((report["stage"], report["reason"]), (stage, reason))
+                prefix = [baseline] if stage == "canary" else []
+                self.assertEqual(report["cases"], prefix)
+                self.assertEqual(report.get("next_case"), "connected" if prefix else None)
+                next_case = " next_case=connected" if prefix else ""
+                self.assertEqual(stderr.getvalue(), f"Gate 3 failed: stage={stage} reason={reason}{next_case}\n")
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn(artifact_text, summary_text)
+                for public in (stdout.getvalue(), stderr.getvalue(), artifact_text, summary_text):
+                    self.assertNotIn(secret, public)
+                    self.assertNotIn("panicked at", public)
+
+
 class E2eTests(unittest.TestCase):
+    def test_gate3_counts_require_exactly_one_executed_test(self):
+        self.assertTrue(e2e.gate3_counts(output(1, 1)))
+        for result in (output(0, 0), output(1, 0, 1), output(2, 2),
+                       output(1, 1) * 2):
+            with self.subTest(result=result):
+                self.assertFalse(e2e.gate3_counts(result))
+
     def test_empty_ignored_only_and_mismatched_counts_fail(self):
         for text in ("", output(0, 0), output(5, 0, 5), output(5, 4),
                      output(2, 3), output(1, 1) + "running 2 tests\n",

@@ -2,16 +2,21 @@
 """既存の focused e2e を実行し、空振りと CI の NATS ピンのずれを拒否する。"""
 
 import argparse
+import ctypes
+from enum import Enum
+import json
 import os
 import platform
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -223,18 +228,326 @@ def main(mirror_only=False):
     return 0
 
 
+GATE3_TEST = "gate3::delivery_canary"
+GATE3_CASES = (
+    "independent_baseline_and_explicit_init", "connected", "reconnect_backend_stopped",
+    "authenticated_reconnect_ids", "same_revision_no_write", "offline_restart_readback",
+    "bad_signature", "other_root", "other_set", "older_sequence", "same_sequence_conflict",
+    "future", "expired", "oversized", "delivery_disabled_normal_agent",
+)
+
+
+class Gate3Reason(Enum):
+    UNSUPPORTED_HOST = "unsupported_host"
+    SUPERVISION_UNAVAILABLE = "supervision_unavailable"
+    IDENTITY_MISMATCH = "identity_mismatch"
+    INTERRUPTED = "interrupted"
+    DEADLINE_EXCEEDED = "deadline_exceeded"
+    SPAWN_FAILED = "spawn_failed"
+    COMMAND_FAILED = "command_failed"
+    TEST_FAILED = "test_failed"
+    CLEANUP_FAILED = "cleanup_failed"
+    INVALID_VERSION = "invalid_version"
+    INVALID_RESULT = "invalid_result"
+    INVALID_EVIDENCE = "invalid_evidence"
+    OPERATION_FAILED = "operation_failed"
+
+
+class Gate3Failure(Exception):
+    def __init__(self, reason):
+        super().__init__(reason.value)
+        self.reason = reason
+
+
+def signal_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def reap_adopted_children():
+    # The normal echo job can leave the process group via the Agent's job
+    # launcher. Linux reparents it here, not to init, if a test is interrupted.
+    children = Path(f"/proc/self/task/{os.getpid()}/children")
+    end = time.monotonic() + 5
+    while pids := children.read_text().split():
+        for raw in pids:
+            pid = int(raw)
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, os.WNOHANG)
+            except (ProcessLookupError, ChildProcessError):
+                pass
+        if time.monotonic() > end:
+            raise RuntimeError("Gate 3 did not reap its adopted children")
+        time.sleep(0.01)
+
+
+def gate3_command(command, env, work, cancelled, seconds, *, canary=False):
+    end = time.monotonic() + seconds
+    with (work / "command.log").open("w+", encoding="utf-8", errors="replace") as log:
+        if cancelled():
+            raise Gate3Failure(Gate3Reason.INTERRUPTED)
+        try:
+            child = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError:
+            raise Gate3Failure(Gate3Reason.SPAWN_FAILED) from None
+        try:
+            while True:
+                if cancelled():
+                    raise Gate3Failure(Gate3Reason.INTERRUPTED)
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise Gate3Failure(Gate3Reason.DEADLINE_EXCEEDED)
+                try:
+                    status = child.wait(timeout=min(1, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            try:
+                signal_group(child.pid, signal.SIGTERM)
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                signal_group(child.pid, signal.SIGKILL)
+                child.wait()
+                reap_adopted_children()
+            except (OSError, RuntimeError):
+                raise Gate3Failure(Gate3Reason.CLEANUP_FAILED) from None
+        log.seek(0)
+        if status:
+            reason = Gate3Reason.COMMAND_FAILED
+            if canary and any(line.startswith("test result: FAILED.") for line in log):
+                reason = Gate3Reason.TEST_FAILED
+            raise Gate3Failure(reason)
+        return log.read()
+
+
+def gate3_counts(output):
+    return (executed_tests(output)
+            and re.findall(r"^running (\d+) tests?\s*$", output, re.MULTILINE) == ["1"])
+
+
+def gate3_matches(value, schema):
+    if isinstance(schema, dict):
+        return (isinstance(value, dict) and value.keys() == schema.keys()
+                and all(gate3_matches(value[key], check) for key, check in schema.items()))
+    if isinstance(schema, list):
+        return (isinstance(value, list) and len(value) == len(schema)
+                and all(gate3_matches(item, check) for item, check in zip(value, schema)))
+    return schema(value) if callable(schema) else value == schema
+
+
+def gate3_token(value, regex):
+    return isinstance(value, str) and re.fullmatch(regex, value, flags=re.ASCII) is not None
+
+
+def gate3_cases(path, accepted):
+    def uint(value):
+        return type(value) is int and 0 <= value < 2**64
+
+    identity = {
+        "root_id": lambda value: gate3_token(value, r"ed25519:[a-f0-9]{64}"),
+        "trust_set": "gate3-fixture",
+        "sequence": uint,
+        "revision": uint,
+        "canonical_digest": lambda value: gate3_token(value, r"[a-f0-9]{64}"),
+    }
+    window = {
+        "state": identity, "attempt_to_readback_ms": uint,
+        "observed_start_to_readback_ms": lambda value: uint(value) and value <= 120_000,
+    }
+    schema = {
+        "connected": window,
+        "reconnect_backend_stopped": window,
+        "authenticated_reconnect_ids": {"old": [uint, uint], "new": [uint, uint]},
+        "delivery_disabled_normal_agent": {
+            "available": identity, "retained": identity,
+            "heartbeat": lambda value: value is True,
+            "command_round_trip": lambda value: value is True,
+        },
+    }
+    for case, reason in (
+        ("bad_signature", "invalid_signature"), ("other_root", "root_mismatch"),
+        ("other_set", "conflict"), ("older_sequence", "rollback"),
+        ("same_sequence_conflict", "conflict"), ("future", "not_yet_valid"),
+        ("expired", "expired"), ("oversized", "broker_read_rejected"),
+    ):
+        schema[case] = {"reason": reason, "rejected_revision": uint, "retained": identity}
+
+    try:
+        with path.open(encoding="utf-8") as source:
+            for index, line in enumerate(source):
+                if index == len(GATE3_CASES):
+                    return False
+                case = GATE3_CASES[index]
+                row = json.loads(line)
+                if not gate3_matches(row, {"case": case, "passed": lambda value: value is True,
+                                           "details": schema.get(case, identity)}):
+                    return False
+                accepted.append(row)
+    except (OSError, ValueError):
+        return False
+    return len(accepted) == len(GATE3_CASES)
+
+
+def run_publisher_trust_gate3(record):
+    if sys.platform != "linux" or sys.version_info < (3, 11):
+        raise Gate3Failure(Gate3Reason.UNSUPPORTED_HOST)
+    # PR_SET_CHILD_SUBREAPER; adopted grandchildren are only from this runner.
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+        raise Gate3Failure(Gate3Reason.SUPERVISION_UNAVAILABLE)
+    record["stage"] = "identify_run"
+    tested_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                                         stderr=subprocess.PIPE, text=True).strip()
+    head_sha = os.environ.get("GATE3_PR_HEAD_SHA")
+    job_url = os.environ.get("GATE3_JOB_URL")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
+    sha = r"[a-f0-9]{40}"
+    if not gate3_token(tested_sha, sha) or (head_sha is not None and (
+            head_sha != tested_sha or not gate3_token(attempt, r"[1-9][0-9]*")
+            or not gate3_token(job_url, r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/[0-9]+/job/[0-9]+"))):
+        raise Gate3Failure(Gate3Reason.IDENTITY_MISMATCH)
+    record.update(tested_sha=tested_sha, pr_head_sha=head_sha,
+                  job_url=job_url if head_sha else None, run_attempt=attempt if head_sha else None)
+    record["stage"] = "prepare_workspace"
+    work_parent = os.environ.get("GATE3_WORK_PARENT")
+    parent = Path(work_parent).resolve(strict=True) if work_parent else None
+    interrupted = False
+
+    def on_signal(_number, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
+    old_umask = os.umask(0o077)
+    try:
+        with tempfile.TemporaryDirectory(prefix="gate3-", dir=parent) as directory:
+            record["stage"] = "prepare_nats"
+            version = nats_version()
+            record["nats_version"] = version
+            work = Path(directory)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("KANADE_")}
+            env.update(TMPDIR=str(work), CARGO_TERM_COLOR="never", NO_COLOR="1",
+                       NATS_SERVER_VERSION=version, CI="true")
+            # Keep the extract, fixture files and all Rust tempdirs under
+            # the same protected work directory; the Cargo cache stays shared.
+            binary = work / "nats-server"
+            source = os.environ.get("KANADE_TEST_NATS_SERVER")
+            if source:
+                shutil.copy2(Path(source).resolve(strict=True), binary)
+            else:
+                download_nats(version, nats_platform(), binary)
+
+            def run_gate(stage, command, seconds):
+                record["stage"] = stage
+                return gate3_command(command, env, work, lambda: interrupted, seconds,
+                                     canary=stage == "canary")
+
+            banner = run_gate("check_nats_version", [str(binary), "--version"], 15)
+            if banner.strip() != f"nats-server: v{version}":
+                raise Gate3Failure(Gate3Reason.INVALID_VERSION)
+            record["stage"] = "prepare_fixtures"
+            env["PATH"] = str(work) + os.pathsep + env["PATH"]
+            fixtures = work / "acl"
+            fixtures.mkdir()
+            cases_path = work / "cases.jsonl"
+            cases_path.touch()
+            env["KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES"] = str(fixtures)
+            env["KANADE_GATE3_CASES"] = str(cases_path)
+
+            try:
+                run_gate("render_installer_acl", ["bash", "deploy/test-nats-auth-mode.sh", str(fixtures)], 90)
+                metadata = run_gate("cargo_metadata", ["cargo", "metadata", "--locked",
+                                                       "--no-deps", "--format-version", "1"], 30)
+                cargo_info = next((line for line in metadata.splitlines() if line.startswith("{")), "{}")
+                profile = Path(json.loads(cargo_info)["target_directory"]) / "debug"
+                run_gate("build_binaries", ["cargo", "build", "--locked", "-p", "kanade-backend",
+                                            "-p", "kanade-agent", "-p", "kanade"], 1800)
+                record["stage"] = "stage_binaries"
+                # The Agent removes interrupted-upgrade siblings of its own
+                # executable on boot. Run the copy, not the shared build.
+                shutil.copy2(profile / "kanade-agent", work / "kanade-agent")
+                for name in ("kanade-backend", "kanade"):
+                    (work / name).symlink_to(profile / name)
+                env["KANADE_GATE3_AGENT_BIN"] = str(work / "kanade-agent")
+                record["binary_versions"] = {}
+                for name in ("kanade-backend", "kanade-agent", "kanade"):
+                    version_line = run_gate("check_binary_versions", [str(work / name), "--version"], 15).strip()
+                    if not gate3_token(version_line, re.escape(name) + r" [0-9]+\.[0-9]+\.[0-9]+"):
+                        raise Gate3Failure(Gate3Reason.INVALID_VERSION)
+                    record["binary_versions"][name] = version_line.split()[1]
+                output = run_gate("canary", ["cargo", "test", "--locked", "-p", "kanade-agent", "--test",
+                                             "nats_role_conformance", GATE3_TEST, "--", "--ignored", "--exact"], 900)
+            finally:
+                cases_complete = gate3_cases(cases_path, record["cases"])
+            if not gate3_counts(output):
+                raise Gate3Failure(Gate3Reason.INVALID_RESULT)
+            if not cases_complete:
+                raise Gate3Failure(Gate3Reason.INVALID_EVIDENCE)
+            record["test_counts"] = {"passed": 1, "failed": 0, "ignored": 0}
+            if interrupted:
+                raise Gate3Failure(Gate3Reason.INTERRUPTED)
+            record["stage"] = "cleanup"
+    finally:
+        os.umask(old_umask)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def publisher_trust_gate3(evidence_path):
+    record = {"stage": "startup", "passed": False, "cases": []}
+    try:
+        run_publisher_trust_gate3(record)
+    except Gate3Failure as error:
+        record["reason"] = error.reason.value
+        if (error.reason in (Gate3Reason.TEST_FAILED, Gate3Reason.INVALID_EVIDENCE)
+                and len(record["cases"]) < len(GATE3_CASES)):
+            record["next_case"] = GATE3_CASES[len(record["cases"])]
+    except Exception:
+        # Gate 3 owns its failure boundary. Neither I/O diagnostics nor child
+        # output may reach the console or the uploaded report.
+        record["reason"] = Gate3Reason.OPERATION_FAILED.value
+    else:
+        record.update(stage="complete", passed=True)
+    if not record["passed"]:
+        next_case = f" next_case={record['next_case']}" if "next_case" in record else ""
+        print(f"Gate 3 failed: stage={record['stage']} reason={record['reason']}{next_case}",
+              file=sys.stderr)
+    serialized = json.dumps(record, indent=2) + "\n"
+    try:
+        evidence_path.write_text(serialized, encoding="utf-8")
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with Path(summary).open("a", encoding="utf-8") as out:
+                out.write("### Publisher trust delivery — Linux Gate 3\n\n```json\n")
+                out.write(serialized + "```\n")
+    except (OSError, ValueError):
+        print("Gate 3 failed: stage=write_report reason=operation_failed", file=sys.stderr)
+        return 1
+    return int(not record["passed"])
+
+
 def cli(argv=None):
     # Preserve the caller's console encoding without losing diagnostics that
     # cannot be represented in it.
     sys.stdout.reconfigure(errors="backslashreplace")
     sys.stderr.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--publisher-trust-mirror", action="store_true",
-                        help="run Unix Backend mirror tests with the pinned nats-server on PATH")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--publisher-trust-mirror", action="store_true",
+                      help="run Unix Backend mirror tests with the pinned nats-server on PATH")
+    mode.add_argument("--publisher-trust-gate3", type=Path, metavar="EVIDENCE_JSON",
+                      help="run the Linux real-process delivery canary and write sanitized evidence")
     args = parser.parse_args(argv)
+    if args.publisher_trust_gate3 is not None:
+        return publisher_trust_gate3(args.publisher_trust_gate3)
     try:
         return main(mirror_only=args.publisher_trust_mirror)
-    except (OSError, ValueError, subprocess.SubprocessError,
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError,
             tarfile.TarError, zipfile.BadZipFile) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
