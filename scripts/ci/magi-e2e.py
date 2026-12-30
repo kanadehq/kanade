@@ -494,9 +494,9 @@ def gate4_switchover_cases(path, accepted):
     def fresh_digest(value):
         return gate3_token(value, r"[a-f0-9]{64}") and value not in digests
 
-    def identity(generation, sequence, revision, root=root_id, digest=fresh_digest):
+    def identity(generation, sequence, revision, root=root_id):
         return {"generation": generation, "sequence": sequence, "revision": revision,
-                "root_id": root, "trust_set": "gate3-fixture", "canonical_digest": digest}
+                "root_id": root, "trust_set": "gate3-fixture", "canonical_digest": fresh_digest}
 
     def both(check):
         return {"a": check, "b": check}
@@ -528,8 +528,8 @@ def gate4_switchover_cases(path, accepted):
                                                    "revoked": "refused", "active": "accepted"})}
         yield {"candidate": identity(2, 7, 3, old_root), "retained": current, "hosts": both("root_mismatch")}
         digests.add(accepted[-1]["details"]["candidate"]["canonical_digest"])
-        yield {"candidate": identity(2, 5, 4, new_root, initialized["canonical_digest"]),
-               "retained": current, "hosts": both("rollback")}
+        yield {"candidate": identity(2, 5, 4, new_root), "retained": current, "hosts": both("rollback")}
+        digests.add(accepted[-1]["details"]["candidate"]["canonical_digest"])
         yield {"candidate": identity(2, 8, 5, new_root), "retained": current, "hosts": both("conflict")}
 
     try:

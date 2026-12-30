@@ -62,7 +62,7 @@ async fn proxy_losing_cas_ack(
     target: u16,
     expected: u64,
     candidate: &[u8],
-) -> (Proxy, oneshot::Receiver<()>) {
+) -> (Proxy, oneshot::Receiver<u64>) {
     let (signal, lost) = oneshot::channel();
     let signal = Arc::new(Mutex::new(Some(signal)));
     let candidate = Bytes::copy_from_slice(candidate);
@@ -107,7 +107,15 @@ async fn proxy_losing_cas_ack(
                 }
                 false
             });
+            let mut writer_cid = None;
             let response = relay_frames(BufReader::new(from_broker), to_writer, |line, body| {
+                if let Some(info) = line.strip_prefix("INFO ") {
+                    let info: Value = serde_json::from_str(info).unwrap();
+                    if let Some(cid) = info["client_id"].as_u64() {
+                        writer_cid.get_or_insert(cid);
+                    }
+                    return false;
+                }
                 let mut fields = line.split_ascii_whitespace();
                 if fields.next() != Some("MSG")
                     || fields.next() != reply_subject.lock().unwrap().as_deref()
@@ -124,7 +132,8 @@ async fn proxy_losing_cas_ack(
                 result = response => matches!(result, Ok(true)),
             };
             if withheld {
-                signal.lock().unwrap().take().unwrap().send(()).unwrap();
+                let cid = writer_cid.expect("CAS socket has a broker connection ID");
+                signal.lock().unwrap().take().unwrap().send(cid).unwrap();
                 std::future::pending::<()>().await;
             }
         }
@@ -152,21 +161,53 @@ async fn verify_current(
 
 // Only the independent read after the stopped writer has been fenced can
 // produce the receipt accepted by the administrative replacement operation.
-struct FencedCurrent {
-    epoch: StreamEpoch,
+struct FencedCurrent<'a> {
+    epoch: &'a mut StreamEpoch,
     revision: u64,
+}
+
+async fn observe_cas_writer(broker: &Broker, state: &str, cid: u64) -> bool {
+    let report = broker
+        .monitor(&format!("/connz?auth=1&state={state}&cid={cid}"))
+        .await;
+    // A null connections list is permitted for an absent CID, but not a
+    // failed monitor request.
+    assert!(
+        report["server_id"].is_string(),
+        "broker did not return connz"
+    );
+    report["connections"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|row| row["cid"] == cid && row["authorized_user"] == "backend")
+    })
+}
+
+async fn confirm_fenced_current<'a>(
+    fleet: &Fleet,
+    admin: &RoleClient,
+    writer_cid: u64,
+    epoch: &'a mut StreamEpoch,
+    root: &TrustRoot,
+    state: &State,
+    revision: u64,
+) -> Result<FencedCurrent<'a>, &'static str> {
+    if observe_cas_writer(&fleet.broker, "open", writer_cid).await {
+        return Err("unresolved CAS writer is still connected");
+    }
+    if fleet.backend.is_some() || !observe_cas_writer(&fleet.broker, "closed", writer_cid).await {
+        return Err("old CAS writer fence is unconfirmed");
+    }
+    verify_current(admin, epoch, root, state, revision).await;
+    Ok(FencedCurrent { epoch, revision })
 }
 
 async fn retire_stream(
     admin: &RoleClient,
     broker: &Broker,
-    receipt: Option<FencedCurrent>,
-) -> Result<RoleClient, &'static str> {
-    let FencedCurrent {
-        mut epoch,
-        revision,
-    } = receipt.ok_or("old CAS unresolved")?;
-    let (info, current) = read_current(&admin.client, &mut epoch).await.unwrap();
+    receipt: FencedCurrent<'_>,
+) -> RoleClient {
+    let FencedCurrent { epoch, revision } = receipt;
+    let (info, current) = read_current(&admin.client, epoch).await.unwrap();
     assert!(current.is_none());
     assert_eq!(
         (info.state.messages, info.state.last_sequence),
@@ -175,14 +216,14 @@ async fn retire_stream(
     admin.js.delete_stream(STREAM).await.unwrap();
     let writer = trust_stream_writer(broker).await;
     assert_eq!(
-        read_current(&writer.client, &mut epoch)
+        read_current(&writer.client, epoch)
             .await
             .err()
             .unwrap()
             .to_string(),
         "publisher trust stream was replaced; stop delivery, review broker state, and restart"
     );
-    Ok(writer)
+    writer
 }
 
 async fn provision(dir: &Path, root_file: &Path, staged: &Path, state: &State) {
@@ -311,16 +352,25 @@ async fn root_switchover_canary() {
         .start_backend_command(fleet.backend_command(&old_config))
         .await;
     mirror_commit(&fleet, &admin.client, deadline(), &old_initial).await;
-    let writer_connections = kanade_cids(&fleet.broker).await;
-    assert!(!writer_connections.is_subset(&before_backend));
     apply(&old_source, &staged, &old_next).await;
-    tokio::time::timeout_at(deadline().into(), lost)
+    let writer_cid = tokio::time::timeout_at(deadline().into(), lost)
         .await
         .unwrap()
         .unwrap();
+    assert!(!before_backend.contains(&writer_cid));
     assert_eq!(
-        retire_stream(&admin, &fleet.broker, None).await.err(),
-        Some("old CAS unresolved")
+        confirm_fenced_current(
+            &fleet,
+            &admin,
+            writer_cid,
+            &mut old_epoch,
+            &old_root,
+            &old_next,
+            2
+        )
+        .await
+        .err(),
+        Some("unresolved CAS writer is still connected")
     );
     verify_current(&admin, &mut old_epoch, &old_root, &old_next, 2).await;
     assert!(
@@ -355,11 +405,17 @@ async fn root_switchover_canary() {
         },
     )
     .await;
-    verify_current(&admin, &mut old_epoch, &old_root, &old_next, 2).await;
-    let mut receipt = FencedCurrent {
-        epoch: old_epoch,
-        revision: 2,
-    };
+    let receipt = confirm_fenced_current(
+        &fleet,
+        &admin,
+        writer_cid,
+        &mut old_epoch,
+        &old_root,
+        &old_next,
+        2,
+    )
+    .await
+    .unwrap();
     evidence(
         "old_writer_fenced",
         json!({"current": old_identity, "decision": "broker_readback_after_fence"}),
@@ -369,9 +425,7 @@ async fn root_switchover_canary() {
     // current before deleting anything. Derive the baseline from all observed
     // claims: no single store has the sequence, time and revocation maxima.
     let archive = admin_dir.join("retired-current.json");
-    let (_, current) = read_current(&admin.client, &mut receipt.epoch)
-        .await
-        .unwrap();
+    let (_, current) = read_current(&admin.client, receipt.epoch).await.unwrap();
     let current = current.unwrap();
     assert_eq!(current.revision, receipt.revision);
     assert!(current.payload() == old_next.bytes);
@@ -447,7 +501,7 @@ async fn root_switchover_canary() {
         assert!(file_stamp(&host.store.join("state.json")) == prepared[slot]);
         assert!(file_stamp(&host.store.join("root.json")) == pins[slot + 1]);
     }
-    verify_current(&admin, &mut receipt.epoch, &old_root, &old_next, 2).await;
+    verify_current(&admin, receipt.epoch, &old_root, &old_next, 2).await;
     evidence(
         "stale_current_refused",
         json!({"current": old_identity, "hosts": {"a": "root_mismatch", "b": "root_mismatch"}, "mirror": "root_mismatch"}),
@@ -474,9 +528,7 @@ async fn root_switchover_canary() {
         String::from_utf8_lossy(&output.stderr)
             .contains("publisher trust stream is not pristine; initialization refused")
     );
-    let (info, current) = read_current(&admin.client, &mut receipt.epoch)
-        .await
-        .unwrap();
+    let (info, current) = read_current(&admin.client, receipt.epoch).await.unwrap();
     assert!(current.is_none());
     assert_eq!((info.state.messages, info.state.last_sequence), (0, 2));
     stop(fleet.backend.take().unwrap()).await;
@@ -497,9 +549,7 @@ async fn root_switchover_canary() {
         json!({"generation": 1, "last_sequence": info.state.last_sequence, "messages": info.state.messages, "mirror": "current_missing", "initialize": "not_pristine"}),
     );
 
-    let admin = retire_stream(&admin, &fleet.broker, Some(receipt))
-        .await
-        .unwrap();
+    let admin = retire_stream(&admin, &fleet.broker, receipt).await;
     let mut new_epoch = StreamEpoch::default();
     let (pristine, current) = read_current(&admin.client, &mut new_epoch).await.unwrap();
     assert!(current.is_none());
@@ -642,7 +692,10 @@ async fn root_switchover_canary() {
         )
         .await;
     }
-    let old_signed = signed(&old_signer, &old_root, 7, now, revocations);
+    let old_signed = signed(&old_signer, &old_root, 7, now, revocations.clone());
+    // Match the confirmed successor's issued_at and revocations so only the
+    // lower sequence can account for the rollback rejection.
+    let lower_sequence = signed(&new_signer, &new_root, baseline.sequence, now, revocations);
     let dropped_revocation = signed(&new_signer, &new_root, 8, now, vec![]);
     for (case, candidate, root, reason, expected_revision) in [
         (
@@ -654,7 +707,7 @@ async fn root_switchover_canary() {
         ),
         (
             "lower_sequence_refused",
-            &baseline,
+            &lower_sequence,
             &new_root,
             "rollback",
             4,

@@ -340,7 +340,7 @@ class Gate4SwitchoverEvidenceTests(unittest.TestCase):
         ]
         for case, candidate, reason in (
             ("old_root_refused", state(2, "a", 7, 3, "e"), "root_mismatch"),
-            ("lower_sequence_refused", dict(init, revision=4), "rollback"),
+            ("lower_sequence_refused", state(2, "b", 5, 4, "1"), "rollback"),
             ("dropped_revocation_refused", state(2, "b", 8, 5, "f"), "conflict"),
         ):
             cases.append((case, {"candidate": candidate, "retained": new, "hosts": {"a": reason, "b": reason}}))
@@ -382,7 +382,8 @@ class Gate4SwitchoverEvidenceTests(unittest.TestCase):
                 (6, ("hosts", "a", "revoked"), "accepted"),
                 (6, ("retained", "sequence"), 5),
                 (7, ("candidate", "root_id"), "ed25519:" + "b" * 64),
-                (8, ("candidate", "canonical_digest"), "1" * 64),
+                (8, ("candidate", "canonical_digest"), "b" * 64),
+                (9, ("candidate", "canonical_digest"), "1" * 64),
                 (9, ("candidate", "canonical_digest"), "e" * 64),
                 (9, ("hosts", "b"), "rollback"),
             ):

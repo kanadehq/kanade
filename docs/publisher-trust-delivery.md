@@ -377,8 +377,16 @@ Backend・Agent・CLI と試験専用鍵を使う。管理切替であって、�
 `publisher-trust-gate4-switchover-macos-arm64-<head SHA>-<run attempt>` に分ける。
 上記の既存カナリアと同様に head SHA と試行を照合し、独立した後片付けと両ジョブの
 成功、テスト 1 件成功・ignored 0、全段階の完了、A/B の共通時間窓と C の未切替を
-確認する。ランナーが割り当てられずに取り消されたジョブは未実行。ここに hosted の
-実行結果は含めない。
+確認する。ランナーが割り当てられずに取り消されたジョブは未実行。
+
+ローカル検証では、Windows の管理下の Cargo で Linux x86-64 向けに実バイナリと
+`nats_role_conformance` をビルドし、同ターゲットの `cargo clippy --locked
+--target x86_64-unknown-linux-gnu -p kanade-agent --test nats_role_conformance -- -D warnings`
+が成功した。WSL Linux 上で、固定版 NATS 2.14.3 とインストーラーが描画した ACL を使い、
+root 交代カナリアは 1 件成功・ignored 0、証跡は全 10 段階を通過した。
+macOS arm64 向けの同じ lint は依存 crate のネイティブビルドが
+`xcrun` を必要とするため Windows では完了せず、macOS の実行も未実施。
+ドラフト PR の hosted 両ジョブと実機カナリアはこの検証に含めない。
 
 使い捨てのネイティブ Linux または macOS arm64 VM では
 `python3 scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover gate4-switchover.json`
