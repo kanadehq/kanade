@@ -24,7 +24,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kanade_shared::artifact::ArtifactSha256;
-use kanade_shared::publisher_trust::{PublisherTrustStore, SystemClock, WallClock};
+use kanade_shared::publisher_trust::{
+    AcquisitionTrust, PublisherTrustStore, SystemClock, WallClock,
+};
 
 use super::admit::{
     InstallInputs, VerifiedPackage, acquired_error, admit_inputs, offline_error, verify_for_target,
@@ -52,6 +54,19 @@ const BACKUP_BIN: &str = "kanade.prev";
 const BACKUP_RECEIPT: &str = "cli.receipt.prev.json";
 /// Default bounded wait for another installer.
 pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Verify signed evidence before reading trust, then check the live deadlines
+/// and cancellation once more at the journal boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandoffCheck {
+    BeforeTrust,
+    AfterTrust,
+}
+
+struct AcquiredHandoff<'a> {
+    trust: &'a AcquisitionTrust<'a>,
+    guard: &'a mut dyn FnMut(HandoffCheck) -> R<()>,
+}
 
 /// A point where a test harness may inject a failure or a crash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,14 +242,19 @@ impl Installer {
     /// and deadlines, including after lock wait and before journal recovery.
     pub(crate) fn install_acquired(
         &self,
-        store: &PublisherTrustStore,
+        trust: &AcquisitionTrust<'_>,
         inputs: &InstallInputs<'_>,
         approval: &Approval,
         exec: &ExecContext,
-        mut guard: impl FnMut() -> R<()>,
+        mut guard: impl FnMut(HandoffCheck) -> R<()>,
     ) -> R<InstallReport> {
+        let store = trust.store();
         let pkg = self.prepare(store, inputs, exec, acquired_error)?;
-        self.install_verified(store, inputs, pkg, approval, exec, Some(&mut guard))
+        let handoff = AcquiredHandoff {
+            trust,
+            guard: &mut guard,
+        };
+        self.install_verified(store, inputs, pkg, approval, exec, Some(handoff))
     }
 
     fn prepare(
@@ -256,20 +276,21 @@ impl Installer {
         mut pkg: VerifiedPackage,
         approval: &Approval,
         exec: &ExecContext,
-        mut guard: Option<&mut dyn FnMut() -> R<()>>,
+        mut handoff: Option<AcquiredHandoff<'_>>,
     ) -> R<InstallReport> {
-        let admission_error = if guard.is_some() {
+        let admission_error = if handoff.is_some() {
             acquired_error
         } else {
             offline_error
         };
-        // Read current trust after the guard, which can run long enough for a
-        // trust update to land. The locked check is last before journal recovery.
+        // Read current trust after verifying signed evidence, which can run
+        // long enough for a trust update to land.
         let mut check_handoff = |pkg: &VerifiedPackage| -> R<()> {
-            if let Some(guard) = guard.as_mut() {
-                guard()?;
-                store
-                    .authorize_acquired(pkg.admitted.publisher().as_str())
+            if let Some(handoff) = handoff.as_mut() {
+                (handoff.guard)(HandoffCheck::BeforeTrust)?;
+                handoff
+                    .trust
+                    .authorize(pkg.admitted.publisher().as_str())
                     .map_err(|e| InstallError::ManagedTrust(e.into()))?;
             }
             Ok(())
@@ -293,6 +314,11 @@ impl Installer {
             All(Ctx<'a>),
         }
 
+        // Trust storage can block. Honour cancellation or a deadline that
+        // passed there, without repeating signed-evidence verification.
+        if let Some(handoff) = handoff.as_mut() {
+            (handoff.guard)(HandoffCheck::AfterTrust)?;
+        }
         let journal = self.read_journal(&deploy)?;
         let (recovered, cleanup, plan, dirs) = if self.target.is_linux() {
             let orphaned = journal.is_none();

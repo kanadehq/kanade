@@ -149,10 +149,14 @@ async fn drive(
 struct TransferClock {
     wall_offset: AtomicU64,
     elapsed: AtomicU64,
+    on_wall_read: Mutex<Option<Hook>>,
 }
 
 impl WallClock for TransferClock {
     fn unix_now(&self) -> u64 {
+        if let Some(hook) = self.on_wall_read.lock().unwrap().take() {
+            hook();
+        }
         T0 + self.wall_offset.load(Ordering::SeqCst)
     }
 
@@ -254,22 +258,25 @@ async fn acquired_update_requires_current_trust_and_preserves_the_live_pair_on_r
     fx.store
         .apply(&sign_trust_state(&claims, &fx.root))
         .unwrap();
-    // Also cross the expiry on the monotonic clock while the wall clock
-    // rewinds from one second before expiry to two seconds before expiry.
-    for (initial_wall, final_wall, elapsed) in [(0, 11, 11), (9, 8, 2)] {
+    // The last case has accumulated drift before acquisition starts.
+    // At handoff, wall time and the store-open projection are both still
+    // below expiry; only the acquisition-start projection reaches it.
+    for (start_wall, start_mono, end_wall, end_mono) in [(0, 0, 11, 11), (9, 0, 8, 2), (9, 6, 8, 9)]
+    {
         let clock = Arc::new(TransferClock::default());
-        clock.wall_offset.store(initial_wall, Ordering::SeqCst);
         let store = PublisherTrustStore::open(fx.base.join("trust"), clock.clone());
+        clock.wall_offset.store(start_wall, Ordering::SeqCst);
+        clock.elapsed.store(start_mono, Ordering::SeqCst);
         *source.hook.lock().unwrap() = Some(Box::new(move || {
-            clock.wall_offset.store(final_wall, Ordering::SeqCst);
-            clock.elapsed.store(elapsed, Ordering::SeqCst);
+            clock.wall_offset.store(end_wall, Ordering::SeqCst);
+            clock.elapsed.store(end_mono, Ordering::SeqCst);
         }));
         assert_eq!(
             drive(&fx, &old, &source, &store, pending())
                 .await
                 .unwrap_err(),
             "trust_expired",
-            "initial wall offset {initial_wall}, final wall offset {final_wall}"
+            "start ({start_wall}, {start_mono}), end ({end_wall}, {end_mono})"
         );
         assert_eq!(unchanged(), live);
     }
@@ -296,14 +303,39 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
         .unwrap();
     let pkg = package(&fx, target, "2.0.0");
     let journal = fx.roots.deploy_dir.join(JOURNAL_NAME);
-    std::fs::write(journal, b"journal must not be read on refusal").unwrap();
+    let interrupted: &[u8] = b"journal must not be read on refusal";
+    std::fs::write(&journal, interrupted).unwrap();
     let before = fx.snapshot();
     let owner = Owner::current();
     let deploy = Dir::open_absolute(&fx.roots.deploy_dir, None, owner).unwrap();
 
-    for expected in ["cancelled", "start_deadline_passed", "package_timeout"] {
+    for (expected, during_trust) in [
+        ("cancelled", false),
+        ("start_deadline_passed", false),
+        ("package_timeout", false),
+        ("cancelled", true),
+        ("start_deadline_passed", true),
+        ("package_timeout", true),
+    ] {
         let (stop, cancelled) = tokio::sync::oneshot::channel();
-        let stop = Cell::new(Some(stop));
+        let trigger: Hook = Box::new(move || {
+            if expected == "cancelled" {
+                stop.send(()).unwrap();
+            } else {
+                let elapsed = Duration::from_secs(if expected == "start_deadline_passed" {
+                    121
+                } else {
+                    300
+                });
+                let advance = tokio::time::advance(elapsed);
+                // The clock moves on the first poll, before advance yields.
+                let _ = std::pin::pin!(advance)
+                    .poll(&mut Context::from_waker(std::task::Waker::noop()));
+            }
+        });
+        let trigger = Cell::new(Some(trigger));
+        let clock = Arc::new(TransferClock::default());
+        let store = PublisherTrustStore::open(fx.base.join("trust"), clock.clone());
         let wall_reads = Cell::new(0);
         let evidence = Evidence::new(pkg.op.clone(), now());
         let inst =
@@ -314,7 +346,7 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
             &Publication::new(&pkg),
             Local {
                 stage_dir: &fx.base.join("incoming"),
-                store: &fx.store,
+                store: &store,
                 installer: &inst,
                 host: &fx.host,
             },
@@ -328,17 +360,12 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
                             .unwrap()
                             .is_none()
                     );
-                    if expected == "cancelled" {
-                        stop.take().unwrap().send(()).unwrap();
+                    let trigger = trigger.take().unwrap();
+                    if during_trust {
+                        *clock.on_wall_read.lock().unwrap() = Some(trigger);
                     } else {
-                        let start_expired = expected == "start_deadline_passed";
-                        let elapsed = Duration::from_secs(if start_expired { 121 } else { 300 });
-                        let advance = tokio::time::advance(elapsed);
-                        // The clock moves on the first poll, before advance
-                        // yields to the runtime. No timer needs to be woken.
-                        let _ = std::pin::pin!(advance)
-                            .poll(&mut Context::from_waker(std::task::Waker::noop()));
-                        if start_expired {
+                        trigger();
+                        if expected == "start_deadline_passed" {
                             return now() - chrono::TimeDelta::milliseconds(1);
                         }
                     }
@@ -347,7 +374,12 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
             },
         )
         .await;
-        assert_eq!(result.unwrap_err(), expected);
+        assert_eq!(
+            result.unwrap_err(),
+            expected,
+            "during trust: {during_trust}"
+        );
         assert_eq!(fx.snapshot(), before);
+        assert_eq!(std::fs::read(&journal).unwrap(), interrupted);
     }
 }

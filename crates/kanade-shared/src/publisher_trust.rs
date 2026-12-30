@@ -727,6 +727,23 @@ impl WallClock for SystemClock {
 
 // ----------------------------------------------------------------- store
 
+/// Publisher trust for one acquisition, with time anchored before transfer.
+pub struct AcquisitionTrust<'a> {
+    store: &'a PublisherTrustStore,
+    wall: u64,
+    mono: Duration,
+}
+
+impl<'a> AcquisitionTrust<'a> {
+    pub fn store(&self) -> &'a PublisherTrustStore {
+        self.store
+    }
+
+    pub fn authorize(&self, key_id: &str) -> Result<AuthorizedPublisher, TrustError> {
+        self.store.authorize_checked(key_id, Some(self))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -1024,17 +1041,14 @@ impl PublisherTrustStore {
 
     /// Wall time, or an error when it cannot be relied on.
     fn checked_now(&self, high_water: u64) -> Result<u64, TrustError> {
-        self.checked_clock(high_water).map(|(wall, _)| wall)
+        self.checked_clock(high_water).map(|(wall, _, _)| wall)
     }
 
-    /// Validated wall time and wall time projected from the monotonic clock.
-    fn checked_clock(&self, high_water: u64) -> Result<(u64, u64), TrustError> {
+    /// Validated wall time, its store-open projection, and the monotonic sample.
+    fn checked_clock(&self, high_water: u64) -> Result<(u64, u64, Duration), TrustError> {
         let wall = self.clock.unix_now();
-        let elapsed = self
-            .clock
-            .monotonic()
-            .saturating_sub(self.base_mono)
-            .as_secs();
+        let mono = self.clock.monotonic();
+        let elapsed = mono.saturating_sub(self.base_mono).as_secs();
         let expected = self.base_wall.saturating_add(elapsed);
         if wall.abs_diff(expected) > CLOCK_TOLERANCE_SECS {
             return Err(TrustError::ClockUncertain(
@@ -1049,7 +1063,7 @@ impl PublisherTrustStore {
         if wall == 0 {
             return Err(TrustError::ClockUncertain("wall clock unavailable".into()));
         }
-        Ok((wall, expected))
+        Ok((wall, expected, mono))
     }
 
     /// Administrator step: pin the trust root. Never replaces a different
@@ -1347,24 +1361,38 @@ impl PublisherTrustStore {
     /// Is `key_id` (the claim of a manifest, not a trusted fact) authorised
     /// to publish right now? Fails closed on every uncertainty.
     pub fn authorize(&self, key_id: &str) -> Result<AuthorizedPublisher, TrustError> {
-        self.authorize_checked(key_id, false)
+        self.authorize_checked(key_id, None)
     }
 
-    /// For acquisition, expiry also considers the durable high-water mark and
-    /// the monotonic projection, so a tolerated wall-clock rewind cannot
-    /// extend the validity of the trust state or publisher during transfer.
-    pub fn authorize_acquired(&self, key_id: &str) -> Result<AuthorizedPublisher, TrustError> {
-        self.authorize_checked(key_id, true)
+    /// Sample the clock before fetching. This does not read or write trust
+    /// storage; authorization must still use the state current at handoff.
+    pub fn begin_acquisition(&self) -> Result<AcquisitionTrust<'_>, TrustError> {
+        let (wall, _, mono) = self.checked_clock(0)?;
+        Ok(AcquisitionTrust {
+            store: self,
+            wall,
+            mono,
+        })
     }
 
     fn authorize_checked(
         &self,
         key_id: &str,
-        use_expiry_floor: bool,
+        acquisition: Option<&AcquisitionTrust<'_>>,
     ) -> Result<AuthorizedPublisher, TrustError> {
-        let decide = |loaded: &Loaded, now, expected| {
-            let floor = if use_expiry_floor {
-                loaded.high_water.max(expected)
+        let decide = |loaded: &Loaded, now, expected, mono: Duration| {
+            let floor = if let Some(start) = acquisition {
+                let elapsed = mono.checked_sub(start.mono).ok_or_else(|| {
+                    TrustError::ClockUncertain(
+                        "monotonic clock moved behind acquisition start".into(),
+                    )
+                })?;
+                // The wall clock may already have drifted since the store
+                // opened. Neither projection may be undone by a rewind.
+                loaded
+                    .high_water
+                    .max(expected)
+                    .max(start.wall.saturating_add(elapsed.as_secs()))
             } else {
                 now
             };
@@ -1372,22 +1400,22 @@ impl PublisherTrustStore {
         };
         let root = self.load_root()?;
         let loaded = self.load(&root)?.ok_or(TrustError::NoState)?;
-        let (now, expected) = self.checked_clock(loaded.high_water)?;
+        let (now, expected, mono) = self.checked_clock(loaded.high_water)?;
         if now >= loaded.high_water.saturating_add(HIGH_WATER_PERSIST_SECS) {
             let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let _process_lock = self.storage.lock(false)?;
             // Re-read under the lock so a concurrent apply is not clobbered.
             let again = self.load(&root)?.ok_or(TrustError::NoState)?;
-            let (now, expected) = self.checked_clock(again.high_water)?;
+            let (now, expected, mono) = self.checked_clock(again.high_water)?;
             if now > again.high_water {
                 self.persist(&again.state, now).map_err(|e| {
                     TrustError::ClockUncertain(format!("high-water mark not persisted: {e}"))
                 })?;
             }
             // A state applied while taking the lock may have revoked this key.
-            return decide(&again, now, expected);
+            return decide(&again, now, expected, mono);
         }
-        decide(&loaded, now, expected)
+        decide(&loaded, now, expected, mono)
     }
 
     pub fn status(&self) -> TrustStatus {
@@ -3120,7 +3148,10 @@ mod tests {
             TrustError::Expired
         );
         assert_eq!(
-            near.authorize_acquired(&kid(&publisher)).unwrap_err(),
+            near.begin_acquisition()
+                .unwrap()
+                .authorize(&kid(&publisher))
+                .unwrap_err(),
             TrustError::Expired
         );
         // Legacy authorization still uses wall time inside the tolerance.

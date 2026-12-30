@@ -40,11 +40,14 @@ fn handoff_rechecks_revocation_expiry_and_clock_before_journal_recovery() {
         let error = fx
             .installer()
             .install_acquired(
-                &store,
+                &store.begin_acquisition().unwrap(),
                 &upgrade.inputs(&fx.host),
                 &upgrade.approval(),
                 &upgrade.exec(),
-                || {
+                |check| {
+                    if check == HandoffCheck::AfterTrust {
+                        return Ok(());
+                    }
                     checks.set(checks.get() + 1);
                     if checks.get() != change_at {
                         return Ok(());
@@ -81,11 +84,11 @@ fn command_deadline_passing_at_lock_acquisition_preserves_the_installed_pair() {
     let error = fx
         .installer()
         .install_acquired(
-            &fx.store,
+            &fx.store.begin_acquisition().unwrap(),
             &upgrade.inputs(&fx.host),
             &upgrade.approval(),
             &upgrade.exec(),
-            || {
+            |_| {
                 if checked.replace(true) {
                     Err(InstallError::StartDeadline)
                 } else {
@@ -113,11 +116,11 @@ fn missing_and_corrupt_local_trust_are_distinct_and_never_create_install_state()
         let err = fx
             .installer()
             .install_acquired(
-                store,
+                &store.begin_acquisition().unwrap(),
                 &pkg.inputs(&fx.host),
                 &pkg.approval(),
                 &pkg.exec(),
-                || Ok(()),
+                |_| Ok(()),
             )
             .unwrap_err();
         assert_eq!(err.code(), code);

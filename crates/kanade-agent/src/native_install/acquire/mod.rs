@@ -60,6 +60,12 @@ pub(super) async fn run(
         use std::task::{Context, Waker};
 
         use super::model::InstallError;
+        use super::txn::HandoffCheck;
+
+        let trust = local
+            .store
+            .begin_acquisition()
+            .map_err(|e| InstallError::ManagedTrust(e.into()).code())?;
 
         // Keep both deadlines anchored to the first verification, so a
         // correction to the wall clock cannot extend the signed start window.
@@ -81,12 +87,11 @@ pub(super) async fn run(
         };
         local
             .installer
-            .install_acquired(local.store, &inputs, signed.approval, signed.exec, || {
+            .install_acquired(&trust, &inputs, signed.approval, signed.exec, |check| {
                 let current = now();
-                let verified = signed.verify(current);
+                let verified = (check == HandoffCheck::BeforeTrust).then(|| signed.verify(current));
                 // The installer calls the guard synchronously, including
-                // under its lock. Poll once without waiting: after this
-                // boundary the transaction must run its normal recovery rules.
+                // after the final trust read. Poll once without waiting.
                 if cancel
                     .as_mut()
                     .poll(&mut Context::from_waker(Waker::noop()))
@@ -103,9 +108,10 @@ pub(super) async fn run(
                 {
                     return Err(InstallError::StartDeadline);
                 }
-                verified
-                    .map(|_| ())
-                    .map_err(|e| InstallError::Approval(e.code().into()))
+                if let Some(result) = verified {
+                    result.map_err(|e| InstallError::Approval(e.code().into()))?;
+                }
+                Ok(())
             })
             .map_err(|e| e.code())
     }
