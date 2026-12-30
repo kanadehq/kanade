@@ -1,6 +1,7 @@
 """外部サービスなしで空振り検出を検証する。"""
 
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 import importlib.util
 import io
 import json
@@ -10,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -50,7 +52,7 @@ class Gate3DiagnosticsTests(unittest.TestCase):
                 evidence, summary = root / "evidence.json", root / "summary.md"
                 stdout, stderr = io.StringIO(), io.StringIO()
                 real_command = e2e.gate3_command
-                real_signal_group = e2e.signal_group
+                real_signal_group = e2e.groups.signal_group
                 real_popen = subprocess.Popen
                 children = {}
 
@@ -67,7 +69,7 @@ class Gate3DiagnosticsTests(unittest.TestCase):
                     elif children[pid].poll() is None:
                         children[pid].terminate()
 
-                def command(args, env, work, cancelled, seconds, *, canary):
+                def command(args, env, work, cancelled, seconds, *, canary, registry):
                     if args[0] == "bash" and kind != "installer":
                         return ""
                     if args[:2] == ["cargo", "metadata"]:
@@ -105,11 +107,13 @@ class Gate3DiagnosticsTests(unittest.TestCase):
                     "KANADE_TEST_NATS_SERVER": "",
                 }
                 with patch.dict(os.environ, overrides), patch.object(e2e.sys, "platform", "linux"), \
+                        patch.object(e2e.platform, "machine", return_value="x86_64"), \
+                        patch.object(e2e.platform, "release", return_value="6.12.0"), \
                         patch.object(e2e.ctypes, "CDLL") as libc, \
                         patch.object(e2e.subprocess, "check_output", return_value=sha), \
                         patch.object(e2e, "download_nats", side_effect=OSError(secret) if kind == "prepare" else None), \
                         patch.object(e2e, "nats_platform"), \
-                        patch.object(Path, "symlink_to"), patch.object(e2e, "signal_group", side_effect=terminate), \
+                        patch.object(Path, "symlink_to"), patch.object(e2e.groups, "signal_group", side_effect=terminate), \
                         patch.object(e2e.subprocess, "Popen", side_effect=spawn), \
                         patch.object(e2e.signal, "SIGKILL", 9, create=True), \
                         patch.object(e2e, "reap_adopted_children"), \
@@ -132,10 +136,239 @@ class Gate3DiagnosticsTests(unittest.TestCase):
                 next_case = " next_case=connected" if prefix else ""
                 self.assertEqual(stderr.getvalue(), f"Gate 3 failed: stage={stage} reason={reason}{next_case}\n")
                 self.assertEqual(stdout.getvalue(), "")
-                self.assertIn(artifact_text, summary_text)
+                summary_report = json.loads(summary_text.split("```json\n", 1)[1].split("```", 1)[0])
+                self.assertEqual(summary_report, {k: v for k, v in report.items() if k != "passed"})
                 for public in (stdout.getvalue(), stderr.getvalue(), artifact_text, summary_text):
                     self.assertNotIn(secret, public)
                     self.assertNotIn("panicked at", public)
+
+    def test_gate3_report_write_failures_remove_stale_pass_before_running(self):
+        secret = "private I/O diagnostic"
+        for failure in ("json_write", "json_close", "summary_write", "summary_close", "replace"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                evidence, summary = root / "evidence.json", root / "summary.md"
+                evidence.write_text('{"passed":true}\n', encoding="utf-8")
+                stderr = io.StringIO()
+                open_path = Path.open
+                open_draft = tempfile.NamedTemporaryFile
+
+                class FailedWriter:
+                    def __init__(self, real):
+                        self.real = real
+
+                    def __enter__(self):
+                        self.real.__enter__()
+                        self.name = self.real.name
+                        return self
+
+                    def write(self, text):
+                        if failure.endswith("_close"):
+                            return self.real.write(text)
+                        self.real.write(text[:8])
+                        raise OSError(secret)
+
+                    def __exit__(self, *exc):
+                        self.real.__exit__(*exc)
+                        if failure.endswith("_close"):
+                            raise OSError(secret)
+
+                def open_summary(path, *args, **kwargs):
+                    out = open_path(path, *args, **kwargs)
+                    if path == summary and failure.startswith("summary_"):
+                        return FailedWriter(out)
+                    return out
+
+                def draft(*args, **kwargs):
+                    out = open_draft(*args, **kwargs)
+                    return FailedWriter(out) if failure.startswith("json_") else out
+
+                def run(_record):
+                    self.assertFalse(evidence.exists())
+
+                def replace(*_args):
+                    raise OSError(secret)
+
+                with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)), \
+                        patch.object(e2e, "run_publisher_trust_gate3", side_effect=run), \
+                        patch.object(Path, "open", open_summary), \
+                        patch.object(tempfile, "NamedTemporaryFile", side_effect=draft), \
+                        patch.object(os, "replace", replace if failure == "replace" else os.replace), \
+                        redirect_stderr(stderr):
+                    self.assertEqual(e2e.publisher_trust_gate3(evidence), 1)
+
+                self.assertFalse(evidence.exists())
+                self.assertEqual(list(root.glob(".gate3-report-*")), [])
+                if summary.exists():
+                    self.assertNotIn('"passed": true', summary.read_text(encoding="utf-8"))
+                self.assertEqual(stderr.getvalue(),
+                                 "Gate 3 failed: stage=write_report reason=operation_failed\n")
+
+    def test_gate3_rejects_intel_macos_before_starting(self):
+        with patch.object(e2e.sys, "platform", "darwin"), \
+                patch.object(e2e.platform, "machine", return_value="x86_64"):
+            with self.assertRaises(e2e.Gate3Failure) as rejected:
+                e2e.run_publisher_trust_gate3({})
+        self.assertIs(rejected.exception.reason, e2e.Gate3Reason.UNSUPPORTED_HOST)
+
+
+GROUP_WORKER = """
+import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+ready = Path(sys.argv[1])
+signal.signal(signal.SIGUSR1, lambda *_: ready.with_suffix('.alive').touch())
+staged = ready.with_suffix('.tmp')
+staged.write_text(str(os.getpid()))
+staged.replace(ready)
+time.sleep(25)
+"""
+
+GROUP_LEADER = """
+import subprocess, sys, time
+from pathlib import Path
+worker, ready, mode = sys.argv[1:]
+if mode == 'killed':
+    subprocess.Popen([sys.executable, '-c', worker, ready + '-detached'], start_new_session=True)
+subprocess.Popen([sys.executable, '-c', worker, ready])
+while not Path(ready).exists():
+    time.sleep(0.01)
+if mode != 'complete':
+    time.sleep(25)
+"""
+
+GROUP_SUPERVISOR = """
+import os, signal, sys
+from pathlib import Path
+from gate3_process_groups import REGISTRY
+from test_magi_e2e import e2e, GROUP_LEADER, GROUP_WORKER
+work, mode = Path(sys.argv[1]), sys.argv[2]
+registry = work / REGISTRY
+registry.mkdir(mode=0o700)
+interrupted = False
+def on_signal(*_):
+    global interrupted
+    interrupted = True
+signal.signal(signal.SIGTERM, on_signal)
+try:
+    e2e.gate3_command([sys.executable, '-c', GROUP_LEADER, GROUP_WORKER,
+                       str(work / 'ready'), mode], os.environ, work,
+                      lambda: interrupted, 3 if mode == 'deadline' else 20, registry=registry)
+except e2e.Gate3Failure as error:
+    print(error.reason.value)
+    sys.exit(1)
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+class Gate3ProcessGroupTests(unittest.TestCase):
+    def test_gate3_darwin_eperm_requires_confirming_the_group_is_gone(self):
+        for zombie_only in (True, False):
+            with self.subTest(zombie_only=zombie_only), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                pgid = os.getpgrp() + 1
+                entry = work / str(pgid)
+                entry.mkdir()
+                now = 0.0
+                signals = []
+
+                def sleep(delay):
+                    nonlocal now
+                    now += delay
+
+                def killpg(group, sig):
+                    self.assertEqual(group, pgid)
+                    signals.append(sig)
+                    if zombie_only and signals == [signal.SIGTERM, 0, 0]:
+                        raise ProcessLookupError(errno.ESRCH, "zombie reaped")
+                    raise PermissionError(errno.EPERM, "group could not be signalled")
+
+                with patch.object(sys, "platform", "darwin"), \
+                        patch.object(os, "killpg", side_effect=killpg), \
+                        patch.object(time, "monotonic", side_effect=lambda: now), \
+                        patch.object(time, "sleep", side_effect=sleep), \
+                        patch.object(e2e.groups, "spawn") as spawn:
+                    child = spawn.return_value
+                    child.pid = pgid
+                    child.wait.return_value = 0
+
+                    def run():
+                        e2e.gate3_command(["unused"], {}, work, lambda: False, 30, registry=work)
+
+                    if zombie_only:
+                        run()
+                        self.assertFalse(entry.exists())
+                        self.assertEqual(child.poll.call_count, 2)
+                    else:
+                        with self.assertRaises(e2e.Gate3Failure) as failure:
+                            run()
+                        self.assertIs(failure.exception.reason, e2e.Gate3Reason.CLEANUP_FAILED)
+                        self.assertTrue(entry.exists())
+                        self.assertEqual([sig for sig in signals if sig],
+                                         [signal.SIGTERM, signal.SIGKILL])
+                        self.assertEqual(now, 5)
+
+    def test_gate3_payload_cannot_start_if_group_registration_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            marker = work / "ran"
+            # Nothing can be registered beneath a nonexistent registry.
+            with self.assertRaises(FileNotFoundError):
+                e2e.groups.spawn([sys.executable, "-c", "from pathlib import Path; "
+                                  "import sys; Path(sys.argv[1]).touch()", str(marker)],
+                                 work / "missing")
+            self.assertFalse(marker.exists())
+
+    def test_gate3_groups_are_reclaimed_even_after_the_leader_or_supervisor_exits(self):
+        for mode, reason in (("complete", ""), ("deadline", "deadline_exceeded"),
+                             ("interrupt", "interrupted"), ("killed", None)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                registry = work / e2e.groups.REGISTRY
+                supervisor = subprocess.Popen(
+                    [sys.executable, "-c", GROUP_SUPERVISOR, str(work), mode],
+                    cwd=Path(__file__).resolve().parent, stdout=subprocess.PIPE, text=True)
+                try:
+                    ready = work / "ready"
+                    end = time.monotonic() + 5
+                    while not ready.exists() and supervisor.poll() is None and time.monotonic() < end:
+                        time.sleep(0.02)
+                    self.assertTrue(ready.exists(), "grandchild never reached readiness")
+                    entries = list(registry.iterdir())
+                    self.assertEqual(len(entries), 1)
+                    pgid = int(entries[0].name)
+                    if mode == "interrupt":
+                        supervisor.terminate()
+                    elif mode == "killed":
+                        escaped = work / "ready-detached"
+                        while not escaped.exists() and time.monotonic() < end:
+                            time.sleep(0.02)
+                        detached = int(escaped.read_text())
+                        supervisor.kill()
+                    stdout, _ = supervisor.communicate(timeout=8)
+                    if mode == "killed":
+                        self.assertEqual(supervisor.returncode, -signal.SIGKILL)
+                        self.assertTrue(e2e.groups.signal_group(pgid, 0))
+                        e2e.groups.cleanup_workspace(work)
+                        self.assertTrue(e2e.groups.signal_group(detached, signal.SIGUSR1))
+                        end = time.monotonic() + 2
+                        alive = escaped.with_suffix(".alive")
+                        while not alive.exists() and time.monotonic() < end:
+                            time.sleep(0.02)
+                        self.assertTrue(alive.exists(), "unregistered group did not survive cleanup")
+                    else:
+                        self.assertEqual(supervisor.returncode, int(bool(reason)), stdout)
+                        self.assertEqual(stdout.strip(), reason)
+                        self.assertEqual(list(registry.iterdir()), [])
+                    self.assertFalse(e2e.groups.signal_group(pgid, 0))
+                finally:
+                    if supervisor.poll() is None:
+                        supervisor.kill()
+                        supervisor.communicate(timeout=5)
+                    escaped = work / "ready-detached"
+                    if escaped.exists():
+                        e2e.groups.signal_group(int(escaped.read_text()), signal.SIGKILL)
+                    e2e.groups.cleanup_workspace(work)
 
 
 class E2eTests(unittest.TestCase):
@@ -242,6 +475,7 @@ import importlib.util
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
 spec = importlib.util.spec_from_file_location("magi_e2e", sys.argv[1])
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)

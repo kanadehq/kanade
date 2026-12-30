@@ -241,19 +241,60 @@ CI の対象だが、この集中検証では実行していない。これら�
 | 4: root 交代 | 旧 `current` 残存、キー削除だけ、旧 CAS の応答喪失を試した後、管理切替で旧送信を解消し、適合した新ストリームへ新 root の基準を投入。 | 旧値残存・キー削除だけでは通常ミラーは再開せず、旧 CAS 未解決の間は切替を止める。交代後も観測済み下限と累積失効を維持し、旧署名を拒否する。新 root の基準の一致と、その後の通常 CAS および Agent の耐久確定を確認する。 |
 | 後続: Windows | 実 NTFS における保護ハンドル検査、CLI 排他、耐久性、再起動と共有違反試験。 | 上記 Windows 条件を満たすまでは取得・書込とも無効。Unix 合格を代用しない。 |
 
-Linux Gate 3 の使い捨て検証は、対象パスを含む同一リポジトリ内から `main` 宛ての
-ドラフト PR で **Publisher trust Gate 3 / Linux delivery canary** を実行する。
+### Gate 3 の使い捨て検証
+
+対象パスの差分を含むブランチを同一リポジトリへ push し、`main` 宛てに
+`gh pr create --draft --base main --head <branch>` でドラフト PR を作る。
+**Publisher trust Gate 3** の **Linux delivery canary** と
+**macOS arm64 delivery canary**（`macos-15`、ネイティブ Darwin arm64 を実行時にも確認）
+が走る。ready 状態の PR と fork では実行されない。PR 作成前に証跡がないのは正常で、
+arm64 ランナーが割り当てられずに取り消されたジョブは未実行（合格でも不合格でもない）。
+
+両ジョブは同じ順序付き 15 ケースを、実ビルドの Backend・Agent・CLI、固定版の
+NATS 2.14.3 users broker、インストーラーが描画した opt-in ACL、試験専用の鍵、
+双方のストアへ独立に適用した基準 state と明示的なストリーム初期化で試す。
+macOS では最初のケースに先立ち、健全な基準を対照に、所有者不一致、非 sticky の
+書込可能な祖先、緩い mode、シンボリックリンク・ハードリンク、mode を変えない実
+extended ACL（ファイル、ストア、祖先）が読み戻しと公開スナップショットの両方で拒否
+されることも確かめる。試験領域以外の祖先や製品の検査は変更しない。
+
+合格と判断する前に、同じ PR head と該当試行のジョブが両方成功していることを確認し、
+ジョブサマリーとそれぞれの artifact を照合する。
+
+* Linux: `publisher-trust-gate3-<head SHA>-<run attempt>`
+* macOS: `publisher-trust-gate3-macos-arm64-<head SHA>-<run attempt>`
+* 両方: `tested_sha` と `pr_head_sha` が PR head に一致し、`job_url`・`run_attempt`・
+  `os`・`os_version`・`arch` が該当ジョブと一致すること。`passed: true`、
+  1 件成功かつ ignored 0、全ケース合格、両窓の `observed_start_to_readback_ms` が
+  耐久 read-back まで 120 秒以内であること。起点はミラーの公開確認、または
+  Backend 停止中の users 認証済み Agent 再接続の観測時点。ソース適用・遮断解除からの
+  `attempt_to_readback_ms` は別に記録する。
+
+Linux は従来どおり subreaper と hosted cgroup を使う。macOS は `/private/tmp` 直下の
+所有者専用 `0700` 領域にコマンドのプロセスグループを登録してから実行する。正常終了、
+期限切れ、中断時に TERM → KILL と消滅確認を単調時計で制限し、監督が強制終了した場合は
+独立した `always` ステップで登録済みグループを回収し、消滅を確認してから試験領域を削除する。回収を確認できなければ
+`cleanup_failed` として macOS の artifact を公開しない。別セッションや別グループへ
+離脱した子（Agent のジョブランチャーが起動する子を含む）は残り得る。集中試験では
+この限界も確認する。macOS の最終境界は使い捨て VM の破棄であり、Linux の cgroup と
+同等ではない。
+
 ローカルのネイティブ Linux では `python3 scripts/ci/magi-e2e.py --publisher-trust-gate3 gate3.json`
-で同じシナリオを実行できる。固定版 broker の入手元は既存の CI ピンと同じで、
-必要なら `KANADE_TEST_NATS_SERVER` で取得済みの同版を指定する。
-Actions の合格証跡は、ジョブサマリーと artifact の `tested_sha`・`pr_head_sha`・
-`job_url`・`run_attempt`、1 件成功かつ ignored 0、および両窓の
-`observed_start_to_readback_ms` が 120 秒以内であることとケース別判定を照合する。
-起点はミラーの公開確認または users 認証済みの Agent 再接続の観測時点。
-ソース適用・遮断解除からの長めの計測値 `attempt_to_readback_ms` は別に記録する。
+で同じシナリオを実行できる。macOS で再現する場合は使い捨て arm64 VM 上で、同じコマンドの前に
+`export GATE3_WORK_PARENT="$(umask 077; mktemp -d /private/tmp/k-g3.XXXXXX)"` を実行し、
+終了後は成功・失敗にかかわらず `python3 scripts/ci/magi-e2e.py --publisher-trust-gate3-cleanup`
+を実行する。所有者検査には使い捨て VM の非特権ユーザーからの `sudo -n chown` を使う。
+固定版 broker の入手元は既存の CI ピンと同じで、必要なら `KANADE_TEST_NATS_SERVER` で取得済みの
+同版を指定する。
+
 ランナーの失敗は固定値の `stage` と `reason` で表示する。試験失敗時は、記録済みの
 成功ケースに続く `next_case` も出す。子プロセスの出力、エラー原文、設定やペイロードは
-ジョブサマリーや artifact に含めない。
-ドラフトの成功は Linux の使い捨て構成での証跡であり、実機カナリアや他のゲートの承認ではない。
+ジョブサマリーや artifact に含めない。ホストのジョブは毎回新しい出力先を使い、過去の
+report をアップロードしない。ローカルで出力先を再利用する場合、古い report の削除に
+失敗したら中止する。JSON とジョブサマリーの書込・close が成功してから report を
+原子的に公開する。
+サマリー自体は合否の判定に使わず、ジョブの結果と公開後の artifact を照合する。
+ドラフトの成功は使い捨て環境のみの証跡であり、実機カナリアや本番展開の承認ではない。
+マージにはオーナーの承認が必要。
 
 実機 Linux/macOS の 120 秒カナリア、publisher の重複・失効、root の管理切替は未通過。集中試験でこれらのゲートを代用しない。最初の正常観測を含め欠落、期限接近（残り 24 時間未満）、sequence/digest 不一致、保存未確定、または 120 秒超過があれば拡大しない。配送だけを停止できることを確認し、停止しても確定値と root pin は保持する。この実装では配備・信頼の登録・本番 broker の操作を行わない。
