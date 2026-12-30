@@ -618,8 +618,8 @@ fn approval_refusal(
     }
 }
 
-/// Register a pending plan using an explicit clock so expiry is checked both
-/// before and after the artifact-store lookup. Returns the stored view.
+/// Register a pending plan using an explicit clock so expiry is checked around
+/// the artifact-store lookup and after acquiring the write lock.
 pub async fn create_plan_with_clock(
     pool: &SqlitePool,
     catalog: &ArtifactCatalog,
@@ -661,6 +661,9 @@ pub async fn create_plan_with_clock(
     let job_json = serde_json::to_string(&job).expect("job serializes");
     let digest = String::from(content.digest());
     let role = content.role.as_str();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    let write_now = clock();
+    validate_create_validity(content.expires_at, write_now)?;
     let res = sqlx::query(
         "INSERT INTO deploy_plans (plan_id, record_version, plan_digest, content, job_manifest, \
          job_id, role, not_before, expires_at, state, revision, created_by, created_at) \
@@ -676,11 +679,11 @@ pub async fn create_plan_with_clock(
     .bind(content.not_before)
     .bind(content.expires_at)
     .bind(created_by)
-    .bind(post_now)
-    .execute(pool)
+    .bind(write_now)
+    .execute(&mut *tx)
     .await;
     match res {
-        Ok(_) => {}
+        Ok(_) => tx.commit().await.map_err(db_error)?,
         Err(sqlx::Error::Database(d)) if d.is_unique_violation() => {
             return Err(err(
                 StatusCode::CONFLICT,
@@ -692,7 +695,7 @@ pub async fn create_plan_with_clock(
     let (record, row) = load_full(pool, &content.plan_id)
         .await
         .map_err(load_error)?;
-    Ok(view_of(record, row, post_now))
+    Ok(view_of(record, row, write_now))
 }
 
 /// Register a pending plan. Returns the stored view.
@@ -1995,6 +1998,44 @@ mod tests {
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         seed_agents(&pool).await;
         pool
+    }
+
+    #[tokio::test]
+    async fn sqlite_write_lock_wait_cannot_extend_registration_validity() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = shared_pool(&dir).await;
+        let catalog = catalog();
+        let req = create_request(request("expires", &["PC-a"], NOW));
+        let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let (checked, after_lookup) = tokio::sync::oneshot::channel();
+        let checked = Cell::new(Some(checked));
+        let now = Cell::new(NOW);
+        let registration = create_plan_with_clock(&pool, &catalog, "alice", &req, || {
+            if catalog.lookup_count() == 1
+                && let Some(checked) = checked.take()
+            {
+                checked.send(()).unwrap();
+            }
+            now.get()
+        });
+        tokio::pin!(registration);
+
+        tokio::select! {
+            result = &mut registration => panic!("registration finished before release: {result:?}"),
+            result = after_lookup => result.unwrap(),
+        }
+        now.set(req.expires_at);
+        writer.rollback().await.unwrap();
+
+        let error = registration.await.unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert!(error.1.contains("already expired"));
+        assert_eq!(
+            load_record(&pool, "expires").await.unwrap_err(),
+            LoadError::Missing
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

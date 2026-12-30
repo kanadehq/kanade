@@ -1,7 +1,7 @@
 use super::*;
 use crate::api::deploy_plans::{ArtifactCatalog, test_support as plans};
-use crate::deploy_gate::{refuse_typed, tests as gate};
-use kanade_shared::deploy_plan::{DeployRefusal, job_manifest_digest};
+use crate::deploy_gate::{refuse_typed, status_of, tests as gate};
+use kanade_shared::deploy_plan::{DeployRefusal, canonical_json, job_manifest_digest};
 use serde_json::{Value, json};
 
 fn plan(id: &str, manifest: &[u8], now: i64) -> Value {
@@ -221,4 +221,123 @@ async fn deployment_decisions_reread_exact_historical_signed_publication() {
         serde_json::from_slice(&api(&app, "/pending", None, StatusCode::OK).await).unwrap();
     assert_eq!(pending["state"], "pending");
     assert_eq!(pending["revision"], 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable nats-server"]
+async fn legacy_unsigned_plans_remain_readable_and_revocable() {
+    let app = fixture::app().await;
+    plans::seed_agents(&app.pool).await;
+    gate::all_report(&app.pool, gate::supporting()).await;
+    let artifact = plans::artifact();
+    publish_bytes(
+        &app.js,
+        &Publication {
+            identity: artifact.identity,
+            integrity: artifact.integrity,
+            signed: None,
+        },
+        plans::ARTIFACT_BYTES,
+    )
+    .await
+    .unwrap();
+
+    let catalog = ArtifactCatalog::Store(Box::new(app.js.clone()));
+    let now = chrono::Utc::now().timestamp();
+    let fan = gate::fan(&["PC-a", "pc-A"]);
+    let actor = gate::operator_actor();
+    let unsigned = PlanArtifactAdmissionError::Unsigned.to_string();
+    for (state, approver) in [("pending", None), ("approved", Some("bob"))] {
+        let id = format!("legacy-{state}");
+        let content = plans::content(&id, &["PC-a", "pc-A"], now);
+        let digest = content.digest();
+        let job = plans::job_json(Some((&id, &digest)));
+        let expected_content = serde_json::to_value(&content).unwrap();
+        let revision = i64::from(approver.is_some());
+
+        // The previous API allowed these rows without signed publication evidence.
+        sqlx::query(
+            "INSERT INTO deploy_plans (plan_id, record_version, plan_digest, content, job_manifest, \
+             job_id, role, not_before, expires_at, state, revision, created_by, created_at, approved_by, approved_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'alice', ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(i64::from(content.record_version))
+        .bind(String::from(digest))
+        .bind(String::from_utf8(canonical_json(&expected_content)).unwrap())
+        .bind(job.to_string())
+        .bind(&content.job_id)
+        .bind(content.role.as_str())
+        .bind(content.not_before)
+        .bind(content.expires_at)
+        .bind(state)
+        .bind(revision)
+        .bind(now)
+        .bind(approver)
+        .bind(approver.map(|_| now))
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+        let path = format!("/{id}");
+        let view: Value =
+            serde_json::from_slice(&api(&app, &path, None, StatusCode::OK).await).unwrap();
+        assert_eq!(view["state"], state);
+        assert_eq!(view["revision"], revision);
+        assert_eq!(view["content"], expected_content);
+        assert_eq!(view["plan_digest"], json!(digest));
+        let listed: Vec<Value> =
+            serde_json::from_slice(&api(&app, "", None, StatusCode::OK).await).unwrap();
+        assert!(listed.contains(&view));
+
+        let approval = api(
+            &app,
+            &format!("{path}/approve"),
+            Some(&json!({"plan_digest": digest, "revision": revision})),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        let approval = std::str::from_utf8(&approval).unwrap();
+        let refusal = refuse_typed(
+            &app.pool,
+            &catalog,
+            Some(gate::SIGNER),
+            &plans::manifest_of(&job),
+            &fan,
+            &actor,
+            || now,
+        )
+        .await;
+        assert_eq!(status_of(&refusal), StatusCode::UNPROCESSABLE_ENTITY);
+        if approver.is_some() {
+            assert!(approval.contains("already approved"), "{approval}");
+            assert!(
+                matches!(refusal, DeployRefusal::ArtifactBinding(message) if message.contains(&unsigned))
+            );
+        } else {
+            assert!(approval.contains(&unsigned), "{approval}");
+            assert_eq!(refusal, DeployRefusal::NotApproved);
+        }
+        let unchanged: Value =
+            serde_json::from_slice(&api(&app, &path, None, StatusCode::OK).await).unwrap();
+        assert_eq!(unchanged, view);
+
+        let revoked: Value = serde_json::from_slice(
+            &api(
+                &app,
+                &format!("{path}/revoke"),
+                Some(&json!({})),
+                StatusCode::OK,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(revoked["state"], "revoked");
+        assert_eq!(revoked["revision"], revision + 1);
+        assert_eq!(revoked["content"], view["content"]);
+        assert_eq!(revoked["plan_digest"], view["plan_digest"]);
+        let listed: Vec<Value> =
+            serde_json::from_slice(&api(&app, "", None, StatusCode::OK).await).unwrap();
+        assert!(listed.contains(&revoked));
+    }
 }
