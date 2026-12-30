@@ -37,6 +37,8 @@ struct State {
     on_write: Option<OnWrite>,
     /// Reading the committed store fails, as a broker timeout would.
     committed_unavailable: bool,
+    /// Runs after a publication is stored, before it is acknowledged.
+    on_publish: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone, Default)]
@@ -150,6 +152,9 @@ impl Objects for Fake {
             s.stored
                 .insert(subject, vec![serde_json::to_vec(info).unwrap()]);
             s.publications += 1;
+            if let Some(hook) = &s.on_publish {
+                hook();
+            }
             match s.publish {
                 Publish::LostAck => Err(Cas::Uncertain),
                 _ => Ok(()),
@@ -605,19 +610,39 @@ async fn nothing_is_published_past_the_last_expiry() {
     assert_eq!(env.counts().1, 0, "no publication");
     assert!(env.fake.subjects().is_empty() && env.ledger().await.is_empty());
 
-    // The clock reaches the expiry after the re-check, while publishing.
+    // The clock moves after the plans were re-read: into the margin, or
+    // past the expiry. The clock is read again before publishing, so
+    // nothing becomes visible to an Agent.
     env.revoke("p-short").await;
     env.approve("p-long", &artifact, NOW + 600).await;
+    for moved_to in [NOW + 600 - PUBLISH_MARGIN_SECS, NOW + 600] {
+        let clock = env.clock.clone();
+        let worker = env
+            .worker(MIB)
+            .with_hook(move |step, _| -> BoxFuture<'static, ()> {
+                if step == Step::Rechecked {
+                    clock.store(moved_to, Ordering::SeqCst);
+                }
+                Box::pin(std::future::ready(()))
+            });
+        let report = worker.reconcile(env.clock()).await.unwrap();
+        assert!(
+            report.copied.is_empty() && report.refused.is_empty(),
+            "{report:?}"
+        );
+        assert_eq!(env.counts().1, 0, "never published");
+        assert_eq!(env.fake.read(&k), None);
+        assert!(env.fake.subjects().is_empty() && env.ledger().await.is_empty());
+        env.clock.store(NOW, Ordering::SeqCst);
+    }
+
+    // A clock that jumps past the expiry during the bounded publication
+    // itself: the publication is withdrawn before the pass returns.
     let clock = env.clock.clone();
-    let worker = env
-        .worker(MIB)
-        .with_hook(move |step, _| -> BoxFuture<'static, ()> {
-            if step == Step::Rechecked {
-                clock.store(NOW + 600, Ordering::SeqCst);
-            }
-            Box::pin(std::future::ready(()))
-        });
-    let report = worker.reconcile(env.clock()).await.unwrap();
+    env.fake.with(|s| {
+        s.on_publish = Some(Arc::new(move || clock.store(NOW + 600, Ordering::SeqCst)));
+    });
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
     assert!(
         report.copied.is_empty() && report.refused.is_empty(),
         "{report:?}"
@@ -689,10 +714,10 @@ async fn malformed_metadata_of_one_key_does_not_stop_the_others() {
     assert_eq!(env.fake.subjects().len(), 4);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_failed_start_is_retried_until_the_broker_answers() {
     let calls = std::sync::atomic::AtomicUsize::new(0);
-    let started = start_with_retry(|| {
+    let started = start_with_retry(Duration::from_millis(1), || {
         let n = calls.fetch_add(1, Ordering::SeqCst);
         async move {
             ensure!(n >= 3, "broker unavailable");

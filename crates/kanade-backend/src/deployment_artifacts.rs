@@ -243,17 +243,17 @@ const PUBLISH_MARGIN_SECS: i64 = 2 * OP_TIMEOUT.as_secs() as i64;
 /// Start the worker, retrying while the broker is unavailable, then run it.
 /// A failed start never leaves an enabled Backend without delivery.
 pub(crate) async fn start_and_run(js: Context, pool: SqlitePool, settings: Settings) {
-    start_with_retry(|| Worker::start(js.clone(), pool.clone(), settings))
+    start_with_retry(RETRY, || Worker::start(js.clone(), pool.clone(), settings))
         .await
         .run()
         .await;
 }
 
-async fn start_with_retry<W, Fut>(mut start: impl FnMut() -> Fut) -> W
+async fn start_with_retry<W, Fut>(first_delay: Duration, mut start: impl FnMut() -> Fut) -> W
 where
     Fut: Future<Output = Result<W>>,
 {
-    let mut delay = RETRY;
+    let mut delay = first_delay;
     loop {
         match start().await {
             Ok(worker) => return worker,
@@ -921,6 +921,11 @@ impl<O: Objects> Worker<O> {
             _ => None,
         };
         self.step(Step::Rechecked, key).await;
+        // Read the clock again immediately before publishing: re-reading the
+        // plans and admitting the signed record take time, and the SQLite
+        // lock orders revocations but not expiry nor the Agents' direct GETs.
+        // The margin covers the bounded publication wait itself.
+        let valid_until = valid_until.filter(|until| *until > clock() + PUBLISH_MARGIN_SECS);
         let Some(valid_until) = valid_until else {
             drop(tx);
             self.purge_chunks(&nuid).await?;
@@ -955,8 +960,10 @@ impl<O: Objects> Worker<O> {
         };
         match self.objects.publish(&info).await {
             Ok(()) if clock() >= valid_until => {
-                // The clock passed the last expiry during the publication:
-                // withdraw it before any revocation or approval can commit.
+                // Only a clock that jumped by more than the margin during the
+                // bounded publication lands here: withdraw it before any
+                // revocation or approval can commit. If a purge fails, the row
+                // stays `copying` and the next pass adopts and removes it.
                 self.purge_meta(key).await?;
                 self.purge_chunks(&nuid).await?;
                 drop(tx);
