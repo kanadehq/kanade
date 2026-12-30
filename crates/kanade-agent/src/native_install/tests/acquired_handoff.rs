@@ -21,7 +21,12 @@ impl WallClock for MovingClock {
 
 #[test]
 fn handoff_rechecks_revocation_expiry_and_clock_before_journal_recovery() {
-    for reason in ["trust_revoked", "trust_expired", "trust_clock_uncertain"] {
+    for (reason, change_at) in [
+        ("trust_revoked", 1),
+        ("trust_revoked", 2),
+        ("trust_expired", 1),
+        ("trust_clock_uncertain", 1),
+    ] {
         let fx = Fx::new();
         fx.ok(&Pkg::new(&fx, "1.0.0"));
         let upgrade = Pkg::new(&fx, "2.0.0");
@@ -31,6 +36,7 @@ fn handoff_rechecks_revocation_expiry_and_clock_before_journal_recovery() {
         std::fs::write(&journal, interrupted).unwrap();
         let clock = Arc::new(MovingClock::default());
         let store = PublisherTrustStore::open(fx.base.join("trust"), clock.clone());
+        let checks = Cell::new(0);
         let error = fx
             .installer()
             .install_acquired(
@@ -39,8 +45,10 @@ fn handoff_rechecks_revocation_expiry_and_clock_before_journal_recovery() {
                 &upgrade.approval(),
                 &upgrade.exec(),
                 || {
-                    // Immediately after the pre-lock trust check, emulate a
-                    // concurrent publisher update or passage of time.
+                    checks.set(checks.get() + 1);
+                    if checks.get() != change_at {
+                        return Ok(());
+                    }
                     match reason {
                         "trust_revoked" => fx.trust(&[&key(3)], &[&fx.publisher], 2),
                         "trust_expired" => {
@@ -53,7 +61,8 @@ fn handoff_rechecks_revocation_expiry_and_clock_before_journal_recovery() {
                 },
             )
             .unwrap_err();
-        assert_eq!(error.code(), reason);
+        assert_eq!(error.code(), reason, "guard call {change_at}");
+        assert_eq!(checks.get(), change_at);
         assert_eq!(fx.snapshot(), before);
         assert_eq!(std::fs::read(journal).unwrap(), interrupted);
     }

@@ -263,14 +263,14 @@ impl Installer {
         } else {
             offline_error
         };
-        // Archive validation can take time. Re-open current managed trust for
-        // the verified signing key before crossing into installer filesystem I/O.
+        // Read current trust after the guard, which can run long enough for a
+        // trust update to land. The locked check is last before journal recovery.
         let mut check_handoff = |pkg: &VerifiedPackage| -> R<()> {
             if let Some(guard) = guard.as_mut() {
+                guard()?;
                 store
                     .authorize_acquired(pkg.admitted.publisher().as_str())
                     .map_err(|e| InstallError::ManagedTrust(e.into()))?;
-                guard()?;
             }
             Ok(())
         };

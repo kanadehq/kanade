@@ -146,13 +146,18 @@ async fn drive(
 }
 
 #[derive(Default)]
-struct Elapsed(Arc<AtomicU64>);
-impl WallClock for Elapsed {
+struct TransferClock {
+    wall_offset: AtomicU64,
+    elapsed: AtomicU64,
+}
+
+impl WallClock for TransferClock {
     fn unix_now(&self) -> u64 {
-        T0 + self.monotonic().as_secs()
+        T0 + self.wall_offset.load(Ordering::SeqCst)
     }
+
     fn monotonic(&self) -> Duration {
-        Duration::from_secs(self.0.load(Ordering::SeqCst))
+        Duration::from_secs(self.elapsed.load(Ordering::SeqCst))
     }
 }
 
@@ -236,9 +241,6 @@ async fn acquired_update_requires_current_trust_and_preserves_the_live_pair_on_r
     let live = unchanged();
 
     // Change only the store's view of time in the middle of the transfer.
-    let elapsed = Elapsed::default();
-    let advance = elapsed.0.clone();
-    let store = PublisherTrustStore::open(fx.base.join("trust"), Arc::new(elapsed));
     let source = Publication::new(&old);
     let claims = TrustStateClaims::new(
         "fleet".into(),
@@ -249,15 +251,28 @@ async fn acquired_update_requires_current_trust_and_preserves_the_live_pair_on_r
         vec![],
     )
     .unwrap();
-    store.apply(&sign_trust_state(&claims, &fx.root)).unwrap();
-    *source.hook.lock().unwrap() = Some(Box::new(move || advance.store(11, Ordering::SeqCst)));
-    assert_eq!(
-        drive(&fx, &old, &source, &store, pending())
-            .await
-            .unwrap_err(),
-        "trust_expired"
-    );
-    assert_eq!(unchanged(), live);
+    fx.store
+        .apply(&sign_trust_state(&claims, &fx.root))
+        .unwrap();
+    // Also cross the expiry on the monotonic clock while the wall clock
+    // rewinds from one second before expiry to two seconds before expiry.
+    for (initial_wall, final_wall, elapsed) in [(0, 11, 11), (9, 8, 2)] {
+        let clock = Arc::new(TransferClock::default());
+        clock.wall_offset.store(initial_wall, Ordering::SeqCst);
+        let store = PublisherTrustStore::open(fx.base.join("trust"), clock.clone());
+        *source.hook.lock().unwrap() = Some(Box::new(move || {
+            clock.wall_offset.store(final_wall, Ordering::SeqCst);
+            clock.elapsed.store(elapsed, Ordering::SeqCst);
+        }));
+        assert_eq!(
+            drive(&fx, &old, &source, &store, pending())
+                .await
+                .unwrap_err(),
+            "trust_expired",
+            "initial wall offset {initial_wall}, final wall offset {final_wall}"
+        );
+        assert_eq!(unchanged(), live);
+    }
 
     let revoke = Arc::clone(&fx);
     *source.hook.lock().unwrap() =

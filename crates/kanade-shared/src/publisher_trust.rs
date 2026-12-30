@@ -1024,6 +1024,11 @@ impl PublisherTrustStore {
 
     /// Wall time, or an error when it cannot be relied on.
     fn checked_now(&self, high_water: u64) -> Result<u64, TrustError> {
+        self.checked_clock(high_water).map(|(wall, _)| wall)
+    }
+
+    /// Validated wall time and wall time projected from the monotonic clock.
+    fn checked_clock(&self, high_water: u64) -> Result<(u64, u64), TrustError> {
         let wall = self.clock.unix_now();
         let elapsed = self
             .clock
@@ -1044,7 +1049,7 @@ impl PublisherTrustStore {
         if wall == 0 {
             return Err(TrustError::ClockUncertain("wall clock unavailable".into()));
         }
-        Ok(wall)
+        Ok((wall, expected))
     }
 
     /// Administrator step: pin the trust root. Never replaces a different
@@ -1345,8 +1350,9 @@ impl PublisherTrustStore {
         self.authorize_checked(key_id, false)
     }
 
-    /// Acquisition may not revive a state or publisher whose validity has
-    /// already ended at the durable time floor, even after a tolerated rewind.
+    /// For acquisition, expiry also considers the durable high-water mark and
+    /// the monotonic projection, so a tolerated wall-clock rewind cannot
+    /// extend the validity of the trust state or publisher during transfer.
     pub fn authorize_acquired(&self, key_id: &str) -> Result<AuthorizedPublisher, TrustError> {
         self.authorize_checked(key_id, true)
     }
@@ -1356,9 +1362,9 @@ impl PublisherTrustStore {
         key_id: &str,
         use_expiry_floor: bool,
     ) -> Result<AuthorizedPublisher, TrustError> {
-        let decide = |loaded: &Loaded, now| {
+        let decide = |loaded: &Loaded, now, expected| {
             let floor = if use_expiry_floor {
-                loaded.high_water
+                loaded.high_water.max(expected)
             } else {
                 now
             };
@@ -1366,22 +1372,22 @@ impl PublisherTrustStore {
         };
         let root = self.load_root()?;
         let loaded = self.load(&root)?.ok_or(TrustError::NoState)?;
-        let now = self.checked_now(loaded.high_water)?;
+        let (now, expected) = self.checked_clock(loaded.high_water)?;
         if now >= loaded.high_water.saturating_add(HIGH_WATER_PERSIST_SECS) {
             let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let _process_lock = self.storage.lock(false)?;
             // Re-read under the lock so a concurrent apply is not clobbered.
             let again = self.load(&root)?.ok_or(TrustError::NoState)?;
-            let now = self.checked_now(again.high_water)?;
+            let (now, expected) = self.checked_clock(again.high_water)?;
             if now > again.high_water {
                 self.persist(&again.state, now).map_err(|e| {
                     TrustError::ClockUncertain(format!("high-water mark not persisted: {e}"))
                 })?;
             }
             // A state applied while taking the lock may have revoked this key.
-            return decide(&again, now);
+            return decide(&again, now, expected);
         }
-        decide(&loaded, now)
+        decide(&loaded, now, expected)
     }
 
     pub fn status(&self) -> TrustStatus {
