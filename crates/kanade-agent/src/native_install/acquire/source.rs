@@ -152,16 +152,25 @@ fn scratch(path: &Path) -> Result<(crate::native_install::fs::FileLock, File), F
 
 // Exercise the same protocol and byte pump on Windows tests. The real entry
 // refuses Windows before reaching a source, lock, or scratch directory.
-#[cfg(all(test, not(unix)))]
+#[cfg(all(test, windows))]
 fn scratch(path: &Path) -> Result<(File, File), FetchError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
     let lock = File::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
+        .share_mode(0)
         .open(path.join(LOCK))
-        .map_err(|_| FetchError::Stage)?;
-    lock.try_lock().map_err(|_| FetchError::Busy)?;
+        .map_err(|err| {
+            if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) {
+                FetchError::Busy
+            } else {
+                FetchError::Stage
+            }
+        })?;
     let file = tempfile::tempfile_in(path).map_err(|_| FetchError::Stage)?;
     Ok((lock, file))
 }
