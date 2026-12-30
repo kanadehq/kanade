@@ -2885,6 +2885,7 @@ admission も fail closed とする。手動 ACL 設定や管理操作の直列�
 
 - Stage 1a は `ArtifactIntegrity { sha256, size_bytes }` と検証付き `ArtifactSha256` を実装。JSON の SHA-256 は64文字 lowercase hex、Object Store digest は `SHA-256=` + 32 bytes の padded URL-safe base64 と明示変換する。既存 CLI の read-back digest 整形のみ共通化する。署名付き manifest の **オフライン契約は Stage 2a 実装済み**（下記）。publisher registry・管理された信頼配布は未実装。
 - 使用例・鍵管理の責任・正規形・終了コード・検証記録は [署名 manifest 運用](package-manifest.md) を参照。
+- **Agent 内部での確定済み package の取得（admin CLI のみ）**: 承認済みの型付き操作が指定する identity に対して metadata、確定時の manifest 原文、本体を取得する。`manifest_sha256` は原文（末尾の改行を含む）の digest で、job manifest の digest ではない。取得完了後に初めてローカルの managed trust で admission を行い、installer のロック取得後、journal 復旧前にも再検証する。転送中の失効や期限切れを、以前の成功や未署名 artifact で代替しない。
 - #1723 のオフライン受入範囲と未保証項目は [fixture 対応表](package-manifest.md) を参照。静的署名検証と時刻依存の publisher 認可は別境界。
 - **Stage 2a 実装済み（オフライン署名契約のみ）**: `kanade_shared::package_manifest` と `kanade app sign-artifact` / `verify-artifact` / `publisher-trust`。
   - **スキーマ v1**: 上例に加え `publisher.algorithm`（`"ed25519"` のみ）を必須とする。`manifest_version` は `"1.0"` のみ受理し、それ以外は専用エラー。`identity` は既存 `ArtifactIdentity` をそのまま検証し、`sha256` / `size_bytes`（0 不可）は `ArtifactIntegrity` と同一表現。全 field 必須、未知・重複 field、欠落、末尾データを拒否する。`min_os_version` は **非 null の必須文字列**（1–4 個のドット区切り十進数、各 1–9 桁。空文字不可）。`package_id` は `[a-z0-9._-]` 128 byte 以下、`required_agent_capabilities` は `[a-z0-9_]` 64 byte 以下・最大 32 件・厳密昇順（ソート済み・重複なし）。
@@ -3173,6 +3174,10 @@ pub struct DeployCliSpec {
 
 #### 2.13.6.4 プラットフォーム別インストーラ所有権・実行モデル
 
+**取得権限の境界 (#1725 / #1723)**: 既存の app-artifact HTTP GET は確定 metadata・manifest 原文・本体を提供するが、認証済みの `Feature::Apps` を要求する。対象 Agent が承認済みの一件だけを読める資格情報はなく、operator 資格の流用はしない。NATS の Agent role にも `OBJ_app_packages` 読取 grant はない。#1802 の publisher-trust KV 読取は package 読取権限ではない。従って内部の取得インターフェースまでとし、本番の endpoint・ACL・購読は増やさない。Windows は managed trust store が未実装のため取得・書込み前に `unsupported_platform` とする。
+
+取得の一時ファイルはランダムな名前で排他作成し、書き込む前に名前を外す。作成直後の異常終了で残った空ファイルは次回の取得を妨げず、次回の取得が削除することもない。署名済み開始期限は最初の検証時点から単調時計でも追跡する。インストーラのロック取得後、journal 復旧に入る前に、取消と取得全体の期限も再確認する。
+
 | OS | 管理対象成果物 | 配置先ディレクトリ | 実行ツール / API | 所有権・権限モデル |
 |---|---|---|---|---|
 | **Windows** | `kanade-backend.exe`, `kanade-client.exe`, `kanade.exe` | `%ProgramFiles%\Kanade\` (バイナリ)<br>`%ProgramData%\Kanade\` (設定・DB) | Windows Service Control Manager (Advapi32 API), 原子的ファイルスワップ | `NT AUTHORITY\SYSTEM`, Administrators フルコントロール |
@@ -3380,7 +3385,8 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
   - [x] Stage 2b: 管理者 pin の trust root、署名付き trust state（active/revoked/rotation/freshness/anti-rollback）、原子的永続化、Agent 側 admission 検証（§2.13.4.3）
   - [x] Stage 2c (#1723): backend-exclusive HTTP publication / readback に署名 manifest を原子的に結合し、未署名互換・再送・失効・競合を検証（§2.13.4.3）。既存 CLI producer、fleet scripts、typed dispatch・capability・`deploy apply` は変更しない。
   - [ ] Stage 2d (#1723): Unix Backend ミラーと Linux/macOS Agent 同期を実装。実機カナリア・rotation 受入は未完了（[設計と受入マトリクス](publisher-trust-delivery.md)）。
-  - 残り (#1723): Windows 全体の trust 永続化と配送（Stage 5c の隔離ストアのみ実装）、producer の署名付き API 利用、Agent の成果物取得・現在の利用認可と typed handler 接続、実機受入。ローカル fixture の合格のみで Task 2 を完了扱いしない。
+  - Linux x86_64/aarch64・macOS arm64 の admin CLI に限り、署名済み v2 操作と承認に束縛した内部取得から既存 installer への受渡しを実装。実運用の read grant、handler 広告、dispatch、plan 消費、結果配送、`deploy apply` は含まない。
+  - 残り (#1723): Windows 全体の trust 永続化と配送（Stage 5c の隔離ストアのみ実装）、producer の署名付き API 利用、Agent の限定読取権限と typed handler 接続、実機受入。ローカル fixture の合格のみで Task 2 を完了扱いしない。
 - [ ] **Task 3: Command Wire Protocol 拡張 & Typed Native Operations 定義 (Shared)**
   - [x] Stage 3: typed job / command の schema・検証・変換、Manifest.execute 互換 union、v2 envelope 内の署名・旧 Agent 拒否、全 manifest 読込・CLI・backend・Agent の入口での typed 明示拒否（§2.13.6.2。配送・実行は無効のまま。plan 承認・capability・handler・trust 配送は Task 4 以降）
   - `Command` struct への `command_kind` および `TypedOperation` フィールド追加

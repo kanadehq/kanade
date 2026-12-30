@@ -36,8 +36,19 @@ use super::txn::*;
 ))]
 pub(super) mod linux;
 
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod acquisition;
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) mod macos_cli;
+
+mod acquired_handoff;
 
 const T0: u64 = 1_800_000_000;
 const DAY: u64 = 86_400;

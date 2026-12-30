@@ -208,13 +208,8 @@ impl Approval {
         })
     }
 
-    pub fn validate(
-        &self,
-        operation: &TypedOperation,
-        exec: &ExecContext,
-        now: i64,
-    ) -> Result<(), InstallError> {
-        let authorized = evaluate(&GateInput {
+    pub(super) fn gate_at(&self, now: i64) -> GateInput<'_> {
+        GateInput {
             manifest: &self.manifest,
             plan: self.plan.as_ref(),
             actor: &self.actor,
@@ -222,8 +217,17 @@ impl Approval {
             targets: &self.targets,
             signer: self.signer.as_deref(),
             now,
-        })
-        .map_err(|e| InstallError::Approval(e.to_string()))?;
+        }
+    }
+
+    pub fn validate(
+        &self,
+        operation: &TypedOperation,
+        exec: &ExecContext,
+        now: i64,
+    ) -> Result<(), InstallError> {
+        let authorized =
+            evaluate(&self.gate_at(now)).map_err(|e| InstallError::Approval(e.to_string()))?;
         if !authorized.targets.contains(&self.target)
             || self.manifest.id != exec.job_id
             || self
@@ -479,12 +483,57 @@ pub enum FailureClass {
     RecoveryRequired,
 }
 
+/// Fixed diagnostic codes only: trust storage errors can contain local paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustRefusal(&'static str);
+
+impl From<kanade_shared::publisher_trust::TrustError> for TrustRefusal {
+    fn from(err: kanade_shared::publisher_trust::TrustError) -> Self {
+        use kanade_shared::publisher_trust::TrustError::*;
+        Self(match err {
+            NoRoot | NoState => "trust_missing",
+            Rollback(_) => "trust_stale",
+            Expired => "trust_expired",
+            NotYetValid(_) => "trust_not_yet_valid",
+            PublisherRevoked => "trust_revoked",
+            UnknownPublisher => "trust_unknown_publisher",
+            PublisherOutsideWindow => "trust_publisher_outside_window",
+            ClockUncertain(_) => "trust_clock_uncertain",
+            Storage(_) => "trust_storage",
+            Broken(_)
+            | Malformed(_)
+            | UnsupportedVersion(_)
+            | NonCanonical
+            | Invalid(_)
+            | RootMismatch
+            | SignatureInvalid
+            | Conflict(_)
+            | RootAlreadyPinned
+            | Trust(_) => "trust_corrupt",
+        })
+    }
+}
+
+impl std::fmt::Display for TrustRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InstallError {
     #[error("unsupported target for this handler: {0}")]
     Unsupported(String),
     #[error("admission refused: {0}")]
     Admission(String),
+    #[error("publisher trust refused: {0}")]
+    ManagedTrust(TrustRefusal),
+    #[error("command start deadline passed")]
+    StartDeadline,
+    #[error("package acquisition cancelled before installation")]
+    AcquisitionCancelled,
+    #[error("package acquisition deadline passed before installation")]
+    AcquisitionTimeout,
     #[error("approval refused: {0}")]
     Approval(String),
     #[error("archive refused: {0}")]
@@ -553,6 +602,10 @@ impl InstallError {
         match self {
             InstallError::Unsupported(_) => "unsupported",
             InstallError::Admission(_) => "admission_refused",
+            InstallError::ManagedTrust(reason) => reason.0,
+            InstallError::StartDeadline => "start_deadline_passed",
+            InstallError::AcquisitionCancelled => "cancelled",
+            InstallError::AcquisitionTimeout => "package_timeout",
             InstallError::Approval(_) => "approval_refused",
             InstallError::Archive(_) => "archive_refused",
             InstallError::MachO(_) | InstallError::Elf(_) => "executable_refused",
