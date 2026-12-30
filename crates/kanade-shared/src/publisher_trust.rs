@@ -63,11 +63,9 @@
 //! administrative CLI, but require an existing baseline and check durability
 //! before reporting success. No management transport is wired here.
 //!
-//! Storage is supported only on Unix. Other platforms (including Windows)
-//! reject provisioning and existing storage before reading or writing trust
-//! records: ownership/ACL validation, interprocess locking and durable atomic
-//! replacement have not been implemented there. Unconfigured agents continue
-//! operating, but cannot admit packages.
+//! The generic path-based store remains Unix-only. Windows callers must
+//! explicitly choose the protected NTFS delivery store or the isolated
+//! Windows CLI installer store. Neither enables Windows delivery.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -84,6 +82,9 @@ use crate::package_manifest::{
 
 #[cfg(unix)]
 mod publication;
+
+#[cfg(windows)]
+mod windows_store;
 
 pub const STATE_VERSION: &str = "1.0";
 /// Prefix of every byte string signed or verified as a trust state.
@@ -812,6 +813,8 @@ enum StoreStorage {
     Publication(Box<publication::Source>),
     #[cfg(windows)]
     WindowsCli(Box<dyn WindowsCliTrustStorage>),
+    #[cfg(windows)]
+    WindowsDelivery(Box<windows_store::Store>),
 }
 
 /// Internal storage boundary for the isolated Windows native CLI installer.
@@ -837,6 +840,11 @@ impl StoreStorage {
             Self::Publication(_) => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsCli(store) => store.read(name, MAX_FILE_BYTES),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) => store
+                .open_record(name)?
+                .map(|mut file| read_private_bytes(&mut file))
+                .transpose(),
         }
     }
 
@@ -847,6 +855,8 @@ impl StoreStorage {
             Self::Publication(_) => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsCli(_) => Ok(self.read(name)?.is_some()),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) => Ok(store.open_record(name)?.is_some()),
         }
     }
 
@@ -862,6 +872,8 @@ impl StoreStorage {
             Self::Publication(_) => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsCli(_) => Ok(None),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) => store.lock(provision).map(Some),
         }
     }
 
@@ -873,6 +885,8 @@ impl StoreStorage {
             Self::Publication(_) => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsCli(store) => store.persist(name, bytes, replace),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) => store.persist(name, bytes, replace, || Ok(())),
         }
     }
 }
@@ -881,6 +895,8 @@ enum DeliveryDirectory<'a> {
     Legacy(&'a Path),
     #[cfg(unix)]
     Verified(&'a publication::Source),
+    #[cfg(windows)]
+    Windows(&'a windows_store::Store),
 }
 
 impl DeliveryDirectory<'_> {
@@ -893,6 +909,8 @@ impl DeliveryDirectory<'_> {
             },
             #[cfg(unix)]
             Self::Verified(source) => source.contains(name),
+            #[cfg(windows)]
+            Self::Windows(store) => Ok(store.open_record(name)?.is_some()),
         }
     }
 
@@ -901,6 +919,8 @@ impl DeliveryDirectory<'_> {
             Self::Legacy(dir) => lock_directory(dir),
             #[cfg(unix)]
             Self::Verified(source) => source.lock(),
+            #[cfg(windows)]
+            Self::Windows(store) => store.lock(false),
         }
     }
 
@@ -909,6 +929,8 @@ impl DeliveryDirectory<'_> {
             Self::Legacy(dir) => open_private(&dir.join(name)),
             #[cfg(unix)]
             Self::Verified(source) => source.open_record(name),
+            #[cfg(windows)]
+            Self::Windows(store) => store.open_record(name),
         }
     }
 
@@ -918,6 +940,8 @@ impl DeliveryDirectory<'_> {
             Self::Legacy(dir) => write_atomic(&dir.join(STATE_FILE), &bytes),
             #[cfg(unix)]
             Self::Verified(source) => source.replace_state(&bytes),
+            #[cfg(windows)]
+            Self::Windows(store) => store.persist(STATE_FILE, &bytes, true, || Ok(())),
         }
     }
 
@@ -928,26 +952,29 @@ impl DeliveryDirectory<'_> {
         high_water: u64,
         checked_now: impl Fn() -> Result<u64, TrustError>,
     ) -> Result<(), TrustError> {
-        let dir = match self {
-            Self::Legacy(dir) => dir,
+        let mut expired_at = None;
+        let mut check = || {
+            let now = checked_now()?;
+            let freshness = check_state_time(state, now, high_water);
+            if freshness == Err(TrustError::Expired) {
+                expired_at = Some(now);
+            }
+            freshness
+        };
+        let bytes = PublisherTrustStore::record_bytes(state, high_water);
+        let result = match self {
+            Self::Legacy(dir) => {
+                let path = dir.join(STATE_FILE);
+                write_atomic_checked(&path, &bytes, || {
+                    sync_dir(&path)?;
+                    check()
+                })
+            }
             #[cfg(unix)]
             Self::Verified(_) => return Err(StoreStorage::publication_only()),
+            #[cfg(windows)]
+            Self::Windows(store) => store.persist(STATE_FILE, &bytes, true, check),
         };
-        let path = dir.join(STATE_FILE);
-        let mut expired_at = None;
-        let result = write_atomic_checked(
-            &path,
-            &PublisherTrustStore::record_bytes(state, high_water),
-            || {
-                sync_dir(&path)?;
-                let now = checked_now()?;
-                let freshness = check_state_time(state, now, high_water);
-                if freshness == Err(TrustError::Expired) {
-                    expired_at = Some(now);
-                }
-                freshness
-            },
-        );
         if let Some(now) = expired_at {
             // The successor was never installed. Checkpoint the actual observation
             // on the baseline, even if both records expired during staging.
@@ -957,11 +984,14 @@ impl DeliveryDirectory<'_> {
     }
 
     fn sync_record(&self, file: &std::fs::File) -> Result<(), TrustError> {
-        file.sync_all().map_err(|e| storage("sync state file", e))?;
+        let sync_file = || file.sync_all().map_err(|e| storage("sync state file", e));
         match self {
-            Self::Legacy(dir) => sync_dir(&dir.join(STATE_FILE)),
+            Self::Legacy(dir) => sync_file().and_then(|()| sync_dir(&dir.join(STATE_FILE))),
+            #[cfg(windows)]
+            // The volume flush includes the data of the verified state file.
+            Self::Windows(store) => store.flush(),
             #[cfg(unix)]
-            Self::Verified(source) => source.sync_dir(),
+            Self::Verified(source) => sync_file().and_then(|()| source.sync_dir()),
         }
     }
 }
@@ -995,6 +1025,21 @@ impl PublisherTrustStore {
         clock: Arc<dyn WallClock>,
     ) -> Self {
         Self::with_storage(StoreStorage::WindowsCli(storage), clock)
+    }
+
+    /// Select the shared Windows delivery store for local administration,
+    /// authorization or synchronization. `None` resolves the ProgramData known
+    /// folder; only `provision_root` can create storage. This does not enable
+    /// Agent or Backend delivery.
+    #[cfg(windows)]
+    pub fn open_windows_delivery(
+        dir: Option<PathBuf>,
+        clock: Arc<dyn WallClock>,
+    ) -> Result<Self, TrustError> {
+        Ok(Self::with_storage(
+            StoreStorage::WindowsDelivery(Box::new(windows_store::Store::new(dir)?)),
+            clock,
+        ))
     }
 
     fn with_storage(storage: StoreStorage, clock: Arc<dyn WallClock>) -> Self {
@@ -1046,6 +1091,10 @@ impl PublisherTrustStore {
         if self.storage.exists(ROOT_FILE)? {
             let existing = self.load_root()?;
             return if existing == root {
+                #[cfg(windows)]
+                if let StoreStorage::WindowsDelivery(store) = &self.storage {
+                    store.flush()?;
+                }
                 Ok(root)
             } else {
                 Err(TrustError::RootAlreadyPinned)
@@ -1135,6 +1184,14 @@ impl PublisherTrustStore {
     }
 
     fn delivery_dir(&self, publication: bool) -> Result<DeliveryDirectory<'_>, TrustError> {
+        #[cfg(windows)]
+        if let StoreStorage::WindowsDelivery(store) = &self.storage {
+            return if publication {
+                Err(unsupported_storage())
+            } else {
+                Ok(DeliveryDirectory::Windows(store))
+            };
+        }
         require_supported_storage()?;
         #[cfg(not(unix))]
         let _ = publication;
@@ -1148,7 +1205,9 @@ impl PublisherTrustStore {
             #[cfg(unix)]
             StoreStorage::Publication(_) => Err(StoreStorage::publication_only()),
             #[cfg(windows)]
-            StoreStorage::WindowsCli(_) => Err(unsupported_storage()),
+            StoreStorage::WindowsCli(_) | StoreStorage::WindowsDelivery(_) => {
+                Err(unsupported_storage())
+            }
         }
     }
 
@@ -1201,14 +1260,15 @@ impl PublisherTrustStore {
 
     fn sync_visible_delivery_record(
         &self,
-        file: &std::fs::File,
+        file: std::fs::File,
         dir: &DeliveryDirectory<'_>,
         state: &VerifiedTrustState,
         high_water: u64,
     ) -> Result<(), TrustError> {
         // A visible record, including an expiry checkpoint, may be
         // left over from a rename whose directory sync failed.
-        dir.sync_record(file)?;
+        dir.sync_record(&file)?;
+        drop(file);
         self.check_delivery_time_after_sync(dir, state, high_water)
     }
 
@@ -1241,7 +1301,7 @@ impl PublisherTrustStore {
                 dir.persist(&state, now)?;
                 self.check_delivery_time_after_sync(&dir, &state, now)?;
             } else {
-                self.sync_visible_delivery_record(&file, &dir, &state, high_water)?;
+                self.sync_visible_delivery_record(file, &dir, &state, high_water)?;
             }
             let digest = state.digest_hex();
             Ok((
@@ -1272,7 +1332,7 @@ impl PublisherTrustStore {
         }
     }
 
-    /// Apply a received state to a pre-provisioned Unix store. A valid but
+    /// Apply a received state to a pre-provisioned delivery store. A valid but
     /// expired baseline still protects against rollback. On a storage error
     /// after rename the new value may be visible but is not confirmed durable.
     /// An identical value that is already expired without a checkpoint is
@@ -1282,7 +1342,7 @@ impl PublisherTrustStore {
     /// before returning `Expired`; sync failures return `Storage`. A successor
     /// is checked after staging syncs, immediately before rename. An expiry
     /// observed there is checkpointed on the still-current baseline. Rename
-    /// installs a fresh decision; the final directory sync confirms durability,
+    /// installs a fresh decision; the final storage sync confirms durability,
     /// not continued freshness. The root pin is never replaced.
     pub fn apply_synchronized(
         &self,
@@ -1304,6 +1364,8 @@ impl PublisherTrustStore {
             }
             match outcome {
                 ApplyOutcome::Advanced => {
+                    // The retained baseline read handle must not block NTFS replacement.
+                    drop(file);
                     let high_water = loaded.high_water.max(now).max(new.claims.issued_at);
                     dir.persist_successor(&new, &loaded.state, high_water, || {
                         self.checked_now(high_water)
@@ -1311,7 +1373,7 @@ impl PublisherTrustStore {
                 }
                 ApplyOutcome::Unchanged => {
                     self.sync_visible_delivery_record(
-                        &file,
+                        file,
                         &dir,
                         &loaded.state,
                         loaded.high_water,

@@ -133,22 +133,22 @@ active・非失効・自身の `[not_before, not_after)` 内であること。
 
 ### 永続化と時計の不確実性
 
-trust directory（既定 `<data_dir>/package-trust`）に `root.json` と
+Unix の trust directory（既定 `<data_dir>/package-trust`）に `root.json` と
 `state.json` を置く。`state.json` は署名済み state と時刻 high-water を持つ
 1 レコードで、private な一時ファイル→fsync→rename→ディレクトリ fsync により
 原子的に置換する（クラッシュ時は旧／新のどちらか、残った一時ファイルは無視）。
-保存アダプターは Unix のみ対応。作成時は 0700/0600。読込時に symlink・group/other
+Unix での作成時は 0700/0600。読込時に symlink・group/other
 アクセスを拒否する。Unix では実行ユーザー所有・通常ファイル・リンク数1を確認し、
 `O_NOFOLLOW` で開いた descriptor の属性も検査する。trust directory は
 相対成分・symlink を含まない絶対パスを指定する。祖先は root または実行ユーザー
 所有とし、他者が書ける祖先は sticky bit が必要。macOS では保存先・祖先の
 extended ACL も拒否する。Unix の root pin・state 適用・high-water 更新は
 同じ `write.lock` の `flock` でプロセス間も直列化する（このファイルは削除しない）。
-Windows を含む非 Unix では、owner／DACL／祖先の保護・プロセス間排他・耐久性のある
-原子的置換を保証できる保存アダプターが未実装のため、provision はディレクトリ作成前に
-拒否する。既存の root/state があっても読込・適用・admission を `Broken` で拒否し、
-status は `broken` を返す。未設定時は `no-root` のまま、既存の Agent 動作は維持する。
-手動 ACL 設定や管理操作の直列実行でこの制限を解除することはできない。
+Windows の管理 CLI は ProgramData の既知フォルダー配下の
+`Kanade\publisher-trust-delivery` に同じ形式を保存する。指定先の保護、
+プロセス間排他、昇格を要する確定操作は
+[Windows のローカル管理ストア](publisher-trust-delivery.md#windows-のローカル管理ストア)
+を参照。Windows の Agent／Backend 配送は無効のまま。
 各操作で毎回読み直し、pin 済み root で再検証するため、
 失効は再起動なしで反映される。破損・改ざん・別 root 署名のレコードは
 `Broken` として fail closed し、初期状態へ黙って戻さない。復旧は管理者が
