@@ -2,6 +2,7 @@
 """既存の focused e2e を実行し、空振りと CI の NATS ピンのずれを拒否する。"""
 
 import argparse
+from contextlib import nullcontext
 import ctypes
 from enum import Enum
 import json
@@ -19,6 +20,8 @@ import tempfile
 import time
 import urllib.request
 import zipfile
+
+import gate3_process_groups as groups
 
 ROOT = Path(__file__).resolve().parents[2]
 OFFLINE_MIRROR_TEST = "publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback"
@@ -149,12 +152,13 @@ def nats_platform():
     return f"{system}-{arch}"
 
 
-def download_nats(version, host, destination):
+def download_nats(version, host, destination, *, announce=True):
     archive = f"nats-server-v{version}-{host}"
     suffix = ".zip" if host.startswith("windows-") else ".tar.gz"
     url = f"https://github.com/nats-io/nats-server/releases/download/v{version}/{archive}{suffix}"
     bundle = destination.parent / ("nats" + suffix)
-    print(f"NATS 検証用ツールを取得: {url}", flush=True)
+    if announce:
+        print(f"NATS 検証用ツールを取得: {url}", flush=True)
     with urllib.request.urlopen(url, timeout=30) as response, bundle.open("wb") as out:
         shutil.copyfileobj(response, out)
     member = f"{archive}/{destination.name}"
@@ -259,13 +263,6 @@ class Gate3Failure(Exception):
         self.reason = reason
 
 
-def signal_group(pid, sig):
-    try:
-        os.killpg(pid, sig)
-    except ProcessLookupError:
-        pass
-
-
 def reap_adopted_children():
     # The normal echo job can leave the process group via the Agent's job
     # launcher. Linux reparents it here, not to init, if a test is interrupted.
@@ -284,14 +281,20 @@ def reap_adopted_children():
         time.sleep(0.01)
 
 
-def gate3_command(command, env, work, cancelled, seconds, *, canary=False):
+def gate3_command(command, env, work, cancelled, seconds, *, canary=False, registry=None):
     end = time.monotonic() + seconds
     with (work / "command.log").open("w+", encoding="utf-8", errors="replace") as log:
         if cancelled():
             raise Gate3Failure(Gate3Reason.INTERRUPTED)
+        options = dict(cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
-            child = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            if registry is None:
+                child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                         start_new_session=True, **options)
+            else:
+                child = groups.spawn(command, registry, **options)
+        except groups.CleanupError:
+            raise Gate3Failure(Gate3Reason.CLEANUP_FAILED) from None
         except OSError:
             raise Gate3Failure(Gate3Reason.SPAWN_FAILED) from None
         try:
@@ -308,15 +311,18 @@ def gate3_command(command, env, work, cancelled, seconds, *, canary=False):
                     continue
         finally:
             try:
-                signal_group(child.pid, signal.SIGTERM)
-                try:
-                    child.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    pass
-                signal_group(child.pid, signal.SIGKILL)
-                child.wait()
-                reap_adopted_children()
-            except (OSError, RuntimeError):
+                if registry is not None:
+                    groups.cleanup(registry / str(child.pid), child.poll)
+                else:
+                    groups.signal_group(child.pid, signal.SIGTERM)
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    groups.signal_group(child.pid, signal.SIGKILL)
+                    child.wait()
+                    reap_adopted_children()
+            except (OSError, RuntimeError, ValueError):
                 raise Gate3Failure(Gate3Reason.CLEANUP_FAILED) from None
         log.seek(0)
         if status:
@@ -396,12 +402,21 @@ def gate3_cases(path, accepted):
 
 
 def run_publisher_trust_gate3(record):
-    if sys.platform != "linux" or sys.version_info < (3, 11):
+    macos = sys.platform == "darwin"
+    arch = platform.machine()
+    if (sys.version_info < (3, 11) or sys.platform not in ("linux", "darwin")
+            or (macos and arch != "arm64")):
         raise Gate3Failure(Gate3Reason.UNSUPPORTED_HOST)
-    # PR_SET_CHILD_SUBREAPER; adopted grandchildren are only from this runner.
-    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
-        raise Gate3Failure(Gate3Reason.SUPERVISION_UNAVAILABLE)
+    if not macos:
+        # PR_SET_CHILD_SUBREAPER; adopted grandchildren are only from this runner.
+        if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+            raise Gate3Failure(Gate3Reason.SUPERVISION_UNAVAILABLE)
     record["stage"] = "identify_run"
+    os_version = platform.mac_ver()[0] if macos else platform.release()
+    if not (gate3_token(arch, r"[A-Za-z0-9_]{1,24}")
+            and gate3_token(os_version, r"[0-9][A-Za-z0-9.+_-]{0,127}")):
+        raise Gate3Failure(Gate3Reason.INVALID_VERSION)
+    record.update(os="macos" if macos else "linux", os_version=os_version, arch=arch)
     tested_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
                                          stderr=subprocess.PIPE, text=True).strip()
     head_sha = os.environ.get("GATE3_PR_HEAD_SHA")
@@ -416,7 +431,15 @@ def run_publisher_trust_gate3(record):
                   job_url=job_url if head_sha else None, run_attempt=attempt if head_sha else None)
     record["stage"] = "prepare_workspace"
     work_parent = os.environ.get("GATE3_WORK_PARENT")
-    parent = Path(work_parent).resolve(strict=True) if work_parent else None
+    registry = None
+    if macos:
+        if not work_parent:
+            raise Gate3Failure(Gate3Reason.SUPERVISION_UNAVAILABLE)
+        parent = groups.mac_work_parent(work_parent)
+        registry = parent / groups.REGISTRY
+        registry.mkdir(mode=0o700)
+    else:
+        parent = Path(work_parent).resolve(strict=True) if work_parent else None
     interrupted = False
 
     def on_signal(_number, _frame):
@@ -426,7 +449,11 @@ def run_publisher_trust_gate3(record):
     previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
     old_umask = os.umask(0o077)
     try:
-        with tempfile.TemporaryDirectory(prefix="gate3-", dir=parent) as directory:
+        # On macOS the independent cleanup owns the workspace. In particular,
+        # don't remove fixture paths if we could not drain a registered group.
+        workspace = nullcontext(parent) if macos else tempfile.TemporaryDirectory(
+            prefix="gate3-", dir=parent)
+        with workspace as directory:
             record["stage"] = "prepare_nats"
             version = nats_version()
             record["nats_version"] = version
@@ -441,12 +468,12 @@ def run_publisher_trust_gate3(record):
             if source:
                 shutil.copy2(Path(source).resolve(strict=True), binary)
             else:
-                download_nats(version, nats_platform(), binary)
+                download_nats(version, nats_platform(), binary, announce=False)
 
             def run_gate(stage, command, seconds):
                 record["stage"] = stage
                 return gate3_command(command, env, work, lambda: interrupted, seconds,
-                                     canary=stage == "canary")
+                                     canary=stage == "canary", registry=registry)
 
             banner = run_gate("check_nats_version", [str(binary), "--version"], 15)
             if banner.strip() != f"nats-server: v{version}":
@@ -500,6 +527,10 @@ def run_publisher_trust_gate3(record):
 
 
 def publisher_trust_gate3(evidence_path):
+    try:
+        evidence_path.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        return gate3_report_failure()
     record = {"stage": "startup", "passed": False, "cases": []}
     try:
         run_publisher_trust_gate3(record)
@@ -514,21 +545,50 @@ def publisher_trust_gate3(evidence_path):
         record["reason"] = Gate3Reason.OPERATION_FAILED.value
     else:
         record.update(stage="complete", passed=True)
+    draft = None
+    try:
+        serialized = json.dumps(record, indent=2) + "\n"
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                         prefix=".gate3-report-", dir=evidence_path.parent) as out:
+            draft = Path(out.name)
+            out.write(serialized)
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            # The summary is written before the artifact is committed; it
+            # must not announce success if the final replacement fails.
+            summary_record = {key: value for key, value in record.items() if key != "passed"}
+            with Path(summary).open("a", encoding="utf-8") as out:
+                out.write("### Publisher trust delivery — Gate 3\n\n"
+                          "Check the job result and published artifact for the final verdict.\n\n"
+                          "```json\n" + json.dumps(summary_record, indent=2) + "\n```\n")
+        os.replace(draft, evidence_path)
+    except (OSError, ValueError):
+        if draft is not None:
+            try:
+                draft.unlink(missing_ok=True)
+            except OSError:
+                pass  # The unpublished file is private and not an upload target.
+        return gate3_report_failure()
     if not record["passed"]:
         next_case = f" next_case={record['next_case']}" if "next_case" in record else ""
         print(f"Gate 3 failed: stage={record['stage']} reason={record['reason']}{next_case}",
               file=sys.stderr)
-    serialized = json.dumps(record, indent=2) + "\n"
-    try:
-        evidence_path.write_text(serialized, encoding="utf-8")
-        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-            with Path(summary).open("a", encoding="utf-8") as out:
-                out.write("### Publisher trust delivery — Linux Gate 3\n\n```json\n")
-                out.write(serialized + "```\n")
-    except (OSError, ValueError):
-        print("Gate 3 failed: stage=write_report reason=operation_failed", file=sys.stderr)
-        return 1
     return int(not record["passed"])
+
+
+def gate3_report_failure():
+    print("Gate 3 failed: stage=write_report reason=operation_failed", file=sys.stderr)
+    return 1
+
+
+def cleanup_publisher_trust_gate3():
+    try:
+        parent = groups.mac_work_parent(os.environ["GATE3_WORK_PARENT"])
+        groups.cleanup_workspace(parent)
+        shutil.rmtree(parent)
+    except (KeyError, OSError, RuntimeError, ValueError):
+        print("Gate 3 failed: stage=cleanup reason=cleanup_failed", file=sys.stderr)
+        return 1
+    return 0
 
 
 def cli(argv=None):
@@ -541,8 +601,12 @@ def cli(argv=None):
     mode.add_argument("--publisher-trust-mirror", action="store_true",
                       help="run Unix Backend mirror tests with the pinned nats-server on PATH")
     mode.add_argument("--publisher-trust-gate3", type=Path, metavar="EVIDENCE_JSON",
-                      help="run the Linux real-process delivery canary and write sanitized evidence")
+                      help="run the Linux or macOS arm64 delivery canary and write sanitized evidence")
+    mode.add_argument("--publisher-trust-gate3-cleanup", action="store_true",
+                      help="clean up the disposable macOS Gate 3 workspace")
     args = parser.parse_args(argv)
+    if args.publisher_trust_gate3_cleanup:
+        return cleanup_publisher_trust_gate3()
     if args.publisher_trust_gate3 is not None:
         return publisher_trust_gate3(args.publisher_trust_gate3)
     try:

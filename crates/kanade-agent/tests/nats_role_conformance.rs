@@ -66,7 +66,7 @@
 
 #[path = "common/mod.rs"]
 mod common;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "nats_role_conformance/publisher_trust_gate3.rs"]
 mod gate3;
 #[path = "nats_role_conformance/publisher_trust_agent.rs"]

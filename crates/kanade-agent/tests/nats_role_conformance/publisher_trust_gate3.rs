@@ -280,8 +280,104 @@ fn window_evidence(
     );
 }
 
+#[cfg(target_os = "macos")]
+fn exercise_protected_store(path: &Path, baseline: &State) {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let snapshot = || {
+        use kanade_shared::publisher_trust::SystemClock;
+        use std::sync::Arc;
+        PublisherTrustStore::open_for_publication(
+            path.to_path_buf(),
+            None,
+            Arc::new(SystemClock::default()),
+        )?
+        .publication_snapshot()
+    };
+    let healthy = || {
+        baseline.readback(path);
+        snapshot().unwrap();
+    };
+    let rejected = |check: &str| {
+        let status = PublisherTrustStore::open_system(path).status();
+        assert_eq!(status.health, "broken", "{check}");
+        assert!(status.state.is_none(), "{check}");
+        assert!(snapshot().is_err(), "{check}");
+    };
+    let mode =
+        |file: &Path, bits| fs::set_permissions(file, fs::Permissions::from_mode(bits)).unwrap();
+    let pin = path.join("root.json");
+    let ancestor = path.parent().unwrap();
+    healthy();
+
+    let chown = |uid: u32| {
+        assert!(
+            std::process::Command::new("/usr/bin/sudo")
+                .args(["-n", "/usr/sbin/chown", &uid.to_string()])
+                .arg(&pin)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let owner = pin.metadata().unwrap().uid();
+    assert_ne!(owner, 0, "run the canary as an unprivileged user");
+    chown(0);
+    assert_eq!(pin.metadata().unwrap().uid(), 0);
+    assert_eq!(pin.metadata().unwrap().mode() & 0o777, 0o600);
+    rejected("foreign owner");
+    chown(owner);
+    healthy();
+
+    mode(ancestor, 0o777);
+    rejected("non-sticky writable ancestor");
+    mode(ancestor, 0o700);
+    healthy();
+
+    mode(&pin, 0o644);
+    rejected("non-private mode");
+    mode(&pin, 0o600);
+    healthy();
+
+    let alternate = path.join("alternate-root");
+    fs::hard_link(&pin, &alternate).unwrap();
+    rejected("hard link");
+    fs::remove_file(&alternate).unwrap();
+    healthy();
+    fs::rename(&pin, &alternate).unwrap();
+    symlink(&alternate, &pin).unwrap();
+    rejected("symlink");
+    fs::remove_file(&pin).unwrap();
+    fs::rename(&alternate, &pin).unwrap();
+    healthy();
+
+    for (inode, permission) in [
+        (pin.as_path(), "everyone allow read"),
+        (path, "everyone allow list"),
+        (ancestor, "everyone allow list"),
+    ] {
+        let acl = |flag| {
+            assert!(
+                std::process::Command::new("/bin/chmod")
+                    .args([flag, permission])
+                    .arg(inode)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        let before = inode.metadata().unwrap().mode();
+        acl("+a");
+        assert_eq!(inode.metadata().unwrap().mode(), before);
+        rejected("extended ACL without mode drift");
+        acl("-a");
+        healthy();
+    }
+}
+
 #[tokio::test]
-#[ignore = "Linux Gate 3 only; run magi-e2e.py --publisher-trust-gate3"]
+#[ignore = "use magi-e2e.py --publisher-trust-gate3"]
 async fn delivery_canary() {
     assert!(
         std::env::var_os("KANADE_GATE3_CASES").is_some(),
@@ -332,6 +428,8 @@ async fn delivery_canary() {
         local.apply(&baseline.bytes).unwrap();
         baseline.readback(dir);
     }
+    #[cfg(target_os = "macos")]
+    exercise_protected_store(&source, &baseline);
     let pin = file_stamp(&saved.join("root.json"));
     let state_file = saved.join("state.json");
     let mut init = fleet.backend_command(&config);

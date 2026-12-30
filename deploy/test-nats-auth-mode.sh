@@ -50,6 +50,16 @@ run() { # env assignments...: validate then install; exit status is the script's
 	( env "$@" bash -c '
 		set -euo pipefail
 		umask 022
+		if [ "$(uname -s)" = Darwin ]; then
+			# The extracted Linux installer uses GNU mktemp without a template.
+			mktemp() {
+				if [ "$#" -eq 1 ] && [ "$1" = -d ]; then
+					command mktemp -d "${TMPDIR:-/tmp}/nats-auth-stage.XXXXXX"
+				else
+					command mktemp "$@"
+				fi
+			}
+		fi
 		bundle="$1"
 		eval "$(cat "$2")"
 		eval "$(cat "$3")"
