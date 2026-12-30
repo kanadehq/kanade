@@ -2189,6 +2189,35 @@ mod tests {
         );
     }
 
+    /// Walk `/connz` until the connection `cid` reports a subscription, and
+    /// return that walk (connections plus completeness) for the assertions.
+    ///
+    /// `Client::flush` in async-nats 0.50 only completes the local writer's
+    /// `poll_flush`; it neither sends PING nor waits for the broker to process
+    /// the preceding SUB. Over WebSocket (and the TLS proxy in front of it) the
+    /// broker can therefore be read before it has counted the subscription.
+    /// A request/reply round trip would synchronise too, but it would change
+    /// `in_msgs`/`out_msgs`, which the classification reads, so this polls the
+    /// monitor instead. Monitor errors fail immediately; at the deadline the
+    /// last walk is returned so the caller's own assertion reports it.
+    async fn connz_once_subscribed(
+        http: &MonitorClient,
+        base: &str,
+        cid: u64,
+    ) -> (Vec<ConnInfo>, bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (conns, complete, _) = fetch_walk(http, base).await.unwrap();
+            let subscribed = conns
+                .iter()
+                .any(|c| c.cid == cid && c.subscriptions.is_some_and(|n| n > 0));
+            if subscribed || tokio::time::Instant::now() >= deadline {
+                return (conns, complete);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn disposable_broker(
         extra: &str,
     ) -> (tokio::process::Child, tempfile::TempDir, u16, String) {
@@ -3030,13 +3059,18 @@ mod tests {
                 let sub = client.subscribe("audit.test").await.unwrap();
                 client.flush().await.unwrap();
                 let http: MonitorClient = Client::builder(TokioExecutor::new()).build_http();
-                let (conns, complete, _) = fetch_walk(&http, &base).await.unwrap();
+                let cid = client.server_info().client_id;
+                let (conns, complete) = connz_once_subscribed(&http, &base, cid).await;
                 let c = conns
                     .iter()
-                    .find(|c| c.cid == client.server_info().client_id)
-                    .unwrap();
+                    .find(|c| c.cid == cid)
+                    .unwrap_or_else(|| panic!("cid {cid} missing from /connz"));
                 assert_eq!(c.transport.as_deref(), Some("websocket"));
-                assert!(c.subscriptions.is_some_and(|n| n > 0));
+                assert!(
+                    c.subscriptions.is_some_and(|n| n > 0),
+                    "cid {cid} subscriptions: {:?}",
+                    c.subscriptions
+                );
                 assert_eq!(
                     classify_connection(c, &probe_holding(None), Evidence::UsersMode),
                     expected
@@ -3231,10 +3265,19 @@ mod tests {
             let sub = anonymous.subscribe("audit.test").await.unwrap();
             anonymous.flush().await.unwrap();
             let http: MonitorClient = Client::builder(TokioExecutor::new()).build_http();
-            let conns = fetch_all(&http, &base).await.unwrap();
-            let c = conns.iter().find(|c| c.transport.as_deref() == Some("websocket")).unwrap();
+            let cid = anonymous.server_info().client_id;
+            let (conns, _) = connz_once_subscribed(&http, &base, cid).await;
+            let c = conns
+                .iter()
+                .find(|c| c.cid == cid)
+                .unwrap_or_else(|| panic!("cid {cid} missing from /connz"));
+            assert_eq!(c.transport.as_deref(), Some("websocket"));
             assert_eq!(c.authorized_user.as_deref(), Some("guest"));
-            assert!(c.subscriptions.is_some_and(|n| n > 0));
+            assert!(
+                c.subscriptions.is_some_and(|n| n > 0),
+                "cid {cid} subscriptions: {:?}",
+                c.subscriptions
+            );
             // Activity does not override an identity supplied by the broker.
             assert_eq!(classify_connection(c, &probe_holding(None), Evidence::UsersMode), LABEL_UNKNOWN);
             drop(sub);
