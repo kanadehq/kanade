@@ -107,13 +107,9 @@ jobs:
       - name: Offline-boot integration tests
         run: cargo test -p kanade-agent --test offline_boot -- --ignored
 
-      - name: Protected Windows publisher trust storage
+      - name: Protected Windows publisher trust storage and CLI
         if: runner.os == 'Windows'
-        run: cargo test --locked -p kanade-shared --lib publisher_trust::windows_store::tests -- --include-ignored --skip process_helper
-
-      - name: Protected Windows publisher trust CLI
-        if: runner.os == 'Windows'
-        run: cargo test --locked -p kanade --test app_trust_cli -- --include-ignored --skip service_process
+        run: python scripts/ci/magi-e2e.py --windows-publisher-trust
 
       - name: Install agent admission coverage tools (Linux)
         if: runner.os == 'Linux'

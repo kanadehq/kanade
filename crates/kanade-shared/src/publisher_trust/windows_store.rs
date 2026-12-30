@@ -53,7 +53,10 @@ use windows::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED};
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
-use super::{ROOT_FILE, STATE_FILE, TrustError, storage, temp_name};
+use super::{
+    ARTIFACT_TRUST_DIR_ENV, ROOT_FILE, STATE_FILE, TrustError, artifact_publisher_trust_dir,
+    storage, temp_name,
+};
 
 const CHECK: FILE_ACCESS_RIGHTS = FILE_ACCESS_RIGHTS(READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0);
 const DIR_ACCESS: FILE_ACCESS_RIGHTS = FILE_ACCESS_RIGHTS(CHECK.0 | FILE_TRAVERSE.0);
@@ -93,8 +96,8 @@ impl Store {
     }
 
     fn exclusions(&self) -> Result<impl Fn(&Path) -> Result<(), TrustError>, TrustError> {
-        let artifact = std::env::var_os("KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR")
-            .map(|p| resolve_name(Path::new(&p)))
+        let artifact = artifact_publisher_trust_dir()
+            .map(|p| resolve_name(&p).map_err(|e| storage(ARTIFACT_TRUST_DIR_ENV, e)))
             .transpose()?;
         // Compare the normalized delivery handle name to the reserved namespace.
         // Readers of public trust records need no access to the private installer.
@@ -102,15 +105,18 @@ impl Store {
             .join("Kanade")
             .join("deploy");
         Ok(move |path: &Path| {
-            if beneath(path, &installer)
-                || beneath(&installer, path)
-                || artifact
-                    .as_ref()
-                    .is_some_and(|artifact| beneath(path, artifact) || beneath(artifact, path))
-            {
+            if beneath(path, &installer) || beneath(&installer, path) {
                 return Err(broken(
-                    "delivery storage must be separate from installer and artifact storage",
+                    "delivery storage must be separate from installer storage",
                 ));
+            }
+            if artifact
+                .as_ref()
+                .is_some_and(|artifact| beneath(path, artifact) || beneath(artifact, path))
+            {
+                return Err(broken(&format!(
+                    "delivery storage must be separate from {ARTIFACT_TRUST_DIR_ENV}"
+                )));
             }
             Ok(())
         })

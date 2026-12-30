@@ -107,6 +107,16 @@ const RECORD_SCHEMA: u32 = 1;
 const ROOT_FILE: &str = "root.json";
 const STATE_FILE: &str = "state.json";
 
+const ARTIFACT_TRUST_DIR_ENV: &str = "KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR";
+
+/// Artifact API trust directory setting. An empty value is equivalent to unset;
+/// callers validate any nonempty path at their storage boundary.
+pub fn artifact_publisher_trust_dir() -> Option<PathBuf> {
+    std::env::var_os(ARTIFACT_TRUST_DIR_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TrustError {
     #[error("malformed trust state: {0}")]

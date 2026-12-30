@@ -652,6 +652,20 @@ class E2eTests(unittest.TestCase):
                           subprocess.CompletedProcess([], 0, output(0, 0))):
             self.assertEqual(e2e.run(["cargo"], {}), 1)
 
+    def test_windows_trust_requires_both_elevated_harnesses(self):
+        for shared, cli, expected in (
+            (output(7, 7), output(2, 2), 0),
+            (output(0, 0), output(2, 2), 1),
+            (output(7, 7), output(2, 1, 1), 1),
+        ):
+            with self.subTest(shared=shared, cli=cli), \
+                    patch.object(e2e.os, "name", "nt"), \
+                    patch.object(e2e.subprocess, "run", side_effect=[
+                        subprocess.CompletedProcess([], 0, shared),
+                        subprocess.CompletedProcess([], 0, cli),
+                    ]):
+                self.assertEqual(e2e.windows_publisher_trust(), expected)
+
     def test_stage_filters_and_socket_opt_in(self):
         commands = list(e2e.commands())
         if e2e.os.name == "posix":

@@ -156,9 +156,12 @@ NTFS ホストで、昇格したシェルから以下を実行する。Windows I
 ケースとその子プロセスだけを除外する。試験は本番の既定先や鍵を使わない。
 
 ```sh
-cargo test --locked -p kanade-shared --lib publisher_trust::windows_store::tests -- --include-ignored --skip process_helper
-cargo test --locked -p kanade --test app_trust_cli -- --include-ignored --skip service_process
+python scripts/ci/magi-e2e.py --windows-publisher-trust
 ```
+
+このモードでは昇格が必要なケースだけを実行し、各 harness の成功件数が正の値で、
+実行件数と一致し、ignored が 0 件であることを確認する。非昇格の試験は通常の CI
+と `magi-e2e` の CLI 検証（CLI のみ）で別に実行する。
 
 ## 管理者の入力とミラー
 
@@ -299,6 +302,18 @@ CI の対象だが、この集中検証では実行していない。これら�
 | 4: rotation と失効 | 新旧鍵の重複 → 確定確認 → 旧鍵失効 → 再接続・再起動。失効取消し候補を投入。 | 既存のローカル認可 fixture で重複期間・失効後の拒否を確認し、累積失効を保持。オフラインの未反映を成功に数えず、heartbeat 一回分を保証にしない。root pin と typed の状態は不変。 |
 | 4: root 交代 | 旧 CAS を実 broker で確定させ、応答喪失中に管理切替を試みる。旧 writer 遮断・独立読み戻し後、残存 `current` とキー削除のみを負例として試す。新 pin と基準を準備した A/B と旧 pin の C を使う。 | CAS 未解決なら切替不可。旧値残存・キー削除だけでは配送は進まず、新ストリームへの明示初期化と、その後の通常 CAS を起点とする共通の 120 秒以内に A/B の耐久確定を確認する。C は未切替。A/B のオフライン再起動後も観測済み下限と累積失効を維持し、旧 root 署名・下位 sequence・失効欠落を拒否する。 |
 | 後続: Windows | 実 NTFS における保護ハンドル検査、CLI 排他、耐久性、再起動と共有違反試験。 | 上記 Windows 条件を満たすまでは取得・書込とも無効。Unix 合格を代用しない。 |
+
+### Windows ローカル保存の受入記録
+
+| 対象 | 確認結果（`0225e625`） |
+| --- | --- |
+| 固定ローカル NTFS の保存境界と管理 CLI | [Windows Integration](https://github.com/kanadehq/kanade/actions/runs/52760431434/job/163326232055) で保存境界 10 件、CLI 4 件が合格、両方とも ignored 0 件。昇格が必要な保護・競合・プロセス終了前後の読み戻しを含む。 |
+| Unix の共有 trust・認可と管理 CLI | [Linux CI](https://github.com/kanadehq/kanade/actions/runs/52760431528/job/163299497895) と [macOS CI](https://github.com/kanadehq/kanade/actions/runs/52760431528/job/163299498202) が合格。両方で `publisher_trust::tests`、`package_admission::tests` と CLI の `provision_apply_status_and_rollback_refusal` の成功を確認。 |
+| Windows の隔離 installer ストア | [Windows CI](https://github.com/kanadehq/kanade/actions/runs/52760431528/job/163299498127) で `trust_pin_revocation_and_anti_rollback_survive_reopen` が合格。 |
+
+この記録は対象コミットの試験結果であり、後続コミットの合格を意味しない。
+電源断、固定ローカル NTFS 以外の実ボリューム、Windows の Agent／Backend 配送は未試験。
+プロセス強制終了の結果を電源断耐久性の証拠には使わない。
 
 ### Gate 3 の使い捨て検証
 

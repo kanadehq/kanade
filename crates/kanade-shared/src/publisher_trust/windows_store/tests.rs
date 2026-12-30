@@ -537,6 +537,32 @@ fn process_termination_before_and_after_rename_leaves_complete_records() {
 }
 
 #[test]
+fn artifact_setting_empty_invalid_and_overlap() {
+    let dir = Store::new(None)
+        .unwrap()
+        .program_data
+        .join(format!("kanade-trust-test-{}", uuid::Uuid::new_v4()));
+    for (case, value) in [
+        ("empty", OsStr::new("")),
+        ("invalid", OsStr::new("relative-artifact-directory")),
+        ("overlap", dir.as_os_str()),
+    ] {
+        let output = helper(&dir)
+            .env("KANADE_TEST_TRUST_ARTIFACT_CASE", case)
+            .env(ARTIFACT_TRUST_DIR_ENV, value)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{case}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!dir.exists());
+    }
+}
+
+#[test]
 #[ignore = "requires elevated Windows on real local NTFS"]
 fn artifact_alias_created_during_lock_acquisition_blocks_writer() {
     let f = Fixture::new();
@@ -606,6 +632,28 @@ impl Drop for ChildGuard {
 #[ignore = "child of the Windows trust store process tests"]
 fn process_helper() {
     let path = std::env::var_os("KANADE_TEST_TRUST_PATH").expect("missing parent test fixture");
+    if let Ok(case) = std::env::var("KANADE_TEST_TRUST_ARTIFACT_CASE") {
+        let s = store(Path::new(&path), BASE);
+        if case == "empty" {
+            assert_eq!(s.load_root().unwrap_err(), TrustError::NoRoot);
+            assert_eq!(s.status().health, "no-root");
+        } else {
+            let error = s
+                .provision_root(&TrustRoot::from_signing_key(&root()).to_root_json())
+                .unwrap_err()
+                .to_string();
+            let reason = match case.as_str() {
+                "invalid" => "must be absolute",
+                "overlap" => "must be separate",
+                _ => panic!("unexpected artifact case"),
+            };
+            assert!(
+                error.contains(ARTIFACT_TRUST_DIR_ENV) && error.contains(reason),
+                "{error}"
+            );
+        }
+        return;
+    }
     if let Ok(expected) = std::env::var("KANADE_TEST_TRUST_READ") {
         let (sequence, high_water) = expected.split_once(':').unwrap();
         let s = store(Path::new(&path), BASE + 3601);

@@ -2852,11 +2852,10 @@ SemVer 構文検証は `semver` クレートを使用する。`ArtifactError` �
 
 #### 2.13.4.3 署名付きマニフェスト (`package.manifest.json`)
 
-stage 2b の publisher trust 永続化は Unix のみ対応する。Windows を含む非 Unix は
-owner／DACL／祖先の保護・プロセス間排他・耐久性のある原子的置換の実装待ちであり、
-root provisioning は保存先作成前に拒否し、既存 trust の読込・state 更新・新規 package
-admission も fail closed とする。手動 ACL 設定や管理操作の直列化では有効化できない。
-未設定の Agent の既存処理は継続する。詳細と管理手順は `docs/package-manifest.md`。
+Stage 2b の publisher trust は Unix と Windows でローカルに永続化できる。
+Windows の管理 CLI は、保護されたローカル NTFS ストアで root の登録、trust の読込、
+state の更新を行う。Windows の Agent／Backend 配送は無効のままで、
+未設定の Agent の既存処理は継続する。詳細と管理手順は [package-manifest.md](package-manifest.md)。
 
 成果物の配布時には、バイナリ本体と対になる署名付きメタデータマニフェストを Object Store に併せて格納する。
 

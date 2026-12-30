@@ -93,6 +93,20 @@ def commands():
     yield cli
 
 
+def windows_publisher_trust():
+    if os.name != "nt":
+        raise ValueError("Windows publisher trust storage requires an elevated Windows runner")
+    for args, helper in (
+        (["-p", "kanade-shared", "--lib", "publisher_trust::windows_store::tests"], "process_helper"),
+        (["-p", "kanade", "--test", "app_trust_cli"], "service_process"),
+    ):
+        command = ["cargo", "test", "--locked", *args, "--", "--ignored", "--skip", helper]
+        result = run(command, os.environ.copy())
+        if result:
+            return result
+    return 0
+
+
 def executed_tests(output):
     # Cargo が複数の harness を起動する場合も、実行件数と結果を突き合わせる。
     output = re.sub(r"\x1b\[[0-9;]*m", "", output)
@@ -777,6 +791,8 @@ def cli(argv=None):
     sys.stderr.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--windows-publisher-trust", action="store_true",
+                      help="run elevated Windows NTFS and CLI tests without NATS")
     mode.add_argument("--publisher-trust-mirror", action="store_true",
                       help="run Unix Backend mirror tests with the pinned nats-server on PATH")
     mode.add_argument("--publisher-trust-gate3", type=Path, metavar="EVIDENCE_JSON",
@@ -797,6 +813,8 @@ def cli(argv=None):
     if args.publisher_trust_gate4_switchover is not None:
         return publisher_trust_gate4_switchover(args.publisher_trust_gate4_switchover)
     try:
+        if args.windows_publisher_trust:
+            return windows_publisher_trust()
         return main(mirror_only=args.publisher_trust_mirror)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError,
             tarfile.TarError, zipfile.BadZipFile) as error:
