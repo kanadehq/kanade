@@ -2,7 +2,9 @@
 //! `VerifiedTypedEnvelope` alone is not an input: its fields are public and it
 //! does not retain the verified recipient. Verify here against the local PC.
 
-use chrono::{DateTime, Utc};
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
 use kanade_shared::deploy_plan::{AuthorizedDeployment, DeployRefusal, evaluate};
 use kanade_shared::signing::{KeyRing, SigHeaders, fingerprint};
 use kanade_shared::typed_operation::{DeployCliSpec, TypedOperation, parse_typed_timeout};
@@ -47,6 +49,7 @@ pub(crate) struct BoundCli {
     operation: TypedOperation,
     start_deadline: DateTime<Utc>,
     plan_expires_at: i64,
+    checked_at: DateTime<Utc>,
 }
 
 impl BoundCli {
@@ -65,8 +68,11 @@ impl BoundCli {
         self.start_deadline
     }
 
-    pub(crate) fn plan_expired(&self, now: DateTime<Utc>) -> bool {
-        now.timestamp() >= self.plan_expires_at
+    pub(crate) fn plan_expired(&self, now: DateTime<Utc>, elapsed: Duration) -> bool {
+        TimeDelta::from_std(elapsed)
+            .ok()
+            .and_then(|elapsed| self.checked_at.checked_add_signed(elapsed))
+            .is_none_or(|projected| now.max(projected).timestamp() >= self.plan_expires_at)
     }
 }
 
@@ -134,6 +140,7 @@ impl SignedDeployment<'_> {
             operation: command.operation,
             start_deadline: verified.start_deadline,
             plan_expires_at: plan.expires_at,
+            checked_at: now,
         })
     }
 }
@@ -141,7 +148,6 @@ impl SignedDeployment<'_> {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use chrono::TimeDelta;
     use kanade_shared::artifact::{
         ArtifactIdentity, ArtifactIntegrity, ArtifactRole, ArtifactSha256, DistroAbi,
         PackageFormat, TargetArch, TargetOs,
@@ -337,7 +343,6 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{Evidence, PC, cli_operation};
     use super::*;
-    use chrono::TimeDelta;
     use kanade_shared::artifact::ArtifactSha256;
     use kanade_shared::signing::{KeyPolicy, Signer, generate_keypair};
     use serde_json::{Value, json};
@@ -452,6 +457,20 @@ mod tests {
             evidence.signed().verify(now()).unwrap_err(),
             BindingError::Authorization
         );
+    }
+
+    #[test]
+    fn plan_expiry_cannot_be_extended_by_rewinding_the_wall_clock() {
+        let start = now() + TimeDelta::milliseconds(250);
+        let expires_at = now().timestamp() + 10;
+        let evidence = Evidence::with_plan_expiry(cli_operation(), start, expires_at);
+        let bound = evidence.signed().verify(start).unwrap();
+        let rewound = now() + TimeDelta::seconds(9);
+        assert!(!bound.plan_expired(rewound, Duration::from_millis(9_749)));
+        assert!(bound.plan_expired(rewound, Duration::from_millis(9_750)));
+        assert!(bound.plan_expired(rewound, Duration::from_secs(11)));
+        let wall_expiry = now() + TimeDelta::seconds(10);
+        assert!(bound.plan_expired(wall_expiry, Duration::from_secs(9)));
     }
 
     #[test]

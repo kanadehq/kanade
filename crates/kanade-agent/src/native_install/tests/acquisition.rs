@@ -309,28 +309,34 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
     let owner = Owner::current();
     let deploy = Dir::open_absolute(&fx.roots.deploy_dir, None, owner).unwrap();
 
-    for (expected, during_trust) in [
-        ("cancelled", false),
-        ("start_deadline_passed", false),
-        ("package_timeout", false),
-        ("cancelled", true),
-        ("start_deadline_passed", true),
-        ("package_timeout", true),
-        ("approval_refused", true),
+    for (expected, during_trust, rewind) in [
+        ("cancelled", false, false),
+        ("start_deadline_passed", false, false),
+        ("package_timeout", false, false),
+        ("cancelled", true, false),
+        ("start_deadline_passed", true, false),
+        ("package_timeout", true, false),
+        ("approval_refused", true, false),
+        ("approval_refused", false, true),
     ] {
         let (stop, cancelled) = tokio::sync::oneshot::channel();
-        let wall_offset = Arc::new(AtomicU64::new(0));
-        let trigger_wall = wall_offset.clone();
+        let clock = Arc::new(TransferClock::default());
+        let store = PublisherTrustStore::open(fx.base.join("trust"), clock.clone());
+        let trigger_clock = clock.clone();
         let trigger: Hook = Box::new(move || {
             if expected == "cancelled" {
                 stop.send(()).unwrap();
-            } else if expected == "approval_refused" {
-                trigger_wall.store(1, Ordering::SeqCst);
+            } else if expected == "approval_refused" && !rewind {
+                trigger_clock.wall_offset.store(10, Ordering::SeqCst);
             } else {
-                let elapsed = Duration::from_secs(if expected == "start_deadline_passed" {
-                    121
-                } else {
-                    300
+                let elapsed = Duration::from_secs(match expected {
+                    "approval_refused" => {
+                        trigger_clock.wall_offset.store(9, Ordering::SeqCst);
+                        trigger_clock.elapsed.store(11, Ordering::SeqCst);
+                        11
+                    }
+                    "start_deadline_passed" => 121,
+                    _ => 300,
                 });
                 let advance = tokio::time::advance(elapsed);
                 // The clock moves on the first poll, before advance yields.
@@ -339,11 +345,13 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
             }
         });
         let trigger = Cell::new(Some(trigger));
-        let clock = Arc::new(TransferClock::default());
-        let store = PublisherTrustStore::open(fx.base.join("trust"), clock.clone());
+        let source = Publication::new(&pkg);
+        if rewind {
+            *source.hook.lock().unwrap() = trigger.take();
+        }
         let wall_reads = Cell::new(0);
         let plan_expiry = if expected == "approval_refused" {
-            1
+            10
         } else {
             240
         };
@@ -354,7 +362,7 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
                 .with_clock(Box::new(Clock));
         let result = acquire::run(
             &evidence.signed(),
-            &Publication::new(&pkg),
+            &source,
             Local {
                 stage_dir: &fx.base.join("incoming"),
                 store: &store,
@@ -371,7 +379,7 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
             || {
                 let read = wall_reads.get();
                 wall_reads.set(read + 1);
-                if read == 2 {
+                if read == 2 && !rewind {
                     assert!(
                         FileLock::acquire(&deploy, LOCK_NAME, owner, Duration::ZERO)
                             .unwrap()
@@ -387,14 +395,14 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
                         }
                     }
                 }
-                now() + chrono::TimeDelta::seconds(wall_offset.load(Ordering::SeqCst) as i64)
+                now() + chrono::TimeDelta::seconds(clock.wall_offset.load(Ordering::SeqCst) as i64)
             },
         )
         .await;
         assert_eq!(
             result.unwrap_err(),
             expected,
-            "during trust: {during_trust}"
+            "during trust: {during_trust}, rewind: {rewind}"
         );
         assert_eq!(fx.snapshot(), before);
         assert_eq!(std::fs::read(&journal).unwrap(), interrupted);

@@ -67,8 +67,7 @@ pub(super) async fn run(
             .begin_acquisition()
             .map_err(|e| InstallError::ManagedTrust(e.into()).code())?;
 
-        // Keep both deadlines anchored to the first verification, so a
-        // correction to the wall clock cannot extend the signed start window.
+        // Anchor the start window and acquisition budget to the first check.
         let start_window = (bound.start_deadline() - checked_at)
             .to_std()
             .map_err(|_| InstallError::StartDeadline.code())?;
@@ -100,12 +99,13 @@ pub(super) async fn run(
             if monotonic >= end {
                 return Err(InstallError::AcquisitionTimeout);
             }
-            if monotonic - started > start_window
+            let elapsed = monotonic - started;
+            if elapsed > start_window
                 || kanade_shared::wire::start_deadline_passed(bound.start_deadline(), current)
             {
                 return Err(InstallError::StartDeadline);
             }
-            if bound.plan_expired(current) {
+            if bound.plan_expired(current, elapsed) {
                 return Err(InstallError::Approval(
                     binding::BindingError::Expired.code().into(),
                 ));
