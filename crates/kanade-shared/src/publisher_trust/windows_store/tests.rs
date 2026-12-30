@@ -217,6 +217,73 @@ fn native_relative_replace_and_handle_checks_on_ntfs() {
 
 #[test]
 #[ignore = "requires elevated Windows on real local NTFS"]
+fn delivery_reads_do_not_open_the_private_installer_directory() {
+    let fixture = Fixture::new();
+    let parent = Store::new(Some(fixture.0.clone()))
+        .unwrap()
+        .directory(false)
+        .unwrap()
+        .unwrap();
+    let kanade = parent
+        .child(OsStr::new("Kanade"), true, false, &|_| Ok(()))
+        .unwrap()
+        .unwrap();
+    let delivery = fixture.0.join("Kanade").join("publisher-trust-delivery");
+    let deploy = fixture.0.join("Kanade").join("deploy");
+    let open = |path| {
+        let mut driver = Store::new(Some(path)).unwrap();
+        driver.program_data = fixture.0.clone();
+        PublisherTrustStore::with_storage(
+            StoreStorage::WindowsDelivery(Box::new(driver)),
+            Arc::new(Clock(BASE)),
+        )
+    };
+    let s = open(delivery.clone());
+    s.provision_root(&TrustRoot::from_signing_key(&root()).to_root_json())
+        .unwrap();
+    s.apply(&signed(1, false)).unwrap();
+    drop(s);
+
+    // An exclusive handle makes deploy inaccessible to a second directory
+    // open, independent of the elevated test runner's token.
+    let descriptor = creation_descriptor(Area::Lock).unwrap();
+    let private = open_relative(
+        &kanade.file,
+        OsStr::new("deploy"),
+        DIR_ACCESS,
+        FILE_SHARE_MODE(0),
+        FILE_CREATE,
+        FILE_DIRECTORY_FILE,
+        Some(&descriptor),
+    )
+    .unwrap();
+    let blocked = open_relative(
+        &kanade.file,
+        OsStr::new("deploy"),
+        DIR_ACCESS,
+        PIN_SHARE,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE,
+        None,
+    )
+    .unwrap_err();
+    assert!(is_error(&blocked, ERROR_SHARING_VIOLATION.0));
+
+    let s = open(delivery);
+    assert_eq!(s.status().health, "ok");
+    assert!(
+        s.authorize(publisher().trusted_key().key_id().as_str())
+            .is_ok()
+    );
+    drop(private);
+    assert!(
+        matches!(open(deploy).load_root(), Err(TrustError::Broken(message))
+        if message.contains("separate from installer"))
+    );
+}
+
+#[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
 fn sharing_contention_is_bounded_and_preserves_the_record() {
     let f = Fixture::new();
     let old = f.read(1, BASE);

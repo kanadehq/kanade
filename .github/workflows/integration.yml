@@ -107,6 +107,14 @@ jobs:
       - name: Offline-boot integration tests
         run: cargo test -p kanade-agent --test offline_boot -- --ignored
 
+      - name: Protected Windows publisher trust storage
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p kanade-shared --lib publisher_trust::windows_store::tests -- --include-ignored --skip process_helper
+
+      - name: Protected Windows publisher trust CLI
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p kanade --test app_trust_cli -- --include-ignored --skip service_process
+
       - name: Install agent admission coverage tools (Linux)
         if: runner.os == 'Linux'
         run: rustup component add llvm-tools-preview

@@ -96,7 +96,11 @@ impl Store {
         let artifact = std::env::var_os("KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR")
             .map(|p| resolve_name(Path::new(&p)))
             .transpose()?;
-        let installer = resolve_installer(&self.program_data)?;
+        // Compare the normalized delivery handle name to the reserved namespace.
+        // Readers of public trust records need no access to the private installer.
+        let installer = resolve_name(&self.program_data)?
+            .join("Kanade")
+            .join("deploy");
         Ok(move |path: &Path| {
             if beneath(path, &installer)
                 || beneath(&installer, path)
@@ -825,57 +829,17 @@ fn final_path(file: &File) -> Result<PathBuf, TrustError> {
     }
 }
 
-fn resolve_installer(program_data: &Path) -> Result<PathBuf, TrustError> {
-    let (parent, names) = resolve_directory_prefix(program_data)?;
-    let mut remaining = names
-        .into_iter()
-        .chain([OsStr::new("Kanade"), OsStr::new("deploy")]);
-    // These directories are only used to exclude a namespace, not as trust
-    // inputs. Do not impose the delivery store's ACL on the installer.
-    let mut opened = None;
-    while let Some(name) = remaining.next() {
-        let file = opened.as_ref().unwrap_or(&parent.file);
-        match open_relative(
-            file,
-            name,
-            DIR_ACCESS,
-            PIN_SHARE,
-            FILE_OPEN,
-            FILE_DIRECTORY_FILE,
-            None,
-        ) {
-            Ok(next) => {
-                kind(&next, Area::Ancestor)?;
-                opened = Some(next);
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut path = final_path(file)?.join(name);
-                path.extend(remaining);
-                return Ok(path);
-            }
-            Err(e) => return Err(storage("resolve excluded installer directory", e)),
-        }
-    }
-    final_path(opened.as_ref().unwrap_or(&parent.file))
-}
-
-fn resolve_directory_prefix(path: &Path) -> Result<(Arc<Directory>, Vec<&OsStr>), TrustError> {
-    let (mut dir, mut parts) = Volume::walk_start(path)?;
+fn resolve_name(path: &Path) -> Result<PathBuf, TrustError> {
+    let (mut dir, parts) = Volume::walk_start(path)?;
     for (i, name) in parts.iter().enumerate() {
         let Some(next) = dir.child(name, false, false, &|_| Ok(()))? else {
-            parts.drain(..i);
-            return Ok((dir, parts));
+            let mut path = final_path(&dir.file)?;
+            path.extend(&parts[i..]);
+            return Ok(path);
         };
         dir = next;
     }
-    Ok((dir, Vec::new()))
-}
-
-fn resolve_name(path: &Path) -> Result<PathBuf, TrustError> {
-    let (dir, remainder) = resolve_directory_prefix(path)?;
-    let mut path = final_path(&dir.file)?;
-    path.extend(remainder);
-    Ok(path)
+    final_path(&dir.file)
 }
 
 fn beneath(child: &Path, parent: &Path) -> bool {

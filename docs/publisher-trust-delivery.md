@@ -124,8 +124,10 @@ reparse 非追従で開く。所有者、DACL、および通常ファイルの�
 SYSTEM と Administrators のみが書ける。既存の不適合な所有者・DACL やファイルは
 自動修復しない。CLI と長寿命の同期呼び出し元は、同じ `write.lock` の
 `LockFileEx` で現在値の再読込と保存を直列化する。既存のディレクトリを保持する
-プロセスでも、ロック取得後に除外先の実体を再解決し、分離を確認できなければ
-読み書きに進まない。ロックファイルは SYSTEM と Administrators 専用で、置換も削除もしない。
+プロセスでも、ロック取得後に分離を再確認し、確認できなければ読み書きに進まない。
+installer との分離は ProgramData と配送先のハンドルから得た正規名で確認するため、
+公開 trust の読取に非公開 `Kanade\deploy` へのアクセス権は不要。
+ロックファイルは SYSTEM と Administrators 専用で、置換も削除もしない。
 
 保存は同じディレクトリの新規保護ファイルを完全に書き、`FlushFileBuffers` 相当で
 同期してから、旧名を削除せずに、親ハンドル相対の単一 NTFS rename を行う。
@@ -147,7 +149,9 @@ Unix の親ディレクトリ `fsync` と同じメタデータ契約や、デバ
 電源断試験ではない。異常終了で残った一時ファイルは信頼入力として読まない。
 
 Windows の Agent／Backend 配送は opt-in でも無効のまま。使い捨ての固定ローカル
-NTFS ホストで、昇格したシェルから以下を実行する。試験は本番の既定先や鍵を使わない。
+NTFS ホストで、昇格したシェルから以下を実行する。Windows Integration ジョブも
+同じ試験を実行する。昇格を前提としない `magi-e2e` の CLI 検証では、昇格が必要な
+ケースとその子プロセスだけを除外する。試験は本番の既定先や鍵を使わない。
 
 ```sh
 cargo test --locked -p kanade-shared --lib publisher_trust::windows_store::tests -- --include-ignored --skip process_helper

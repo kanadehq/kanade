@@ -84,8 +84,13 @@ def commands():
     yield ["cargo", "test", "-p", "kanade-client", "--lib", "--", "startup::", "session::", "macos_storage::", "macos_lifecycle::"]
     yield ["cargo", "test", "-p", "kanade-agent", "--bins", "--", "typed"]
     yield ["cargo", "test", "-p", "kanade", "--bins", "--", "typed"]
-    yield ["cargo", "test", "-p", "kanade", "--test", "app_manifest_cli",
+    cli = ["cargo", "test", "-p", "kanade", "--test", "app_manifest_cli",
            "--test", "app_trust_cli"]
+    if os.name == "nt":
+        # Elevated NTFS cases run separately in the Windows integration job.
+        cli.extend(["--", "--skip", "ntfs_contention::",
+                    "--skip", "provision_apply_status_and_rollback_refusal"])
+    yield cli
 
 
 def executed_tests(output):
