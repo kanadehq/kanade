@@ -316,11 +316,16 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
         ("cancelled", true),
         ("start_deadline_passed", true),
         ("package_timeout", true),
+        ("approval_refused", true),
     ] {
         let (stop, cancelled) = tokio::sync::oneshot::channel();
+        let wall_offset = Arc::new(AtomicU64::new(0));
+        let trigger_wall = wall_offset.clone();
         let trigger: Hook = Box::new(move || {
             if expected == "cancelled" {
                 stop.send(()).unwrap();
+            } else if expected == "approval_refused" {
+                trigger_wall.store(1, Ordering::SeqCst);
             } else {
                 let elapsed = Duration::from_secs(if expected == "start_deadline_passed" {
                     121
@@ -337,7 +342,13 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
         let clock = Arc::new(TransferClock::default());
         let store = PublisherTrustStore::open(fx.base.join("trust"), clock.clone());
         let wall_reads = Cell::new(0);
-        let evidence = Evidence::new(pkg.op.clone(), now());
+        let plan_expiry = if expected == "approval_refused" {
+            1
+        } else {
+            240
+        };
+        let evidence =
+            Evidence::with_plan_expiry(pkg.op.clone(), now(), now().timestamp() + plan_expiry);
         let inst =
             Installer::for_target(fx.roots.clone(), Box::new(Shared(fx.probe.clone())), target)
                 .with_clock(Box::new(Clock));
@@ -350,7 +361,13 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
                 installer: &inst,
                 host: &fx.host,
             },
-            async { cancelled.await.unwrap() },
+            async {
+                if cancelled.await.is_err() {
+                    // Dropping a sender that never requested cancellation
+                    // must not make this future ready.
+                    pending::<()>().await;
+                }
+            },
             || {
                 let read = wall_reads.get();
                 wall_reads.set(read + 1);
@@ -370,7 +387,7 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
                         }
                     }
                 }
-                now()
+                now() + chrono::TimeDelta::seconds(wall_offset.load(Ordering::SeqCst) as i64)
             },
         )
         .await;
@@ -382,4 +399,47 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
         assert_eq!(fx.snapshot(), before);
         assert_eq!(std::fs::read(&journal).unwrap(), interrupted);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn handoff_leaves_the_runtime_worker_available() {
+    let install = tokio::spawn(async {
+        let fx = Fx::new();
+        let target = acquire::host_target().unwrap();
+        let pkg = package(&fx, target, "1.0.0");
+        let stage = fx.base.join("incoming");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let evidence = Evidence::new(pkg.op.clone(), now());
+        let inst =
+            Installer::for_target(fx.roots.clone(), Box::new(Shared(fx.probe.clone())), target)
+                .with_clock(Box::new(Clock));
+        let reads = Cell::new(0);
+        let result = acquire::run(
+            &evidence.signed(),
+            &Publication::new(&pkg),
+            Local {
+                stage_dir: &stage,
+                store: &fx.store,
+                installer: &inst,
+                host: &fx.host,
+            },
+            pending(),
+            move || {
+                let read = reads.get();
+                reads.set(read + 1);
+                if read == 2 {
+                    let (send, recv) = std::sync::mpsc::channel();
+                    tokio::spawn(async move { send.send(()).unwrap() });
+                    recv.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                now()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.outcome, InstallOutcome::Installed);
+        assert_eq!(fx.exe().unwrap(), pkg.binary);
+    });
+    install.await.unwrap();
 }

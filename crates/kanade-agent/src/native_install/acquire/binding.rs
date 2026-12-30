@@ -46,6 +46,7 @@ impl BindingError {
 pub(crate) struct BoundCli {
     operation: TypedOperation,
     start_deadline: DateTime<Utc>,
+    plan_expires_at: i64,
 }
 
 impl BoundCli {
@@ -62,6 +63,10 @@ impl BoundCli {
 
     pub(crate) fn start_deadline(&self) -> DateTime<Utc> {
         self.start_deadline
+    }
+
+    pub(crate) fn plan_expired(&self, now: DateTime<Utc>) -> bool {
+        now.timestamp() >= self.plan_expires_at
     }
 }
 
@@ -128,6 +133,7 @@ impl SignedDeployment<'_> {
         Ok(BoundCli {
             operation: command.operation,
             start_deadline: verified.start_deadline,
+            plan_expires_at: plan.expires_at,
         })
     }
 }
@@ -189,6 +195,14 @@ pub(crate) mod test_support {
 
     impl Evidence {
         pub(crate) fn new(operation: TypedOperation, now: DateTime<Utc>) -> Self {
+            Self::with_plan_expiry(operation, now, now.timestamp() + 240)
+        }
+
+        pub(crate) fn with_plan_expiry(
+            operation: TypedOperation,
+            now: DateTime<Utc>,
+            expires_at: i64,
+        ) -> Self {
             let signer = Signer::new(generate_keypair().unwrap(), "backend");
             let mut ring = KeyRing::new();
             ring.insert(
@@ -223,7 +237,7 @@ pub(crate) mod test_support {
                 operation,
                 targets: vec![PC.into()],
                 not_before: now.timestamp() - 1,
-                expires_at: now.timestamp() + 240,
+                expires_at,
                 execution_policy: ExecutionPolicy::SingleUsePerTarget,
             };
             let digest = content.digest();

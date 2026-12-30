@@ -85,35 +85,54 @@ pub(super) async fn run(
             artifact_bytes: &archive,
             host: local.host,
         };
-        local
-            .installer
-            .install_acquired(&trust, &inputs, signed.approval, signed.exec, |check| {
-                let current = now();
-                let verified = (check == HandoffCheck::BeforeTrust).then(|| signed.verify(current));
-                // The installer calls the guard synchronously, including
-                // after the final trust read. Poll once without waiting.
-                if cancel
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_ready()
-                {
-                    return Err(InstallError::AcquisitionCancelled);
-                }
-                let monotonic = tokio::time::Instant::now();
-                if monotonic >= end {
-                    return Err(InstallError::AcquisitionTimeout);
-                }
-                if monotonic - started > start_window
-                    || kanade_shared::wire::start_deadline_passed(bound.start_deadline(), current)
-                {
-                    return Err(InstallError::StartDeadline);
-                }
-                if let Some(result) = verified {
-                    result.map_err(|e| InstallError::Approval(e.code().into()))?;
-                }
-                Ok(())
-            })
-            .map_err(|e| e.code())
+        let guard = |check| {
+            let current = now();
+            let verified = (check == HandoffCheck::BeforeTrust).then(|| signed.verify(current));
+            // Poll once without waiting, including after the final trust read.
+            if cancel
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+            {
+                return Err(InstallError::AcquisitionCancelled);
+            }
+            let monotonic = tokio::time::Instant::now();
+            if monotonic >= end {
+                return Err(InstallError::AcquisitionTimeout);
+            }
+            if monotonic - started > start_window
+                || kanade_shared::wire::start_deadline_passed(bound.start_deadline(), current)
+            {
+                return Err(InstallError::StartDeadline);
+            }
+            if bound.plan_expired(current) {
+                return Err(InstallError::Approval(
+                    binding::BindingError::Expired.code().into(),
+                ));
+            }
+            if let Some(result) = verified {
+                result.map_err(|e| InstallError::Approval(e.code().into()))?;
+            }
+            Ok(())
+        };
+        let handoff = || {
+            local
+                .installer
+                .install_acquired(&trust, &inputs, signed.approval, signed.exec, guard)
+                .map_err(|e| e.code())
+        };
+
+        // The daemon uses a multithreaded runtime. Hand its worker back while
+        // waiting on the installer, but keep the install scoped to this poll:
+        // dropping the caller cannot detach a running transaction.
+        #[cfg(test)]
+        if tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::CurrentThread
+        {
+            // Paused-time fixtures require a current-thread runtime.
+            return handoff();
+        }
+        tokio::task::block_in_place(handoff)
     }
     #[cfg(not(unix))]
     {

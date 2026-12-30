@@ -176,6 +176,18 @@ fn scratch(path: &Path) -> Result<(File, File), FetchError> {
 }
 
 #[cfg(any(unix, test))]
+async fn stage_io<T: Send + 'static>(
+    end: Instant,
+    operation: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, FetchError> {
+    timeout_at(end, tokio::task::spawn_blocking(operation))
+        .await
+        .map_err(|_| FetchError::Timeout)?
+        .map_err(|_| FetchError::Stage)?
+        .map_err(|_| FetchError::Stage)
+}
+
+#[cfg(any(unix, test))]
 pub(super) async fn fetch(
     source: &impl PackageSource,
     spec: &DeployCliSpec,
@@ -192,9 +204,12 @@ pub(super) async fn fetch(
     if spec.artifact_size_bytes == 0 || spec.artifact_size_bytes > MAX_ARCHIVE_BYTES {
         return Err(FetchError::Size);
     }
-    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-    let (_lock, file) = scratch(stage_dir)?;
-    let mut file = tokio::fs::File::from_std(file);
+    use std::io::{Read, Seek, Write};
+
+    let (lock, file) = scratch(stage_dir)?;
+    // Move both handles into each blocking operation. If its await is cancelled,
+    // the scratch file still closes before releasing the acquisition lock.
+    let mut stage = (file, lock);
     let bytes = record(source, id, Part::Metadata, end).await?;
     let committed: Committed = serde_json::from_slice(&bytes).map_err(|_| FetchError::Identity)?;
     if &committed.identity != id {
@@ -230,10 +245,11 @@ pub(super) async fn fetch(
             return Err(FetchError::Size);
         }
         hash.update(&block[..n]);
-        timeout_at(end, file.write_all(&block[..n]))
-            .await
-            .map_err(|_| FetchError::Timeout)?
-            .map_err(|_| FetchError::Stage)?;
+        (stage, block) = stage_io(end, move || {
+            stage.0.write_all(&block[..n])?;
+            Ok((stage, block))
+        })
+        .await?;
         // Custom readers can stay ready forever. Keep cancellation responsive.
         tokio::task::yield_now().await;
     }
@@ -243,19 +259,15 @@ pub(super) async fn fetch(
     if ArtifactSha256::from_bytes(hash.finalize().into()) != spec.artifact_sha256 {
         return Err(FetchError::Digest);
     }
-    timeout_at(end, file.flush())
-        .await
-        .map_err(|_| FetchError::Timeout)?
-        .map_err(|_| FetchError::Stage)?;
-    timeout_at(end, file.rewind())
-        .await
-        .map_err(|_| FetchError::Timeout)?
-        .map_err(|_| FetchError::Stage)?;
-    let mut archive = Vec::with_capacity(size as usize);
-    timeout_at(end, file.take(size).read_to_end(&mut archive))
-        .await
-        .map_err(|_| FetchError::Timeout)?
-        .map_err(|_| FetchError::Stage)?;
+    let archive = stage_io(end, move || {
+        stage.0.rewind()?;
+        let mut archive = Vec::with_capacity(size as usize);
+        (&mut stage.0).take(size).read_to_end(&mut archive)?;
+        // Keep the lock in this operation even if the caller drops its await.
+        drop(stage);
+        Ok(archive)
+    })
+    .await?;
     if archive.len() as u64 != size {
         return Err(FetchError::Stage);
     }

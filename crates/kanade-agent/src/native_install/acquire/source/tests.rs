@@ -346,6 +346,67 @@ async fn cancellation_releases_scratch_space_and_exclusivity_for_restart() {
     );
 }
 
+#[tokio::test]
+async fn restart_after_a_downloader_process_is_killed() {
+    let (spec, source) = fixture();
+    let dir = stage();
+    let path = dir.path().canonicalize().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let module = module_path!().split_once("::").unwrap().1;
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            &format!("{module}::stalled_downloader_child"),
+        ])
+        .env("KANADE_TEST_ACQUIRE_STAGE", &path)
+        .env(
+            "KANADE_TEST_ACQUIRE_SIGNAL",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(IDLE, async {
+        tokio::select! {
+            connection = listener.accept() => { connection.unwrap(); }
+            status = child.wait() => panic!("downloader exited before staging: {status:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fetch(&source, &spec, &path).await, Err(FetchError::Busy));
+    child.kill().await.unwrap();
+    assert!(!child.wait().await.unwrap().success());
+    assert_eq!(
+        fetch(&source, &spec, &path).await.unwrap(),
+        (source.manifest, PAYLOAD.to_vec())
+    );
+}
+
+#[tokio::test]
+#[ignore = "subprocess fixture for restart_after_a_downloader_process_is_killed"]
+async fn stalled_downloader_child() {
+    let path = std::env::var_os("KANADE_TEST_ACQUIRE_STAGE").unwrap();
+    let signal: SocketAddr = std::env::var("KANADE_TEST_ACQUIRE_SIGNAL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (spec, source) = fixture();
+    let waiting = Waiting {
+        inner: &source,
+        started: Arc::default(),
+    };
+    tokio::select! {
+        result = fetch(&waiting, &spec, Path::new(&path)) => panic!("unexpected completion: {result:?}"),
+        () = async {
+            waiting.started.notified().await;
+            TcpStream::connect(signal).await.unwrap();
+            std::future::pending::<()>().await;
+        } => unreachable!(),
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn scratch_is_anonymous_and_private_before_writing() {
