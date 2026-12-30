@@ -32,7 +32,13 @@ pub(crate) fn spawn(url: String, dir: PathBuf, tracker: Tracker) -> Worker {
     let (stop, rx) = watch::channel(false);
     let reconnect = tracker.connection_generation();
     let task = tokio::spawn(async move {
-        let store = Arc::new(PublisherTrustStore::open_system(dir));
+        let store = match open_store(dir, &rx) {
+            Ok(store) => Arc::new(store),
+            Err(err) => {
+                tracing::warn!(result = reason(err), "publisher trust sync");
+                return;
+            }
+        };
         run(store, reconnect, rx, || {
             connect_role_user_once(NatsRole::Agent, &url, |_| std::future::ready(()))
         })
@@ -41,12 +47,55 @@ pub(crate) fn spawn(url: String, dir: PathBuf, tracker: Tracker) -> Worker {
     Worker { stop, task }
 }
 
+#[cfg(not(windows))]
+fn open_store(
+    dir: PathBuf,
+    _stop: &watch::Receiver<bool>,
+) -> Result<PublisherTrustStore, TrustError> {
+    Ok(PublisherTrustStore::open_system(dir))
+}
+
+/// Opens the protected NTFS delivery store; nothing is created or read here.
+/// A stop (or a dropped worker) abandons a writer-lock wait and any commit
+/// that has not reached rename.
+#[cfg(windows)]
+fn open_store(
+    dir: PathBuf,
+    stop: &watch::Receiver<bool>,
+) -> Result<PublisherTrustStore, TrustError> {
+    let stop = stop.clone();
+    PublisherTrustStore::open_windows_delivery_with_stop(
+        dir,
+        Arc::new(kanade_shared::publisher_trust::SystemClock::new()),
+        Arc::new(move || stopped(&stop)),
+    )
+}
+
 fn stopped(stop: &watch::Receiver<bool>) -> bool {
     *stop.borrow() || stop.has_changed().is_err()
 }
 
+fn reason(err: TrustError) -> &'static str {
+    match err {
+        TrustError::NoRoot => "no_pin",
+        TrustError::NoState => "no_baseline",
+        TrustError::Broken(_) => "invalid_store",
+        TrustError::Storage(_) => "storage_unconfirmed",
+        TrustError::Rollback(_) => "rollback",
+        TrustError::Conflict(_) => "conflict",
+        TrustError::RootMismatch => "root_mismatch",
+        TrustError::SignatureInvalid => "invalid_signature",
+        TrustError::ClockUncertain(_) => "clock_uncertain",
+        TrustError::Expired => "expired",
+        TrustError::NotYetValid(_) => "not_yet_valid",
+        _ => "invalid_state",
+    }
+}
+
 // Do not cancel a blocking task once submitted. Even if a stop arrives during
-// fsync/rename, shutdown joins this cycle before relinquishing the store.
+// fsync/rename, shutdown joins this cycle before relinquishing the store. On
+// Windows the store itself abandons a writer-lock wait, or a commit before
+// rename, once stopped; that outcome is reported as `stopped`.
 async fn local<T: Send + 'static>(
     store: &Arc<PublisherTrustStore>,
     stop: &watch::Receiver<bool>,
@@ -58,19 +107,12 @@ async fn local<T: Send + 'static>(
         if stopped(&stop) {
             return Err("stopped");
         }
-        f(&store).map_err(|err| match err {
-            TrustError::NoRoot => "no_pin",
-            TrustError::NoState => "no_baseline",
-            TrustError::Broken(_) => "invalid_store",
-            TrustError::Storage(_) => "storage_unconfirmed",
-            TrustError::Rollback(_) => "rollback",
-            TrustError::Conflict(_) => "conflict",
-            TrustError::RootMismatch => "root_mismatch",
-            TrustError::SignatureInvalid => "invalid_signature",
-            TrustError::ClockUncertain(_) => "clock_uncertain",
-            TrustError::Expired => "expired",
-            TrustError::NotYetValid(_) => "not_yet_valid",
-            _ => "invalid_state",
+        f(&store).map_err(|err| {
+            #[cfg(windows)]
+            if stopped(&stop) {
+                return "stopped";
+            }
+            reason(err)
         })
     })
     .await
@@ -114,6 +156,11 @@ async fn cycle<Fut: Future<Output = anyhow::Result<Client>>>(
         s.apply_synchronized(current.payload())
     })
     .await?;
+    // Cumulative for this store; absent from the line on Unix.
+    #[cfg(windows)]
+    let volume_flushes = store.delivery_volume_flushes();
+    #[cfg(not(windows))]
+    let volume_flushes = tracing::field::Empty;
     tracing::info!(
         revision,
         result = match commit.outcome {
@@ -122,7 +169,7 @@ async fn cycle<Fut: Future<Output = anyhow::Result<Client>>>(
         },
         root = commit.root_key_id.as_str(), trust_set = %commit.trust_set_id,
         sequence = commit.sequence, digest = %commit.digest, not_after = commit.not_after,
-        "publisher trust sync"
+        volume_flushes, "publisher trust sync"
     );
     Ok(commit)
 }
@@ -213,5 +260,7 @@ async fn run_cycles(
     }
 }
 
-#[cfg(test)]
+// Unix filesystem fixtures; the Windows store runs in the elevated conformance
+// cases (`publisher_trust_agent::windows`).
+#[cfg(all(test, unix))]
 mod tests;

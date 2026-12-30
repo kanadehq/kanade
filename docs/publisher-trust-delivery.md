@@ -1,12 +1,17 @@
 # 管理された publisher trust の配送設計（#1723、Stage 2d）
 
-**Unix Backend ミラーと Linux/macOS Agent の読み取り専用同期を実装。いずれも既定無効・未配備。** [SPEC §2.13.4.3](SPEC.md#21343-署名付きマニフェスト-packagemanifestjson) と [ローカル trust 契約](package-manifest.md#stage-2b-管理された-publisher-信頼と-admission) を前提とする。Stage 2d 全体の成功条件は、管理者が適用済みの署名付き state が Agent の既存ローカルストアまで届き、永続化されること。Agent の常駐 admission、plan の `manifest_sha256` 束縛、capability 広告、typed dispatch、`deploy apply`、署名付き CLI producer、Windows の汎用ストアは含まない。
+**Unix Backend ミラーと Linux/macOS/Windows Agent の読み取り専用同期を実装。いずれも既定無効・未配備。** Windows で有効にできるのは Agent の読み取り専用同期だけで、Windows Backend ミラー、Windows での `publisher-trust-init`、Windows の配送カナリア、Agent の admission と package 取得は対象外。 [SPEC §2.13.4.3](SPEC.md#21343-署名付きマニフェスト-packagemanifestjson) と [ローカル trust 契約](package-manifest.md#stage-2b-管理された-publisher-信頼と-admission) を前提とする。Stage 2d 全体の成功条件は、管理者が適用済みの署名付き state が Agent の既存ローカルストアまで届き、永続化されること。Agent の常駐 admission、plan の `manifest_sha256` 束縛、capability 広告、typed dispatch、`deploy apply`、署名付き CLI producer、Windows の汎用ストアは含まない。
 
 ## main との照合
 
 Backend ミラーの実装起点 `63b46b3b` は #1791・#1793・#1794 のローカル耐久化を含む。並行する認証計測 #1598 には依存しない。[既存の app artifact API](app-artifacts.md) は、正確な manifest 原文・digest・検証鍵を条件付き `ObjectInfo` で成果物と一緒に確定する。応答喪失時は勝った試行の認可を特定し、確定が不明な chunks を回収しない。読み戻しは現在の trust を参照しない履歴証拠。これらの規則は変更しない。将来の Agent 利用認可は履歴証拠や配送完了とは別の境界である。
 
 Agent 側の起点は #1796 を含む `77111fa4`。起動・ACL に接する #1622、macOS の起動・仕様に接する #1678、認証計測 #1598 の公開差分は取り込まず、これらの機能や権限を前提にしない。
+
+Windows Agent の同期は `b3ad27d2`（#1824 の保護 NTFS ストアを含む main）を起点とする。
+作業時点で未マージの #1830（NATS 経由の成果物配送）は `integration.yml`、`magi-e2e.py`、
+`nats_role_conformance.rs` に変更を加えるが、publisher trust の broker grant は変えない。
+この変更はその差分に依存せず、grant の追加も拡張もしない。
 
 ## 配送方式の選択
 
@@ -150,18 +155,24 @@ Unix の親ディレクトリ `fsync` と同じメタデータ契約や、デバ
 プロセス強制終了後の読み戻しは OS とストレージが動き続ける試験であり、
 電源断試験ではない。異常終了で残った一時ファイルは信頼入力として読まない。
 
-Windows の Agent／Backend 配送は opt-in でも無効のまま。使い捨ての固定ローカル
-NTFS ホストで、昇格したシェルから以下を実行する。Windows Integration ジョブも
-同じ試験を実行する。昇格を前提としない `magi-e2e` の CLI 検証では、昇格が必要な
-ケースとその子プロセスだけを除外する。試験は本番の既定先や鍵を使わない。
+Windows の Agent は下記の opt-in で、このストアへの読み取り専用同期だけを行う
+（[Agent 同期](#agent-同期保存復旧)）。Windows の Backend 配送は opt-in でも無効のまま。
+使い捨ての固定ローカル NTFS ホストで、昇格したシェルから以下を実行する。
+Windows Integration ジョブも同じ試験を実行する。昇格を前提としない `magi-e2e` の
+CLI 検証では、昇格が必要なケースとその子プロセスだけを除外する。試験は本番の
+既定先や鍵を使わない。
 
 ```sh
 python scripts/ci/magi-e2e.py --windows-publisher-trust
 ```
 
 このモードでは昇格が必要なケースだけを実行し、各 harness の成功件数が正の値で、
-実行件数と一致し、ignored が 0 件であることを確認する。非昇格の試験は通常の CI
-と `magi-e2e` の CLI 検証（CLI のみ）で別に実行する。
+実行件数と一致し、ignored が 0 件であることを確認する。保存境界、管理 CLI、
+Agent 同期（`nats_role_conformance` の `publisher_trust_agent::windows::`）を
+それぞれ別に集計する。Agent 同期は固定版 NATS 2.14.3 を `magi-e2e` と同じ方法で
+用意し、同時適用に使う `kanade` CLI を事前にビルドする。非昇格の試験は通常の CI
+と `magi-e2e` の CLI 検証（CLI のみ）で別に実行する。汎用の conformance 手順は
+`--skip publisher_trust_agent::windows::` で二重実行を避ける。
 
 ## 管理者の入力とミラー
 
@@ -227,9 +238,14 @@ broker 側の許可と別に、対象の `agent.toml` で明示的に有効化�
 [publisher_trust_sync]
 enabled = true
 store_dir = '/var/lib/kanade/publisher-trust-delivery'
+# Windows: store_dir = 'C:\ProgramData\Kanade\publisher-trust-delivery'
 ```
 
-`store_dir` は対象 Agent に管理者があらかじめ用意した絶対パス。
+`store_dir` は対象 Agent に管理者があらかじめ用意した絶対パス。Windows では
+ドライブ文字付きの絶対パスに限り、`\trust` や `C:trust` のようなルート相対・
+ドライブ相対の指定は起動時に `absolute_path_required` で拒否する。UNC など
+固定ローカル NTFS 以外は、ストアの検査が `invalid_store` で拒否する。Windows の
+既定先 `Kanade\publisher-trust-delivery` を使う場合も、明示的に指定する。
 `[agent].nats_url` には資格情報を含めず、専用接続には `KANADE_NATS_USER=agent`
 と `KANADE_NATS_PASSWORD` を用いる。共有 token しかない場合も通常接続の
 認証選択は変わらないが、配送には使わない。通常接続 `kanade-agent/<pc_id>`
@@ -240,7 +256,11 @@ store_dir = '/var/lib/kanade/publisher-trust-delivery'
 * ローカル設定の opt-in とストア指定を起点に、専用ワーカーを一つ立てる。書込可能なプラットフォーム・pin・基準 state の確認を取得より先に行い、未設定なら保存先も作成しない。この基準の有無は保護ストアのロック内でも確認し、確認後の消失を `apply` の初回投入に変えない。基準は期限を過ぎても署名が有効なら更新比較に使うため、オフライン中に期限切れとなったホストも有効な後継で復帰できる。正常時は起動・再接続時と周期（初期値 30 秒 ± 5 秒）に取得する。NATS 接続 callback からは起床通知だけを送り、取得は全体 5 秒で打ち切る。失敗時はジッター付きで再試行間隔を伸ばす（上限 60 秒、再接続で解除）。取得・ローカル確定は一度に一件、同期 I/O は通信タスクを塞がず、キャンセル後に重複した書込みを始めない。Backend ミラーも起動・再接続時と同じ有界周期で再照合する。
 * broker の応答は `current` の PUT だけを候補とし、サイズ上限を検証前に確認する。署名、trust set、sequence、発行時刻、累積失効、時計と `not_after` は既存の `apply` 規則で扱う。既存 `Unchanged` は時刻検査前の同一判定なので、別にローカル健全性を確認する。再受信・再接続・broker timestamp で有効期限や high-water を延ばさない。欠落・削除・通信失敗・不正候補でローカル確定値を消さない。
 * **Linux / macOS**: 管理 CLI と同じ `PublisherTrustStore` と `write.lock` (`flock`) を使い、競合時はロック内で現在値を再検証する。既存の所有者・祖先・mode・通常ファイル・リンク数・no-follow 検査（macOS の extended ACL 検査を含む）を緩めない。署名済み state（sequence を含む）と high-water を単一 `state.json` にし、同一ディレクトリの private temp を fsync → 原子的 rename → ディレクトリ fsync。rename 後の同期失敗は未確定として報告し、見えている新値を旧版で上書きしない。次回同値やプロセス再起動時も、耐久性が確認できるまでは read-back だけで成功にせず、ロック内で検証・必要なディレクトリ同期を行う。確認済み同値の再取得では state を再書込しない。
-* **Windows**: ローカル保存境界のみ実装。Agent／Backend は opt-in でも trust の取得、保存先作成、書込を一切行わない。解除条件は実 NTFS 上で、サービス所有者／DACL・祖先・reparse point・リンクをハンドルベースで検証し、CLI と共有する専用プロセス間排他、およびファイル同期・同一ボリュームの原子的置換とメタデータの耐久性を確認すること。共有違反、置換前後の異常終了、再起動後の旧／新の完全な一レコードを実機で試す。手動 ACL や単一プロセスでの試験は代替にしない。
+* **Windows Agent**: Linux/macOS と同じワーカー（`publisher_trust_sync`）、同じ `[publisher_trust_sync]` 設定、同じ Agent ロール資格情報と完全一致の `current` direct GET、周期、5 秒の通信予算、backoff、期限規則を使う。共有 token への fallback も、broker の新しい権限もない。ストアは [Windows のローカル管理ストア](#windows-のローカル管理ストア) を `--dir` と同じ検査で開く。Agent は root pin とストアを作成・修復・置換せず、管理者が用意した pin と基準 state を要求する。欠落は `no_pin` / `no_baseline`、所有者・DACL・reparse point・リンク・祖先の不適合、固定ローカル NTFS 以外、installer ストアや `KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR` との重なりは `invalid_store` で、同期だけを止め、補助接続も書込も行わない。分離はストアを開く前とロック取得後の両方で確認する。確定は `apply_synchronized` で行い、ボリューム flush と読み戻しの後にだけ `durable_advanced` / `durable_unchanged` を記録する。broker 不達、Agent 再起動、候補の拒否では最後に確定した state を保持する。
+  * **ボリューム flush の頻度**: flush はボリューム全体に及ぶため、同じストアのインスタンスが同じ NTFS ファイル ID・同じ検証済みレコードを flush 済みなら、同値の再取得では flush しない。flush が起きるのは、プロセス起動後に初めて確認するとき、後継の rename 後、期限・high-water のチェックポイント保存後、CLI など別の書き手が記録を置き換えたとき（ファイル ID が変わる）だけ。flush の失敗・結果不明では確認済みの記録を破棄し、次回に再確認する。確定行の `volume_flushes` はそのストアの累計で、Unix の行には出ない。昇格した Windows Integration の Agent 試験はこの回数を固定する。初回確定で 1、後続の同値ポーリングでは増えず、後継と失効で各 1、CLI の置換後の初回確認で 1、再起動後の初回確認で 1。通常運用の 30 秒周期のポーリングでは flush しない。ファイル ID を保ったままの上書きは管理者の権限で可能だが、この確認の対象外。
+  * **停止**: SCM の停止で Windows サービスは Agent の main future を破棄する。ワーカーの停止通知が閉じるため、新しい周期・新しいローカル処理を始めない。ロック待ちは 25 ms 間隔で停止を確認して放棄し、rename 前のコミットは開始・継続しない（どちらも記録を書かない）。rename 済みのコミットは既存の 5 秒のランタイム停止予算の中で flush まで進める。予算を超えて打ち切られた場合も、見えるのは旧または新の完全な一レコードで、次回起動時に未確認として再確認する。コンソール実行で NATS 接続が失われた終了経路では、Unix と同じくワーカーの終了を待つ。
+  * **運用上の制約**: 同期は SYSTEM で動くサービスを前提とする。非昇格のコンソール実行ではロックとボリュームを開けず、取得後に毎回 `storage_unconfirmed` となる。Agent はストアと祖先のハンドルを削除共有なしで保持するため、稼働中はそれらのディレクトリを移動・削除できない。
+  * **未実装・未試験**: Windows Backend ミラー、Windows の `publisher-trust-init`、Windows の配送カナリア（Gate 3/4 相当）、Agent の admission と package 取得、typed dispatch、capability 広告、`deploy apply`、fleet スクリプト、本番ホスト・鍵・broker。電源断、実配備ホスト、固定ローカル NTFS 以外のボリュームは試験していない。
 * 切断中やオフライン再起動後も前回確定値を保持し、利用時は既存ストアから再検証する。欠落・期限切れ・時計不確実・破損では既存の**新規 package 認可**のみ fail closed。既存 Agent の起動・接続・通常ジョブは継続し、このスライスでは常駐の認可呼び出しを増やさない。既存 high-water の更新は既存ストア操作の責務のまま。管理者によるローカルストア全体の巻戻しは対象外。
 * publisher rotation は新旧鍵を重ねた state を配り、対象ホストの確定 sequence/digest と健全性を確認してから、旧鍵を恒久失効させた後継を配る。未接続のホストに即時失効は保証できない（そのホストの確定済み state と既存の期限が効く）。
 
@@ -277,8 +297,25 @@ Agent 同期の集中検証で実行した範囲（WSL Linux、broker 試験は�
 | 署名ストアと設定の回帰 | `cargo test --locked -p kanade-shared --lib -- publisher_trust::tests:: config::tests::` | 72 |
 | ミラーの回帰、通常・補助接続の監査とホスト帰属 | `cargo test --locked -p kanade-backend --bin kanade-backend -- publisher_trust_mirror::broker::tests:: publisher_trust_dedicated_user_preserves_backend_auth_audit --ignored` | 13 |
 
-Windows では `cargo test --locked -p kanade-agent --bin kanade-agent publisher_trust_sync_startup_tests`
-が 1 件合格。明示設定しても同期対象にならず、ストアを作成しないことを確認した。
+Windows の起動条件は `cargo test --locked -p kanade-agent --bin kanade-agent publisher_trust_sync_startup_tests`
+で確認する。無効・未設定・不正設定・相対パス・ルート相対／ドライブ相対の指定では
+同期対象にならず、ストアに触れないことを全 OS 共通の純粋関数で検証する。
+既存の実 Agent 試験 `disabled_or_unsupported_leaves_only_the_primary_connection`
+は、全 OS で `enabled = false` の対照として通常接続だけが残ることを確認する。
+Windows の有効時の範囲（昇格した Windows Integration、実ローカル NTFS、NATS 2.14.3 の
+users モードと Agent の完全一致 grant）:
+
+| 試験 | 範囲 |
+| --- | --- |
+| `publisher_trust_agent::windows::agent_synchronizes_the_protected_ntfs_store` | ストア・pin の欠落と基準 state の欠落（補助接続なし・作成なし）、初回同期、切断と再接続、同値、後継、失効、改ざん・別 root・下位 sequence・失効の欠落・過大値の拒否、稼働中の基準 state と pin の欠落、DACL と所有者の不適合、ロック待ち中の ping 応答と CLI の同時適用、切断中の再起動、各段階の `volume_flushes` |
+| `publisher_trust_agent::windows::scm_stop_during_a_commit_keeps_one_complete_record` | 一時サービス（LocalSystem）として起動した Agent の同期、別プロセスが `write.lock` を保持する間に後継を取得させての実 SCM 停止、Stopped までの時間とプロセス終了、ロック解放後も旧レコードのまま一時ファイルが残らないこと、再起動後の後継の確定 |
+| `publisher_trust::windows_store::tests::confirmed_unchanged_records_are_not_flushed_again` | 同値の再確認で flush しないこと、新しいインスタンスと別の書き手の置換で一度だけ flush すること |
+| `publisher_trust::windows_store::tests::stopped_writer_abandons_the_lock_wait_and_does_not_start_a_commit` | 停止によるロック待ちの放棄と、ロック取得後に停止した場合にコミットを始めないこと |
+
+実 SCM 停止の試験はロック待ち中のコミットを止める。staging・rename・flush の途中で
+プロセスが終了した場合の読み戻しは、#1824 の `process_termination_before_and_after_rename_leaves_complete_records`
+が扱う。これらの Windows 試験は昇格が必要なため、この変更の作成環境（非昇格）では
+実行していない。合格件数は Windows Integration の結果で確認する。
 
 既存の CI 適合試験にも実 Agent プロセスでの検証を追加した。使い捨ての NATS
 2.14.3 を使い、`cargo test --locked -p kanade-agent --test nats_role_conformance publisher_trust -- --ignored`
@@ -301,7 +338,7 @@ CI の対象だが、この集中検証では実行していない。これら�
 | 4: 保存・オフライン | CLI と同期を並行実行。temp 書込・fsync・rename 前後・dir sync 失敗と再起動、切断、時計後退、破損／権限不備を注入。 | 確定したファイルは旧か新の完全な一件。成功報告済みの書込は再起動で保持。未確定の同値を検証なしに成功にしない。後から適用した CLI state を上書きしない。オフラインでも既存処理は継続し、既存の package 認可は期限・時計・破損で拒否。 |
 | 4: rotation と失効 | 新旧鍵の重複 → 確定確認 → 旧鍵失効 → 再接続・再起動。失効取消し候補を投入。 | 既存のローカル認可 fixture で重複期間・失効後の拒否を確認し、累積失効を保持。オフラインの未反映を成功に数えず、heartbeat 一回分を保証にしない。root pin と typed の状態は不変。 |
 | 4: root 交代 | 旧 CAS を実 broker で確定させ、応答喪失中に管理切替を試みる。旧 writer 遮断・独立読み戻し後、残存 `current` とキー削除のみを負例として試す。新 pin と基準を準備した A/B と旧 pin の C を使う。 | CAS 未解決なら切替不可。旧値残存・キー削除だけでは配送は進まず、新ストリームへの明示初期化と、その後の通常 CAS を起点とする共通の 120 秒以内に A/B の耐久確定を確認する。C は未切替。A/B のオフライン再起動後も観測済み下限と累積失効を維持し、旧 root 署名・下位 sequence・失効欠落を拒否する。 |
-| 後続: Windows | 実 NTFS における保護ハンドル検査、CLI 排他、耐久性、再起動と共有違反試験。 | 上記 Windows 条件を満たすまでは取得・書込とも無効。Unix 合格を代用しない。 |
+| Windows Agent | 昇格した実ローカル NTFS と実 broker で、上記 Windows Agent 試験。 | Agent の読み取り専用同期だけを有効化。保存境界・CLI・Agent 同期の各 harness が 0 件や ignored を含まずに合格すること。Unix 合格を代用しない。Backend ミラーと配送カナリアは後続で、Windows では無効のまま。 |
 
 ### Windows ローカル保存の受入記録
 
@@ -312,7 +349,8 @@ CI の対象だが、この集中検証では実行していない。これら�
 | Windows の隔離 installer ストア | [Windows CI](https://github.com/kanadehq/kanade/actions/runs/52760431528/job/163299498127) で `trust_pin_revocation_and_anti_rollback_survive_reopen` が合格。 |
 
 この記録は対象コミットの試験結果であり、後続コミットの合格を意味しない。
-電源断、固定ローカル NTFS 以外の実ボリューム、Windows の Agent／Backend 配送は未試験。
+電源断、固定ローカル NTFS 以外の実ボリューム、Windows の Backend 配送は未試験。
+Windows Agent 同期の受入記録は、この表の後続コミットの Windows Integration で確認する。
 プロセス強制終了の結果を電源断耐久性の証拠には使わない。
 
 ### Gate 3 の使い捨て検証

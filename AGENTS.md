@@ -806,6 +806,21 @@ Widening either allow list is a licensing decision, not a build fix.
   credentials and peer addresses must not enter this history. Keep its API
   admin-only and its expiry active even when monitoring polls fail.
 
+## Windows publisher trust Agent sync
+
+- The Windows Agent reuses `publisher_trust_sync` against the protected NTFS
+  store (`PublisherTrustStore::open_windows_delivery_with_stop`). Never let it
+  create or repair the store or pin, and never add a broker grant for it.
+- An SCM stop drops `run_agent`; the worker's stop closure then abandons the
+  writer-lock wait (25 ms poll, `windows_store::INTERVAL`) and any commit
+  before rename. Both must stay well inside the 5-second
+  `runtime.shutdown_timeout` in `crates/kanade-agent/src/service.rs`.
+- Unchanged polls skip the volume flush only for a record this store instance
+  already flushed (same volume serial, NTFS file ID and record digest). Clear
+  that confirmation before any state rename and after any flush failure.
+- The elevated cases (`publisher_trust_agent::windows::`) run only through
+  `magi-e2e.py --windows-publisher-trust`; the generic conformance step skips them.
+
 ## Local magi verification (`magi.toml`)
 
 broker identity producer は Go 1.27.2 を使用する。ローカルの

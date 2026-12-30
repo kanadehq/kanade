@@ -65,7 +65,8 @@
 //!
 //! The generic path-based store remains Unix-only. Windows callers must
 //! explicitly choose the protected NTFS delivery store or the isolated
-//! Windows CLI installer store. Neither enables Windows delivery.
+//! Windows CLI installer store. The Agent's opt-in read-only synchronizer
+//! uses the delivery store; the Backend mirror does not support Windows.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -1020,13 +1021,22 @@ impl DeliveryDirectory<'_> {
         result
     }
 
-    fn sync_record(&self, file: &std::fs::File) -> Result<(), TrustError> {
+    fn sync_record(
+        &self,
+        file: &std::fs::File,
+        state: &VerifiedTrustState,
+        high_water: u64,
+    ) -> Result<(), TrustError> {
         let sync_file = || file.sync_all().map_err(|e| storage("sync state file", e));
+        #[cfg(not(windows))]
+        let _ = (state, high_water);
         match self {
             Self::Legacy(dir) => sync_file().and_then(|()| sync_dir(&dir.join(STATE_FILE))),
             #[cfg(windows)]
             // The volume flush includes the data of the verified state file.
-            Self::Windows(store) => store.flush(),
+            Self::Windows(store) => {
+                store.flush_state(file, &PublisherTrustStore::record_bytes(state, high_water))
+            }
             #[cfg(unix)]
             Self::Verified(source) => sync_file().and_then(|()| source.sync_dir()),
         }
@@ -1066,8 +1076,7 @@ impl PublisherTrustStore {
 
     /// Select the shared Windows delivery store for local administration,
     /// authorization or synchronization. `None` resolves the ProgramData known
-    /// folder; only `provision_root` can create storage. This does not enable
-    /// Agent or Backend delivery.
+    /// folder; only `provision_root` can create storage.
     #[cfg(windows)]
     pub fn open_windows_delivery(
         dir: Option<PathBuf>,
@@ -1077,6 +1086,36 @@ impl PublisherTrustStore {
             StoreStorage::WindowsDelivery(Box::new(windows_store::Store::new(dir)?)),
             clock,
         ))
+    }
+
+    /// [`Self::open_windows_delivery`] for the long-lived Agent synchronizer.
+    /// Once `stop` returns true, a writer-lock wait is abandoned and a commit
+    /// that has not reached rename is not started or continued; both return
+    /// `Storage`. A rename already performed is still flushed. Within this
+    /// store instance, a visible record is volume-flushed again only when its
+    /// NTFS file ID or verified content differs from the last flushed one.
+    #[cfg(windows)]
+    pub fn open_windows_delivery_with_stop(
+        dir: PathBuf,
+        clock: Arc<dyn WallClock>,
+        stop: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Self, TrustError> {
+        Ok(Self::with_storage(
+            StoreStorage::WindowsDelivery(Box::new(
+                windows_store::Store::new(Some(dir))?.with_stop(stop),
+            )),
+            clock,
+        ))
+    }
+
+    /// Successful NTFS volume flushes performed by this Windows delivery
+    /// store instance; zero for every other storage.
+    #[cfg(windows)]
+    pub fn delivery_volume_flushes(&self) -> u64 {
+        match &self.storage {
+            StoreStorage::WindowsDelivery(store) => store.volume_flushes(),
+            _ => 0,
+        }
     }
 
     fn with_storage(storage: StoreStorage, clock: Arc<dyn WallClock>) -> Self {
@@ -1306,7 +1345,7 @@ impl PublisherTrustStore {
     ) -> Result<(), TrustError> {
         // A visible record, including an expiry checkpoint, may be
         // left over from a rename whose directory sync failed.
-        dir.sync_record(&file)?;
+        dir.sync_record(&file, state, high_water)?;
         drop(file);
         self.check_delivery_time_after_sync(dir, state, high_water)
     }
@@ -1725,6 +1764,12 @@ fn lock_directory(dir: &Path) -> Result<std::fs::File, TrustError> {
 #[cfg(all(unix, feature = "test-util"))]
 pub fn hold_trust_store_lock_for_test(dir: &Path) -> Result<std::fs::File, TrustError> {
     lock_directory(dir)
+}
+
+/// Hold the writer lock of an existing Windows delivery store until drop.
+#[cfg(all(windows, feature = "test-util"))]
+pub fn hold_trust_store_lock_for_test(dir: &Path) -> Result<std::fs::File, TrustError> {
+    windows_store::Store::new(Some(dir.to_owned()))?.lock(false)
 }
 
 /// Fail directory sync on the calling thread for the duration of `operation`.

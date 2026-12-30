@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_nats::connection::State;
 use tokio::sync::Notify;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -40,7 +40,7 @@ struct TrackerInner {
     /// next handshake observe `notify_waiters()` and proceed without
     /// burning through their exponential-backoff sleep.
     connected: Notify,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     connection_generation: watch::Sender<u64>,
 }
 
@@ -71,7 +71,7 @@ impl Tracker {
                 // catch-up feel instant instead of "happens whenever
                 // the next 5-minute tick lands."
                 inner.connected.notify_waiters();
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 inner
                     .connection_generation
                     .send_modify(|generation| *generation = generation.wrapping_add(1));
@@ -92,7 +92,7 @@ impl Tracker {
         self.inner.connected.notified().await;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) fn connection_generation(&self) -> watch::Receiver<u64> {
         self.inner.connection_generation.subscribe()
     }

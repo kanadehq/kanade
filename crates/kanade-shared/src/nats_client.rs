@@ -1351,7 +1351,7 @@ where
 /// reconnects with a fresh client, so queued requests cannot carry over a
 /// disconnect. This does not participate in the migration probe, role audit
 /// decision, or exit watchdog.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub async fn connect_role_user_once<F, Fut>(
     role: NatsRole,
     url: &str,
@@ -1382,7 +1382,7 @@ where
     connect_user_once(role, url, user, cb).await
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn connect_user_once<F, Fut>(
     role: NatsRole,
     url: &str,

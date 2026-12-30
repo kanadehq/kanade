@@ -2854,8 +2854,9 @@ SemVer 構文検証は `semver` クレートを使用する。`ArtifactError` �
 
 Stage 2b の publisher trust は Unix と Windows でローカルに永続化できる。
 Windows の管理 CLI は、保護されたローカル NTFS ストアで root の登録、trust の読込、
-state の更新を行う。Windows の Agent／Backend 配送は無効のままで、
-未設定の Agent の既存処理は継続する。詳細と管理手順は [package-manifest.md](package-manifest.md)。
+state の更新を行う。Windows の Agent は、管理者が用意したこのストアに対して
+明示 opt-in の読み取り専用同期（Stage 2d）だけを行う。Windows の Backend 配送は
+無効のままで、未設定の Agent の既存処理は継続する。詳細と管理手順は [package-manifest.md](package-manifest.md)。
 
 成果物の配布時には、バイナリ本体と対になる署名付きメタデータマニフェストを Object Store に併せて格納する。
 
@@ -2897,7 +2898,7 @@ state の更新を行う。Windows の Agent／Backend 配送は無効のまま�
     - **信頼の起点**: 管理者が明示的に pin する専用 trust root 公開鍵（`purpose = kanade-package-trust-root-v1`、`trust-store-provision`）のみ。NATS・store・package・manifest から first-use で学習せず、`apply` は root を変更せず、異なる root での再 provision は拒否する。root 鍵は publisher 鍵・command 署名鍵と別権限で、署名 domain も別（`kanade/package-trust-state/ed25519/v1\0`）。state が root 鍵を publisher として列挙すれば拒否する。
     - **trust state v1**: `trust_set_id`、単調増加 `sequence`、`issued_at`/`not_after`（unix 秒、有効期間は最大 90 日）、期間付き active publisher、累積 revoked key id。固定順 compact JSON を root が署名（`TrustedPublisherKey` と `verify_strict` を再利用）。未知／重複 field、重複鍵、active と revoked の衝突、不正期間は拒否。同一 sequence の同一内容のみ冪等、低 sequence は rollback、同 sequence 別内容と失効の取消しは conflict。rotation は active 期間を重ねた state の後に旧鍵を恒久失効させる。
     - **永続化**: 署名検証と後継規則の確認後にのみ、private な一時ファイル→fsync→rename→dir fsync で `state.json`（署名済み state と時刻 high-water を 1 レコード）を置換する。毎回再読込・再検証し、破損・改ざん・権限過大・symlink は `Broken` で fail closed（初期状態へ自動復旧しない）。
-    - **Windows のローカル保存**: 既定は ProgramData の既知フォルダー配下の `Kanade\publisher-trust-delivery`。固定ローカル NTFS の保護ファイルに、Unix と同じ公開 pin、署名付き state、high-water を保存する。専用 `write.lock`、ハンドル相対 rename とボリューム flush を使う。置換後の同期失敗は未確定で、電源断耐久性は保証しない。installer と artifact API のストアとは分離し、Windows の Agent／Backend 配送は無効のまま。詳細は [配送設計](publisher-trust-delivery.md#windows-のローカル管理ストア)。
+    - **Windows のローカル保存**: 既定は ProgramData の既知フォルダー配下の `Kanade\publisher-trust-delivery`。固定ローカル NTFS の保護ファイルに、Unix と同じ公開 pin、署名付き state、high-water を保存する。専用 `write.lock`、ハンドル相対 rename とボリューム flush を使う。置換後の同期失敗は未確定で、電源断耐久性は保証しない。installer と artifact API のストアとは分離する。Windows Agent の読み取り専用同期はこのストアを使い、Windows の Backend 配送は無効のまま。詳細は [配送設計](publisher-trust-delivery.md#windows-のローカル管理ストア)。
     - **admission**: `package_admission::admit_package` は外部指定の完全な `ArtifactIdentity`・digest/size・package_id・互換性 policy（platform、数値の OS 下限、capability）と、現在有効な publisher 認可（鮮度・active・非失効・期間内・時計確実）をすべて要求する。結果 `AdmittedPackage` は identity・digest・trust sequence に束縛された証拠で、`OfflineVerified` からは作れず、install 権限ではない。trust 未設定の Agent でも既存動作は不変で、新規 package admission のみが拒否される。
     - **時計と再起動**: wall clock が永続 high-water より 5 分超遅い、monotonic との乖離が 5 分超、high-water を保存できない場合は admission を拒否。state が `not_after` を過ぎても同様。管理者によるディスク全体の巻戻しは防げない。
     - **管理 CLI**（すべてローカル、秘密は非表示 prompt／`--secret-stdin`）: `trust-root-record`、`trust-state-sign`、`trust-store-provision`、`trust-store-apply`、`trust-store-status`（公開識別子・時刻・健全性のみ出力）。live key は自動変更しない。
@@ -2908,7 +2909,7 @@ state の更新を行う。Windows の Agent／Backend 配送は無効のまま�
     - **確定拒否と回収**: 初回送信前の認可拒否ではステージを捨てる。確定メッセージがサイズ上限で確実に拒否されても、照会で別の確定レコードを確認した場合は通常どおり冪等性と競合を判定する。照会で確定レコードが見つからないか照会に失敗し、未解決の先行送信もなければ、未参照のステージと chunks をベストエフォートで回収して 413 を返す。先行送信の結果が不明なら、再試行のサイズ拒否や照会の空振り・失敗だけでは回収せず、確定を確認できなければ 503 を返す。
     - **読み戻し**: `/metadata` は署名付きの場合のみ `signed.manifest_sha256` と `signed.publisher_key_id` を返す。`/manifest` は確定した原文を返し、未署名または不在は 404。署名付きレコードは全読み取りで確定済みの鍵・署名・digest・identity / integrity の束縛を再検証し、不整合は 503 とする。本文 GET は従来どおり実 bytes を事前・転送中に検証する。履歴の整合性確認であり、現在の publisher 認可・配備許可ではないため、読み戻しは現在の trust に依存しない。
     - **plan との束縛**: Backend は登録・承認・実行ゲートの各判定で、同じ ObjectInfo の identity・integrity と署名付き manifest 原文（末尾改行も含む）を検証し、原文から再計算した SHA-256 と plan の `manifest_sha256` の一致を要求する。署名は公開時の履歴証拠に限られ、現在の publisher 認可は Agent 側の admission に委ねる。
-  - **Stage 2d (#1723、Unix の同期まで実装・既定無効)**: [管理配送の設計と受入マトリクス](publisher-trust-delivery.md)。明示 opt-in の Unix Backend が、分離された保護ストアから専用 JetStream KV `publisher_trust/current` に署名済み state だけを反映する。初回投入は適合する未使用ストリームに対する管理者の明示操作のみ。Linux/macOS Agent は独立経路で用意した root pin と署名済み基準のあるストアに限り、ローカル opt-in と users ACL の完全一致二件で同期する。Backend の読み戻しや Agent の GET は Agent の耐久確定ではない。Windows 配送、Stage 2c の確定・読み戻し、trust 規則、plan 束縛、capability、typed dispatch、`deploy apply` は変更しない。
+  - **Stage 2d (#1723、Unix の同期と Windows Agent の読み取り同期まで実装・既定無効)**: [管理配送の設計と受入マトリクス](publisher-trust-delivery.md)。明示 opt-in の Unix Backend が、分離された保護ストアから専用 JetStream KV `publisher_trust/current` に署名済み state だけを反映する。初回投入は適合する未使用ストリームに対する管理者の明示操作のみ。Linux/macOS/Windows Agent は独立経路で用意した root pin と署名済み基準のあるストアに限り、ローカル opt-in と users ACL の完全一致二件で同期する。Windows Agent は保護された固定ローカル NTFS ストアを同じワーカー・資格情報・周期・期限規則で使い、ストアや pin を作成・修復しない。同値の再取得ではボリュームを flush せず、SCM 停止ではロック待ちと rename 前のコミットを放棄する。電源断と実配備ホストは未試験。Backend の読み戻しや Agent の GET は Agent の耐久確定ではない。Windows Backend ミラー、Windows の `publisher-trust-init` と配送カナリア、Windows Agent の admission と package 取得、Stage 2c の確定・読み戻し、trust 規則、plan 束縛、capability、typed dispatch、`deploy apply` は変更しない。
   - **未決事項（製品判断）**: (1) `min_os_version` の identity 別の意味と互換性判定方針。(2) `package_id` の正規 registry と role / identity との対応。(3) capability 名の registry と上限。(4) 初回 publisher 鍵の生成・保管手段（本 Stage は生成コマンドを持たない）。
 - **ハッシュ単体認証の禁止**: 単なる SHA-256 ハッシュの一致は完全性（破損していないこと）を証明するに過ぎず、発行元（Publisher）の正当性を証明しない。マニフェストには信頼された発行元鍵による電子署名を付与し、Agent は実行前に署名を検証する。
 
@@ -3174,7 +3175,7 @@ pub struct DeployCliSpec {
 
 #### 2.13.6.4 プラットフォーム別インストーラ所有権・実行モデル
 
-**取得権限の境界 (#1725 / #1723)**: 既存の app-artifact HTTP GET は確定 metadata・manifest 原文・本体を提供するが、認証済みの `Feature::Apps` を要求する。対象 Agent が承認済みの一件だけを読める資格情報はなく、operator 資格の流用はしない。NATS の Agent role にも `OBJ_app_packages` 読取 grant はない。#1802 の publisher-trust KV 読取は package 読取権限ではない。従って内部の取得インターフェースまでとし、本番の endpoint・ACL・購読は増やさない。Windows は trust の配送と取得経路が未接続のため、取得・書込み前に `unsupported_platform` とする。
+**取得権限の境界 (#1725 / #1723)**: 既存の app-artifact HTTP GET は確定 metadata・manifest 原文・本体を提供するが、認証済みの `Feature::Apps` を要求する。対象 Agent が承認済みの一件だけを読める資格情報はなく、operator 資格の流用はしない。NATS の Agent role にも `OBJ_app_packages` 読取 grant はない。#1802 の publisher-trust KV 読取は package 読取権限ではない。従って内部の取得インターフェースまでとし、本番の endpoint・ACL・購読は増やさない。Windows は package の取得経路が未接続のため、取得・書込み前に `unsupported_platform` とする（publisher trust の Agent 読み取り同期だけは opt-in で有効だが、package の取得や admission には使わない）。
 
 **専用配送ストア（#1725、既定無効）**: 明示 opt-in の Backend だけが、承認済み・期限前の Admin CLI plan が参照する確定成果物（署名付きレコード・manifest 原文・本体）を専用 Object Store `deployment_artifacts` に写し、参照がなくなれば削除する。公開直前に書き込みトランザクション内で plan を再確認し、ObjectInfo を一度だけ確定する。Agent role には別の明示 opt-in で、この stream に限った完全一致の direct GET 一件だけを与える。全 Agent が一つの role を共有するため、写しは全 Agent から読めるが、インストールするかどうかは plan の対象指定と #1820 の検証で決まる。写しは権限ではない。`PackageSource` の NATS 実装は本番 dispatch に未接続。詳細は [配送の設計](deployment-artifact-delivery.md)。
 

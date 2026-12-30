@@ -23,7 +23,7 @@ mod output_cap;
 mod ping;
 mod process;
 mod process_perf;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod publisher_trust_sync;
 mod release_metadata;
 mod self_update;
@@ -1197,11 +1197,15 @@ pub(crate) async fn run_agent() -> Result<()> {
     );
 
     let sync_dir = publisher_trust_sync_dir(&cfg);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // On Windows an SCM stop drops this future, and with it the worker's stop
+    // sender: the worker then starts no new cycle or commit, abandons a
+    // writer-lock wait, and the runtime's bounded teardown lets a rename that
+    // already happened finish its volume flush.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let trust_sync = sync_dir.map(|dir| {
         publisher_trust_sync::spawn(cfg.agent.nats_url.clone(), dir, staleness_tracker.clone())
     });
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let _ = sync_dir;
 
     let loops = async {
@@ -1248,7 +1252,13 @@ pub(crate) async fn run_agent() -> Result<()> {
         }
     }
     #[cfg(not(unix))]
-    loops.await;
+    {
+        loops.await;
+        #[cfg(windows)]
+        if let Some(worker) = trust_sync {
+            worker.shutdown().await;
+        }
+    }
 
     // The command subscriptions only end when the NATS client itself is gone
     // — e.g. a panic in async-nats' connection task (#1187's missing rustls
@@ -1264,36 +1274,103 @@ pub(crate) async fn run_agent() -> Result<()> {
     )
 }
 
+const PUBLISHER_TRUST_SYNC_SUPPORTED: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows"
+));
+
 fn publisher_trust_sync_dir(cfg: &kanade_shared::config::AgentConfig) -> Option<PathBuf> {
-    let Ok(section) = &cfg.publisher_trust_sync else {
-        tracing::warn!(reason = "invalid_settings", "publisher trust sync disabled");
-        return None;
-    };
-    if !section.enabled {
-        return None;
-    }
-    if !cfg!(any(target_os = "linux", target_os = "macos")) {
-        tracing::warn!(
-            reason = "unsupported_platform",
-            "publisher trust sync disabled"
-        );
-        return None;
-    }
-    match &section.store_dir {
-        Some(dir) if dir.is_absolute() => Some(dir.clone()),
-        _ => {
-            tracing::warn!(
-                reason = "absolute_path_required",
-                "publisher trust sync disabled"
-            );
+    match publisher_trust_sync_store(&cfg.publisher_trust_sync, PUBLISHER_TRUST_SYNC_SUPPORTED) {
+        Ok(dir) => dir,
+        Err(reason) => {
+            tracing::warn!(reason, "publisher trust sync disabled");
             None
         }
+    }
+}
+
+/// `Ok(None)` is the silent default; `Err` names why an opt-in is refused.
+/// Nothing here touches the store: the worker checks the pin and baseline.
+fn publisher_trust_sync_store(
+    section: &Result<
+        kanade_shared::config::PublisherTrustDeliverySection,
+        kanade_shared::config::PublisherTrustDeliveryConfigError,
+    >,
+    supported: bool,
+) -> Result<Option<PathBuf>, &'static str> {
+    let Ok(section) = section else {
+        return Err("invalid_settings");
+    };
+    if !section.enabled {
+        return Ok(None);
+    }
+    if !supported {
+        return Err("unsupported_platform");
+    }
+    match &section.store_dir {
+        Some(dir) if dir.is_absolute() => Ok(Some(dir.clone())),
+        _ => Err("absolute_path_required"),
     }
 }
 
 #[cfg(test)]
 mod publisher_trust_sync_startup_tests {
     use super::*;
+    use kanade_shared::config::{PublisherTrustDeliveryConfigError, PublisherTrustDeliverySection};
+
+    #[test]
+    fn eligibility_is_decided_before_any_store_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let absolute = temp.path().join("unprovisioned");
+        let section =
+            |enabled, store_dir: Option<&Path>| -> Result<_, PublisherTrustDeliveryConfigError> {
+                Ok(PublisherTrustDeliverySection {
+                    enabled,
+                    store_dir: store_dir.map(Path::to_path_buf),
+                })
+            };
+        let mut cases = vec![
+            (section(false, None), true, Ok(None)),
+            (section(false, Some(&absolute)), true, Ok(None)),
+            (section(false, Some(&absolute)), false, Ok(None)),
+            (
+                Err(PublisherTrustDeliveryConfigError),
+                true,
+                Err("invalid_settings"),
+            ),
+            (section(true, None), true, Err("absolute_path_required")),
+            (
+                section(true, Some(Path::new("relative"))),
+                true,
+                Err("absolute_path_required"),
+            ),
+            (
+                section(true, Some(&absolute)),
+                false,
+                Err("unsupported_platform"),
+            ),
+            (
+                section(true, Some(&absolute)),
+                true,
+                Ok(Some(absolute.clone())),
+            ),
+        ];
+        if cfg!(windows) {
+            // Drive-relative and root-relative forms depend on process state.
+            for path in [r"\trust", r"C:trust"] {
+                cases.push((
+                    section(true, Some(Path::new(path))),
+                    true,
+                    Err("absolute_path_required"),
+                ));
+            }
+        }
+        for (settings, supported, expected) in cases {
+            assert_eq!(publisher_trust_sync_store(&settings, supported), expected);
+        }
+        assert!(!absolute.exists());
+    }
 
     #[test]
     fn only_explicit_supported_absolute_store_starts_sync() {
@@ -1312,7 +1389,7 @@ mod publisher_trust_sync_startup_tests {
             ("enabled = 'invalid'".into(), false),
             (
                 format!("enabled = true\nstore_dir = '{}'", path.display()),
-                cfg!(any(target_os = "linux", target_os = "macos")),
+                PUBLISHER_TRUST_SYNC_SUPPORTED,
             ),
         ] {
             let section = if fields.is_empty() {

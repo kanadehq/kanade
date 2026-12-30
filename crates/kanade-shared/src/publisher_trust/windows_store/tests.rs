@@ -537,6 +537,103 @@ fn process_termination_before_and_after_rename_leaves_complete_records() {
 }
 
 #[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn confirmed_unchanged_records_are_not_flushed_again() {
+    let f = Fixture::new();
+    let s = store(&f.0, BASE);
+    let next = signed(2, false);
+    let sync = |s: &PublisherTrustStore, state: &[u8], outcome| {
+        assert_eq!(s.apply_synchronized(state).unwrap().outcome, outcome);
+    };
+    sync(&s, &next, ApplyOutcome::Advanced);
+    assert_eq!(s.delivery_volume_flushes(), 1);
+    for _ in 0..3 {
+        sync(&s, &next, ApplyOutcome::Unchanged);
+    }
+    assert_eq!(s.delivery_volume_flushes(), 1);
+    // A new instance, as after a restart, confirms the visible record once.
+    let restarted = store(&f.0, BASE);
+    for _ in 0..3 {
+        sync(&restarted, &next, ApplyOutcome::Unchanged);
+    }
+    assert_eq!(restarted.delivery_volume_flushes(), 1);
+    // Another writer's replacement is a different file and is confirmed again.
+    let third = signed(3, false);
+    assert_eq!(
+        store(&f.0, BASE).apply(&third).unwrap(),
+        ApplyOutcome::Advanced
+    );
+    for _ in 0..2 {
+        sync(&s, &third, ApplyOutcome::Unchanged);
+    }
+    assert_eq!(s.delivery_volume_flushes(), 2);
+    f.read(3, BASE);
+}
+
+#[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn stopped_writer_abandons_the_lock_wait_and_does_not_start_a_commit() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    // Raises the stop flag on the clock read taken under the writer lock.
+    struct StopClock(Arc<AtomicBool>, AtomicU8);
+    impl WallClock for StopClock {
+        fn unix_now(&self) -> u64 {
+            if self.1.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            BASE
+        }
+        fn monotonic(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    let f = Fixture::new();
+    let old = f.read(1, BASE);
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop = flag.clone();
+    let s = PublisherTrustStore::open_windows_delivery_with_stop(
+        f.0.clone(),
+        Arc::new(Clock(BASE)),
+        Arc::new(move || stop.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    let held = Store::new(Some(f.0.clone())).unwrap().lock(false).unwrap();
+    let (send, receive) = mpsc::channel();
+    let writer = std::thread::spawn(move || send.send(s.apply_synchronized(&signed(2, false))));
+    assert!(matches!(
+        receive.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    flag.store(true, Ordering::SeqCst);
+    let result = receive.recv_timeout(WAIT).unwrap();
+    assert!(matches!(result, Err(TrustError::Storage(_))), "{result:?}");
+    writer.join().unwrap().unwrap();
+    drop(held);
+    assert_eq!(f.read(1, BASE), old);
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop = flag.clone();
+    let s = PublisherTrustStore::open_windows_delivery_with_stop(
+        f.0.clone(),
+        Arc::new(StopClock(flag, AtomicU8::new(0))),
+        Arc::new(move || stop.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    let result = s.apply_synchronized(&signed(2, false));
+    assert!(matches!(result, Err(TrustError::Storage(_))), "{result:?}");
+    assert_eq!(s.delivery_volume_flushes(), 0);
+    assert_eq!(f.read(1, BASE), old);
+    let mut names: Vec<_> = std::fs::read_dir(&f.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [ROOT_FILE, STATE_FILE, LOCK_FILE]);
+}
+
+#[test]
 fn artifact_setting_empty_invalid_and_overlap() {
     let dir = Store::new(None)
         .unwrap()

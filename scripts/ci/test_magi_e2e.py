@@ -652,19 +652,39 @@ class E2eTests(unittest.TestCase):
                           subprocess.CompletedProcess([], 0, output(0, 0))):
             self.assertEqual(e2e.run(["cargo"], {}), 1)
 
-    def test_windows_trust_requires_both_elevated_harnesses(self):
-        for shared, cli, expected in (
-            (output(7, 7), output(2, 2), 0),
-            (output(0, 0), output(2, 2), 1),
-            (output(7, 7), output(2, 1, 1), 1),
+    def test_windows_trust_requires_every_elevated_harness(self):
+        build = subprocess.CompletedProcess([], 0)
+        # A failed storage or CLI harness stops before the Agent harness.
+        for shared, cli, agent, expected, reaches_agent in (
+            (output(9, 9), output(2, 2), output(2, 2), 0, True),
+            (output(0, 0), output(2, 2), output(2, 2), 1, False),
+            (output(9, 9), output(2, 1, 1), output(2, 2), 1, False),
+            (output(9, 9), output(2, 2), output(0, 0), 1, True),
+            (output(9, 9), output(2, 2), output(2, 1, 1), 1, True),
         ):
-            with self.subTest(shared=shared, cli=cli), \
+            results = [subprocess.CompletedProcess([], 0, out)
+                       for out in (shared, cli)]
+            if reaches_agent:
+                results += [build, subprocess.CompletedProcess([], 0, agent)]
+            with self.subTest(shared=shared, cli=cli, agent=agent), \
                     patch.object(e2e.os, "name", "nt"), \
-                    patch.object(e2e.subprocess, "run", side_effect=[
-                        subprocess.CompletedProcess([], 0, shared),
-                        subprocess.CompletedProcess([], 0, cli),
-                    ]):
+                    patch.object(e2e, "prepare_nats", return_value={}), \
+                    patch.object(e2e.subprocess, "run", side_effect=results) as calls:
                 self.assertEqual(e2e.windows_publisher_trust(), expected)
+            if len(results) == 4:
+                agent_command = calls.call_args_list[-1].args[0]
+                self.assertIn(e2e.WINDOWS_AGENT_TRUST_FILTER, agent_command)
+                self.assertIn("--ignored", agent_command)
+
+    def test_windows_trust_stops_when_the_cli_build_fails(self):
+        with patch.object(e2e.os, "name", "nt"), \
+                patch.object(e2e, "prepare_nats", return_value={}), \
+                patch.object(e2e.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 0, output(9, 9)),
+                    subprocess.CompletedProcess([], 0, output(2, 2)),
+                    subprocess.CompletedProcess([], 101),
+                ]):
+            self.assertEqual(e2e.windows_publisher_trust(), 101)
 
     def test_stage_filters_and_socket_opt_in(self):
         commands = list(e2e.commands())

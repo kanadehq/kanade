@@ -609,11 +609,14 @@ with `nats-server` in `PATH`:
 
 ```sh
 cargo build -p kanade-backend -p kanade-agent -p kanade
-cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3::
+cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3:: --skip publisher_trust_agent::windows::
 ```
 
 The switch scenario needs a signal-driven reload and runs on Unix only; the
-rest also runs on Windows in CI. Re-run the test after any edit to the block.
+rest also runs on Windows in CI. The skipped Windows publisher trust Agent cases
+need an elevated shell and run through
+`python scripts/ci/magi-e2e.py --windows-publisher-trust`. Re-run the test
+after any edit to the block.
 
 **The broker holds hashes only.** The template's passwords are
 `$KANADE_NATS_<ROLE>_PASSWORD_HASH` references to bcrypt (`$2a$`) hashes; the

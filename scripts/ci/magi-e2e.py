@@ -103,6 +103,9 @@ def commands():
     yield cli
 
 
+WINDOWS_AGENT_TRUST_FILTER = "publisher_trust_agent::windows::"
+
+
 def windows_publisher_trust():
     if os.name != "nt":
         raise ValueError("Windows publisher trust storage requires an elevated Windows runner")
@@ -114,7 +117,14 @@ def windows_publisher_trust():
         result = run(command, os.environ.copy())
         if result:
             return result
-    return 0
+    # The Agent sync cases need the pinned broker and the real CLI binary for
+    # the concurrent apply; their count is checked separately.
+    env = prepare_nats(os.environ.copy())
+    build = subprocess.run(["cargo", "build", "--locked", "-p", "kanade"], cwd=ROOT, env=env)
+    if build.returncode:
+        return max(1, build.returncode)
+    return run(["cargo", "test", "--locked", "-p", "kanade-agent", "--test",
+                "nats_role_conformance", "--", "--ignored", WINDOWS_AGENT_TRUST_FILTER], env)
 
 
 def executed_tests(output):

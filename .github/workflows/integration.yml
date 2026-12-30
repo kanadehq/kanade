@@ -107,7 +107,7 @@ jobs:
       - name: Offline-boot integration tests
         run: cargo test -p kanade-agent --test offline_boot -- --ignored
 
-      - name: Protected Windows publisher trust storage and CLI
+      - name: Protected Windows publisher trust storage, CLI and Agent sync
         if: runner.os == 'Windows'
         run: python scripts/ci/magi-e2e.py --windows-publisher-trust
 
@@ -281,7 +281,9 @@ jobs:
           for i in $(seq 1 "$CONFORMANCE_REPEAT"); do
             echo "::group::conformance run $i of $CONFORMANCE_REPEAT"
             start=$SECONDS
-            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture --skip gate3::
+            # The elevated Windows Agent sync cases run, with their own
+            # count checks, in the publisher trust step above.
+            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture --skip gate3:: --skip publisher_trust_agent::windows::
             rc=$?
             secs=$((SECONDS - start))
             echo "::endgroup::"
