@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation,
+    FILE_OPEN_REPARSE_POINT, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, FileRenameInformationEx,
     NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
     NtSetInformationFile,
 };
@@ -91,19 +92,12 @@ impl Store {
         })
     }
 
-    fn directory(&self, provision: bool) -> Result<Option<Arc<Directory>>, TrustError> {
-        let mut cached = self.directory.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(dir) = cached.as_ref() {
-            dir.recheck()?;
-            return Ok(Some(dir.clone()));
-        }
+    fn exclusions(&self) -> Result<impl Fn(&Path) -> Result<(), TrustError>, TrustError> {
         let artifact = std::env::var_os("KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR")
             .map(|p| resolve_name(Path::new(&p)))
             .transpose()?;
-        let installer = resolve_name(&self.program_data)?
-            .join("Kanade")
-            .join("deploy");
-        let check_separate = |path: &Path| {
+        let installer = resolve_installer(&self.program_data)?;
+        Ok(move |path: &Path| {
             if beneath(path, &installer)
                 || beneath(&installer, path)
                 || artifact
@@ -115,7 +109,17 @@ impl Store {
                 ));
             }
             Ok(())
-        };
+        })
+    }
+
+    fn directory(&self, provision: bool) -> Result<Option<Arc<Directory>>, TrustError> {
+        let mut cached = self.directory.lock().unwrap_or_else(|p| p.into_inner());
+        let check_separate = self.exclusions()?;
+        if let Some(dir) = cached.as_ref() {
+            dir.recheck()?;
+            check_separate(&final_path(&dir.file)?)?;
+            return Ok(Some(dir.clone()));
+        }
         let (mut dir, parts) = Volume::walk_start(&self.path)?;
         let (last, ancestors) = parts
             .split_last()
@@ -196,7 +200,14 @@ impl Store {
                 )
             };
             match result.map_err(win_io) {
-                Ok(()) => return Ok(file),
+                Ok(()) => {
+                    // An excluded namespace can change while the writer waits.
+                    #[cfg(test)]
+                    checkpoint(4)?;
+                    dir.recheck()?;
+                    self.exclusions()?(&final_path(&dir.file)?)?;
+                    return Ok(file);
+                }
                 Err(e) if is_error(&e, ERROR_LOCK_VIOLATION.0) && wait(end) => {}
                 Err(e) => return Err(storage("acquire delivery write.lock", e)),
             }
@@ -247,16 +258,21 @@ impl Store {
         checkpoint(1)?;
         let end = Instant::now() + WAIT;
         loop {
+            let destination = if replace {
+                replacement_guard(&dir.file, name)
+            } else {
+                Ok(None)
+            };
             before_rename()?;
             // Do not unlink the staged handle if the rename outcome is unknown:
             // the handle could already identify the installed record.
             staged.remove = false;
-            match rename(&staged.file, &dir.file, name, replace) {
+            match destination.and_then(|_guard| rename(&staged.file, &dir.file, name, replace)) {
                 Ok(()) => break,
                 Err(e) => {
                     let sharing = is_error(&e, ERROR_SHARING_VIOLATION.0)
                         || is_error(&e, ERROR_LOCK_VIOLATION.0)
-                        // NTFS may report ACCESS_DENIED for an open destination.
+                        // NTFS or a filter may report ACCESS_DENIED for an open destination.
                         || (is_error(&e, ERROR_ACCESS_DENIED.0)
                             && old.is_some()
                             && dir.open_file(name, DELETE, ALL_SHARE)
@@ -271,6 +287,8 @@ impl Store {
                             e,
                         ));
                     }
+                    #[cfg(test)]
+                    checkpoint(3)?;
                 }
             }
         }
@@ -764,7 +782,7 @@ impl Directory {
 
     fn record(&self, name: &str) -> Result<Option<File>, TrustError> {
         retry_open(Instant::now() + WAIT, || {
-            self.open_file(name, FILE_GENERIC_READ, FILE_SHARE_READ)
+            self.open_file(name, FILE_GENERIC_READ, ALL_SHARE)
         })
     }
 
@@ -807,17 +825,57 @@ fn final_path(file: &File) -> Result<PathBuf, TrustError> {
     }
 }
 
-fn resolve_name(path: &Path) -> Result<PathBuf, TrustError> {
-    let (mut dir, parts) = Volume::walk_start(path)?;
+fn resolve_installer(program_data: &Path) -> Result<PathBuf, TrustError> {
+    let (parent, names) = resolve_directory_prefix(program_data)?;
+    let mut remaining = names
+        .into_iter()
+        .chain([OsStr::new("Kanade"), OsStr::new("deploy")]);
+    // These directories are only used to exclude a namespace, not as trust
+    // inputs. Do not impose the delivery store's ACL on the installer.
+    let mut opened = None;
+    while let Some(name) = remaining.next() {
+        let file = opened.as_ref().unwrap_or(&parent.file);
+        match open_relative(
+            file,
+            name,
+            DIR_ACCESS,
+            PIN_SHARE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+            None,
+        ) {
+            Ok(next) => {
+                kind(&next, Area::Ancestor)?;
+                opened = Some(next);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut path = final_path(file)?.join(name);
+                path.extend(remaining);
+                return Ok(path);
+            }
+            Err(e) => return Err(storage("resolve excluded installer directory", e)),
+        }
+    }
+    final_path(opened.as_ref().unwrap_or(&parent.file))
+}
+
+fn resolve_directory_prefix(path: &Path) -> Result<(Arc<Directory>, Vec<&OsStr>), TrustError> {
+    let (mut dir, mut parts) = Volume::walk_start(path)?;
     for (i, name) in parts.iter().enumerate() {
         let Some(next) = dir.child(name, false, false, &|_| Ok(()))? else {
-            let mut path = final_path(&dir.file)?;
-            path.extend(&parts[i..]);
-            return Ok(path);
+            parts.drain(..i);
+            return Ok((dir, parts));
         };
         dir = next;
     }
-    final_path(&dir.file)
+    Ok((dir, Vec::new()))
+}
+
+fn resolve_name(path: &Path) -> Result<PathBuf, TrustError> {
+    let (dir, remainder) = resolve_directory_prefix(path)?;
+    let mut path = final_path(&dir.file)?;
+    path.extend(remainder);
+    Ok(path)
 }
 
 fn beneath(child: &Path, parent: &Path) -> bool {
@@ -894,16 +952,39 @@ fn open_relative(
     Ok(unsafe { File::from_raw_handle(handle.0) })
 }
 
+fn replacement_guard(parent: &File, name: &str) -> io::Result<Option<File>> {
+    // POSIX replacement leaves existing compatible readers on the old record.
+    // Hold DELETE access until the rename so a reader that does not share
+    // DELETE still causes a sharing violation, even if NTFS would replace it.
+    match open_relative(
+        parent,
+        OsStr::new(name),
+        DELETE,
+        ALL_SHARE,
+        FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE,
+        None,
+    ) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn rename(file: &File, parent: &File, name: &str, replace: bool) -> io::Result<()> {
     #[repr(C)]
     struct Rename {
-        replace: u32,
+        flags: u32,
         root: HANDLE,
         name_len: u32,
         name: [u16; 32],
     }
     let mut info = Rename {
-        replace: u32::from(replace),
+        flags: if replace {
+            FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS
+        } else {
+            0
+        },
         root: raw(parent),
         name_len: 0,
         name: [0; 32],
@@ -913,14 +994,18 @@ fn rename(file: &File, parent: &File, name: &str, replace: bool) -> io::Result<(
     }
     info.name_len = (name.len() * 2) as u32; // fixed ASCII record names only
     // SAFETY: aligned FILE_RENAME_INFORMATION, live handles and a relative
-    // name. Legacy FileRenameInformation performs one NTFS namespace operation.
+    // name. Both information classes perform a single NTFS namespace operation.
     let status = unsafe {
         NtSetInformationFile(
             raw(file),
             &mut IO_STATUS_BLOCK::default(),
             (&raw const info).cast(),
             (offset_of!(Rename, name) as u32) + info.name_len,
-            FileRenameInformation,
+            if replace {
+                FileRenameInformationEx
+            } else {
+                FileRenameInformation
+            },
         )
     };
     if status.0 < 0 {

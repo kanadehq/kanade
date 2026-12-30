@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::windows::fs::OpenOptionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -17,6 +17,7 @@ const EXPIRES: u64 = BASE + 7200;
 thread_local! {
     static PAUSE: Cell<u8> = const { Cell::new(0) };
     static FAIL_FLUSH: Cell<bool> = const { Cell::new(false) };
+    static SHARING_RETRIED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn checkpoint(stage: u8) -> Result<(), TrustError> {
@@ -25,6 +26,9 @@ pub(super) fn checkpoint(stage: u8) -> Result<(), TrustError> {
         io::stdout().flush().unwrap();
         let mut line = String::new();
         io::stdin().read_line(&mut line).unwrap();
+    }
+    if stage == 3 {
+        SHARING_RETRIED.set(true);
     }
     if stage == 2 && FAIL_FLUSH.replace(false) {
         return Err(storage(
@@ -175,12 +179,23 @@ fn native_relative_replace_and_handle_checks_on_ntfs() {
         .share_mode(FILE_SHARE_READ.0)
         .open(&target)
         .unwrap();
-    let error = rename(&source, &parent, STATE_FILE, true).unwrap_err();
-    assert!(is_error(&error, ERROR_ACCESS_DENIED.0) || is_error(&error, ERROR_SHARING_VIOLATION.0));
+    let error = replacement_guard(&parent, STATE_FILE).unwrap_err();
+    assert!(is_error(&error, ERROR_SHARING_VIOLATION.0));
     assert_eq!(std::fs::read(&target).unwrap(), b"old record");
     drop(scanner);
+    let mut reader = File::options()
+        .read(true)
+        .share_mode(ALL_SHARE.0)
+        .open(&target)
+        .unwrap();
+    let guard = replacement_guard(&parent, STATE_FILE).unwrap().unwrap();
     rename(&source, &parent, STATE_FILE, true).unwrap();
+    drop(guard);
     drop(source);
+    let mut old = Vec::new();
+    reader.read_to_end(&mut old).unwrap();
+    assert_eq!(old, b"old record");
+    drop(reader);
     assert!(!path.join("stage").exists());
     assert_eq!(std::fs::read(&target).unwrap(), b"whole new record");
 
@@ -228,6 +243,7 @@ fn sharing_contention_is_bounded_and_preserves_the_record() {
             unreachable!()
         };
         let _lock = driver.lock(false).unwrap();
+        let mut reader = driver.open_record(STATE_FILE).unwrap().unwrap();
         let new = verify_trust_state(&signed(2, false), &s.load_root().unwrap()).unwrap();
         let record = PublisherTrustStore::record_bytes(&new, BASE + 20);
         driver
@@ -240,8 +256,67 @@ fn sharing_contention_is_bounded_and_preserves_the_record() {
             })
             .unwrap();
         assert!(passes >= 2);
+        let mut contents = Vec::new();
+        reader.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, old);
     });
     f.read(2, BASE + 20);
+}
+
+#[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn successor_expiring_during_sharing_retry_checkpoints_the_baseline() {
+    const DEADLINE: u64 = BASE + 150;
+
+    struct RetryClock(Mutex<Option<File>>);
+
+    impl WallClock for RetryClock {
+        fn unix_now(&self) -> u64 {
+            if SHARING_RETRIED.get() {
+                drop(self.0.lock().unwrap().take());
+                DEADLINE
+            } else {
+                DEADLINE - 30
+            }
+        }
+
+        fn monotonic(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    let f = Fixture::new();
+    let old: Record = serde_json::from_slice(&f.read(1, BASE)).unwrap();
+    let scanner = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(f.0.join(STATE_FILE))
+        .unwrap();
+    let s = PublisherTrustStore::open_windows_delivery(
+        Some(f.0.clone()),
+        Arc::new(RetryClock(Mutex::new(Some(scanner)))),
+    )
+    .unwrap();
+    let revoked = publisher().trusted_key().key_id().as_str().to_owned();
+    let claims =
+        TrustStateClaims::new("fleet".into(), 2, BASE, DEADLINE, vec![], vec![revoked]).unwrap();
+    let candidate = sign_trust_state(&claims, &root());
+    assert_eq!(
+        s.apply_synchronized(&candidate).unwrap_err(),
+        TrustError::Expired
+    );
+    assert!(SHARING_RETRIED.get());
+    let checkpoint: Record = serde_json::from_slice(&f.read(1, DEADLINE)).unwrap();
+    assert_eq!(checkpoint.state, old.state);
+    // Reopen with a wall clock just before the deadline. The saved
+    // observation still bars the candidate, not the unexpired baseline.
+    assert_eq!(
+        store(&f.0, DEADLINE - 1)
+            .apply_synchronized(&candidate)
+            .unwrap_err(),
+        TrustError::Expired
+    );
+    f.read(1, DEADLINE);
 }
 
 #[test]
@@ -350,17 +425,7 @@ fn process_termination_before_and_after_rename_leaves_complete_records() {
                 .spawn()
                 .unwrap(),
         );
-        let stdout = child.0.stdout.take().unwrap();
-        let (send, receive) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if line.unwrap() == format!("RENAME CHECKPOINT {stage}") {
-                    send.send(()).unwrap();
-                    break;
-                }
-            }
-        });
-        receive.recv_timeout(Duration::from_secs(15)).unwrap();
+        let reader = wait_for_checkpoint(&mut child.0, stage);
         child.0.kill().unwrap();
         assert!(!child.0.wait().unwrap().success());
         reader.join().unwrap();
@@ -374,6 +439,51 @@ fn process_termination_before_and_after_rename_leaves_complete_records() {
             String::from_utf8_lossy(&reopened.stdout)
         );
     }
+}
+
+#[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn artifact_alias_created_during_lock_acquisition_blocks_writer() {
+    let f = Fixture::new();
+    let old = f.read(1, BASE);
+    let alias = f.0.with_extension("alias");
+    let mut child = ChildGuard(
+        helper(&f.0)
+            .env("KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR", &alias)
+            .env("KANADE_TEST_TRUST_PAUSE", "4")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let reader = wait_for_checkpoint(&mut child.0, 4);
+    std::os::windows::fs::symlink_dir(&f.0, &alias).unwrap();
+    drop(child.0.stdin.take()); // Resume the child after installing the alias.
+    let result = child.0.wait();
+    std::fs::remove_dir(&alias).unwrap();
+    reader.join().unwrap();
+    assert!(result.unwrap().success());
+    assert_eq!(f.read(1, BASE), old);
+}
+
+fn wait_for_checkpoint(child: &mut Child, stage: u8) -> std::thread::JoinHandle<()> {
+    let stdout = child.stdout.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let checkpoint = format!("RENAME CHECKPOINT {stage}");
+        let mut lines = BufReader::new(stdout).lines();
+        for line in lines.by_ref() {
+            if line.unwrap() == checkpoint {
+                send.send(()).unwrap();
+                break;
+            }
+        }
+        for line in lines {
+            eprintln!("{}", line.unwrap());
+        }
+    });
+    receive.recv_timeout(Duration::from_secs(15)).unwrap();
+    reader
 }
 
 fn helper(path: &Path) -> Command {
@@ -398,7 +508,7 @@ impl Drop for ChildGuard {
 }
 
 #[test]
-#[ignore = "child of process_termination_before_and_after_rename_leaves_complete_records"]
+#[ignore = "child of the Windows trust store process tests"]
 fn process_helper() {
     let path = std::env::var_os("KANADE_TEST_TRUST_PATH").expect("missing parent test fixture");
     if let Ok(expected) = std::env::var("KANADE_TEST_TRUST_READ") {
@@ -426,7 +536,15 @@ fn process_helper() {
             .parse()
             .unwrap(),
     );
-    store(Path::new(&path), BASE + 3601)
-        .apply_synchronized(&signed(2, false))
-        .unwrap();
+    if PAUSE.get() == 4 {
+        let driver = Store::new(Some(PathBuf::from(path))).unwrap();
+        assert!(matches!(
+            driver.lock(false),
+            Err(TrustError::Broken(_) | TrustError::Storage(_))
+        ));
+    } else {
+        store(Path::new(&path), BASE + 3601)
+            .apply_synchronized(&signed(2, false))
+            .unwrap();
+    }
 }
