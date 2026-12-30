@@ -1132,6 +1132,14 @@ mod tests {
                 Err(InconsistentSignedRecord)
             );
         }
+
+        // A malformed outer record must not be mistaken for a signed-only fault.
+        record["integrity"] = serde_json::Value::Null;
+        info.metadata.insert(RECORD.into(), record.to_string());
+        assert_eq!(
+            admit_plan_artifact(&plan, Some(&info)),
+            Err(PlanArtifactAdmissionError::Inconsistent)
+        );
     }
 
     #[tokio::test]

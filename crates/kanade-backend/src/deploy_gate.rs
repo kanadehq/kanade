@@ -358,6 +358,15 @@ pub(crate) mod tests {
             .unwrap()
             .content
             .expires_at;
+        catalog.reset_lookups();
+        let gate_clock = std::cell::Cell::new(now());
+        let refusal = refuse_typed(&pool, &catalog, Some(SIGNER), &job, &plan, &actor, || {
+            gate_clock.replace(expires)
+        })
+        .await;
+        assert_eq!(refusal, DeployRefusal::Expired);
+        assert_eq!(catalog.lookup_count(), 0);
+
         let clock = Arc::new(AtomicI64::new(now()));
         let lookup_clock = Arc::clone(&clock);
         catalog.set_on_lookup(move |_| {
@@ -379,6 +388,16 @@ pub(crate) mod tests {
         let actor = operator_actor();
         let catalog = catalog();
         all_report(&pool, supporting()).await;
+        let evaluate = || refuse_typed(&pool, &catalog, Some(SIGNER), &job, &plan, &actor, now);
+        let publication = committed_info();
+        catalog.remove(&publication.name);
+        let refusal = evaluate().await;
+        assert!(
+            matches!(&refusal, DeployRefusal::ArtifactBinding(message) if message.contains("not published"))
+        );
+        assert_eq!(status_of(&refusal), StatusCode::UNPROCESSABLE_ENTITY);
+
+        catalog.insert(publication);
         let db = pool.clone();
         catalog.set_on_lookup(move |_| {
             let db = db.clone();
@@ -387,7 +406,6 @@ pub(crate) mod tests {
                 project(&db, &beat("PC-a", Some(empty))).await;
             }
         });
-        let evaluate = || refuse_typed(&pool, &catalog, Some(SIGNER), &job, &plan, &actor, now);
         assert_eq!(
             preflight(evaluate().await),
             PreflightFailure::CapabilitiesEmpty

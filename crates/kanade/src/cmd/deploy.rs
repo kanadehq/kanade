@@ -1000,6 +1000,7 @@ mod tests {
         for reason in refusals {
             let err = plan(&base, args(true), NOW).await.unwrap_err().to_string();
             assert!(err.contains("422") && err.contains(reason), "{err}");
+            assert!(!err.contains("outcome unknown"), "{err}");
         }
     }
 
@@ -1010,8 +1011,12 @@ mod tests {
         let art = dir.path().join("artifact.json");
         std::fs::write(&job, job_yaml()).unwrap();
         std::fs::write(&art, serde_json::to_string(&artifact()).unwrap()).unwrap();
-        // A successful POST with an unreadable reply leaves persistence uncertain.
-        let (base, log) = fake_backend_bytes(vec![(201, b"invalid reply".to_vec()); 2]).await;
+        // Neither an unreadable success nor a server error confirms persistence.
+        let (base, log) = fake_backend_bytes(vec![
+            (201, b"invalid reply".to_vec()),
+            (503, b"artifact store unavailable".to_vec()),
+        ])
+        .await;
         for json in [false, true] {
             let err = plan(
                 &base,
@@ -1039,6 +1044,24 @@ mod tests {
             assert!(err.to_string().contains(&format!("plan_id={id}")));
             assert!(err.to_string().contains(&format!("plan_digest={digest}")));
             assert!(err.to_string().contains(&format!("deploy status {id}")));
+            if json {
+                let chain = format!("{err:#}");
+                assert!(chain.contains("503") && chain.contains("artifact store unavailable"));
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn registration_connection_loss_reports_status_before_retrying() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let disconnect = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+
+        let expected = built(&["PC-a"]);
+        let error = register(&base, &expected).await.unwrap_err().to_string();
+        assert!(error.contains("registration outcome unknown"), "{error}");
+        assert!(error.contains("deploy status plan-1"), "{error}");
+        assert!(error.contains(&String::from(expected.digest)), "{error}");
+        disconnect.await.unwrap();
     }
 }
