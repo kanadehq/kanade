@@ -7,11 +7,12 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use tokio::sync::Mutex;
 
-/// Bounds the wait for the broker's first log output, which is the first
-/// sign that its own code runs. Until then the time is process creation,
-/// image loading, on-access scanning and the Windows service probe, all of
-/// which stretch with host load and none of which say anything about the
-/// broker. It exists only so a child that never runs cannot hang the test.
+/// Bounds the wait for the broker's first log output ("Starting
+/// nats-server" at the top of Server::Start). Before it lie process
+/// creation, image loading, Go runtime start-up, option parsing, server
+/// construction and the Windows service probe; that phase emits nothing to
+/// observe, and its duration follows host load. It exists only so a child
+/// that never gets that far cannot hang the test.
 const FIRST_OUTPUT_LIMIT: Duration = Duration::from_secs(60);
 /// Readiness budget counted from the broker's first output: JetStream
 /// setup, listening, the ports file and the client connection.
