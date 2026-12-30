@@ -170,8 +170,9 @@ fn publisher(url: String) -> Connect {
     })
 }
 
-/// A TCP pass-through whose live connections can all be cut at once, and
-/// which can refuse new ones until reopened.
+/// A TCP pass-through whose live connections can all be cut at once, which
+/// can refuse new ones until reopened, and which can hold what the live
+/// connections send towards the broker: a request delayed in flight.
 struct Proxy {
     url: String,
     state: Arc<std::sync::Mutex<ProxyState>>,
@@ -181,7 +182,46 @@ struct Proxy {
 #[derive(Default)]
 struct ProxyState {
     blocked: bool,
-    conns: Vec<tokio::task::AbortHandle>,
+    conns: Vec<(tokio::task::AbortHandle, Arc<Hold>)>,
+}
+
+#[derive(Default)]
+struct Hold {
+    held: std::sync::atomic::AtomicBool,
+    released: Notify,
+}
+
+impl Hold {
+    async fn pass(&self) {
+        loop {
+            let released = self.released.notified();
+            if !self.held.load(Ordering::SeqCst) {
+                return;
+            }
+            released.await;
+        }
+    }
+}
+
+/// Relay both ways; bytes towards the broker wait while `hold` is held.
+async fn relay(inbound: tokio::net::TcpStream, out: tokio::net::TcpStream, hold: Arc<Hold>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (mut client_rx, mut client_tx) = inbound.into_split();
+    let (mut broker_rx, mut broker_tx) = out.into_split();
+    let up = async {
+        let mut buf = vec![0; 16 * 1024];
+        loop {
+            let n = client_rx.read(&mut buf).await?;
+            hold.pass().await;
+            if n == 0 {
+                return broker_tx.shutdown().await;
+            }
+            broker_tx.write_all(&buf[..n]).await?;
+        }
+    };
+    let down = tokio::io::copy(&mut broker_rx, &mut client_tx);
+    let _: (std::io::Result<()>, _) = tokio::join!(up, down);
 }
 
 impl Proxy {
@@ -194,19 +234,21 @@ impl Proxy {
         let state = Arc::new(std::sync::Mutex::new(ProxyState::default()));
         let reg = state.clone();
         let accept = tokio::spawn(async move {
-            while let Ok((mut inbound, _)) = listener.accept().await {
+            while let Ok((inbound, _)) = listener.accept().await {
                 let mut state = reg.lock().unwrap();
                 if state.blocked {
                     continue;
                 }
-                state.conns.retain(|conn| !conn.is_finished());
+                state.conns.retain(|(conn, _)| !conn.is_finished());
                 let target = target.clone();
-                let relay = tokio::spawn(async move {
-                    if let Ok(mut out) = tokio::net::TcpStream::connect(target).await {
-                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                let hold = Arc::new(Hold::default());
+                let held = hold.clone();
+                let task = tokio::spawn(async move {
+                    if let Ok(out) = tokio::net::TcpStream::connect(target).await {
+                        relay(inbound, out, held).await;
                     }
                 });
-                state.conns.push(relay.abort_handle());
+                state.conns.push((task.abort_handle(), hold));
             }
         });
         Self { url, state, accept }
@@ -216,13 +258,36 @@ impl Proxy {
     fn cut(&self, blocked: bool) {
         let mut state = self.state.lock().unwrap();
         state.blocked = blocked;
-        for conn in state.conns.drain(..) {
+        for (conn, _) in state.conns.drain(..) {
             conn.abort();
         }
     }
 
     fn reopen(&self) {
         self.state.lock().unwrap().blocked = false;
+    }
+
+    /// Hold what every live connection sends towards the broker; new
+    /// connections pass. Returns the held relays.
+    fn hold_live(&self) -> Vec<tokio::task::AbortHandle> {
+        let state = self.state.lock().unwrap();
+        state
+            .conns
+            .iter()
+            .filter(|(conn, _)| !conn.is_finished())
+            .map(|(conn, hold)| {
+                hold.held.store(true, Ordering::SeqCst);
+                conn.clone()
+            })
+            .collect()
+    }
+
+    /// Deliver everything held.
+    fn release(&self) {
+        for (_, hold) in &self.state.lock().unwrap().conns {
+            hold.held.store(false, Ordering::SeqCst);
+            hold.released.notify_waiters();
+        }
     }
 }
 
@@ -1087,7 +1152,8 @@ async fn a_purge_queued_across_a_disconnect_is_never_sent_late() {
     armed.store(true, Ordering::SeqCst);
     let report = worker.reconcile(fx.clock()).await.unwrap();
     assert!(report.removed.is_empty(), "{report:?}");
-    assert_eq!(fx.ledger().await, [(k.clone(), "ready".into())]);
+    // The purge may or may not have been sent: no longer trusted to stay.
+    assert_eq!(fx.ledger().await, [(k.clone(), "deleting".into())]);
 
     fx.approve("p2", &artifact, NOW + 600).await;
     proxy.reopen();
@@ -1104,9 +1170,78 @@ async fn a_purge_queued_across_a_disconnect_is_never_sent_late() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+    // The next pass finishes the uncertain removal and copies it again.
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+}
+
+/// A purge sent and then delayed in flight past its wait: the removal is
+/// recorded as uncertain, an approval commits, the next pass copies again,
+/// and only then does the delayed purge reach the broker. It must not
+/// remove the new copy.
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn a_purge_delayed_in_flight_never_removes_a_later_copy() {
+    let fx = Fx::new().await;
+    let (artifact, bytes) = fx.commit("1.0.0", 300_000).await;
+    let k = key(&artifact);
+    fx.approve("p1", &artifact, NOW + 600).await;
+    let proxy = Arc::new(Proxy::start(&fx.url).await);
+    let inner = publisher(proxy.url.clone());
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let connect: Connect = {
+        let (proxy, armed, held) = (proxy.clone(), armed.clone(), held.clone());
+        Arc::new(move || {
+            let (proxy, inner, armed, held) =
+                (proxy.clone(), inner.clone(), armed.clone(), held.clone());
+            Box::pin(async move {
+                let client = inner().await?;
+                if armed.swap(false, Ordering::SeqCst) {
+                    *held.lock().unwrap() = proxy.hold_live();
+                }
+                Ok(client)
+            })
+        })
+    };
+    let worker = fx.worker_on(fx.js.clone(), connect, MIB).await;
+    assert_eq!(
+        worker.reconcile(fx.clock()).await.unwrap().copied,
+        vec![k.clone()]
+    );
+
+    fx.revoke("p1").await;
+    armed.store(true, Ordering::SeqCst);
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    let [(refused, reason)] = &report.refused[..] else {
+        panic!("{report:?}")
+    };
+    assert_eq!(refused, &k);
+    assert!(reason.contains("timed out"), "{reason}");
+    assert_eq!(fx.ledger().await, [(k.clone(), "deleting".into())]);
+    assert!(
+        wire::read_info(&fx.nats, &k).await.unwrap().is_some(),
+        "the purge is still in flight"
+    );
+
+    fx.approve("p2", &artifact, NOW + 600).await;
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+
+    proxy.release();
+    let held = std::mem::take(&mut *held.lock().unwrap());
+    assert!(!held.is_empty());
+    until("the delayed purge to be delivered", || {
+        held.iter().all(|relay| relay.is_finished())
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
     let report = worker.reconcile(fx.clock()).await.unwrap();
     assert!(
-        report.copied.is_empty() && report.removed.is_empty() && report.refused.is_empty(),
+        report.copied.is_empty() && report.refused.is_empty(),
         "{report:?}"
     );
 }

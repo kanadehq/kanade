@@ -172,8 +172,24 @@ impl Objects for Fake {
         })
     }
 
-    async fn purge(&self, subject: String) -> Result<()> {
-        self.with(|s| s.stored.remove(&subject));
+    /// Per-subject positions stand in for stream sequences: the fake never
+    /// delays a purge, so a fence always lands right after the newest message.
+    async fn last_seq(&self, subject: &str) -> Result<Option<u64>> {
+        Ok(self.with(|s| s.stored.get(subject).map(|m| m.len() as u64)))
+    }
+
+    async fn purge(&self, subject: String, before: u64) -> Result<()> {
+        self.with(|s| {
+            if let Some(messages) = s.stored.get_mut(&subject) {
+                let n = usize::try_from(before.saturating_sub(1))
+                    .unwrap_or(usize::MAX)
+                    .min(messages.len());
+                messages.drain(..n);
+                if messages.is_empty() {
+                    s.stored.remove(&subject);
+                }
+            }
+        });
         Ok(())
     }
 
@@ -880,4 +896,38 @@ async fn recovery_never_removes_chunks_another_copy_records() {
         env.fake.read(&key(&first)).as_deref(),
         Some(&first_bytes[..])
     );
+}
+
+#[tokio::test]
+async fn a_revocation_before_the_first_chunk_gets_nothing_written() {
+    let env = Env::new().await;
+    let (artifact, _) = env.commit("1.0.0", 300_000);
+    env.approve("p1", &artifact, NOW + 600).await;
+    // After the copy's first re-check, before any chunk is written.
+    let pool = env.pool.clone();
+    let worker = env
+        .worker(MIB)
+        .with_hook(move |step, _| -> BoxFuture<'static, ()> {
+            if step == Step::Recorded {
+                let pool = pool.clone();
+                Box::pin(async move {
+                    deploy_plans::revoke_plan(&pool, "p1", "op", None, NOW)
+                        .await
+                        .unwrap();
+                })
+            } else {
+                Box::pin(std::future::ready(()))
+            }
+        });
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert!(
+        report.copied.is_empty() && report.refused.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(
+        env.counts(),
+        (0, 0),
+        "no chunk written after the revocation"
+    );
+    assert!(env.fake.subjects().is_empty() && env.ledger().await.is_empty());
 }

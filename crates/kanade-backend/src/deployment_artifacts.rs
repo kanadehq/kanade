@@ -180,8 +180,10 @@ pub(crate) trait Objects: Send + Sync {
     fn write_chunk(&self, nuid: &str, chunk: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
     /// Publish `info` only if no ObjectInfo is stored under its key.
     fn publish(&self, info: &ObjectInfo) -> impl Future<Output = Result<(), Cas>> + Send;
-    /// Remove every message on `subject`.
-    fn purge(&self, subject: String) -> impl Future<Output = Result<()>> + Send;
+    /// The sequence of the newest message on `subject`.
+    fn last_seq(&self, subject: &str) -> impl Future<Output = Result<Option<u64>>> + Send;
+    /// Remove the messages on `subject` with a sequence below `before`.
+    fn purge(&self, subject: String, before: u64) -> impl Future<Output = Result<()>> + Send;
     /// Every subject that holds a message.
     fn subjects(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
 }
@@ -501,7 +503,25 @@ impl Objects for Nats {
         }
     }
 
-    async fn purge(&self, subject: String) -> Result<()> {
+    async fn last_seq(&self, subject: &str) -> Result<Option<u64>> {
+        match tokio::time::timeout(
+            OP_TIMEOUT,
+            self.stream.get_last_raw_message_by_subject(subject),
+        )
+        .await
+        {
+            Err(_) => bail!("deployment artifact sequence read timed out"),
+            Ok(Ok(message)) => Ok(Some(message.sequence)),
+            Ok(Err(e))
+                if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound =>
+            {
+                Ok(None)
+            }
+            Ok(Err(e)) => Err(anyhow!("deployment artifact sequence read: {e}")),
+        }
+    }
+
+    async fn purge(&self, subject: String, before: u64) -> Result<()> {
         // Like the publication, never on the shared client: a purge it kept
         // queued across a reconnect could remove a copy that an approval
         // committed after this attempt gave up and released the write lock.
@@ -512,7 +532,11 @@ impl Objects for Nats {
             .context("deployment artifact store")?;
         timed(
             "deployment artifact purge",
-            stream.purge().filter(subject).into_future(),
+            stream
+                .purge()
+                .filter(subject)
+                .sequence(before)
+                .into_future(),
         )
         .await?;
         Ok(())
@@ -658,8 +682,14 @@ impl<O: Objects> Worker<O> {
         }
     }
 
+    /// Purge what `subject` holds now. The purge is fenced at the newest
+    /// message present, so a request that reaches the broker late never
+    /// removes a generation published after this call.
     async fn purge(&self, subject: String) -> Result<()> {
-        self.objects.purge(subject).await
+        match self.objects.last_seq(&subject).await? {
+            Some(seq) => self.objects.purge(subject, seq + 1).await,
+            None => Ok(()),
+        }
     }
 
     async fn purge_meta(&self, key: &str) -> Result<()> {
@@ -914,9 +944,31 @@ impl<O: Objects> Worker<O> {
         self.step(Step::MarkedDeleting, &row.key).await;
         // The ObjectInfo first, so no reader sees a complete object whose
         // chunks are already gone.
-        self.purge_meta(&row.key).await?;
-        self.step(Step::MetadataPurged, &row.key).await;
-        self.purge_chunks(&row.nuid).await?;
+        let purged = async {
+            self.purge_meta(&row.key).await?;
+            self.step(Step::MetadataPurged, &row.key).await;
+            self.purge_chunks(&row.nuid).await
+        }
+        .await;
+        if let Err(error) = purged {
+            // A purge that failed may still reach the broker. The copy can no
+            // longer be trusted to stay, so record it as being deleted before
+            // releasing the lock: an approval that commits next gets a fresh
+            // copy from the next pass, never a `ready` row whose data a late
+            // purge removes. Purges are fenced, so a late one cannot touch
+            // that fresh copy.
+            sqlx::query(
+                "UPDATE deployment_artifacts SET state = 'deleting', updated_at = ? \
+                 WHERE object_key = ? AND nuid = ?",
+            )
+            .bind(clock())
+            .bind(&row.key)
+            .bind(&row.nuid)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Err(error);
+        }
         sqlx::query("DELETE FROM deployment_artifacts WHERE object_key = ? AND nuid = ?")
             .bind(&row.key)
             .bind(&row.nuid)
@@ -1124,15 +1176,15 @@ impl<O: Objects> Worker<O> {
     /// Whether an approved, unexpired plan still binds `committed`.
     async fn still_bound(&self, committed: &ObjectInfo, now: i64) -> Result<bool> {
         let mut conn = self.pool.acquire().await?;
-        Ok(approved_artifacts_on(&mut conn, ROLES, now)
-            .await
-            .map_err(plans_error)?
-            .iter()
-            .any(|(a, _)| admit_plan_artifact(a, Some(committed)).is_ok()))
+        bound_on(&mut conn, committed, now).await
     }
 
     /// Write the committed bytes as chunks of `nuid`, failing with
-    /// [`Withdrawn`] when a periodic re-check finds no plan binding them.
+    /// [`Withdrawn`] when a re-check finds no plan binding them. The first
+    /// chunk is written under the write lock that re-checked the plans, so
+    /// a revocation that commits before the copy starts gets nothing
+    /// written; one that commits later is caught by the periodic re-check
+    /// or, at the latest, before the publication.
     async fn write_chunks(
         &self,
         committed: &ObjectInfo,
@@ -1146,8 +1198,18 @@ impl<O: Objects> Worker<O> {
         let mut written = 0usize;
         let (size, digest, chunks) = hash_body(&mut object, |chunk| {
             written += 1;
+            let first = written == 1;
             let recheck = written.is_multiple_of(RECHECK_CHUNKS);
             async move {
+                if first {
+                    let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+                    if !bound_on(&mut tx, committed, clock()).await? {
+                        return Err(Withdrawn.into());
+                    }
+                    // The transaction only orders this write against
+                    // revocations; it changes nothing and rolls back.
+                    return self.objects.write_chunk(nuid, chunk).await;
+                }
                 self.objects.write_chunk(nuid, chunk).await?;
                 if recheck && !self.still_bound(committed, clock()).await? {
                     return Err(Withdrawn.into());
@@ -1163,6 +1225,19 @@ impl<O: Objects> Worker<O> {
         );
         Ok(chunks)
     }
+}
+
+/// Whether an approved, unexpired plan binds `committed`, read on `conn`.
+async fn bound_on(
+    conn: &mut sqlx::SqliteConnection,
+    committed: &ObjectInfo,
+    now: i64,
+) -> Result<bool> {
+    Ok(approved_artifacts_on(conn, ROLES, now)
+        .await
+        .map_err(plans_error)?
+        .iter()
+        .any(|(a, _)| admit_plan_artifact(a, Some(committed)).is_ok()))
 }
 
 /// Stream `reader` in `CHUNK_SIZE` pieces through `each`, hashing as it
