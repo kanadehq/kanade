@@ -24,9 +24,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kanade_shared::artifact::ArtifactSha256;
-use kanade_shared::publisher_trust::{PublisherTrustStore, SystemClock, WallClock};
+use kanade_shared::publisher_trust::{
+    AcquisitionTrust, PublisherTrustStore, SystemClock, WallClock,
+};
 
-use super::admit::{InstallInputs, VerifiedPackage, admit_inputs, verify_for_target};
+use super::admit::{
+    InstallInputs, VerifiedPackage, acquired_error, admit_inputs, offline_error, verify_for_target,
+};
 use super::archive::MAX_STREAM_BYTES;
 use super::fs::{Dir, FileLock, Kind, Owner, RenameMode, Stat};
 use super::macho;
@@ -50,6 +54,19 @@ const BACKUP_BIN: &str = "kanade.prev";
 const BACKUP_RECEIPT: &str = "cli.receipt.prev.json";
 /// Default bounded wait for another installer.
 pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Verify signed evidence before reading trust, then check the live deadlines
+/// and cancellation once more at the journal boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandoffCheck {
+    BeforeTrust,
+    AfterTrust,
+}
+
+struct AcquiredHandoff<'a> {
+    trust: &'a AcquisitionTrust<'a>,
+    guard: &'a mut dyn FnMut(HandoffCheck) -> R<()>,
+}
 
 /// A point where a test harness may inject a failure or a crash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,11 +234,68 @@ impl Installer {
         approval: &Approval,
         exec: &ExecContext,
     ) -> R<InstallReport> {
+        let pkg = self.prepare(store, inputs, exec, offline_error)?;
+        self.install_verified(store, inputs, pkg, approval, exec, None)
+    }
+
+    /// Handoff of completed acquisition bytes. The guard checks cancellation
+    /// and deadlines, including after lock wait and before journal recovery.
+    pub(crate) fn install_acquired(
+        &self,
+        trust: &AcquisitionTrust<'_>,
+        inputs: &InstallInputs<'_>,
+        approval: &Approval,
+        exec: &ExecContext,
+        mut guard: impl FnMut(HandoffCheck) -> R<()>,
+    ) -> R<InstallReport> {
+        let store = trust.store();
+        let pkg = self.prepare(store, inputs, exec, acquired_error)?;
+        let handoff = AcquiredHandoff {
+            trust,
+            guard: &mut guard,
+        };
+        self.install_verified(store, inputs, pkg, approval, exec, Some(handoff))
+    }
+
+    fn prepare(
+        &self,
+        store: &PublisherTrustStore,
+        inputs: &InstallInputs<'_>,
+        exec: &ExecContext,
+        admission_error: fn(kanade_shared::package_admission::AdmissionError) -> InstallError,
+    ) -> R<VerifiedPackage> {
         self.validate_roots()?;
         exec.validate()?;
-        // Cheap, side-effect-free rejection first: nothing is created for a
-        // package that would be refused anyway.
-        let mut pkg = verify_for_target(store, inputs, self.target)?;
+        verify_for_target(store, inputs, self.target, admission_error)
+    }
+
+    fn install_verified(
+        &self,
+        store: &PublisherTrustStore,
+        inputs: &InstallInputs<'_>,
+        mut pkg: VerifiedPackage,
+        approval: &Approval,
+        exec: &ExecContext,
+        mut handoff: Option<AcquiredHandoff<'_>>,
+    ) -> R<InstallReport> {
+        let admission_error = if handoff.is_some() {
+            acquired_error
+        } else {
+            offline_error
+        };
+        // Read current trust after verifying signed evidence, which can run
+        // long enough for a trust update to land.
+        let mut check_handoff = |pkg: &VerifiedPackage| -> R<()> {
+            if let Some(handoff) = handoff.as_mut() {
+                (handoff.guard)(HandoffCheck::BeforeTrust)?;
+                handoff
+                    .trust
+                    .authorize(pkg.admitted.publisher().as_str())
+                    .map_err(|e| InstallError::ManagedTrust(e.into()))?;
+            }
+            Ok(())
+        };
+        check_handoff(&pkg)?;
         approval.validate(inputs.operation, exec, self.clock.unix_now() as i64)?;
         check_adoption_flag(&pkg, approval)?;
         let deploy = self
@@ -232,13 +306,19 @@ impl Installer {
         // revocation that landed while we waited is honoured.
         // The authenticated input slices are immutable; there is no need to
         // decompress and parse the same archive a second time.
-        pkg.admitted = admit_inputs(store, inputs, self.target)?.1;
+        pkg.admitted = admit_inputs(store, inputs, self.target, admission_error)?.1;
         approval.validate(inputs.operation, exec, self.clock.unix_now() as i64)?;
+        check_handoff(&pkg)?;
         enum Dirs<'a> {
             Live(Dir),
             All(Ctx<'a>),
         }
 
+        // Trust storage can block. Honour cancellation or a deadline that
+        // passed there, without repeating signed-evidence verification.
+        if let Some(handoff) = handoff.as_mut() {
+            (handoff.guard)(HandoffCheck::AfterTrust)?;
+        }
         let journal = self.read_journal(&deploy)?;
         let (recovered, cleanup, plan, dirs) = if self.target.is_linux() {
             let orphaned = journal.is_none();

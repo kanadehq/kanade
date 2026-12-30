@@ -24,6 +24,7 @@
 // Unused until a later stage wires the handler (see above).
 #![allow(dead_code)]
 
+mod acquire;
 pub mod admit;
 pub mod archive;
 mod elf;
