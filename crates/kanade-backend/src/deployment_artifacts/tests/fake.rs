@@ -804,3 +804,80 @@ async fn the_size_bound_counts_more_than_the_bytes() {
     assert_eq!(env.counts(), (0, 0), "refused before anything is written");
     assert!(env.ledger().await.is_empty());
 }
+
+#[tokio::test]
+async fn a_plan_withdrawn_while_earlier_keys_copy_gets_nothing_written() {
+    let env = Env::new().await;
+    let (first, first_bytes) = env.commit("1.0.0", 300_000);
+    let (second, _) = env.commit("2.0.0", 300_000);
+    env.approve("p1", &first, NOW + 600).await;
+    env.approve("p2", &second, NOW + 600).await;
+    // Both are in the pass's list; the second loses its plan while the
+    // first is copied.
+    let pool = env.pool.clone();
+    let first_key = key(&first);
+    let worker = env
+        .worker(MIB)
+        .with_hook(move |step, k| -> BoxFuture<'static, ()> {
+            if step == Step::Published && k == first_key {
+                let pool = pool.clone();
+                Box::pin(async move {
+                    deploy_plans::revoke_plan(&pool, "p2", "op", None, NOW)
+                        .await
+                        .unwrap();
+                })
+            } else {
+                Box::pin(std::future::ready(()))
+            }
+        });
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![key(&first)], "{report:?}");
+    assert_eq!(env.counts(), (3, 1), "only the first artifact's chunks");
+    assert_eq!(
+        env.fake.read(&key(&first)).as_deref(),
+        Some(&first_bytes[..])
+    );
+    assert_eq!(env.fake.subjects().len(), 2);
+    assert_eq!(env.ledger().await, [(key(&first), "ready".into())]);
+}
+
+#[tokio::test]
+async fn recovery_never_removes_chunks_another_copy_records() {
+    let env = Env::new().await;
+    let (first, first_bytes) = env.commit("1.0.0", 300_000);
+    let (second, second_bytes) = env.commit("2.0.0", 300_000);
+    env.approve("p2", &second, NOW + 600).await;
+    env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    let second_nuid = worker_nuid(&env.fake, &key(&second));
+    // An interrupted copy of the first whose ObjectInfo, still decodable,
+    // names the second's chunks.
+    env.approve("p1", &first, NOW + 600).await;
+    env.fake.with(|s| s.publish = Publish::LostAck);
+    env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    env.fake.with(|s| {
+        s.publish = Publish::Normal;
+        let subject = meta_subject(&key(&first));
+        let mut info: ObjectInfo = serde_json::from_slice(&s.stored[&subject][0]).unwrap();
+        info.nuid = second_nuid.clone();
+        s.stored
+            .insert(subject, vec![serde_json::to_vec(&info).unwrap()]);
+    });
+    assert_eq!(
+        env.ledger().await,
+        [
+            (key(&first), "copying".into()),
+            (key(&second), "ready".into())
+        ]
+    );
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![key(&first)], "{report:?}");
+    assert_eq!(worker_nuid(&env.fake, &key(&second)), second_nuid);
+    assert_eq!(
+        env.fake.read(&key(&second)).as_deref(),
+        Some(&second_bytes[..])
+    );
+    assert_eq!(
+        env.fake.read(&key(&first)).as_deref(),
+        Some(&first_bytes[..])
+    );
+}

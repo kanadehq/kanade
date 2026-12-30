@@ -1040,3 +1040,73 @@ async fn the_publication_connection_never_reconnects() {
         "a request queued on the publication client was sent"
     );
 }
+
+/// A removal whose purge is cut off after the re-check rolls back; an
+/// approval that commits before the link returns keeps a readable copy.
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn a_purge_queued_across_a_disconnect_is_never_sent_late() {
+    use async_nats::connection::State as Link;
+
+    let fx = Fx::new().await;
+    let (artifact, bytes) = fx.commit("1.0.0", 300_000).await;
+    let k = key(&artifact);
+    fx.approve("p1", &artifact, NOW + 600).await;
+    let proxy = Arc::new(Proxy::start(&fx.url).await);
+    let shared = async_nats::connect(&proxy.url).await.unwrap();
+    let inner = publisher(proxy.url.clone());
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let connect: Connect = {
+        let (proxy, shared, armed) = (proxy.clone(), shared.clone(), armed.clone());
+        Arc::new(move || {
+            let (proxy, shared, inner, armed) =
+                (proxy.clone(), shared.clone(), inner.clone(), armed.clone());
+            Box::pin(async move {
+                let client = inner().await?;
+                if armed.swap(false, Ordering::SeqCst) {
+                    proxy.cut(true);
+                    until("both clients to lose the link", || {
+                        shared.connection_state() != Link::Connected
+                            && client.connection_state() != Link::Connected
+                    })
+                    .await;
+                }
+                Ok(client)
+            })
+        })
+    };
+    let worker = fx
+        .worker_on(async_nats::jetstream::new(shared.clone()), connect, MIB)
+        .await;
+    assert_eq!(
+        worker.reconcile(fx.clock()).await.unwrap().copied,
+        vec![k.clone()]
+    );
+
+    fx.revoke("p1").await;
+    armed.store(true, Ordering::SeqCst);
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(fx.ledger().await, [(k.clone(), "ready".into())]);
+
+    fx.approve("p2", &artifact, NOW + 600).await;
+    proxy.reopen();
+    until("the shared client to reconnect", || {
+        shared.connection_state() == Link::Connected
+    })
+    .await;
+    shared.flush().await.unwrap();
+    for _ in 0..20 {
+        assert!(
+            wire::read_info(&fx.nats, &k).await.unwrap().is_some(),
+            "a purge was sent after its attempt returned"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert!(
+        report.copied.is_empty() && report.removed.is_empty() && report.refused.is_empty(),
+        "{report:?}"
+    );
+}

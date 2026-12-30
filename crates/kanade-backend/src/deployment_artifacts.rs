@@ -186,7 +186,7 @@ pub(crate) trait Objects: Send + Sync {
     fn subjects(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
 }
 
-/// Opens the connection one ObjectInfo publication goes out on.
+/// Opens the connection one ObjectInfo publication or one purge goes out on.
 pub(crate) type Connect = std::sync::Arc<
     dyn Fn() -> futures::future::BoxFuture<'static, Result<async_nats::Client>> + Send + Sync,
 >;
@@ -502,9 +502,17 @@ impl Objects for Nats {
     }
 
     async fn purge(&self, subject: String) -> Result<()> {
+        // Like the publication, never on the shared client: a purge it kept
+        // queued across a reconnect could remove a copy that an approval
+        // committed after this attempt gave up and released the write lock.
+        let client = timed("deployment artifact purge connect", (self.connect)()).await?;
+        let stream = jetstream::new(client)
+            .get_stream_no_info(STREAM)
+            .await
+            .context("deployment artifact store")?;
         timed(
             "deployment artifact purge",
-            self.stream.purge().filter(subject).into_future(),
+            stream.purge().filter(subject).into_future(),
         )
         .await?;
         Ok(())
@@ -768,12 +776,12 @@ impl<O: Objects> Worker<O> {
                 .await?;
                 Ok(())
             }
-            Meta::Valid(info) => {
+            Meta::Valid(_) => {
                 // Unrecorded metadata under a recorded key is not ours to keep.
+                // The chunks it names are not trusted either: they may belong
+                // to another copy. The orphan sweep removes them only when no
+                // ledger row records them.
                 self.purge_meta(&row.key).await?;
-                if !info.nuid.is_empty() && info.nuid != row.nuid {
-                    self.purge_chunks(&info.nuid).await?;
-                }
                 self.purge_chunks(&row.nuid).await?;
                 self.forget(row).await
             }
@@ -927,6 +935,12 @@ impl<O: Objects> Worker<O> {
         clock: &impl Fn() -> i64,
     ) -> Result<bool> {
         let committed = self.admitted(key, artifacts).await?;
+        // `artifacts` comes from the start of the pass; earlier keys may have
+        // taken long enough for the last plan to go. Nothing is written to
+        // the Agent-readable store for an artifact no plan binds now.
+        if !self.still_bound(&committed, clock()).await? {
+            return Ok(false);
+        }
         let nuid = uuid::Uuid::new_v4().simple().to_string();
         let mut metadata = std::collections::HashMap::new();
         metadata.insert(
