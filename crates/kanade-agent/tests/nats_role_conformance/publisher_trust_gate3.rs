@@ -282,6 +282,7 @@ fn window_evidence(
 
 #[cfg(target_os = "macos")]
 fn exercise_protected_store(path: &Path, baseline: &State) {
+    use kanade_shared::publisher_trust::TrustError;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -326,7 +327,35 @@ fn exercise_protected_store(path: &Path, baseline: &State) {
     chown(0);
     assert_eq!(pin.metadata().unwrap().uid(), 0);
     assert_eq!(pin.metadata().unwrap().mode() & 0o777, 0o600);
-    rejected("foreign owner");
+    let owner_rejection = |error| {
+        assert!(matches!(
+            error,
+            TrustError::Broken(reason)
+                if reason == "trust storage requires private, owned, singly linked files"
+        ));
+    };
+    let local = PublisherTrustStore::open_system(path);
+    owner_rejection(local.load_root().err().expect("local pin accepted"));
+    assert_eq!(local.status().health, "broken");
+
+    // Publication opens the file before checking its owner. Give the test
+    // pin read access without changing its mode so open cannot mask that check.
+    let pin_acl = |flag| {
+        assert!(
+            std::process::Command::new("/usr/bin/sudo")
+                .args(["-n", "/bin/chmod", flag, "everyone allow read"])
+                .arg(&pin)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    pin_acl("+a");
+    assert_eq!(pin.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(pin.metadata().unwrap().nlink(), 1);
+    fs::File::open(&pin).expect("foreign pin must be readable for the publication probe");
+    owner_rejection(snapshot().err().expect("foreign publication pin accepted"));
+    pin_acl("-a");
     chown(owner);
     healthy();
 

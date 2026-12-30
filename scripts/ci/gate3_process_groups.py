@@ -1,11 +1,13 @@
 """Bounded process-group cleanup for the disposable Gate 3 runner."""
 
+import errno
 import os
 from pathlib import Path
 import re
 import signal
 import stat
 import subprocess
+import sys
 import time
 
 REGISTRY = "groups"
@@ -60,6 +62,11 @@ def signal_group(pgid, sig):
         os.killpg(pgid, sig)
     except ProcessLookupError:
         return False
+    except PermissionError as error:
+        if sys.platform != "darwin" or error.errno != errno.EPERM:
+            raise
+        # Darwin can report EPERM for a group containing only zombies.
+        # It can also mean a live but unsignalable member; require ESRCH.
     return True
 
 

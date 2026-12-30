@@ -1,6 +1,7 @@
 """外部サービスなしで空振り検出を検証する。"""
 
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 import importlib.util
 import io
 import json
@@ -261,6 +262,52 @@ except e2e.Gate3Failure as error:
 
 @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
 class Gate3ProcessGroupTests(unittest.TestCase):
+    def test_gate3_darwin_eperm_requires_confirming_the_group_is_gone(self):
+        for zombie_only in (True, False):
+            with self.subTest(zombie_only=zombie_only), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                pgid = os.getpgrp() + 1
+                entry = work / str(pgid)
+                entry.mkdir()
+                now = 0.0
+                signals = []
+
+                def sleep(delay):
+                    nonlocal now
+                    now += delay
+
+                def killpg(group, sig):
+                    self.assertEqual(group, pgid)
+                    signals.append(sig)
+                    if zombie_only and signals == [signal.SIGTERM, 0, 0]:
+                        raise ProcessLookupError(errno.ESRCH, "zombie reaped")
+                    raise PermissionError(errno.EPERM, "group could not be signalled")
+
+                with patch.object(sys, "platform", "darwin"), \
+                        patch.object(os, "killpg", side_effect=killpg), \
+                        patch.object(time, "monotonic", side_effect=lambda: now), \
+                        patch.object(time, "sleep", side_effect=sleep), \
+                        patch.object(e2e.groups, "spawn") as spawn:
+                    child = spawn.return_value
+                    child.pid = pgid
+                    child.wait.return_value = 0
+
+                    def run():
+                        e2e.gate3_command(["unused"], {}, work, lambda: False, 30, registry=work)
+
+                    if zombie_only:
+                        run()
+                        self.assertFalse(entry.exists())
+                        self.assertEqual(child.poll.call_count, 2)
+                    else:
+                        with self.assertRaises(e2e.Gate3Failure) as failure:
+                            run()
+                        self.assertIs(failure.exception.reason, e2e.Gate3Reason.CLEANUP_FAILED)
+                        self.assertTrue(entry.exists())
+                        self.assertEqual([sig for sig in signals if sig],
+                                         [signal.SIGTERM, signal.SIGKILL])
+                        self.assertEqual(now, 5)
+
     def test_gate3_payload_cannot_start_if_group_registration_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)

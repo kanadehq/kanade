@@ -82,9 +82,15 @@ jobs:
           bash scripts/ci/publisher-trust-gate3-scope.sh cleanup "$probe"
           test ! -d "$probe"
       - name: Run Gate 3 with the pinned users broker
+        id: canary
         run: |
+          if ! { evidence=$(mktemp -d "$RUNNER_TEMP/publisher-trust-gate3.XXXXXX") &&
+                 printf 'evidence=%s/report.json\n' "$evidence" >> "$GITHUB_OUTPUT"; } 2>/dev/null; then
+            echo 'Gate 3 failed: stage=write_report reason=operation_failed' >&2
+            exit 1
+          fi
           bash scripts/ci/publisher-trust-gate3-scope.sh enter "$GATE3_CGROUP" \
-            python3 scripts/ci/magi-e2e.py --publisher-trust-gate3 "$RUNNER_TEMP/publisher-trust-gate3.json"
+            python3 scripts/ci/magi-e2e.py --publisher-trust-gate3 "$evidence/report.json"
       - name: Remove disposable state
         if: always()
         run: |
@@ -96,11 +102,11 @@ jobs:
           test "$status" -eq 0
           rm -rf -- "$RUNNER_TEMP/publisher-trust-gate3"
       - name: Upload only sanitized evidence
-        if: always()
+        if: always() && steps.canary.outputs.evidence != ''
         uses: actions/upload-artifact@v7
         with:
           name: publisher-trust-gate3-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/publisher-trust-gate3.json
+          path: ${{ steps.canary.outputs.evidence }}
           if-no-files-found: error
           retention-days: 14
 
@@ -137,16 +143,22 @@ jobs:
         run: python3 -m unittest discover -s scripts/ci -p test_magi_e2e.py -k gate3
       - name: Run Gate 3 with the pinned users broker
         id: canary
-        run: python3 scripts/ci/magi-e2e.py --publisher-trust-gate3 "$RUNNER_TEMP/publisher-trust-gate3-macos-arm64.json"
+        run: |
+          if ! { evidence=$(mktemp -d "$RUNNER_TEMP/publisher-trust-gate3-macos-arm64.XXXXXX") &&
+                 printf 'evidence=%s/report.json\n' "$evidence" >> "$GITHUB_OUTPUT"; } 2>/dev/null; then
+            echo 'Gate 3 failed: stage=write_report reason=operation_failed' >&2
+            exit 1
+          fi
+          python3 scripts/ci/magi-e2e.py --publisher-trust-gate3 "$evidence/report.json"
       - name: Remove disposable state
         id: cleanup
         if: always() && env.GATE3_WORK_PARENT != ''
         run: python3 scripts/ci/magi-e2e.py --publisher-trust-gate3-cleanup
       - name: Upload only sanitized evidence
-        if: always() && steps.cleanup.outcome == 'success' && (steps.canary.outcome == 'success' || steps.canary.outcome == 'failure')
+        if: always() && steps.cleanup.outcome == 'success' && steps.canary.outputs.evidence != '' && (steps.canary.outcome == 'success' || steps.canary.outcome == 'failure')
         uses: actions/upload-artifact@v7
         with:
           name: publisher-trust-gate3-macos-arm64-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/publisher-trust-gate3-macos-arm64.json
+          path: ${{ steps.canary.outputs.evidence }}
           if-no-files-found: error
           retention-days: 14
