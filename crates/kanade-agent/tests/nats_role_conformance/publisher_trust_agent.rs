@@ -5,11 +5,21 @@ pub(super) const AUXILIARY: &str = "kanade-agent";
 const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
 pub(super) fn start_agent(url: &str, dir: &Path, store: &Path, enabled: bool) -> Proc {
+    start_named_agent("trust-host", url, dir, store, enabled)
+}
+
+pub(super) fn start_named_agent(
+    id: &str,
+    url: &str,
+    dir: &Path,
+    store: &Path,
+    enabled: bool,
+) -> Proc {
     let config = dir.join("agent.toml");
     std::fs::write(
         &config,
         format!(
-            "[agent]\nid = 'trust-host'\nnats_url = '{url}'\n\
+            "[agent]\nid = '{id}'\nnats_url = '{url}'\n\
              [log]\npath = {:?}\nlevel = 'info'\nkeep_days = 0\n\
              [publisher_trust_sync]\nenabled = {enabled}\nstore_dir = {:?}\n",
             dir.join("agent.log"),

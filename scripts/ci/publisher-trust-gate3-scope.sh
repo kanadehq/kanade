@@ -5,7 +5,7 @@ set -euo pipefail
 mode=$1
 scope=$2
 shift 2
-[[ "$scope" =~ ^/sys/fs/cgroup/kanade-gate3-[0-9]+-[0-9]+(-probe)?$ ]]
+[[ "$scope" =~ ^/sys/fs/cgroup/kanade-gate3-[0-9]+-[0-9]+(-probe|-rotation)?$ ]]
 
 case "$mode" in
   enter)

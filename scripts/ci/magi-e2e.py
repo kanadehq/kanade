@@ -241,6 +241,13 @@ GATE3_CASES = (
 )
 
 
+GATE4_TEST = "gate3::gate4::rotation_canary"
+GATE4_CASES = (
+    "overlap_confirmed", "revocation_with_offline_host", "reconnect_backend_stopped",
+    "offline_restart_retains_revocation", "dropped_revocation_refused", "reactivated_key_refused",
+)
+
+
 class Gate3Reason(Enum):
     UNSUPPORTED_HOST = "unsupported_host"
     SUPERVISION_UNAVAILABLE = "supervision_unavailable"
@@ -345,7 +352,7 @@ def gate3_matches(value, schema):
     if isinstance(schema, list):
         return (isinstance(value, list) and len(value) == len(schema)
                 and all(gate3_matches(item, check) for item, check in zip(value, schema)))
-    return schema(value) if callable(schema) else value == schema
+    return schema(value) if callable(schema) else type(value) is type(schema) and value == schema
 
 
 def gate3_token(value, regex):
@@ -401,7 +408,74 @@ def gate3_cases(path, accepted):
     return len(accepted) == len(GATE3_CASES)
 
 
-def run_publisher_trust_gate3(record):
+def gate4_cases(path, accepted):
+    def uint(value):
+        return type(value) is int and 0 < value < 2**64
+
+    def elapsed(value):
+        return type(value) is int and 0 <= value <= 120_000
+
+    def identity(sequence):
+        return {
+            "root_id": lambda value: gate3_token(value, r"ed25519:[a-f0-9]{64}"),
+            "trust_set": "gate3-fixture",
+            "sequence": lambda value: type(value) is int and value == sequence,
+            "revision": uint,
+            "canonical_digest": lambda value: gate3_token(value, r"[a-f0-9]{64}"),
+        }
+
+    both = {"old": "accepted", "new": "accepted"}
+    revoked = {"old": "revoked", "new": "accepted"}
+    overlap_window = dict(both, readback_ms=elapsed)
+    revoked_window = dict(revoked, readback_ms=elapsed)
+
+    def distinct_keys(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate evidence key")
+        return obj
+
+    try:
+        with path.open(encoding="utf-8") as source:
+            for index, line in enumerate(source):
+                if index >= len(GATE4_CASES):
+                    return False
+                if index == 0:
+                    details = {"state": identity(2), "hosts": {"a": overlap_window, "b": overlap_window}}
+                elif index == 1:
+                    overlap = accepted[0]["details"]["state"]
+                    details = {"state": identity(3), "updated_hosts": lambda value: type(value) is int and value == 1,
+                               "hosts": {"a": dict(revoked_window, status="updated"),
+                                         "b": dict(both, status="not_yet_updated", retained=overlap)},
+                               "notice": "Revocation is not immediate for a disconnected host."}
+                else:
+                    current = accepted[1]["details"]["state"]
+                    if index == 2:
+                        details = {"state": current, "updated_hosts": lambda value: type(value) is int and value == 2,
+                                   "hosts": {"b": revoked_window}}
+                    elif index == 3:
+                        details = {"retained": current, "hosts": {"a": revoked, "b": revoked}}
+                    else:
+                        details = {"candidate": identity(index), "retained": current,
+                                   "hosts": {"a": "conflict", "b": "conflict"}}
+                row = json.loads(line, object_pairs_hook=distinct_keys)
+                if not gate3_matches(row, {"case": GATE4_CASES[index],
+                                           "passed": lambda value: value is True, "details": details}):
+                    return False
+                if index in (1, 4, 5):
+                    state = row["details"]["state" if index == 1 else "candidate"]
+                    prior = accepted[-1]["details"]["candidate" if index == 5 else
+                                                    "retained" if index == 4 else "state"]
+                    if (state["root_id"] != prior["root_id"] or state["revision"] <= prior["revision"]
+                            or state["canonical_digest"] == prior["canonical_digest"]):
+                        return False
+                accepted.append(row)
+    except (OSError, ValueError):
+        return False
+    return len(accepted) == len(GATE4_CASES)
+
+
+def run_publisher_trust_gate3(record, *, rotation=False):
     macos = sys.platform == "darwin"
     arch = platform.machine()
     if (sys.version_info < (3, 11) or sys.platform not in ("linux", "darwin")
@@ -485,7 +559,9 @@ def run_publisher_trust_gate3(record):
             cases_path = work / "cases.jsonl"
             cases_path.touch()
             env["KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES"] = str(fixtures)
-            env["KANADE_GATE3_CASES"] = str(cases_path)
+            env["KANADE_GATE4_CASES" if rotation else "KANADE_GATE3_CASES"] = str(cases_path)
+            test = GATE4_TEST if rotation else GATE3_TEST
+            validate = gate4_cases if rotation else gate3_cases
 
             try:
                 run_gate("render_installer_acl", ["bash", "deploy/test-nats-auth-mode.sh", str(fixtures)], 90)
@@ -509,9 +585,9 @@ def run_publisher_trust_gate3(record):
                         raise Gate3Failure(Gate3Reason.INVALID_VERSION)
                     record["binary_versions"][name] = version_line.split()[1]
                 output = run_gate("canary", ["cargo", "test", "--locked", "-p", "kanade-agent", "--test",
-                                             "nats_role_conformance", GATE3_TEST, "--", "--ignored", "--exact"], 900)
+                                             "nats_role_conformance", test, "--", "--ignored", "--exact"], 900)
             finally:
-                cases_complete = gate3_cases(cases_path, record["cases"])
+                cases_complete = validate(cases_path, record["cases"])
             if not gate3_counts(output):
                 raise Gate3Failure(Gate3Reason.INVALID_RESULT)
             if not cases_complete:
@@ -527,20 +603,29 @@ def run_publisher_trust_gate3(record):
 
 
 def publisher_trust_gate3(evidence_path):
+    return publisher_trust_canary(evidence_path, 3, GATE3_CASES, run_publisher_trust_gate3)
+
+
+def publisher_trust_gate4(evidence_path):
+    return publisher_trust_canary(evidence_path, 4, GATE4_CASES,
+                                  lambda record: run_publisher_trust_gate3(record, rotation=True))
+
+
+def publisher_trust_canary(evidence_path, gate, cases, run_canary):
     try:
         evidence_path.unlink(missing_ok=True)
     except (OSError, ValueError):
-        return gate3_report_failure()
+        return gate3_report_failure(gate)
     record = {"stage": "startup", "passed": False, "cases": []}
     try:
-        run_publisher_trust_gate3(record)
+        run_canary(record)
     except Gate3Failure as error:
         record["reason"] = error.reason.value
         if (error.reason in (Gate3Reason.TEST_FAILED, Gate3Reason.INVALID_EVIDENCE)
-                and len(record["cases"]) < len(GATE3_CASES)):
-            record["next_case"] = GATE3_CASES[len(record["cases"])]
+                and len(record["cases"]) < len(cases)):
+            record["next_case"] = cases[len(record["cases"])]
     except Exception:
-        # Gate 3 owns its failure boundary. Neither I/O diagnostics nor child
+        # The canary owns its failure boundary. Neither I/O diagnostics nor child
         # output may reach the console or the uploaded report.
         record["reason"] = Gate3Reason.OPERATION_FAILED.value
     else:
@@ -549,7 +634,7 @@ def publisher_trust_gate3(evidence_path):
     try:
         serialized = json.dumps(record, indent=2) + "\n"
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
-                                         prefix=".gate3-report-", dir=evidence_path.parent) as out:
+                                         prefix=f".gate{gate}-report-", dir=evidence_path.parent) as out:
             draft = Path(out.name)
             out.write(serialized)
         if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -557,7 +642,7 @@ def publisher_trust_gate3(evidence_path):
             # must not announce success if the final replacement fails.
             summary_record = {key: value for key, value in record.items() if key != "passed"}
             with Path(summary).open("a", encoding="utf-8") as out:
-                out.write("### Publisher trust delivery — Gate 3\n\n"
+                out.write(f"### Publisher trust delivery — Gate {gate}\n\n"
                           "Check the job result and published artifact for the final verdict.\n\n"
                           "```json\n" + json.dumps(summary_record, indent=2) + "\n```\n")
         os.replace(draft, evidence_path)
@@ -567,16 +652,16 @@ def publisher_trust_gate3(evidence_path):
                 draft.unlink(missing_ok=True)
             except OSError:
                 pass  # The unpublished file is private and not an upload target.
-        return gate3_report_failure()
+        return gate3_report_failure(gate)
     if not record["passed"]:
         next_case = f" next_case={record['next_case']}" if "next_case" in record else ""
-        print(f"Gate 3 failed: stage={record['stage']} reason={record['reason']}{next_case}",
+        print(f"Gate {gate} failed: stage={record['stage']} reason={record['reason']}{next_case}",
               file=sys.stderr)
     return int(not record["passed"])
 
 
-def gate3_report_failure():
-    print("Gate 3 failed: stage=write_report reason=operation_failed", file=sys.stderr)
+def gate3_report_failure(gate):
+    print(f"Gate {gate} failed: stage=write_report reason=operation_failed", file=sys.stderr)
     return 1
 
 
@@ -602,6 +687,8 @@ def cli(argv=None):
                       help="run Unix Backend mirror tests with the pinned nats-server on PATH")
     mode.add_argument("--publisher-trust-gate3", type=Path, metavar="EVIDENCE_JSON",
                       help="run the Linux or macOS arm64 delivery canary and write sanitized evidence")
+    mode.add_argument("--publisher-trust-gate4", type=Path, metavar="EVIDENCE_JSON",
+                      help="run publisher rotation and revocation in the delivery canary harness")
     mode.add_argument("--publisher-trust-gate3-cleanup", action="store_true",
                       help="clean up the disposable macOS Gate 3 workspace")
     args = parser.parse_args(argv)
@@ -609,6 +696,8 @@ def cli(argv=None):
         return cleanup_publisher_trust_gate3()
     if args.publisher_trust_gate3 is not None:
         return publisher_trust_gate3(args.publisher_trust_gate3)
+    if args.publisher_trust_gate4 is not None:
+        return publisher_trust_gate4(args.publisher_trust_gate4)
     try:
         return main(mirror_only=args.publisher_trust_mirror)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError,
