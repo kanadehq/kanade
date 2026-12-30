@@ -1393,8 +1393,6 @@ where
     F: Fn(async_nats::Event) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + Sync + 'static,
 {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let addr: async_nats::ServerAddr = url.parse().context("invalid NATS server address")?;
     anyhow::ensure!(
         addr.username().is_none() && addr.password().is_none(),
@@ -1410,31 +1408,18 @@ where
         "NATS role user password must not be empty"
     );
     install_crypto_provider();
-    let attempted = AtomicBool::new(false);
-    let client = async_nats::ConnectOptions::with_auth_callback(move |_| {
-        // async-nats resets its reconnect counter on success. Refuse any
-        // second CONNECT on this client, even if that counter permits one.
-        let auth = if attempted.swap(true, Ordering::Relaxed) {
-            Err(async_nats::AuthError::new(
-                "dedicated NATS client cannot reconnect",
-            ))
-        } else {
-            let mut auth = async_nats::Auth::new();
-            auth.username = Some(user.name.clone());
-            auth.password = Some(user.password.clone());
-            Ok(auth)
-        };
-        std::future::ready(auth)
-    })
-    .name(client_name(role, None))
-    .ignore_discovered_servers()
-    .max_reconnects(1)
-    .connection_timeout(HEALTH_TIMEOUT)
-    .ping_interval(PING_INTERVAL)
-    .event_callback(cb)
-    .connect(addr)
-    .await
-    .map_err(|error| anyhow::anyhow!("dedicated NATS user connection failed: {}", error.kind()))?;
+    let mut auth = async_nats::Auth::new();
+    auth.username = Some(user.name);
+    auth.password = Some(user.password);
+    let client = single_connection(auth)
+        .name(client_name(role, None))
+        .ping_interval(PING_INTERVAL)
+        .event_callback(cb)
+        .connect(addr)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("dedicated NATS user connection failed: {}", error.kind())
+        })?;
     anyhow::ensure!(
         client
             .try_server_info()
@@ -1442,6 +1427,72 @@ where
         "publisher trust delivery requires an authenticated NATS broker"
     );
     Ok(client)
+}
+
+/// Options for a client that connects once and never again. async-nats
+/// keeps commands queued while it reconnects and sends them afterwards;
+/// this client refuses any second CONNECT, so its connection task ends
+/// instead and drops whatever is still queued. A request handed to it is
+/// either written on its one connection or never sent.
+fn single_connection(auth: async_nats::Auth) -> async_nats::ConnectOptions {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let attempted = AtomicBool::new(false);
+    async_nats::ConnectOptions::with_auth_callback(move |_| {
+        // async-nats resets its reconnect counter on success. Refuse any
+        // second CONNECT on this client, even if that counter permits one.
+        let auth = if attempted.swap(true, Ordering::Relaxed) {
+            Err(async_nats::AuthError::new(
+                "dedicated NATS client cannot reconnect",
+            ))
+        } else {
+            Ok(auth.clone())
+        };
+        std::future::ready(auth)
+    })
+    .ignore_discovered_servers()
+    .max_reconnects(1)
+    .connection_timeout(HEALTH_TIMEOUT)
+}
+
+/// Open a dedicated connection for `role` that never reconnects, selecting
+/// the credential once as [`connect`] would. For a request that must not be
+/// sent late: after a disconnect nothing queued on it reaches the broker.
+pub async fn connect_once(role: NatsRole, url: &str) -> Result<async_nats::Client> {
+    connect_once_with_credentials(role, url, NatsCredentials::resolve(role)?).await
+}
+
+/// [`connect_once`] with explicitly supplied credentials.
+pub async fn connect_once_with_credentials(
+    role: NatsRole,
+    url: &str,
+    creds: NatsCredentials,
+) -> Result<async_nats::Client> {
+    install_crypto_provider();
+    let mut auth = async_nats::Auth::new();
+    match auth_plan(creds) {
+        AuthPlan::Static(token) => auth.token = token,
+        AuthPlan::Select { token, user } => {
+            let live = Live::default();
+            let choice = choose(role, token.is_some(), &live, || async {
+                ProbeOutcome::from_handshake(&probe_user(url, &user).await)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+            match choice {
+                Choice::User => {
+                    auth.username = Some(user.name);
+                    auth.password = Some(user.password);
+                }
+                Choice::Token => auth.token = token,
+            }
+        }
+    }
+    single_connection(auth)
+        .name(client_name(role, None))
+        .connect(url)
+        .await
+        .with_context(|| format!("dedicated connection to NATS at {url}"))
 }
 
 async fn connect_inner<F, Fut>(

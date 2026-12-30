@@ -24,6 +24,7 @@ const MIB: u64 = 1024 * 1024;
 
 struct Fx {
     _broker: TestBroker,
+    url: String,
     nats: async_nats::Client,
     js: Context,
     pool: SqlitePool,
@@ -33,7 +34,12 @@ struct Fx {
 
 impl Fx {
     async fn new() -> Self {
-        let (nats, broker) = TestBroker::start().await;
+        let (nats, broker, url) = TestBroker::start_with_connector(
+            std::process::Command::new("nats-server"),
+            async |url| Ok(async_nats::connect(url).await?),
+        )
+        .await
+        .unwrap();
         let js = async_nats::jetstream::new(nats.clone());
         kanade_shared::bootstrap::ensure_jetstream_resources(&js)
             .await
@@ -41,6 +47,7 @@ impl Fx {
         let (pool, db) = ledger_pool().await;
         Self {
             _broker: broker,
+            url,
             nats,
             js,
             pool,
@@ -55,7 +62,12 @@ impl Fx {
     }
 
     async fn worker(&self, max_bytes: u64) -> Worker {
-        Worker::start(self.js.clone(), self.pool.clone(), Settings { max_bytes })
+        self.worker_on(self.js.clone(), publisher(self.url.clone()), max_bytes)
+            .await
+    }
+
+    async fn worker_on(&self, js: Context, connect: Connect, max_bytes: u64) -> Worker {
+        Worker::start(js, connect, self.pool.clone(), Settings { max_bytes })
             .await
             .unwrap()
     }
@@ -141,6 +153,94 @@ impl Fx {
             .unwrap();
         stream.info().await.unwrap().state.messages
     }
+}
+
+/// The production publication connection, unauthenticated as the test broker is.
+fn publisher(url: String) -> Connect {
+    Arc::new(move || {
+        let url = url.clone();
+        Box::pin(async move {
+            kanade_shared::nats_client::connect_once_with_credentials(
+                kanade_shared::nats_client::NatsRole::Backend,
+                &url,
+                Default::default(),
+            )
+            .await
+        })
+    })
+}
+
+/// A TCP pass-through whose live connections can all be cut at once, and
+/// which can refuse new ones until reopened.
+struct Proxy {
+    url: String,
+    state: Arc<std::sync::Mutex<ProxyState>>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct ProxyState {
+    blocked: bool,
+    conns: Vec<tokio::task::AbortHandle>,
+}
+
+impl Proxy {
+    async fn start(target: &str) -> Self {
+        let target = target.trim_start_matches("nats://").to_owned();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("nats://{}", listener.local_addr().unwrap());
+        let state = Arc::new(std::sync::Mutex::new(ProxyState::default()));
+        let reg = state.clone();
+        let accept = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let mut state = reg.lock().unwrap();
+                if state.blocked {
+                    continue;
+                }
+                state.conns.retain(|conn| !conn.is_finished());
+                let target = target.clone();
+                let relay = tokio::spawn(async move {
+                    if let Ok(mut out) = tokio::net::TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                    }
+                });
+                state.conns.push(relay.abort_handle());
+            }
+        });
+        Self { url, state, accept }
+    }
+
+    /// Cut every live connection; with `blocked`, refuse new ones too.
+    fn cut(&self, blocked: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.blocked = blocked;
+        for conn in state.conns.drain(..) {
+            conn.abort();
+        }
+    }
+
+    fn reopen(&self) {
+        self.state.lock().unwrap().blocked = false;
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.accept.abort();
+        self.cut(true);
+    }
+}
+
+async fn until(what: &str, mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 /// The production migrations on a file database, so a hook can write while
@@ -721,4 +821,222 @@ async fn an_occupied_key_is_never_overwritten() {
     let report = fx.worker(MIB).await.reconcile(fx.clock()).await.unwrap();
     assert_eq!(report.copied, vec![k.clone()]);
     assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn the_store_bound_counts_what_the_broker_stores() {
+    let fx = Fx::new().await;
+    let (artifact, bytes) = fx.commit("1.0.0", 300_000).await;
+    let k = key(&artifact);
+    let refused_as_full = |report: Report| {
+        let [(refused, reason)] = &report.refused[..] else {
+            panic!("{report:?}")
+        };
+        assert_eq!(refused, &k);
+        assert!(
+            reason.contains("deployment artifact store full"),
+            "{reason}"
+        );
+    };
+
+    // The bytes alone fit; with what the broker stores besides them they
+    // do not. Refused before anything is written.
+    fx.approve("p1", &artifact, NOW + 600).await;
+    refused_as_full(
+        fx.worker(300_000)
+            .await
+            .reconcile(fx.clock())
+            .await
+            .unwrap(),
+    );
+    assert!(fx.subjects(STREAM).await.is_empty() && fx.ledger().await.is_empty());
+
+    let worker = fx.worker(MIB).await;
+    assert_eq!(
+        worker.reconcile(fx.clock()).await.unwrap().copied,
+        vec![k.clone()]
+    );
+    let need: i64 = sqlx::query_scalar("SELECT size_bytes FROM deployment_artifacts")
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    let need = u64::try_from(need).unwrap();
+    fx.revoke("p1").await;
+    assert_eq!(
+        worker.reconcile(fx.clock()).await.unwrap().removed,
+        vec![k.clone()]
+    );
+
+    // Exactly the accounted footprint: the broker accepts every message.
+    fx.approve("p2", &artifact, NOW + 600).await;
+    let worker = fx.worker(need).await;
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+    assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+    fx.revoke("p2").await;
+    assert_eq!(
+        worker.reconcile(fx.clock()).await.unwrap().removed,
+        vec![k.clone()]
+    );
+
+    // One byte less is refused up front, not rejected by the broker midway.
+    fx.approve("p3", &artifact, NOW + 600).await;
+    refused_as_full(
+        fx.worker(need - 1)
+            .await
+            .reconcile(fx.clock())
+            .await
+            .unwrap(),
+    );
+    assert!(fx.subjects(STREAM).await.is_empty() && fx.ledger().await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn losing_one_chunk_is_found_without_a_restart() {
+    let fx = Fx::new().await;
+    // Three chunks.
+    let (artifact, bytes) = fx.commit("1.0.0", 300_000).await;
+    let k = key(&artifact);
+    fx.approve("p1", &artifact, NOW + 600).await;
+    let worker = fx.worker(MIB).await;
+    worker.reconcile(fx.clock()).await.unwrap();
+    let stream = fx.js.get_stream(STREAM).await.unwrap();
+    for lost in ["first", "middle"] {
+        let info = wire::read_info(&fx.nats, &k).await.unwrap().unwrap();
+        let (first, _) = wire::read_chunk(&fx.nats, &info.nuid, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let seq = match lost {
+            "first" => first,
+            _ => {
+                wire::read_chunk(&fx.nats, &info.nuid, first + 1)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0
+            }
+        };
+        assert!(stream.delete_message(seq).await.unwrap());
+        // The same worker, which hashed this copy when it wrote it.
+        let report = worker.reconcile(fx.clock()).await.unwrap();
+        assert_eq!(report.copied, vec![k.clone()], "{lost}: {report:?}");
+        assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+        assert_ne!(
+            wire::read_info(&fx.nats, &k).await.unwrap().unwrap().nuid,
+            info.nuid
+        );
+    }
+}
+
+/// The required ordering: the broker link drops after the last chunk is
+/// acknowledged and before the ObjectInfo is sent, the approval is revoked
+/// while it is down, and then it comes back. Nothing may be published.
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn a_publication_queued_across_a_disconnect_is_never_sent_late() {
+    use async_nats::connection::State as Link;
+
+    let fx = Fx::new().await;
+    let (artifact, bytes) = fx.commit("1.0.0", 300_000).await;
+    let k = key(&artifact);
+    fx.approve("p1", &artifact, NOW + 600).await;
+    let proxy = Arc::new(Proxy::start(&fx.url).await);
+    // Everything the worker sends goes over the proxied link, as it would
+    // over a Backend's broker link that drops.
+    let shared = async_nats::connect(&proxy.url).await.unwrap();
+    let inner = publisher(proxy.url.clone());
+    let cut_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let connect: Connect = {
+        let (proxy, shared) = (proxy.clone(), shared.clone());
+        Arc::new(move || {
+            let (proxy, shared, inner, cut_once) = (
+                proxy.clone(),
+                shared.clone(),
+                inner.clone(),
+                cut_once.clone(),
+            );
+            Box::pin(async move {
+                let client = inner().await?;
+                if !cut_once.swap(true, Ordering::SeqCst) {
+                    proxy.cut(true);
+                    until("both clients to lose the link", || {
+                        shared.connection_state() != Link::Connected
+                            && client.connection_state() != Link::Connected
+                    })
+                    .await;
+                }
+                Ok(client)
+            })
+        })
+    };
+    let worker = fx
+        .worker_on(async_nats::jetstream::new(shared.clone()), connect, MIB)
+        .await;
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert!(report.copied.is_empty(), "{report:?}");
+    assert_eq!(fx.ledger().await, [(k.clone(), "copying".into())]);
+
+    fx.revoke("p1").await;
+    proxy.reopen();
+    until("the shared client to reconnect", || {
+        shared.connection_state() == Link::Connected
+    })
+    .await;
+    shared.flush().await.unwrap();
+    for _ in 0..20 {
+        assert!(
+            wire::read_info(&fx.nats, &k).await.unwrap().is_none(),
+            "an ObjectInfo was published after its attempt returned"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // The next pass recovers the interrupted copy: with no ObjectInfo, its
+    // chunks and its row are removed.
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert!(fx.subjects(STREAM).await.is_empty() && fx.ledger().await.is_empty());
+
+    // With an approval and a working link the same worker delivers.
+    fx.approve("p2", &artifact, NOW + 600).await;
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+    assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+}
+
+/// The publication connection is refused a second CONNECT even when the
+/// broker is reachable again, so nothing queued on it is sent after a drop.
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn the_publication_connection_never_reconnects() {
+    use async_nats::connection::State as Link;
+    use futures::StreamExt;
+
+    let fx = Fx::new().await;
+    let proxy = Proxy::start(&fx.url).await;
+    let mut watch = fx.nats.subscribe("late.publication").await.unwrap();
+    fx.nats.flush().await.unwrap();
+    let client = publisher(proxy.url.clone())().await.unwrap();
+    proxy.cut(false);
+    until("the publication client to lose its link", || {
+        client.connection_state() != Link::Connected
+    })
+    .await;
+    let _ = client.publish("late.publication", "x".into()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !kanade_shared::nats_client::is_dead(&client).await {}
+    })
+    .await
+    .expect("the connection task ends instead of reconnecting");
+    // The broker was reachable the whole time after the cut.
+    let probe = async_nats::connect(&proxy.url).await.unwrap();
+    probe.flush().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), watch.next())
+            .await
+            .is_err(),
+        "a request queued on the publication client was sent"
+    );
 }

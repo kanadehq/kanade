@@ -241,6 +241,23 @@ jobs:
             ./scripts/deploy/nats-users.Tests.ps1
           }
 
+      - name: Agent installs from the deployment artifact store (Unix)
+        # The end-to-end fetch and install through the installer-rendered
+        # users ACL. Ignored by default; a filter that matches nothing must
+        # not pass as a green run.
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/agent-delivery-install.log"
+          cargo test -p kanade-agent --bin kanade-agent -- \
+            native_install::tests::acquisition::the_agent_installs_from_the_deployment_artifact_store \
+            --ignored --exact 2>&1 | tee "$out"
+          if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$out"; then
+            echo "::error::expected exactly one passing deployment artifact install test"
+            exit 1
+          fi
+
       - name: NATS role-level authorization conformance
         # Runs the suite `conformance_repeat` times (1 unless dispatched by
         # hand) without rebuilding, keeps going after a failed run so the

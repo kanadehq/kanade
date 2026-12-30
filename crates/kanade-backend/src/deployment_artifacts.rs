@@ -26,7 +26,10 @@
 //!   that lost its plan stops early instead of transferring to the end.
 //!   The publication also needs the binding plan to stay valid for longer
 //!   than the publication can take, and an expiry observed once it returns
-//!   removes the copy before the transaction ends.
+//!   removes the copy before the transaction ends. It goes out on a
+//!   dedicated connection that never reconnects, so a request still queued
+//!   when the attempt gives up is dropped rather than sent after the write
+//!   lock is released.
 //! * Removal re-checks that no plan references the key and removes the
 //!   ObjectInfo, the chunks and the ledger row inside one write transaction,
 //!   so it cannot race an approval into a missing artifact: an approval that
@@ -39,8 +42,10 @@
 //!   read and found wrong (missing, malformed or with other bytes) removes a
 //!   copy. One key's failure does not stop the others in the same pass.
 //! * Only this store is ever written or purged. The committed store is read.
-//! * The total size is bounded. A copy that does not fit is refused with an
-//!   error; nothing an active plan needs is evicted to make room.
+//! * The total size is bounded, counting what the broker stores besides the
+//!   bytes (subjects, headers, the ObjectInfo and per-message overhead). A
+//!   copy that does not fit is refused with an error; nothing an active plan
+//!   needs is evicted to make room.
 //!
 //! The ledger assumes a single Backend process writes the store. Every
 //! broker operation goes through [`Objects`], so the reconciliation runs
@@ -167,8 +172,8 @@ pub(crate) trait Objects: Send + Sync {
     fn committed_body(&self, key: &str, nuid: &str) -> impl Future<Output = Result<Body>> + Send;
     /// The delivered ObjectInfo, deletion markers included.
     fn info(&self, key: &str) -> impl Future<Output = Result<Option<ObjectInfo>>> + Send;
-    /// Whether any chunk of `nuid` is stored.
-    fn has_chunks(&self, nuid: &str) -> impl Future<Output = Result<bool>> + Send;
+    /// How many chunk messages of `nuid` are stored.
+    fn chunk_count(&self, nuid: &str) -> impl Future<Output = Result<u64>> + Send;
     /// The delivered bytes of `key`, provided its ObjectInfo still names `nuid`.
     fn body(&self, key: &str, nuid: &str) -> impl Future<Output = Result<Body>> + Send;
     /// Store one chunk of `nuid` and wait for its acknowledgement.
@@ -181,10 +186,18 @@ pub(crate) trait Objects: Send + Sync {
     fn subjects(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
 }
 
+/// Opens the connection one ObjectInfo publication goes out on.
+pub(crate) type Connect = std::sync::Arc<
+    dyn Fn() -> futures::future::BoxFuture<'static, Result<async_nats::Client>> + Send + Sync,
+>;
+
 /// The delivery store on the broker.
 pub(crate) struct Nats {
     js: Context,
     stream: Stream,
+    /// Must return a client that never reconnects
+    /// ([`kanade_shared::nats_client::connect_once`]).
+    connect: Connect,
 }
 
 pub(crate) struct Worker<O = Nats> {
@@ -204,6 +217,8 @@ pub(crate) enum Cas {
     Exists,
     /// The outcome is unknown: the broker may have stored it.
     Uncertain,
+    /// No connection to publish on; nothing was sent.
+    Unsent(anyhow::Error),
 }
 
 /// Every plan that wanted the artifact went away while it was being copied.
@@ -237,16 +252,47 @@ enum Health {
 }
 
 /// The publication must be acknowledged with this much of the binding
-/// plan's validity left: two bounded broker waits.
-const PUBLISH_MARGIN_SECS: i64 = 2 * OP_TIMEOUT.as_secs() as i64;
+/// plan's validity left: three bounded broker waits (connect, send, ack).
+const PUBLISH_MARGIN_SECS: i64 = 3 * OP_TIMEOUT.as_secs() as i64;
+
+/// Upper bound on what the broker's file store counts against `max_bytes`
+/// for one message besides its subject, headers and payload (34 bytes in
+/// NATS 2.14).
+const MESSAGE_OVERHEAD: u64 = 64;
+/// Upper bound on the header block of the ObjectInfo publication.
+const META_HEADERS: u64 = 128;
+
+/// What a copy occupies in the store as the broker accounts for it: the
+/// bytes, every chunk message and the ObjectInfo message, each with a
+/// conservative per-message overhead.
+fn footprint(info: &ObjectInfo) -> Result<u64> {
+    let chunk = MESSAGE_OVERHEAD + chunk_subject(&info.nuid).len() as u64;
+    let meta = MESSAGE_OVERHEAD
+        + meta_subject(&info.name).len() as u64
+        + META_HEADERS
+        + serde_json::to_vec(info)?.len() as u64;
+    Ok(info.size as u64 + info.chunks as u64 * chunk + meta)
+}
 
 /// Start the worker, retrying while the broker is unavailable, then run it.
 /// A failed start never leaves an enabled Backend without delivery.
-pub(crate) async fn start_and_run(js: Context, pool: SqlitePool, settings: Settings) {
-    start_with_retry(RETRY, || Worker::start(js.clone(), pool.clone(), settings))
-        .await
-        .run()
-        .await;
+pub(crate) async fn start_and_run(js: Context, url: String, pool: SqlitePool, settings: Settings) {
+    let connect: Connect = std::sync::Arc::new(move || {
+        let url = url.clone();
+        Box::pin(async move {
+            kanade_shared::nats_client::connect_once(
+                kanade_shared::nats_client::NatsRole::Backend,
+                &url,
+            )
+            .await
+        })
+    });
+    start_with_retry(RETRY, || {
+        Worker::start(js.clone(), connect.clone(), pool.clone(), settings)
+    })
+    .await
+    .run()
+    .await;
 }
 
 async fn start_with_retry<W, Fut>(first_delay: Duration, mut start: impl FnMut() -> Fut) -> W
@@ -380,23 +426,20 @@ impl Objects for Nats {
         }
     }
 
-    async fn has_chunks(&self, nuid: &str) -> Result<bool> {
-        match tokio::time::timeout(
-            OP_TIMEOUT,
+    async fn chunk_count(&self, nuid: &str) -> Result<u64> {
+        let subject = chunk_subject(nuid);
+        let counts: Vec<(String, usize)> = timed("deployment artifact chunk count", async {
             self.stream
-                .get_last_raw_message_by_subject(&chunk_subject(nuid)),
-        )
-        .await
-        {
-            Err(_) => bail!("deployment artifact chunk check timed out"),
-            Ok(Ok(_)) => Ok(true),
-            Ok(Err(e))
-                if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound =>
-            {
-                Ok(false)
-            }
-            Ok(Err(e)) => Err(anyhow!("deployment artifact chunk check: {e}")),
-        }
+                .info_with_subjects(subject.clone())
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        })
+        .await?;
+        Ok(counts
+            .into_iter()
+            .find(|(s, _)| *s == subject)
+            .map_or(0, |(_, count)| count as u64))
     }
 
     async fn body(&self, key: &str, nuid: &str) -> Result<Body> {
@@ -427,11 +470,19 @@ impl Objects for Nats {
 
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
-        let payload = serde_json::to_vec(info).map_err(|_| Cas::Uncertain)?;
+        let payload = serde_json::to_vec(info).map_err(|e| Cas::Unsent(e.into()))?;
+        // Not the shared client: it keeps a request queued across a
+        // reconnect and sends it later, possibly after the plan expired or
+        // was revoked. This one never reconnects, so once this attempt
+        // returns, a request it has not written is never sent. The client
+        // is dropped on return.
+        let client = timed("deployment artifact publication connect", (self.connect)())
+            .await
+            .map_err(Cas::Unsent)?;
+        let js = jetstream::new(client);
         let ack = tokio::time::timeout(
             OP_TIMEOUT,
-            self.js
-                .publish_with_headers(meta_subject(&info.name), headers, payload.into()),
+            js.publish_with_headers(meta_subject(&info.name), headers, payload.into()),
         )
         .await
         .map_err(|_| Cas::Uncertain)?
@@ -473,9 +524,22 @@ impl Objects for Nats {
 }
 
 impl Worker {
-    pub(crate) async fn start(js: Context, pool: SqlitePool, settings: Settings) -> Result<Self> {
+    pub(crate) async fn start(
+        js: Context,
+        connect: Connect,
+        pool: SqlitePool,
+        settings: Settings,
+    ) -> Result<Self> {
         let stream = ensure_store(&js, settings).await?;
-        Ok(Self::with_objects(Nats { js, stream }, pool, settings))
+        Ok(Self::with_objects(
+            Nats {
+                js,
+                stream,
+                connect,
+            },
+            pool,
+            settings,
+        ))
     }
 }
 
@@ -774,8 +838,17 @@ impl<O: Objects> Worker<O> {
         {
             return damaged("delivered record differs from the committed publication");
         }
-        if !self.objects.has_chunks(&row.nuid).await? {
-            return damaged("delivered chunks are missing");
+        // Counted on every pass, so losing any one chunk is found without
+        // re-hashing the bytes.
+        match self.objects.chunk_count(&row.nuid).await? {
+            0 => return damaged("delivered chunks are missing"),
+            n if n != info.chunks as u64 => {
+                return damaged(&format!(
+                    "delivered chunks are incomplete ({n} of {})",
+                    info.chunks
+                ));
+            }
+            _ => {}
         }
         let id = (row.key.clone(), row.nuid.clone());
         if self.verified.lock().expect("verified set").contains(&id) {
@@ -854,7 +927,37 @@ impl<O: Objects> Worker<O> {
         clock: &impl Fn() -> i64,
     ) -> Result<bool> {
         let committed = self.admitted(key, artifacts).await?;
-        let size = committed.size as u64;
+        let nuid = uuid::Uuid::new_v4().simple().to_string();
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            RECORD.to_owned(),
+            committed
+                .metadata
+                .get(RECORD)
+                .cloned()
+                .context("committed record")?,
+        );
+        // Exactly what will be published, so its size counts too.
+        let info = ObjectInfo {
+            name: key.to_owned(),
+            description: None,
+            metadata,
+            headers: None,
+            options: Some(ObjectOptions {
+                max_chunk_size: Some(CHUNK_SIZE),
+                link: None,
+            }),
+            bucket: BUCKET.to_owned(),
+            nuid: nuid.clone(),
+            size: committed.size,
+            chunks: (committed.size as u64).div_ceil(CHUNK_SIZE as u64) as usize,
+            modified: None,
+            digest: committed.digest.clone(),
+            deleted: false,
+        };
+        // `size_bytes` holds each copy's footprint in the store, which the
+        // stream's `max_bytes` bounds as well.
+        let need = footprint(&info)?;
         let used: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(size_bytes), 0) FROM deployment_artifacts WHERE object_key != ?",
         )
@@ -862,14 +965,13 @@ impl<O: Objects> Worker<O> {
         .fetch_one(&self.pool)
         .await?;
         let used = u64::try_from(used)?;
-        if used.saturating_add(size) > self.settings.max_bytes {
+        if used.saturating_add(need) > self.settings.max_bytes {
             bail!(
-                "deployment artifact store full (need {size} bytes, {used} of {} in use); \
+                "deployment artifact store full (need {need} bytes, {used} of {} in use); \
                  nothing an approved plan needs is evicted",
                 self.settings.max_bytes
             );
         }
-        let nuid = uuid::Uuid::new_v4().simple().to_string();
         let row = Row_ {
             key: key.to_owned(),
             state: State::Copying,
@@ -881,12 +983,12 @@ impl<O: Objects> Worker<O> {
         )
         .bind(key)
         .bind(&nuid)
-        .bind(i64::try_from(size)?)
+        .bind(i64::try_from(need)?)
         .bind(clock())
         .execute(&self.pool)
         .await?;
         self.step(Step::Recorded, key).await;
-        let chunks = match self.write_chunks(&committed, &nuid, clock).await {
+        let written = match self.write_chunks(&committed, &nuid, clock).await {
             Ok(chunks) => chunks,
             Err(error) => {
                 self.purge_chunks(&nuid).await?;
@@ -897,6 +999,11 @@ impl<O: Objects> Worker<O> {
                 return Err(error);
             }
         };
+        if written != info.chunks {
+            self.purge_chunks(&nuid).await?;
+            self.forget(&row).await?;
+            bail!("committed artifact was not read in whole chunks");
+        }
         self.step(Step::ChunksWritten, key).await;
         let again = self.admitted(key, artifacts).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -931,32 +1038,6 @@ impl<O: Objects> Worker<O> {
             self.purge_chunks(&nuid).await?;
             self.forget(&row).await?;
             return Ok(false);
-        };
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert(
-            RECORD.to_owned(),
-            committed
-                .metadata
-                .get(RECORD)
-                .cloned()
-                .context("committed record")?,
-        );
-        let info = ObjectInfo {
-            name: key.to_owned(),
-            description: None,
-            metadata,
-            headers: None,
-            options: Some(ObjectOptions {
-                max_chunk_size: Some(CHUNK_SIZE),
-                link: None,
-            }),
-            bucket: BUCKET.to_owned(),
-            nuid: nuid.clone(),
-            size: committed.size,
-            chunks,
-            modified: None,
-            digest: committed.digest.clone(),
-            deleted: false,
         };
         match self.objects.publish(&info).await {
             Ok(()) if clock() >= valid_until => {
@@ -1000,6 +1081,12 @@ impl<O: Objects> Worker<O> {
             }
             // The row stays `copying`: the next pass adopts or removes it.
             Err(Cas::Uncertain) => bail!("deployment artifact publication outcome unknown"),
+            Err(Cas::Unsent(error)) => {
+                drop(tx);
+                self.purge_chunks(&nuid).await?;
+                self.forget(&row).await?;
+                Err(error.context("deployment artifact publication not sent"))
+            }
         }
     }
 

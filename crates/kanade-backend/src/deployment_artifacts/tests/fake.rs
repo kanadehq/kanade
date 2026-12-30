@@ -37,6 +37,8 @@ struct State {
     on_write: Option<OnWrite>,
     /// Reading the committed store fails, as a broker timeout would.
     committed_unavailable: bool,
+    /// Counting delivered chunks fails, as a broker timeout would.
+    chunk_count_unavailable: bool,
     /// Runs after a publication is stored, before it is acknowledged.
     on_publish: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -107,8 +109,16 @@ impl Objects for Fake {
         })
     }
 
-    async fn has_chunks(&self, nuid: &str) -> Result<bool> {
-        Ok(self.with(|s| s.stored.contains_key(&chunk_subject(nuid))))
+    async fn chunk_count(&self, nuid: &str) -> Result<u64> {
+        self.with(|s| {
+            ensure!(
+                !s.chunk_count_unavailable,
+                "deployment artifact chunk count timed out"
+            );
+            Ok(s.stored
+                .get(&chunk_subject(nuid))
+                .map_or(0, |chunks| chunks.len() as u64))
+        })
     }
 
     async fn body(&self, key: &str, nuid: &str) -> Result<Body> {
@@ -735,4 +745,62 @@ fn worker_nuid(fake: &Fake, key: &str) -> String {
             serde_json::from_slice(s.stored[&meta_subject(key)].last().unwrap()).unwrap();
         info.nuid
     })
+}
+
+#[tokio::test]
+async fn losing_any_one_chunk_is_found_without_a_restart() {
+    let env = Env::new().await;
+    // Three chunks.
+    let (artifact, bytes) = env.commit("1.0.0", 300_000);
+    let k = key(&artifact);
+    env.approve("p1", &artifact, NOW + 600).await;
+    let worker = env.worker(MIB);
+    worker.reconcile(env.clock()).await.unwrap();
+    for lost in [0, 1] {
+        let nuid = worker_nuid(&env.fake, &k);
+        env.fake.with(|s| {
+            s.stored
+                .get_mut(&chunk_subject(&nuid))
+                .unwrap()
+                .remove(lost);
+            s.chunk_count_unavailable = true;
+        });
+        // A count that cannot be read is not damage: the copy stays.
+        let report = worker.reconcile(env.clock()).await.unwrap();
+        let [(refused, reason)] = &report.refused[..] else {
+            panic!("{report:?}")
+        };
+        assert_eq!(refused, &k);
+        assert!(reason.contains("timed out"), "{reason}");
+        assert!(report.copied.is_empty() && report.removed.is_empty());
+        assert_eq!(worker_nuid(&env.fake, &k), nuid);
+
+        // Counted, the loss is found by the worker that already hashed it.
+        env.fake.with(|s| s.chunk_count_unavailable = false);
+        let report = worker.reconcile(env.clock()).await.unwrap();
+        assert_eq!(report.copied, vec![k.clone()], "chunk {lost}: {report:?}");
+        assert_eq!(env.fake.read(&k).as_deref(), Some(&bytes[..]));
+        assert_ne!(worker_nuid(&env.fake, &k), nuid);
+    }
+}
+
+#[tokio::test]
+async fn the_size_bound_counts_more_than_the_bytes() {
+    let env = Env::new().await;
+    let (artifact, _) = env.commit("1.0.0", 300_000);
+    env.approve("p1", &artifact, NOW + 600).await;
+    let report = env
+        .worker(300_000 + 100)
+        .reconcile(env.clock())
+        .await
+        .unwrap();
+    let [(_, reason)] = &report.refused[..] else {
+        panic!("{report:?}")
+    };
+    assert!(
+        reason.contains("deployment artifact store full"),
+        "{reason}"
+    );
+    assert_eq!(env.counts(), (0, 0), "refused before anything is written");
+    assert!(env.ledger().await.is_empty());
 }

@@ -1759,6 +1759,7 @@ async fn run_backend_inner(
         Ok(None) => {}
         Ok(Some(settings)) => resources.spawn(deployment_artifacts::start_and_run(
             jetstream.clone(),
+            cfg.nats.url.clone(),
             pool.clone(),
             settings,
         )),
