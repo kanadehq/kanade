@@ -28,6 +28,33 @@ fn assert_clean(fx: &Fx) {
     }
 }
 
+fn run_isolated(test: &str) -> bool {
+    const CHILD: &str = "KANADE_TEST_LINUX_INSTALLER_LOCK_CHILD";
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test)) {
+        return false;
+    }
+
+    // A sibling's fork can retain a flock after the guard drops, until exec.
+    // Run the full fixture alone without weakening its zero-wait assertions.
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("native_install::tests::linux::{test}"),
+            "--nocapture",
+        ])
+        .env(CHILD, test)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "isolated test {test} did not pass: {}\n{stdout}\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
+    );
+    true
+}
+
 fn operator_lock(fx: &Fx) -> FileLock {
     let dir = Dir::open_absolute(&fx.roots.deploy_dir, None, fx.roots.owner).unwrap();
     FileLock::acquire(&dir, LOCK_NAME, fx.roots.owner, Duration::ZERO)
@@ -469,6 +496,9 @@ fn refuses_explicit_adoption_even_when_the_install_path_is_empty_or_managed() {
 
 #[test]
 fn committed_cleanup_retains_a_substituted_staging_inode() {
+    if run_isolated("committed_cleanup_retains_a_substituted_staging_inode") {
+        return;
+    }
     for target in TARGETS {
         let fx = Fx::new();
         let installer = inst(&fx, target);
@@ -720,6 +750,9 @@ fn rollback_restores_live_pair_when_journal_cannot_be_written() {
 
 #[test]
 fn pre_swap_cleanup_retains_same_bytes_on_an_unidentified_inode() {
+    if run_isolated("pre_swap_cleanup_retains_same_bytes_on_an_unidentified_inode") {
+        return;
+    }
     for target in TARGETS {
         for receipt in [false, true] {
             let fx = Fx::new();
@@ -949,6 +982,9 @@ fn frozen_state_preserves_evidence_on_wrong_target_drift_and_failed_restore() {
 
 #[test]
 fn native_flock_blocks_install_and_recovery_and_posix_acls_are_refused() {
+    if run_isolated("native_flock_blocks_install_and_recovery_and_posix_acls_are_refused") {
+        return;
+    }
     let fx = Fx::new();
     let target = CliTarget::LinuxX64;
     let pkg = build(&fx, target, "1.0.0").build();
@@ -1257,6 +1293,10 @@ fn abandon_persist_retries_do_not_consume_recovery_attempts() {
 
 #[test]
 fn terminal_conflicts_block_updates_but_not_verified_noop() {
+    if run_isolated("terminal_conflicts_block_updates_but_not_verified_noop") {
+        return;
+    }
+
     for terminal in Terminal::ALL {
         let fx = Fx::new();
         let a = build(&fx, TARGETS[0], "1.0.0").build();
@@ -1308,6 +1348,9 @@ fn terminal_conflicts_block_updates_but_not_verified_noop() {
 
 #[test]
 fn terminal_cleanup_does_not_need_backup_install_or_staging_directory() {
+    if run_isolated("terminal_cleanup_does_not_need_backup_install_or_staging_directory") {
+        return;
+    }
     for missing in [None, Some(false), Some(true)] {
         let fx = Fx::new();
         let a = build(&fx, TARGETS[0], "1.0.0").build();
@@ -1347,6 +1390,9 @@ fn terminal_cleanup_does_not_need_backup_install_or_staging_directory() {
 
 #[test]
 fn orphan_check_runs_after_plan_and_never_starts_prepared() {
+    if run_isolated("orphan_check_runs_after_plan_and_never_starts_prepared") {
+        return;
+    }
     let fx = Fx::new();
     let a = build(&fx, TARGETS[0], "1.0.0").build();
     let b = build(&fx, TARGETS[0], "2.0.0").build();
@@ -1388,6 +1434,9 @@ fn orphan_check_runs_after_plan_and_never_starts_prepared() {
 
 #[test]
 fn cleanup_restarts_after_each_unlink_boundary_including_reappearing_names() {
+    if run_isolated("cleanup_restarts_after_each_unlink_boundary_including_reappearing_names") {
+        return;
+    }
     for (point, remaining) in [
         (Point::UnlinkStaging(RCPT_TMP), [false, true]),
         (Point::SyncStagingCleanup(BIN_TMP), [false, false]),
@@ -1589,6 +1638,9 @@ fn repeated_crashes_before_restoration_still_exhaust_recovery() {
 
 #[test]
 fn prepared_intent_refuses_symlink_or_directory_and_keeps_both_names() {
+    if run_isolated("prepared_intent_refuses_symlink_or_directory_and_keeps_both_names") {
+        return;
+    }
     for (idx, name) in [(0, BIN_TMP), (1, RCPT_TMP)] {
         for directory in [false, true] {
             let fx = Fx::new();
