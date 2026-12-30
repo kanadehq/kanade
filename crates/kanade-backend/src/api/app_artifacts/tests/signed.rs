@@ -47,7 +47,7 @@ impl kanade_shared::publisher_trust::WindowsCliTrustStorage for TestStorage {
     }
 }
 
-struct TrustFixture {
+pub(super) struct TrustFixture {
     dir: tempfile::TempDir,
     store: Arc<PublisherTrustStore>,
     clock: Arc<Clock>,
@@ -56,7 +56,7 @@ struct TrustFixture {
 }
 
 impl TrustFixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("trust");
         let clock = Arc::new(Clock::default());
@@ -76,12 +76,12 @@ impl TrustFixture {
         }
     }
 
-    fn pin(&self) {
+    pub(super) fn pin(&self) {
         let root = TrustRoot::from_signing_key(&self.root);
         self.store.provision_root(&root.to_root_json()).unwrap();
     }
 
-    fn apply(&self, seq: u64, revoked: bool) {
+    pub(super) fn apply(&self, seq: u64, revoked: bool) {
         let key = self.publisher.trusted_key();
         let (publishers, revoked) = if revoked {
             (vec![], vec![key.key_id().as_str().to_owned()])
@@ -103,7 +103,7 @@ impl TrustFixture {
             .unwrap();
     }
 
-    fn manifest(&self, p: &Publication) -> Vec<u8> {
+    pub(super) fn manifest(&self, p: &Publication) -> Vec<u8> {
         self.sign(p, &self.publisher)
     }
 
@@ -123,11 +123,11 @@ impl TrustFixture {
         sign_manifest(claims, key).to_canonical_bytes()
     }
 
-    async fn app(&self) -> fixture::App {
+    pub(super) async fn app(&self) -> fixture::App {
         fixture::app_with_publisher_trust(Some(Arc::clone(&self.store))).await
     }
 
-    async fn attach(&self, mut p: Publication, manifest: Vec<u8>) -> Publication {
+    pub(super) async fn attach(&self, mut p: Publication, manifest: Vec<u8>) -> Publication {
         let metadata = UploadMetadata {
             identity: p.identity.clone(),
             integrity: p.integrity.clone(),
@@ -141,7 +141,12 @@ impl TrustFixture {
     }
 }
 
-async fn post(app: &fixture::App, p: &Publication, manifest: &[u8], bytes: &[u8]) -> Response {
+pub(super) async fn post(
+    app: &fixture::App,
+    p: &Publication,
+    manifest: &[u8],
+    bytes: &[u8],
+) -> Response {
     let metadata = serde_json::to_vec(&p.public_metadata()).unwrap();
     post_fields(
         app,
@@ -167,7 +172,7 @@ async fn post_fields(app: &fixture::App, fields: &[(&str, Option<&str>, &[u8])])
     .await
 }
 
-async fn get(app: &fixture::App, p: &Publication, suffix: &str) -> Response {
+pub(super) async fn get(app: &fixture::App, p: &Publication, suffix: &str) -> Response {
     request(
         app,
         Method::GET,

@@ -458,6 +458,10 @@ pub enum DeployRefusal {
         pc_id: String,
         reason: PreflightFailure,
     },
+    #[error("typed deployment refused: {0}")]
+    ArtifactBinding(String),
+    #[error("typed deployment refused: {0}")]
+    ArtifactStoreUnavailable(String),
     #[error("{}", TYPED_DEPLOY_DISABLED)]
     HandlerUnavailable,
 }
@@ -712,12 +716,16 @@ fn operation_token(op: &TypedOperation) -> &'static str {
     }
 }
 
-/// The only production entry: [`evaluate`], then the independent
-/// handler-availability barrier. No native handler exists, so this never
-/// returns `Ok`; the barrier is not configurable and is not bypassed by a
-/// plan, an approval or any capability evidence.
-pub fn dispatch(input: &GateInput<'_>) -> Result<AuthorizedDeployment, DeployRefusal> {
+/// Re-evaluate the latest facts before considering the backend's bounded
+/// artifact lookup result and the independent handler-availability barrier.
+/// No native handler exists, so this never returns `Ok`; a plan, an approval
+/// or any capability evidence cannot bypass the barrier.
+pub fn dispatch(
+    input: &GateInput<'_>,
+    artifact_admission: Result<(), DeployRefusal>,
+) -> Result<AuthorizedDeployment, DeployRefusal> {
     let authorized = evaluate(input)?;
+    artifact_admission?;
     handler_barrier()?;
     Ok(authorized)
 }
@@ -983,7 +991,10 @@ mod tests {
             signer: c.signer,
             now: c.now,
         };
-        assert_eq!(dispatch(&input), Err(DeployRefusal::HandlerUnavailable));
+        assert_eq!(
+            dispatch(&input, Ok(())),
+            Err(DeployRefusal::HandlerUnavailable)
+        );
     }
 
     #[test]

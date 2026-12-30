@@ -77,7 +77,8 @@ pub struct PlanArgs {
     /// Validity length from `not_before` (e.g. 1h, 30m). At most 24h.
     #[arg(long, default_value = "1h")]
     pub valid_for: String,
-    /// Store the plan on the backend as `pending` (no delivery authority).
+    /// Register as `pending` only if the committed signed publication matches
+    /// the planned artifact and manifest digest. Grants no delivery authority.
     #[arg(long)]
     pub register: bool,
     /// Machine-readable output.
@@ -218,14 +219,7 @@ async fn plan(base: &str, a: PlanArgs, now: i64) -> Result<()> {
     )?;
 
     let registered = if a.register {
-        let view = register(base, &built).await.with_context(|| {
-            format!(
-                "registration outcome unknown for plan_id={} plan_digest={}; check `kanade deploy status {}` before retrying",
-                built.content.plan_id,
-                String::from(built.digest),
-                built.content.plan_id
-            )
-        })?;
+        let view = register(base, &built).await?;
         let assessment = assess(&view, &built.content.plan_id, now);
         if view.plan_digest != String::from(built.digest) {
             bail!(
@@ -270,20 +264,40 @@ async fn plan(base: &str, a: PlanArgs, now: i64) -> Result<()> {
 }
 
 async fn register(base: &str, built: &BuiltPlan) -> Result<PlanView> {
+    let unknown_outcome = || {
+        format!(
+            "registration outcome unknown for plan_id={} plan_digest={}; check `kanade deploy status {}` before retrying",
+            built.content.plan_id,
+            String::from(built.digest),
+            built.content.plan_id
+        )
+    };
     let url = format!("{base}/api/deploy-plans");
     let resp = crate::http_client::authed_client()?
         .post(&url)
         .json(&built.request)
         .send()
         .await
-        .with_context(|| format!("POST {url}"))?;
-    parse_view(resp, "register plan").await
+        .with_context(|| format!("POST {url}"))
+        .with_context(unknown_outcome)?;
+    if resp.status().is_client_error() {
+        let what = format!(
+            "register plan_id={} plan_digest={}",
+            built.content.plan_id,
+            String::from(built.digest)
+        );
+        return parse_view(resp, &what).await;
+    }
+    parse_view(resp, "register plan")
+        .await
+        .with_context(unknown_outcome)
 }
 
 /// What a plan check established locally and what only the backend can.
-const UNVERIFIED_BY_CLI: [&str; 3] = [
+const UNVERIFIED_BY_CLI: [&str; 4] = [
     "targets are registered agents (checked by the backend at registration)",
-    "artifact is a committed publication with this identity (checked by the backend at registration and approval)",
+    "committed publication matches the planned identity, artifact digest and size, and signed manifest digest (checked by the backend at registration, approval and the execution gate)",
+    "current publisher authorization (requires Agent-side package admission)",
     "targets' capability / liveness (not checked; typed deployment is disabled)",
 ];
 
@@ -328,7 +342,9 @@ fn plan_text(b: &BuiltPlan) -> String {
         fmt_ts(c.not_before),
         fmt_ts(c.expires_at)
     ));
-    s.push_str("verified locally: digest, job binding, artifact binding, validity window\n");
+    s.push_str(
+        "verified locally: digest, job binding, binding to supplied artifact fields, validity window\n",
+    );
     for u in UNVERIFIED_BY_CLI {
         s.push_str(&format!("UNVERIFIED  : {u}\n"));
     }
@@ -960,7 +976,18 @@ mod tests {
         };
         let expected = built(&["PC-a"]);
         let reply = serde_json::to_vec(&view_json(&expected, "pending", &[])).unwrap();
-        let (base, log) = fake_backend_bytes(vec![(201, reply)]).await;
+        let refusals = [
+            "referenced artifact publication has no signed manifest",
+            "referenced artifact manifest digest does not match the committed signed manifest",
+            "referenced artifact signed publication record is inconsistent",
+        ];
+        let key = "backend/0.80.0/linux-aarch64-musl.tar_gz";
+        let mut replies = vec![(201, reply)];
+        for reason in refusals {
+            let body = format!("artifact admission failed for {key}: {reason}");
+            replies.push((422, body.into_bytes()));
+        }
+        let (base, log) = fake_backend_bytes(replies).await;
         plan(&base, args(false), NOW).await.unwrap();
         assert!(seen(&log).is_empty(), "dry run must not touch the backend");
         plan(&base, args(true), NOW).await.unwrap();
@@ -970,6 +997,11 @@ mod tests {
         assert_eq!(got[0].target, "/api/deploy-plans");
         let body: Value = serde_json::from_str(&got[0].body).unwrap();
         assert_eq!(body, expected.request);
+        for reason in refusals {
+            let err = plan(&base, args(true), NOW).await.unwrap_err().to_string();
+            assert!(err.contains("422") && err.contains(reason), "{err}");
+            assert!(!err.contains("outcome unknown"), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -979,8 +1011,12 @@ mod tests {
         let art = dir.path().join("artifact.json");
         std::fs::write(&job, job_yaml()).unwrap();
         std::fs::write(&art, serde_json::to_string(&artifact()).unwrap()).unwrap();
-        // A successful POST with an unreadable reply leaves persistence uncertain.
-        let (base, log) = fake_backend_bytes(vec![(201, b"invalid reply".to_vec()); 2]).await;
+        // Neither an unreadable success nor a server error confirms persistence.
+        let (base, log) = fake_backend_bytes(vec![
+            (201, b"invalid reply".to_vec()),
+            (503, b"artifact store unavailable".to_vec()),
+        ])
+        .await;
         for json in [false, true] {
             let err = plan(
                 &base,
@@ -1008,6 +1044,24 @@ mod tests {
             assert!(err.to_string().contains(&format!("plan_id={id}")));
             assert!(err.to_string().contains(&format!("plan_digest={digest}")));
             assert!(err.to_string().contains(&format!("deploy status {id}")));
+            if json {
+                let chain = format!("{err:#}");
+                assert!(chain.contains("503") && chain.contains("artifact store unavailable"));
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn registration_connection_loss_reports_status_before_retrying() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let disconnect = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+
+        let expected = built(&["PC-a"]);
+        let error = register(&base, &expected).await.unwrap_err().to_string();
+        assert!(error.contains("registration outcome unknown"), "{error}");
+        assert!(error.contains("deploy status plan-1"), "{error}");
+        assert!(error.contains(&String::from(expected.digest)), "{error}");
+        disconnect.await.unwrap();
     }
 }
