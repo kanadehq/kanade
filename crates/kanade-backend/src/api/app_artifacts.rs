@@ -209,16 +209,48 @@ fn subject(key: &str) -> String {
 /// Shared by publication lookup/commit, passive inventory classification, and
 /// deployment plan admission so the committed predicate cannot drift.
 pub(crate) fn committed_publication(info: &ObjectInfo) -> Result<Publication, Error> {
-    let publication: Publication = serde_json::from_str(
-        info.metadata
-            .get(RECORD)
-            .ok_or_else(|| internal("artifact record missing"))?,
-    )
-    .map_err(internal)?;
+    check_publication(info).map_err(|e| match e {
+        RecordError::Metadata(error) | RecordError::Signed(error) => error,
+    })
+}
+
+enum RecordError {
+    Metadata(Error),
+    Signed(Error),
+}
+
+fn check_publication(info: &ObjectInfo) -> Result<Publication, RecordError> {
+    let record = info
+        .metadata
+        .get(RECORD)
+        .ok_or_else(|| RecordError::Metadata(internal("artifact record missing")))?;
+    let publication: Publication = serde_json::from_str(record).map_err(|error| {
+        // Only on decode failure: distinguish a malformed signed field (including
+        // explicit null) from a malformed outer publication, without exposing it.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope {
+            #[serde(rename = "identity")]
+            _identity: ArtifactIdentity,
+            #[serde(rename = "integrity")]
+            _integrity: ArtifactIntegrity,
+            #[serde(rename = "signed")]
+            _signed: serde::de::IgnoredAny,
+        }
+        if serde_json::from_str::<Envelope>(record).is_ok() {
+            RecordError::Signed(internal(error))
+        } else {
+            RecordError::Metadata(internal(error))
+        }
+    })?;
     if info.deleted
         || info.nuid.is_empty()
         || info.bucket != OBJECT_APP_PACKAGES
-        || publication.identity.app_package_key().map_err(internal)? != info.name
+        || publication
+            .identity
+            .app_package_key()
+            .map_err(|e| RecordError::Metadata(internal(e)))?
+            != info.name
         || info.size as u64 != publication.integrity.size_bytes
         || info.digest.as_deref()
             != Some(
@@ -230,10 +262,14 @@ pub(crate) fn committed_publication(info: &ObjectInfo) -> Result<Publication, Er
             )
         || info.options.as_ref().is_some_and(|o| o.link.is_some())
     {
-        return Err(internal("artifact metadata integrity mismatch"));
+        return Err(RecordError::Metadata(internal(
+            "artifact metadata integrity mismatch",
+        )));
     }
     if let Some(signed) = &publication.signed {
-        signed.verify_record(&publication)?;
+        signed
+            .verify_record(&publication)
+            .map_err(RecordError::Signed)?;
     }
     Ok(publication)
 }
@@ -241,9 +277,7 @@ pub(crate) fn committed_publication(info: &ObjectInfo) -> Result<Publication, Er
 /// Why a deployment plan's referenced artifact could not be admitted against
 /// a committed publication in `OBJECT_APP_PACKAGES`.
 ///
-/// This checks publication presence, metadata consistency, `identity`, and
-/// `integrity` (`sha256` and `size_bytes`) only. Binding the plan's
-/// `manifest_sha256` and authorizing deployment remain separate.
+/// A verified committed signature is historical evidence, not current trust.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum PlanArtifactAdmissionError {
     #[error("referenced artifact is not published in the artifact store")]
@@ -256,14 +290,20 @@ pub(crate) enum PlanArtifactAdmissionError {
         "referenced artifact integrity (sha256 or size) does not match the committed publication"
     )]
     IntegrityMismatch,
+    #[error("referenced artifact publication has no signed manifest")]
+    Unsigned,
+    #[error("referenced artifact manifest digest does not match the committed signed manifest")]
+    ManifestMismatch,
+    #[error("referenced artifact signed publication record is inconsistent")]
+    InconsistentSignedRecord,
 }
 
 /// Pure admission check binding a [`PlanArtifact`] to an observed
 /// [`ObjectInfo`] from `OBJECT_APP_PACKAGES`.
 ///
 /// Verifies committed publication presence, metadata consistency, `identity`,
-/// and `integrity` (`sha256` and `size_bytes`). Does not check
-/// the plan's `manifest_sha256` and grants no execution or delivery authority.
+/// `integrity` (`sha256` and `size_bytes`), and the exact signed manifest
+/// digest. Grants no execution or delivery authority.
 pub(crate) fn admit_plan_artifact(
     expected: &PlanArtifact,
     observed: Option<&ObjectInfo>,
@@ -273,13 +313,23 @@ pub(crate) fn admit_plan_artifact(
         .app_package_key()
         .map_err(|_| PlanArtifactAdmissionError::IdentityMismatch)?;
     let info = observed.ok_or(PlanArtifactAdmissionError::Missing)?;
-    let publication =
-        committed_publication(info).map_err(|_| PlanArtifactAdmissionError::Inconsistent)?;
+    let publication = check_publication(info).map_err(|error| match error {
+        RecordError::Metadata(_) => PlanArtifactAdmissionError::Inconsistent,
+        RecordError::Signed(_) => PlanArtifactAdmissionError::InconsistentSignedRecord,
+    })?;
     if publication.identity != expected.identity || info.name != expected_key {
         return Err(PlanArtifactAdmissionError::IdentityMismatch);
     }
     if publication.integrity != expected.integrity {
         return Err(PlanArtifactAdmissionError::IntegrityMismatch);
+    }
+    let signed = publication
+        .signed
+        .as_ref()
+        .ok_or(PlanArtifactAdmissionError::Unsigned)?;
+    // verify_record already hashed the stored manifest bytes from this ObjectInfo.
+    if signed.manifest_sha256 != expected.manifest_sha256 {
+        return Err(PlanArtifactAdmissionError::ManifestMismatch);
     }
     Ok(publication)
 }
@@ -855,12 +905,54 @@ pub async fn download(
 }
 
 #[cfg(test)]
+pub(crate) fn signed_plan_fixture(
+    identity: ArtifactIdentity,
+    integrity: ArtifactIntegrity,
+    nuid: &str,
+) -> (PlanArtifact, ObjectInfo) {
+    use kanade_shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest};
+
+    let signer = PublisherSigningKey::from_seed([8; 32]);
+    let key = signer.trusted_key();
+    let claims = ManifestClaims::new(
+        identity.clone(),
+        "com.kanade.package".into(),
+        "14".into(),
+        vec![],
+        integrity.clone(),
+    )
+    .unwrap();
+    let manifest = sign_manifest(claims, &signer).to_canonical_bytes();
+    let manifest_sha256 = ArtifactSha256::of(&manifest);
+    let publication = Publication {
+        identity,
+        integrity,
+        signed: Some(SignedPublication {
+            manifest: String::from_utf8(manifest).unwrap(),
+            manifest_sha256,
+            publisher_key_id: key.key_id().as_str().into(),
+            publisher_key: String::from_utf8(key.to_trust_json()).unwrap(),
+        }),
+    };
+    let info = tests::fake_info(&publication, nuid);
+    (
+        PlanArtifact {
+            identity: publication.identity,
+            integrity: publication.integrity,
+            manifest_sha256,
+        },
+        info,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::agent_releases::tests as fixture;
     use super::*;
     use axum::http::{Method, Request};
     use tower::ServiceExt;
 
+    mod deploy_binding;
     mod signed;
 
     fn publication(package: &str, bytes: &[u8]) -> Publication {
@@ -994,7 +1086,7 @@ mod tests {
         }
     }
 
-    fn fake_info(p: &Publication, nuid: &str) -> ObjectInfo {
+    pub(super) fn fake_info(p: &Publication, nuid: &str) -> ObjectInfo {
         serde_json::from_value(serde_json::json!({
             "name": p.identity.app_package_key().unwrap(),
             "bucket": OBJECT_APP_PACKAGES,
@@ -1005,6 +1097,41 @@ mod tests {
             "metadata": { RECORD: serde_json::to_string(p).unwrap() }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn plan_admission_requires_the_exact_consistent_signed_manifest() {
+        use PlanArtifactAdmissionError::{InconsistentSignedRecord, ManifestMismatch, Unsigned};
+
+        let unsigned = publication("linux-x86_64-musl.tar_gz", b"package");
+        let (mut plan, mut info) = signed_plan_fixture(
+            unsigned.identity.clone(),
+            unsigned.integrity.clone(),
+            "test",
+        );
+        let admitted = admit_plan_artifact(&plan, Some(&info)).unwrap();
+        plan.manifest_sha256 = ArtifactSha256::of(b"different manifest");
+        assert_eq!(
+            admit_plan_artifact(&plan, Some(&info)),
+            Err(ManifestMismatch)
+        );
+        let unsigned_info = fake_info(&unsigned, "legacy");
+        assert_eq!(committed_publication(&unsigned_info).unwrap(), unsigned);
+        assert_eq!(
+            admit_plan_artifact(&plan, Some(&unsigned_info)),
+            Err(Unsigned)
+        );
+
+        let mut record = serde_json::to_value(admitted).unwrap();
+        record["signed"]["manifest_sha256"] = serde_json::to_value(plan.manifest_sha256).unwrap();
+        for signed in [record["signed"].clone(), serde_json::Value::Null] {
+            record["signed"] = signed;
+            info.metadata.insert(RECORD.into(), record.to_string());
+            assert_eq!(
+                admit_plan_artifact(&plan, Some(&info)),
+                Err(InconsistentSignedRecord)
+            );
+        }
     }
 
     #[tokio::test]

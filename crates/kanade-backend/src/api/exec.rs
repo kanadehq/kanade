@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{FromRef, Path, State};
 use axum::http::StatusCode;
 use base64::Engine as _;
 use kanade_shared::kv::{BUCKET_SCRIPT_CURRENT, OBJECT_SCRIPTS};
@@ -83,11 +83,12 @@ pub async fn exec_manifest(
             .map(|(k, fp)| format!("{k}:{fp}"));
         let refusal = crate::deploy_gate::refuse_typed(
             &s.pool,
+            &super::deploy_plans::ArtifactCatalog::from_ref(s),
             signer.as_deref(),
             &manifest,
             &plan,
             &dispatch_actor,
-            chrono::Utc::now().timestamp(),
+            || chrono::Utc::now().timestamp(),
         )
         .await;
         return Err((crate::deploy_gate::status_of(&refusal), refusal.to_string()));
@@ -939,7 +940,29 @@ mod typed_gate_e2e {
 
         // A registered, approved, still-valid plan for two case-distinct agents.
         plans::seed_agents(&pool).await;
-        let catalog = plans::catalog();
+        let info = plans::committed_info();
+        let store = app
+            .state
+            .jetstream
+            .create_object_store(async_nats::jetstream::object_store::Config {
+                bucket: info.bucket,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut bytes = plans::ARTIFACT_BYTES;
+        store
+            .put(
+                async_nats::jetstream::object_store::ObjectMetadata {
+                    name: info.name,
+                    metadata: info.metadata,
+                    ..Default::default()
+                },
+                &mut bytes,
+            )
+            .await
+            .unwrap();
+        let catalog = crate::api::deploy_plans::ArtifactCatalog::from_ref(&app.state);
         let req = plans::create_request(plans::request("plan-1", &["PC-a", "pc-A"], now));
         let view = create_plan(&pool, &catalog, "alice", &req, now)
             .await

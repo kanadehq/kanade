@@ -197,9 +197,9 @@ sequence を上げた state を再署名・適用。⑤ rotation／失効は上�
 
 ### 実装境界と残る判断
 
-* **管理配送は Unix Backend ミラーまで実装**:
+* **管理配送は Unix Backend ミラーと Linux/macOS Agent の同期まで実装**:
   [Stage 2d の設定と受入マトリクス](publisher-trust-delivery.md) を参照。
-  専用 KV への反映は明示 opt-in。Linux/macOS Agent の取得・永続化は未接続で、
+  専用 KV への反映と Agent の同期は明示 opt-in で、
   root pin と初期基準 state は独立経路の管理操作のまま。既存 CLI の使い方は
   変わらず、Windows の配送、常駐 admission、heartbeat 報告や typed dispatch は接続しない。
 * 特権配備、typed command 配送、job 実行、install／update、Agent self-update、
@@ -210,8 +210,11 @@ sequence を上げた state を再署名・適用。⑤ rotation／失効は上�
   ローカルの検証済み trust で認可する。マニフェスト原文は単一の条件付き
   `ObjectInfo` 書込みで成果物と同時に確定し、完全再送と競合の判定にも含める。
   可変 sidecar の追加や確定済み unsigned record の書換えは行わない。
-  trust 配送、Windows の汎用 trust 永続化、CLI の署名付き公開・取得、plan の
-  `manifest_sha256` 照合、Agent 実行統合は対象外。既存 unsigned record の移行、
+  plan の登録・承認・実行ゲートはそれぞれ、同一の確定レコード内の identity・
+  integrity と署名を検証し、manifest 原文の SHA-256 を plan の `manifest_sha256`
+  と照合する。一致は公開時の履歴証拠であり、現在の publisher 認可は Agent 側の
+  admission が別途必要。未署名の成果物は読み取れるが、plan の判定には使えない。
+  CLI の署名付き公開・取得、Agent 実行統合は対象外。既存 unsigned record の移行、
   OS ごとの最低版の意味、package ID／capability registry、初回鍵の生成・保管方法は
   別途判断が必要。
 

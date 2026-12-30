@@ -172,11 +172,25 @@ overwrites and legacy download/list/delete semantics are preserved. Other backen
 Object Store APIs operate on different buckets. Agent release/rollout keys,
 fleet scripts, bootstrap flows, and shell jobs are unchanged.
 
-Deployment plan admission checks committed identity and integrity, not the plan's
-manifest digest or deployment-time publisher authorization. **All** new-namespace
-mutation/deletion remains disabled, including replacing an existing identity or
-adding a signature after publication. This is conservative retention, not
-reference-aware GC.
+Deployment plan registration, approval, and the backend execution gate each
+check a single committed ObjectInfo. Its identity, artifact SHA-256 and byte
+count must match the plan. The record must also carry a valid signed manifest
+whose exact committed bytes (including any final newline) hash to the plan's
+`manifest_sha256`. An unsigned record, an inconsistent signed record, and a
+valid record with a different manifest digest produce distinct refusals:
+HTTP 422 at registration or the gate, 409 at approval. A store lookup failure
+returns 503. A match is historical evidence about the signed publication, not
+current publisher authorization, verification of the package bytes at execution,
+or permission to deliver. Current trust requires Agent-side package admission;
+even a matching plan still stops at the handler-unavailable barrier.
+
+Unsigned publications remain readable. Existing plans that reference them can
+still be listed, read, and revoked, but cannot be approved or dispatched, even
+if previously approved. Neither plan content nor publications are rewritten.
+Publish a signed artifact under a new identity and create a new plan instead.
+**All** new-namespace mutation/deletion remains disabled, including replacing an
+existing identity or adding a signature after publication. This is conservative
+retention, not reference-aware GC.
 
 ## Passive inventory (stage 1c)
 
