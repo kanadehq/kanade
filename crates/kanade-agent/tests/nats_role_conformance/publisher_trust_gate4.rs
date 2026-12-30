@@ -338,13 +338,33 @@ async fn rotation_canary() {
     primaries(&fleet, &hosts, [false, false]).await;
     for host in &mut hosts {
         host.stop().await;
+    }
+    for host in &mut hosts {
         host.start();
-        wait_log(
+    }
+    let restart_deadline = deadline();
+    let offline_results =
+        ["result=role_connection_failed", "result=network_timeout"].map(str::to_owned);
+    for host in &hosts {
+        // The sync worker reports these only after reading the protected
+        // baseline and attempting network I/O. The primary's boot is not proof.
+        poll(
             &fleet,
-            host.process(),
-            deadline(),
-            "starting kanade-agent",
-            &[],
+            restart_deadline,
+            "offline trust sync attempt",
+            || async {
+                assert!(host.process().alive());
+                host.process()
+                    .sentinel
+                    .tail()
+                    .lines()
+                    .any(|line| {
+                        offline_results
+                            .iter()
+                            .any(|result| logged(line, SYNC, std::slice::from_ref(result)))
+                    })
+                    .then_some(())
+            },
         )
         .await;
     }
@@ -358,10 +378,11 @@ async fn rotation_canary() {
             .any(|line| logged(line, SYNC, &["result=fetched".into()]))
     }));
     retained(&hosts);
-    let decisions = json!({"a": {"old": "revoked", "new": "accepted"}, "b": {"old": "revoked", "new": "accepted"}});
+    let decision =
+        json!({"old": "revoked", "new": "accepted", "offline_sync": "broker_unreachable"});
     record(
         "offline_restart_retains_revocation",
-        json!({"retained": revoked.identity(revoked_rev), "hosts": decisions}),
+        json!({"retained": revoked.identity(revoked_rev), "hosts": {"a": decision, "b": decision}}),
     );
 
     for host in &hosts {

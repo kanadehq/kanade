@@ -98,22 +98,32 @@ jobs:
       - name: Run Gate 4 publisher rotation with the pinned users broker
         id: rotation
         run: |
-          if ! { evidence=$(mktemp -d "$RUNNER_TEMP/publisher-trust-gate4.XXXXXX") &&
-                 printf 'evidence=%s/report.json\n' "$evidence" >> "$GITHUB_OUTPUT"; } 2>/dev/null; then
+          if ! evidence=$(mktemp -d "$RUNNER_TEMP/publisher-trust-gate4.XXXXXX" 2>/dev/null); then
             echo 'Gate 4 failed: stage=write_report reason=operation_failed' >&2
             exit 1
           fi
+          status=0
           bash scripts/ci/publisher-trust-gate3-scope.sh enter "${GATE3_CGROUP}-rotation" \
-            python3 scripts/ci/magi-e2e.py --publisher-trust-gate4 "$evidence/report.json"
+            python3 scripts/ci/magi-e2e.py --publisher-trust-gate4 "$evidence/report.json" || status=$?
+          if [[ -f "$evidence/report.json" ]] &&
+             ! printf 'evidence=%s/report.json\n' "$evidence" 2>/dev/null >> "$GITHUB_OUTPUT"; then
+            echo 'Gate 4 failed: stage=write_report reason=operation_failed' >&2
+            exit 1
+          fi
+          exit "$status"
       - name: Remove disposable state
         id: cleanup
         if: always()
         run: |
           set -euo pipefail
           status=0
-          for scope in "$GATE3_CGROUP" "${GATE3_CGROUP}-probe" "${GATE3_CGROUP}-rotation"; do
+          for scope in "$GATE3_CGROUP" "${GATE3_CGROUP}-probe"; do
             bash scripts/ci/publisher-trust-gate3-scope.sh cleanup "$scope" || status=1
           done
+          if ! bash scripts/ci/publisher-trust-gate3-scope.sh cleanup "${GATE3_CGROUP}-rotation" >/dev/null 2>&1; then
+            echo 'Gate 4 failed: stage=cleanup reason=cleanup_failed' >&2
+            status=1
+          fi
           test "$status" -eq 0
           rm -rf -- "$RUNNER_TEMP/publisher-trust-gate3"
       - name: Upload only sanitized evidence

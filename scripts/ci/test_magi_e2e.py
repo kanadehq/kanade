@@ -224,6 +224,7 @@ class Gate4EvidenceTests(unittest.TestCase):
         overlap, revoked = state(2), state(3)
         both = {"old": "accepted", "new": "accepted"}
         cutover = {"old": "revoked", "new": "accepted"}
+        offline = dict(cutover, offline_sync="broker_unreachable")
         details = [
             {"state": overlap, "hosts": {"a": dict(both, readback_ms=120_000),
                                          "b": dict(both, readback_ms=0)}},
@@ -232,7 +233,7 @@ class Gate4EvidenceTests(unittest.TestCase):
                        "b": dict(both, status="not_yet_updated", retained=dict(overlap))},
              "notice": "Revocation is not immediate for a disconnected host."},
             {"state": dict(revoked), "updated_hosts": 2, "hosts": {"b": dict(cutover, readback_ms=120_000)}},
-            {"retained": dict(revoked), "hosts": {"a": dict(cutover), "b": dict(cutover)}},
+            {"retained": dict(revoked), "hosts": {"a": dict(offline), "b": dict(offline)}},
             {"candidate": state(4), "retained": dict(revoked), "hosts": {"a": "conflict", "b": "conflict"}},
             {"candidate": state(5), "retained": dict(revoked), "hosts": {"a": "conflict", "b": "conflict"}},
         ]
@@ -254,6 +255,9 @@ class Gate4EvidenceTests(unittest.TestCase):
             verify(valid[:-1], False, 5)
             verify(valid + valid[:1], False, 6)
             verify([valid[1], valid[0], *valid[2:]], False, 0)
+            missing_attempt = deepcopy(valid)
+            del missing_attempt[3]["details"]["hosts"]["b"]["offline_sync"]
+            verify(missing_attempt, False, 3)
             for index, keys, value in (
                 (0, ("hosts", "b", "readback_ms"), 120_001),
                 (1, ("updated_hosts",), 2),
@@ -264,6 +268,7 @@ class Gate4EvidenceTests(unittest.TestCase):
                 (2, ("hosts", "b", "readback_ms"), 120_001),
                 (2, ("state", "revision"), 13.0),
                 (3, ("hosts", "b", "old"), "accepted"),
+                (3, ("hosts", "a", "offline_sync"), "worker_started"),
                 (4, ("candidate", "sequence"), 3),
                 (5, ("candidate", "revision"), 14),
                 (5, ("retained", "canonical_digest"), "5" * 64),

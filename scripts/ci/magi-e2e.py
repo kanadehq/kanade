@@ -454,7 +454,8 @@ def gate4_cases(path, accepted):
                         details = {"state": current, "updated_hosts": lambda value: type(value) is int and value == 2,
                                    "hosts": {"b": revoked_window}}
                     elif index == 3:
-                        details = {"retained": current, "hosts": {"a": revoked, "b": revoked}}
+                        offline = dict(revoked, offline_sync="broker_unreachable")
+                        details = {"retained": current, "hosts": {"a": offline, "b": offline}}
                     else:
                         details = {"candidate": identity(index), "retained": current,
                                    "hosts": {"a": "conflict", "b": "conflict"}}
