@@ -84,8 +84,27 @@ def commands():
     yield ["cargo", "test", "-p", "kanade-client", "--lib", "--", "startup::", "session::", "macos_storage::", "macos_lifecycle::"]
     yield ["cargo", "test", "-p", "kanade-agent", "--bins", "--", "typed"]
     yield ["cargo", "test", "-p", "kanade", "--bins", "--", "typed"]
-    yield ["cargo", "test", "-p", "kanade", "--test", "app_manifest_cli",
+    cli = ["cargo", "test", "-p", "kanade", "--test", "app_manifest_cli",
            "--test", "app_trust_cli"]
+    if os.name == "nt":
+        # Elevated NTFS cases run separately in the Windows integration job.
+        cli.extend(["--", "--skip", "ntfs_contention::",
+                    "--skip", "provision_apply_status_and_rollback_refusal"])
+    yield cli
+
+
+def windows_publisher_trust():
+    if os.name != "nt":
+        raise ValueError("Windows publisher trust storage requires an elevated Windows runner")
+    for args, helper in (
+        (["-p", "kanade-shared", "--lib", "publisher_trust::windows_store::tests"], "process_helper"),
+        (["-p", "kanade", "--test", "app_trust_cli"], "service_process"),
+    ):
+        command = ["cargo", "test", "--locked", *args, "--", "--ignored", "--skip", helper]
+        result = run(command, os.environ.copy())
+        if result:
+            return result
+    return 0
 
 
 def executed_tests(output):
@@ -772,6 +791,8 @@ def cli(argv=None):
     sys.stderr.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--windows-publisher-trust", action="store_true",
+                      help="run elevated Windows NTFS and CLI tests without NATS")
     mode.add_argument("--publisher-trust-mirror", action="store_true",
                       help="run Unix Backend mirror tests with the pinned nats-server on PATH")
     mode.add_argument("--publisher-trust-gate3", type=Path, metavar="EVIDENCE_JSON",
@@ -792,6 +813,8 @@ def cli(argv=None):
     if args.publisher_trust_gate4_switchover is not None:
         return publisher_trust_gate4_switchover(args.publisher_trust_gate4_switchover)
     try:
+        if args.windows_publisher_trust:
+            return windows_publisher_trust()
         return main(mirror_only=args.publisher_trust_mirror)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError,
             tarfile.TarError, zipfile.BadZipFile) as error:

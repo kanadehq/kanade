@@ -10,9 +10,9 @@
 //!   that pinned root. `trust-store-status` prints public identifiers, times
 //!   and health only.
 //!
-//! These commands write to the agent's trust directory (default
-//! `<data_dir>/package-trust`, override with `--dir`) and need the privileges
-//! that directory requires. No management transport calls them yet.
+//! The default is `<data_dir>/package-trust` on Unix and
+//! `%ProgramData%\Kanade\publisher-trust-delivery` on Windows. Use `--dir`
+//! to override it. These commands need the privileges of the selected store.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -52,7 +52,8 @@ pub struct ProvisionArgs {
     /// Trust-root record obtained from the root holder over an authenticated channel.
     #[arg(long)]
     pub root_record: PathBuf,
-    /// Trust directory (default: `<data_dir>/package-trust`).
+    /// Trust directory (default: `<data_dir>/package-trust` on Unix;
+    /// `%ProgramData%\Kanade\publisher-trust-delivery` on Windows).
     #[arg(long)]
     pub dir: Option<PathBuf>,
 }
@@ -72,10 +73,23 @@ pub struct StatusArgs {
     pub dir: Option<PathBuf>,
 }
 
-fn store(dir: Option<PathBuf>) -> PublisherTrustStore {
-    PublisherTrustStore::open_system(
-        dir.unwrap_or_else(|| kanade_shared::default_paths::data_dir().join("package-trust")),
-    )
+#[cfg(not(windows))]
+fn store(dir: Option<PathBuf>) -> Result<PublisherTrustStore> {
+    Ok(PublisherTrustStore::open_system(dir.unwrap_or_else(|| {
+        kanade_shared::default_paths::data_dir().join("package-trust")
+    })))
+}
+
+#[cfg(windows)]
+fn store(dir: Option<PathBuf>) -> Result<PublisherTrustStore> {
+    use std::sync::Arc;
+
+    use kanade_shared::publisher_trust::SystemClock;
+
+    Ok(PublisherTrustStore::open_windows_delivery(
+        dir,
+        Arc::new(SystemClock::new()),
+    )?)
 }
 
 pub fn root_record(args: SecretArgs) -> Result<()> {
@@ -111,7 +125,7 @@ pub fn state_sign(args: StateSignArgs) -> Result<()> {
 }
 
 pub fn provision(args: ProvisionArgs) -> Result<()> {
-    let root = store(args.dir).provision_root(&read_small(&args.root_record)?)?;
+    let root = store(args.dir)?.provision_root(&read_small(&args.root_record)?)?;
     println!("Pinned trust root {}", root.key_id().as_str());
     println!(
         "NOTE: this host now trusts states signed by that root. Verify the key_id out of band."
@@ -120,9 +134,11 @@ pub fn provision(args: ProvisionArgs) -> Result<()> {
 }
 
 pub fn apply(args: ApplyArgs) -> Result<()> {
-    let outcome = store(args.dir)
-        .apply(&read_small(&args.state)?)
-        .context("trust state REJECTED (nothing was changed)")?;
+    let outcome = store(args.dir)?.apply(&read_small(&args.state)?);
+    #[cfg(windows)]
+    let outcome = outcome.context("could not confirm trust state apply")?;
+    #[cfg(not(windows))]
+    let outcome = outcome.context("trust state REJECTED (nothing was changed)")?;
     match outcome {
         ApplyOutcome::Advanced => println!("Applied trust state"),
         ApplyOutcome::Unchanged => println!("Trust state already applied (no change)"),
@@ -131,7 +147,7 @@ pub fn apply(args: ApplyArgs) -> Result<()> {
 }
 
 pub fn status(args: StatusArgs) -> Result<()> {
-    let st = store(args.dir).status();
+    let st = store(args.dir)?.status();
     println!("health:  {}", st.health);
     println!(
         "root:    {}",

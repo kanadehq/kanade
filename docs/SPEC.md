@@ -2852,11 +2852,10 @@ SemVer 構文検証は `semver` クレートを使用する。`ArtifactError` �
 
 #### 2.13.4.3 署名付きマニフェスト (`package.manifest.json`)
 
-stage 2b の publisher trust 永続化は Unix のみ対応する。Windows を含む非 Unix は
-owner／DACL／祖先の保護・プロセス間排他・耐久性のある原子的置換の実装待ちであり、
-root provisioning は保存先作成前に拒否し、既存 trust の読込・state 更新・新規 package
-admission も fail closed とする。手動 ACL 設定や管理操作の直列化では有効化できない。
-未設定の Agent の既存処理は継続する。詳細と管理手順は `docs/package-manifest.md`。
+Stage 2b の publisher trust は Unix と Windows でローカルに永続化できる。
+Windows の管理 CLI は、保護されたローカル NTFS ストアで root の登録、trust の読込、
+state の更新を行う。Windows の Agent／Backend 配送は無効のままで、
+未設定の Agent の既存処理は継続する。詳細と管理手順は [package-manifest.md](package-manifest.md)。
 
 成果物の配布時には、バイナリ本体と対になる署名付きメタデータマニフェストを Object Store に併せて格納する。
 
@@ -2898,6 +2897,7 @@ admission も fail closed とする。手動 ACL 設定や管理操作の直列�
     - **信頼の起点**: 管理者が明示的に pin する専用 trust root 公開鍵（`purpose = kanade-package-trust-root-v1`、`trust-store-provision`）のみ。NATS・store・package・manifest から first-use で学習せず、`apply` は root を変更せず、異なる root での再 provision は拒否する。root 鍵は publisher 鍵・command 署名鍵と別権限で、署名 domain も別（`kanade/package-trust-state/ed25519/v1\0`）。state が root 鍵を publisher として列挙すれば拒否する。
     - **trust state v1**: `trust_set_id`、単調増加 `sequence`、`issued_at`/`not_after`（unix 秒、有効期間は最大 90 日）、期間付き active publisher、累積 revoked key id。固定順 compact JSON を root が署名（`TrustedPublisherKey` と `verify_strict` を再利用）。未知／重複 field、重複鍵、active と revoked の衝突、不正期間は拒否。同一 sequence の同一内容のみ冪等、低 sequence は rollback、同 sequence 別内容と失効の取消しは conflict。rotation は active 期間を重ねた state の後に旧鍵を恒久失効させる。
     - **永続化**: 署名検証と後継規則の確認後にのみ、private な一時ファイル→fsync→rename→dir fsync で `state.json`（署名済み state と時刻 high-water を 1 レコード）を置換する。毎回再読込・再検証し、破損・改ざん・権限過大・symlink は `Broken` で fail closed（初期状態へ自動復旧しない）。
+    - **Windows のローカル保存**: 既定は ProgramData の既知フォルダー配下の `Kanade\publisher-trust-delivery`。固定ローカル NTFS の保護ファイルに、Unix と同じ公開 pin、署名付き state、high-water を保存する。専用 `write.lock`、ハンドル相対 rename とボリューム flush を使う。置換後の同期失敗は未確定で、電源断耐久性は保証しない。installer と artifact API のストアとは分離し、Windows の Agent／Backend 配送は無効のまま。詳細は [配送設計](publisher-trust-delivery.md#windows-のローカル管理ストア)。
     - **admission**: `package_admission::admit_package` は外部指定の完全な `ArtifactIdentity`・digest/size・package_id・互換性 policy（platform、数値の OS 下限、capability）と、現在有効な publisher 認可（鮮度・active・非失効・期間内・時計確実）をすべて要求する。結果 `AdmittedPackage` は identity・digest・trust sequence に束縛された証拠で、`OfflineVerified` からは作れず、install 権限ではない。trust 未設定の Agent でも既存動作は不変で、新規 package admission のみが拒否される。
     - **時計と再起動**: wall clock が永続 high-water より 5 分超遅い、monotonic との乖離が 5 分超、high-water を保存できない場合は admission を拒否。state が `not_after` を過ぎても同様。管理者によるディスク全体の巻戻しは防げない。
     - **管理 CLI**（すべてローカル、秘密は非表示 prompt／`--secret-stdin`）: `trust-root-record`、`trust-state-sign`、`trust-store-provision`、`trust-store-apply`、`trust-store-status`（公開識別子・時刻・健全性のみ出力）。live key は自動変更しない。
@@ -3174,7 +3174,7 @@ pub struct DeployCliSpec {
 
 #### 2.13.6.4 プラットフォーム別インストーラ所有権・実行モデル
 
-**取得権限の境界 (#1725 / #1723)**: 既存の app-artifact HTTP GET は確定 metadata・manifest 原文・本体を提供するが、認証済みの `Feature::Apps` を要求する。対象 Agent が承認済みの一件だけを読める資格情報はなく、operator 資格の流用はしない。NATS の Agent role にも `OBJ_app_packages` 読取 grant はない。#1802 の publisher-trust KV 読取は package 読取権限ではない。従って内部の取得インターフェースまでとし、本番の endpoint・ACL・購読は増やさない。Windows は managed trust store が未実装のため取得・書込み前に `unsupported_platform` とする。
+**取得権限の境界 (#1725 / #1723)**: 既存の app-artifact HTTP GET は確定 metadata・manifest 原文・本体を提供するが、認証済みの `Feature::Apps` を要求する。対象 Agent が承認済みの一件だけを読める資格情報はなく、operator 資格の流用はしない。NATS の Agent role にも `OBJ_app_packages` 読取 grant はない。#1802 の publisher-trust KV 読取は package 読取権限ではない。従って内部の取得インターフェースまでとし、本番の endpoint・ACL・購読は増やさない。Windows は trust の配送と取得経路が未接続のため、取得・書込み前に `unsupported_platform` とする。
 
 取得の一時ファイルはランダムな名前で排他作成し、書き込む前に名前を外す。作成直後の異常終了で残った空ファイルは次回の取得を妨げず、次回の取得が削除することもない。署名済み開始期限は最初の検証時点から単調時計でも追跡する。インストーラのロック取得後、journal 復旧に入る前に、取消と取得全体の期限も再確認する。
 
@@ -3386,7 +3386,7 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
   - [x] Stage 2c (#1723): backend-exclusive HTTP publication / readback に署名 manifest を原子的に結合し、未署名互換・再送・失効・競合を検証（§2.13.4.3）。既存 CLI producer、fleet scripts、typed dispatch・capability・`deploy apply` は変更しない。
   - [ ] Stage 2d (#1723): Unix Backend ミラーと Linux/macOS Agent 同期を実装。実機カナリア・rotation 受入は未完了（[設計と受入マトリクス](publisher-trust-delivery.md)）。
   - Linux x86_64/aarch64・macOS arm64 の admin CLI に限り、署名済み v2 操作と承認に束縛した内部取得から既存 installer への受渡しを実装。実運用の read grant、handler 広告、dispatch、plan 消費、結果配送、`deploy apply` は含まない。
-  - 残り (#1723): Windows 全体の trust 永続化と配送（Stage 5c の隔離ストアのみ実装）、producer の署名付き API 利用、Agent の限定読取権限と typed handler 接続、実機受入。ローカル fixture の合格のみで Task 2 を完了扱いしない。
+  - 残り (#1723): Windows の配送と実 NTFS の受入、producer の署名付き API 利用、Agent の限定読取権限と typed handler 接続、実機受入。ローカル fixture の合格のみで Task 2 を完了扱いしない。
 - [ ] **Task 3: Command Wire Protocol 拡張 & Typed Native Operations 定義 (Shared)**
   - [x] Stage 3: typed job / command の schema・検証・変換、Manifest.execute 互換 union、v2 envelope 内の署名・旧 Agent 拒否、全 manifest 読込・CLI・backend・Agent の入口での typed 明示拒否（§2.13.6.2。配送・実行は無効のまま。plan 承認・capability・handler・trust 配送は Task 4 以降）
   - `Command` struct への `command_kind` および `TypedOperation` フィールド追加
