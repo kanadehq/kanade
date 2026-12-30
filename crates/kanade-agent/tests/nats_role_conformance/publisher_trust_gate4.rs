@@ -6,6 +6,8 @@ use shared::publisher_trust::{PublisherEntry, TrustError};
 
 #[path = "../../../kanade-shared/tests/common/package_admission_fixture.rs"]
 mod admission_fixture;
+#[path = "publisher_trust_root_switchover.rs"]
+mod switchover;
 
 const OUTPUT: &str = "KANADE_GATE4_CASES";
 
@@ -71,7 +73,11 @@ impl Host {
     }
 }
 
-async fn primaries(fleet: &Fleet, hosts: &[Host; 2], expected: [bool; 2]) -> [Option<u64>; 2] {
+async fn primaries<const N: usize>(
+    fleet: &Fleet,
+    hosts: &[Host; N],
+    expected: [bool; N],
+) -> [Option<u64>; N] {
     poll(
         fleet,
         Instant::now() + OPERATION.bound(),
@@ -110,13 +116,13 @@ async fn apply(source: &Path, staged: &Path, state: &State) {
     state.readback(source);
 }
 
-async fn reject(fleet: &Fleet, host: &Host, deadline: Instant, revision: u64) {
+async fn reject(fleet: &Fleet, host: &Host, deadline: Instant, revision: u64, reason: &str) {
     let fetched = [format!("revision={revision}"), "result=fetched".into()];
-    let rejected = ["result=conflict".into()];
+    let rejected = [format!("result={reason}")];
     poll(
         fleet,
         deadline,
-        "Agent rejects revocation rollback",
+        "Agent rejects fetched trust revision",
         || async {
             assert!(host.process().alive());
             let log = host.process().sentinel.tail();
@@ -130,6 +136,32 @@ async fn reject(fleet: &Fleet, host: &Host, deadline: Instant, revision: u64) {
         },
     )
     .await;
+}
+
+async fn wait_offline(fleet: &Fleet, host: &Host, deadline: Instant) {
+    let offline_results =
+        ["result=role_connection_failed", "result=network_timeout"].map(str::to_owned);
+    // The sync worker reports these only after reading the protected baseline
+    // and attempting network I/O. The primary's boot is not proof.
+    poll(fleet, deadline, "offline trust sync attempt", || async {
+        assert!(host.process().alive());
+        host.process()
+            .sentinel
+            .tail()
+            .lines()
+            .any(|line| {
+                offline_results
+                    .iter()
+                    .any(|result| logged(line, SYNC, std::slice::from_ref(result)))
+            })
+            .then_some(())
+    })
+    .await;
+    assert!(!host.process().sentinel.tail().lines().any(|line| logged(
+        line,
+        SYNC,
+        &["result=fetched".into()]
+    )));
 }
 
 fn record(case: &str, details: Value) {
@@ -343,40 +375,10 @@ async fn rotation_canary() {
         host.start();
     }
     let restart_deadline = deadline();
-    let offline_results =
-        ["result=role_connection_failed", "result=network_timeout"].map(str::to_owned);
     for host in &hosts {
-        // The sync worker reports these only after reading the protected
-        // baseline and attempting network I/O. The primary's boot is not proof.
-        poll(
-            &fleet,
-            restart_deadline,
-            "offline trust sync attempt",
-            || async {
-                assert!(host.process().alive());
-                host.process()
-                    .sentinel
-                    .tail()
-                    .lines()
-                    .any(|line| {
-                        offline_results
-                            .iter()
-                            .any(|result| logged(line, SYNC, std::slice::from_ref(result)))
-                    })
-                    .then_some(())
-            },
-        )
-        .await;
+        wait_offline(&fleet, host, restart_deadline).await;
     }
     primaries(&fleet, &hosts, [false, false]).await;
-    assert!(hosts.iter().all(|host| {
-        !host
-            .process()
-            .sentinel
-            .tail()
-            .lines()
-            .any(|line| logged(line, SYNC, &["result=fetched".into()]))
-    }));
     retained(&hosts);
     let decision =
         json!({"old": "revoked", "new": "accepted", "offline_sync": "broker_unreachable"});
@@ -399,7 +401,7 @@ async fn rotation_canary() {
         let revision = publish(&admin, &candidate.bytes).await;
         let rejected_by = Instant::now() + Duration::from_secs(90);
         for host in &hosts {
-            reject(&fleet, host, rejected_by, revision).await;
+            reject(&fleet, host, rejected_by, revision, "conflict").await;
         }
         broker_has(&admin.client, revision, &candidate.bytes).await;
         assert_eq!(primaries(&fleet, &hosts, [true, true]).await, restarted);
