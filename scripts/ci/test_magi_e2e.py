@@ -311,6 +311,157 @@ class Gate4EvidenceTests(unittest.TestCase):
                 self.assertNotIn(secret, text)
 
 
+class Gate4SwitchoverEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def rows():
+        def state(generation, root, sequence, revision, digest):
+            return {"generation": generation, "root_id": "ed25519:" + root * 64,
+                    "trust_set": "gate3-fixture", "sequence": sequence, "revision": revision,
+                    "canonical_digest": digest * 64}
+
+        old = state(1, "a", 4, 2, "a")
+        init = state(2, "b", 5, 1, "b")
+        new = state(2, "b", 6, 2, "c")
+        offline = {"offline_sync": "broker_unreachable", "revoked": "refused", "active": "accepted"}
+        cases = [
+            ("old_cas_unresolved", {"current": old, "decision": "blocked"}),
+            ("old_writer_fenced", {"current": old, "decision": "broker_readback_after_fence"}),
+            ("stale_current_refused", {"current": old, "hosts": {"a": "root_mismatch", "b": "root_mismatch"},
+                                       "mirror": "verification_failed"}),
+            ("key_only_deletion_refused", {"generation": 1, "last_sequence": 2, "messages": 0,
+                                           "mirror": "current_missing", "initialize": "not_pristine"}),
+            ("administrative_baseline_refused", {"generation": 2, "messages": 0, "last_sequence": 0,
+                                                 "reasons": ["sequence_not_above_floor", "issued_at_below_floor",
+                                                             "missing_observed_revocation"]}),
+            ("new_generation_initialized", {"state": init, "prior_messages": 0, "prior_last_sequence": 0}),
+            ("prepared_hosts_resumed", {"state": new, "hosts": {
+                "a": {"status": "switched", "readback_ms": 0},
+                "b": {"status": "switched", "readback_ms": 120_000},
+                "c": {"status": "not_switched", "reason": "root_mismatch",
+                      "retained": state(1, "a", 2, 1, "d")}}}),
+            ("offline_restart", {"retained": new, "hosts": {"a": offline, "b": offline}}),
+        ]
+        for case, candidate, reason in (
+            ("old_root_refused", state(2, "a", 7, 3, "e"), "root_mismatch"),
+            ("lower_sequence_refused", state(2, "b", 5, 4, "1"), "rollback"),
+            ("dropped_revocation_refused", state(2, "b", 8, 5, "f"), "conflict"),
+        ):
+            cases.append((case, {"candidate": candidate, "retained": new, "hosts": {"a": reason, "b": reason}}))
+        return [{"case": case, "passed": True, "details": row} for case, row in cases]
+
+    def test_gate4_switchover_evidence_requires_ordered_and_linked_observations(self):
+        valid = self.rows()
+        lines = [json.dumps(row) + "\n" for row in valid]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.jsonl"
+
+            def verify(observed, passed, length):
+                path.write_text("".join(observed), encoding="utf-8")
+                accepted = []
+                self.assertIs(e2e.gate4_switchover_cases(path, accepted), passed)
+                self.assertEqual(accepted, valid[:length])
+
+            verify(lines, True, 11)
+            verify(lines[:-1], False, 10)
+            verify(lines + lines[:1], False, 11)
+            verify([lines[1], lines[0], *lines[2:]], False, 0)
+            duplicate = list(lines)
+            duplicate[6] = duplicate[6].replace('"readback_ms": 0', '"readback_ms": -1, "readback_ms": 0')
+            verify(duplicate, False, 6)
+            for index, keys, value in (
+                (0, ("current", "generation"), True),
+                (1, ("current", "revision"), 2.0),
+                (2, ("current", "canonical_digest"), "f" * 64),
+                (2, ("mirror",), "root_mismatch"),
+                (2, ("hosts", "a"), "verification_failed"),
+                (3, ("last_sequence",), 4),
+                (3, ("messages",), False),
+                (4, ("last_sequence",), 1),
+                (4, ("reasons",), ["sequence_not_above_floor", "issued_at_below_floor"]),
+                (5, ("prior_last_sequence",), 1),
+                (5, ("state", "root_id"), "ed25519:" + "a" * 64),
+                (5, ("state", "canonical_digest"), "a" * 64),
+                (6, ("hosts", "a", "readback_ms"), True),
+                (6, ("hosts", "b", "readback_ms"), 120_001),
+                (6, ("hosts", "c", "retained", "revision"), 0),
+                (6, ("hosts", "c", "retained", "root_id"), "ed25519:" + "b" * 64),
+                (6, ("hosts", "c", "retained", "canonical_digest"), "c" * 64),
+                (7, ("hosts", "a", "revoked"), "accepted"),
+                (7, ("retained", "sequence"), 5),
+                (8, ("candidate", "root_id"), "ed25519:" + "b" * 64),
+                (9, ("candidate", "canonical_digest"), "b" * 64),
+                (10, ("candidate", "canonical_digest"), "1" * 64),
+                (10, ("candidate", "canonical_digest"), "e" * 64),
+                (10, ("hosts", "b"), "rollback"),
+            ):
+                with self.subTest(case=valid[index]["case"], keys=keys, value=value):
+                    # Round trip just the row so editing a repeated observation
+                    # cannot change its source identity in an earlier row.
+                    row = json.loads(lines[index])
+                    target = row["details"]
+                    for key in keys[:-1]:
+                        target = target[key]
+                    target[keys[-1]] = value
+                    verify([*lines[:index], json.dumps(row) + "\n", *lines[index + 1:]], False, index)
+
+    def test_gate4_switchover_runner_only_publishes_verified_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile = root / "debug"
+            profile.mkdir()
+            (profile / "kanade-agent").touch()
+            report, summary = root / "report.json", root / "summary.md"
+            valid = self.rows()
+            invalid = deepcopy(valid[6])
+            secret = "unallowlisted switchover payload"
+            invalid["details"]["hosts"]["c"]["extra"] = secret
+
+            def command(args, env, _work, _cancelled, _seconds, *, canary, registry):
+                if args[-1] == "--version":
+                    name = Path(args[0]).name
+                    return "nats-server: v2.14.3" if name == "nats-server" else f"{name} 0.116.0"
+                if args[:2] == ["cargo", "metadata"]:
+                    return json.dumps({"target_directory": str(root)})
+                if canary:
+                    self.assertEqual(args[-5:], ["nats_role_conformance",
+                                                 "gate3::gate4::switchover::root_switchover_canary",
+                                                 "--", "--ignored", "--exact"])
+                    self.assertNotIn("KANADE_GATE3_CASES", env)
+                    self.assertNotIn("KANADE_GATE4_CASES", env)
+                    Path(env["KANADE_GATE4_SWITCHOVER_CASES"]).write_text(
+                        "".join(json.dumps(row) + "\n" for row in [*valid[:6], invalid, *valid[7:]]),
+                        encoding="utf-8")
+                    return output(1, 1)
+                return ""
+
+            env = {"PATH": os.defpath, "GATE3_WORK_PARENT": str(root), "GITHUB_STEP_SUMMARY": str(summary),
+                   "KANADE_GATE3_CASES": secret, "KANADE_GATE4_CASES": secret}
+            with patch.dict(os.environ, env, clear=True), patch.object(e2e.sys, "platform", "linux"), \
+                    patch.object(e2e.platform, "machine", return_value="x86_64"), \
+                    patch.object(e2e.platform, "release", return_value="6.12.0"), \
+                    patch.object(e2e.ctypes, "CDLL") as libc, \
+                    patch.object(e2e.subprocess, "check_output", return_value="a" * 40), \
+                    patch.object(e2e, "nats_version", return_value="2.14.3"), \
+                    patch.object(e2e, "nats_platform"), patch.object(e2e, "download_nats"), \
+                    patch.object(Path, "symlink_to"), patch.object(e2e, "gate3_command", side_effect=command), \
+                    io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as stdout, redirect_stdout(stdout), \
+                    io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as stderr, redirect_stderr(stderr):
+                libc.return_value.prctl.return_value = 0
+                self.assertEqual(e2e.cli(["--publisher-trust-gate4-switchover", str(report)]), 1)
+                stderr.seek(0)
+                diagnostics = stderr.read()
+
+            raw = report.read_text(encoding="utf-8")
+            observed = json.loads(raw)
+            self.assertFalse(observed["passed"])
+            self.assertEqual(observed["cases"], valid[:6])
+            self.assertEqual(observed["next_case"], "prepared_hosts_resumed")
+            self.assertEqual(diagnostics, "Gate 4 failed: stage=canary reason=invalid_evidence "
+                             "next_case=prepared_hosts_resumed\n")
+            for text in (raw, summary.read_text(encoding="utf-8"), diagnostics):
+                self.assertNotIn(secret, text)
+
+
 GROUP_WORKER = """
 import os, signal, sys, time
 from pathlib import Path

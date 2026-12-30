@@ -247,6 +247,14 @@ GATE4_CASES = (
     "offline_restart_retains_revocation", "dropped_revocation_refused", "reactivated_key_refused",
 )
 
+GATE4_SWITCHOVER_TEST = "gate3::gate4::switchover::root_switchover_canary"
+GATE4_SWITCHOVER_CASES = (
+    "old_cas_unresolved", "old_writer_fenced", "stale_current_refused",
+    "key_only_deletion_refused", "administrative_baseline_refused", "new_generation_initialized",
+    "prepared_hosts_resumed",
+    "offline_restart", "old_root_refused", "lower_sequence_refused", "dropped_revocation_refused",
+)
+
 
 class Gate3Reason(Enum):
     UNSUPPORTED_HOST = "unsupported_host"
@@ -408,12 +416,20 @@ def gate3_cases(path, accepted):
     return len(accepted) == len(GATE3_CASES)
 
 
+def distinct_evidence_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate evidence key")
+    return obj
+
+
+def gate4_elapsed(value):
+    return type(value) is int and 0 <= value <= 120_000
+
+
 def gate4_cases(path, accepted):
     def uint(value):
         return type(value) is int and 0 < value < 2**64
-
-    def elapsed(value):
-        return type(value) is int and 0 <= value <= 120_000
 
     def identity(sequence):
         return {
@@ -426,14 +442,8 @@ def gate4_cases(path, accepted):
 
     both = {"old": "accepted", "new": "accepted"}
     revoked = {"old": "revoked", "new": "accepted"}
-    overlap_window = dict(both, readback_ms=elapsed)
-    revoked_window = dict(revoked, readback_ms=elapsed)
-
-    def distinct_keys(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError("duplicate evidence key")
-        return obj
+    overlap_window = dict(both, readback_ms=gate4_elapsed)
+    revoked_window = dict(revoked, readback_ms=gate4_elapsed)
 
     try:
         with path.open(encoding="utf-8") as source:
@@ -459,7 +469,7 @@ def gate4_cases(path, accepted):
                     else:
                         details = {"candidate": identity(index), "retained": current,
                                    "hosts": {"a": "conflict", "b": "conflict"}}
-                row = json.loads(line, object_pairs_hook=distinct_keys)
+                row = json.loads(line, object_pairs_hook=distinct_evidence_keys)
                 if not gate3_matches(row, {"case": GATE4_CASES[index],
                                            "passed": lambda value: value is True, "details": details}):
                     return False
@@ -476,7 +486,76 @@ def gate4_cases(path, accepted):
     return len(accepted) == len(GATE4_CASES)
 
 
-def run_publisher_trust_gate3(record, *, rotation=False):
+def gate4_switchover_cases(path, accepted):
+    digests = set()
+
+    def root_id(value):
+        return gate3_token(value, r"ed25519:[a-f0-9]{64}")
+
+    def fresh_digest(value):
+        return gate3_token(value, r"[a-f0-9]{64}") and value not in digests
+
+    def identity(generation, sequence, revision, root=root_id):
+        return {"generation": generation, "sequence": sequence, "revision": revision,
+                "root_id": root, "trust_set": "gate3-fixture", "canonical_digest": fresh_digest}
+
+    def both(check):
+        return {"a": check, "b": check}
+
+    def stages():
+        yield {"current": identity(1, 4, 2), "decision": "blocked"}
+        old = accepted[0]["details"]["current"]
+        old_root = old["root_id"]
+        digests.add(old["canonical_digest"])
+        yield {"current": old, "decision": "broker_readback_after_fence"}
+        yield {"current": old, "hosts": both("root_mismatch"), "mirror": "verification_failed"}
+        yield {"generation": 1, "last_sequence": old["revision"], "messages": 0,
+               "mirror": "current_missing", "initialize": "not_pristine"}
+        yield {"generation": 2, "messages": 0, "last_sequence": 0,
+               "reasons": ["sequence_not_above_floor", "issued_at_below_floor", "missing_observed_revocation"]}
+        yield {"state": identity(2, 5, 1, lambda value: root_id(value) and value != old_root),
+               "prior_messages": 0, "prior_last_sequence": 0}
+        initialized = accepted[-1]["details"]["state"]
+        new_root = initialized["root_id"]
+        digests.add(initialized["canonical_digest"])
+
+        switched = {"status": "switched", "readback_ms": gate4_elapsed}
+        yield {"state": identity(2, 6, 2, new_root),
+               "hosts": {**both(switched), "c": {"status": "not_switched", "reason": "root_mismatch",
+                                                "retained": identity(1, 2, 1, old_root)}}}
+        prepared = accepted[-1]["details"]
+        current = prepared["state"]
+        retained_old = prepared["hosts"]["c"]["retained"]["canonical_digest"]
+        digests.update((current["canonical_digest"], retained_old))
+        yield {"retained": current, "hosts": both({"offline_sync": "broker_unreachable",
+                                                   "revoked": "refused", "active": "accepted"})}
+        yield {"candidate": identity(2, 7, 3, old_root), "retained": current, "hosts": both("root_mismatch")}
+        digests.add(accepted[-1]["details"]["candidate"]["canonical_digest"])
+        yield {"candidate": identity(2, 5, 4, new_root), "retained": current, "hosts": both("rollback")}
+        digests.add(accepted[-1]["details"]["candidate"]["canonical_digest"])
+        yield {"candidate": identity(2, 8, 5, new_root), "retained": current, "hosts": both("conflict")}
+
+    try:
+        with path.open(encoding="utf-8") as source:
+            schemas = stages()
+            for index, line in enumerate(source):
+                if index >= len(GATE4_SWITCHOVER_CASES):
+                    return False
+                row = json.loads(line, object_pairs_hook=distinct_evidence_keys)
+                if not gate3_matches(row, {"case": GATE4_SWITCHOVER_CASES[index], "passed": True,
+                                           "details": next(schemas)}):
+                    return False
+                if row["case"] == "prepared_hosts_resumed":
+                    prepared = row["details"]
+                    if prepared["state"]["canonical_digest"] == prepared["hosts"]["c"]["retained"]["canonical_digest"]:
+                        return False
+                accepted.append(row)
+    except (OSError, ValueError):
+        return False
+    return len(accepted) == len(GATE4_SWITCHOVER_CASES)
+
+
+def run_publisher_trust_gate3(record, *, rotation=False, switchover=False):
     macos = sys.platform == "darwin"
     arch = platform.machine()
     if (sys.version_info < (3, 11) or sys.platform not in ("linux", "darwin")
@@ -560,9 +639,13 @@ def run_publisher_trust_gate3(record, *, rotation=False):
             cases_path = work / "cases.jsonl"
             cases_path.touch()
             env["KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES"] = str(fixtures)
-            env["KANADE_GATE4_CASES" if rotation else "KANADE_GATE3_CASES"] = str(cases_path)
-            test = GATE4_TEST if rotation else GATE3_TEST
-            validate = gate4_cases if rotation else gate3_cases
+            if switchover:
+                case_env, test, validate = "KANADE_GATE4_SWITCHOVER_CASES", GATE4_SWITCHOVER_TEST, gate4_switchover_cases
+            elif rotation:
+                case_env, test, validate = "KANADE_GATE4_CASES", GATE4_TEST, gate4_cases
+            else:
+                case_env, test, validate = "KANADE_GATE3_CASES", GATE3_TEST, gate3_cases
+            env[case_env] = str(cases_path)
 
             try:
                 run_gate("render_installer_acl", ["bash", "deploy/test-nats-auth-mode.sh", str(fixtures)], 90)
@@ -610,6 +693,11 @@ def publisher_trust_gate3(evidence_path):
 def publisher_trust_gate4(evidence_path):
     return publisher_trust_canary(evidence_path, 4, GATE4_CASES,
                                   lambda record: run_publisher_trust_gate3(record, rotation=True))
+
+
+def publisher_trust_gate4_switchover(evidence_path):
+    return publisher_trust_canary(evidence_path, 4, GATE4_SWITCHOVER_CASES,
+                                  lambda record: run_publisher_trust_gate3(record, switchover=True))
 
 
 def publisher_trust_canary(evidence_path, gate, cases, run_canary):
@@ -690,6 +778,8 @@ def cli(argv=None):
                       help="run the Linux or macOS arm64 delivery canary and write sanitized evidence")
     mode.add_argument("--publisher-trust-gate4", type=Path, metavar="EVIDENCE_JSON",
                       help="run publisher rotation and revocation in the delivery canary harness")
+    mode.add_argument("--publisher-trust-gate4-switchover", type=Path, metavar="EVIDENCE_JSON",
+                      help="run the publisher root switchover canary and write sanitized evidence")
     mode.add_argument("--publisher-trust-gate3-cleanup", action="store_true",
                       help="clean up the disposable macOS Gate 3 workspace")
     args = parser.parse_args(argv)
@@ -699,6 +789,8 @@ def cli(argv=None):
         return publisher_trust_gate3(args.publisher_trust_gate3)
     if args.publisher_trust_gate4 is not None:
         return publisher_trust_gate4(args.publisher_trust_gate4)
+    if args.publisher_trust_gate4_switchover is not None:
+        return publisher_trust_gate4_switchover(args.publisher_trust_gate4_switchover)
     try:
         return main(mirror_only=args.publisher_trust_mirror)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError,

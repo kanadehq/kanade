@@ -111,6 +111,27 @@ jobs:
             exit 1
           fi
           exit "$status"
+      - name: Run Gate 4 root switchover with the pinned users broker
+        id: switchover
+        run: |
+          work="$RUNNER_TEMP/publisher-trust-gate4"
+          if ! mkdir -m 700 -- "$work" 2>/dev/null; then
+            echo 'Gate 4 failed: stage=prepare_workspace reason=operation_failed' >&2
+            exit 1
+          fi
+          if ! evidence=$(mktemp -d "$RUNNER_TEMP/publisher-trust-gate4-switchover.XXXXXX" 2>/dev/null); then
+            echo 'Gate 4 failed: stage=write_report reason=operation_failed' >&2
+            exit 1
+          fi
+          status=0
+          GATE3_WORK_PARENT="$work" bash scripts/ci/publisher-trust-gate3-scope.sh enter "${GATE3_CGROUP}-switchover" \
+            python3 scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover "$evidence/report.json" || status=$?
+          if [[ -f "$evidence/report.json" ]] &&
+             ! { printf 'evidence=%s/report.json\n' "$evidence" >> "$GITHUB_OUTPUT"; } 2>/dev/null; then
+            echo 'Gate 4 failed: stage=write_report reason=operation_failed' >&2
+            exit 1
+          fi
+          exit "$status"
       - name: Remove disposable state
         id: cleanup
         if: always()
@@ -126,6 +147,15 @@ jobs:
           fi
           test "$status" -eq 0
           rm -rf -- "$RUNNER_TEMP/publisher-trust-gate3"
+      - name: Remove disposable Gate 4 root switchover state
+        id: cleanup_switchover
+        if: always()
+        run: |
+          if ! { bash scripts/ci/publisher-trust-gate3-scope.sh cleanup "${GATE3_CGROUP}-switchover" &&
+                 rm -rf -- "$RUNNER_TEMP/publisher-trust-gate4"; } >/dev/null 2>&1; then
+            echo 'Gate 4 failed: stage=cleanup reason=cleanup_failed' >&2
+            exit 1
+          fi
       - name: Upload only sanitized evidence
         if: always() && steps.canary.outputs.evidence != ''
         uses: actions/upload-artifact@v7
@@ -140,6 +170,14 @@ jobs:
         with:
           name: publisher-trust-gate4-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
           path: ${{ steps.rotation.outputs.evidence }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload sanitized Gate 4 root switchover evidence
+        if: always() && steps.cleanup_switchover.outcome == 'success' && steps.switchover.outputs.evidence != '' && (steps.switchover.outcome == 'success' || steps.switchover.outcome == 'failure')
+        uses: actions/upload-artifact@v7
+        with:
+          name: publisher-trust-gate4-switchover-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.switchover.outputs.evidence }}
           if-no-files-found: error
           retention-days: 14
 
@@ -199,6 +237,26 @@ jobs:
             exit 1
           fi
           GATE3_WORK_PARENT="$work" python3 scripts/ci/magi-e2e.py --publisher-trust-gate4 "$evidence/report.json"
+      - name: Run Gate 4 root switchover with the pinned users broker
+        id: switchover
+        run: |
+          if ! { work=$(umask 077; mktemp -d /private/tmp/k-g3.XXXXXX) &&
+                 printf 'GATE4_SWITCHOVER_WORK_PARENT=%s\n' "$work" >> "$GITHUB_ENV"; } 2>/dev/null; then
+            echo 'Gate 4 failed: stage=prepare_workspace reason=operation_failed' >&2
+            exit 1
+          fi
+          if ! evidence=$(mktemp -d "$RUNNER_TEMP/publisher-trust-gate4-switchover.XXXXXX" 2>/dev/null); then
+            echo 'Gate 4 failed: stage=write_report reason=operation_failed' >&2
+            exit 1
+          fi
+          status=0
+          GATE3_WORK_PARENT="$work" python3 scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover "$evidence/report.json" || status=$?
+          if [[ -f "$evidence/report.json" ]] &&
+             ! { printf 'evidence=%s/report.json\n' "$evidence" >> "$GITHUB_OUTPUT"; } 2>/dev/null; then
+            echo 'Gate 4 failed: stage=write_report reason=operation_failed' >&2
+            exit 1
+          fi
+          exit "$status"
       - name: Remove disposable state
         id: cleanup
         if: always() && env.GATE3_WORK_PARENT != ''
@@ -207,6 +265,15 @@ jobs:
         id: cleanup_rotation
         if: always() && env.GATE4_WORK_PARENT != ''
         run: GATE3_WORK_PARENT="$GATE4_WORK_PARENT" python3 scripts/ci/magi-e2e.py --publisher-trust-gate3-cleanup
+      - name: Remove disposable Gate 4 root switchover state
+        id: cleanup_switchover
+        if: always() && env.GATE4_SWITCHOVER_WORK_PARENT != ''
+        run: |
+          if ! GATE3_WORK_PARENT="$GATE4_SWITCHOVER_WORK_PARENT" \
+               python3 scripts/ci/magi-e2e.py --publisher-trust-gate3-cleanup >/dev/null 2>&1; then
+            echo 'Gate 4 failed: stage=cleanup reason=cleanup_failed' >&2
+            exit 1
+          fi
       - name: Upload only sanitized evidence
         if: always() && steps.cleanup.outcome == 'success' && steps.canary.outputs.evidence != '' && (steps.canary.outcome == 'success' || steps.canary.outcome == 'failure')
         uses: actions/upload-artifact@v7
@@ -221,5 +288,13 @@ jobs:
         with:
           name: publisher-trust-gate4-macos-arm64-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
           path: ${{ steps.rotation.outputs.evidence }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload sanitized Gate 4 root switchover evidence
+        if: always() && steps.cleanup_switchover.outcome == 'success' && steps.switchover.outputs.evidence != '' && (steps.switchover.outcome == 'success' || steps.switchover.outcome == 'failure')
+        uses: actions/upload-artifact@v7
+        with:
+          name: publisher-trust-gate4-switchover-macos-arm64-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.switchover.outputs.evidence }}
           if-no-files-found: error
           retention-days: 14

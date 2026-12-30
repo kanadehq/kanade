@@ -3321,6 +3321,17 @@ struct ProxyState {
 #[cfg(unix)]
 impl Proxy {
     async fn start(target: u16) -> Self {
+        Self::start_with(target, |mut inbound, mut out| async move {
+            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+        })
+        .await
+    }
+
+    async fn start_with<F, Fut>(target: u16, relay: F) -> Self
+    where
+        F: Fn(tokio::net::TcpStream, tokio::net::TcpStream) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("proxy bind");
@@ -3329,7 +3340,7 @@ impl Proxy {
         let reg = state.clone();
         let accept = tokio::spawn(async move {
             loop {
-                let Ok((mut inbound, _)) = l.accept().await else {
+                let Ok((inbound, _)) = l.accept().await else {
                     return;
                 };
                 let mut state = reg.lock().unwrap();
@@ -3337,10 +3348,10 @@ impl Proxy {
                     continue;
                 }
                 state.conns.retain(|conn| !conn.is_finished());
+                let relay = relay.clone();
                 let h = tokio::spawn(async move {
-                    if let Ok(mut out) = tokio::net::TcpStream::connect(("127.0.0.1", target)).await
-                    {
-                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                    if let Ok(out) = tokio::net::TcpStream::connect(("127.0.0.1", target)).await {
+                        relay(inbound, out).await;
                     }
                 });
                 state.conns.push(h.abort_handle());

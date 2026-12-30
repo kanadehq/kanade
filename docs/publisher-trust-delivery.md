@@ -238,7 +238,7 @@ CI の対象だが、この集中検証では実行していない。これら�
 | 3: Unix カナリア | Linux/macOS の実 filesystem と実 broker。基準を事前適用し、次の sequence の公開、Backend 停止中の取得、Agent 再接続を観測。 | 正常接続済みなら公開確認時点から、切断していたホストは公開済みの値への再接続時点から、それぞれ 120 秒以内に durable read-back まで成功。root ID / trust set / sequence / digest 一致。繰り返し GET は無書込。不正署名・別 root/set・旧 sequence・同 sequence 異内容・未来・期限切れ・過大の候補で確定値不変。 |
 | 4: 保存・オフライン | CLI と同期を並行実行。temp 書込・fsync・rename 前後・dir sync 失敗と再起動、切断、時計後退、破損／権限不備を注入。 | 確定したファイルは旧か新の完全な一件。成功報告済みの書込は再起動で保持。未確定の同値を検証なしに成功にしない。後から適用した CLI state を上書きしない。オフラインでも既存処理は継続し、既存の package 認可は期限・時計・破損で拒否。 |
 | 4: rotation と失効 | 新旧鍵の重複 → 確定確認 → 旧鍵失効 → 再接続・再起動。失効取消し候補を投入。 | 既存のローカル認可 fixture で重複期間・失効後の拒否を確認し、累積失効を保持。オフラインの未反映を成功に数えず、heartbeat 一回分を保証にしない。root pin と typed の状態は不変。 |
-| 4: root 交代 | 旧 `current` 残存、キー削除だけ、旧 CAS の応答喪失を試した後、管理切替で旧送信を解消し、適合した新ストリームへ新 root の基準を投入。 | 旧値残存・キー削除だけでは通常ミラーは再開せず、旧 CAS 未解決の間は切替を止める。交代後も観測済み下限と累積失効を維持し、旧署名を拒否する。新 root の基準の一致と、その後の通常 CAS および Agent の耐久確定を確認する。 |
+| 4: root 交代 | 旧 CAS を実 broker で確定させ、応答喪失中に管理切替を試みる。旧 writer 遮断・独立読み戻し後、残存 `current` とキー削除のみを負例として試す。新 pin と基準を準備した A/B と旧 pin の C を使う。 | CAS 未解決なら切替不可。旧値残存・キー削除だけでは配送は進まず、新ストリームへの明示初期化と、その後の通常 CAS を起点とする共通の 120 秒以内に A/B の耐久確定を確認する。C は未切替。A/B のオフライン再起動後も観測済み下限と累積失効を維持し、旧 root 署名・下位 sequence・失効欠落を拒否する。 |
 | 後続: Windows | 実 NTFS における保護ハンドル検査、CLI 排他、耐久性、再起動と共有違反試験。 | 上記 Windows 条件を満たすまでは取得・書込とも無効。Unix 合格を代用しない。 |
 
 ### Gate 3 の使い捨て検証
@@ -337,6 +337,69 @@ report をアップロードしない。ローカルで出力先を再利用す�
 新しい `GATE3_WORK_PARENT` を使い、終了後は同じ `--publisher-trust-gate3-cleanup` を実行する。
 ローカル認可 fixture は常駐 Agent の admission への組み込みではなく、root 交代・typed
 操作・`deploy apply` はこの検証の対象外。
+
+### Gate 4 の使い捨て検証: root 交代
+
+同じドラフト PR の両ジョブで、publisher rotation の後に独立した root 交代
+カナリアを実行する。固定版 NATS 2.14.3 の users broker、同じ opt-in ACL、実
+Backend・Agent・CLI と試験専用鍵を使う。管理切替であって、配送が root pin を
+作成・置換する試験ではない。
+
+1. 旧ミラーの条件付き更新を実 broker で確定させる一方、専用プロキシで対応する
+   成功 ACK だけを落とす。応答不明のまま切替を要求し、旧ストリームを退役させる前に
+   拒否され、旧世代が変わらないことを確認する。プロキシが見た ACK は管理者の
+   解決証拠にしない。旧ミラーを停止し、再接続も遮断して broker 側で接続の終了を
+   確認した後、独立した管理接続で旧世代・revision・署名付き `current` を読み戻す。
+2. 検証した旧 `current` と各ストアを退避する。最大 sequence、最大 `issued_at`、
+   追加の失効は異なる観測元に置き、一つの旧 state のコピーでは基準を満たせないようにする。
+   trust set、最大 sequence、最大 `issued_at`、失効の和集合を、旧ストリームの
+   退役前に所有者専用の管理記録へ保存して同期する。同じ trust set、最大値より大きい
+   sequence、後退しない `issued_at`、全観測の失効を持つ基準を新 root で署名し、
+   新 pin と基準を別の保護ストアへ管理操作で耐久確定する。
+   残存する旧 `current` が新 pin で拒否されることを確認する。証跡ではミラーの
+   署名済み state の検証失敗（`verification_failed`）と、Agent の `root_mismatch`
+   を区別する。また、`current` のキーだけを削除しても履歴が残って通常ミラーも
+   明示初期化も進まないことを確認する。この二つは
+   使い捨て環境でのみ行う負例であり、上記の本番向け管理切替の手順ではない。
+3. 旧ストリームを退役させ、同じ ACL に適合し、件数と最終 sequence がともに
+   ゼロの新ストリームを作成する。管理記録を開き直し、Backend の保護ストアから
+   読んだ各基準と照合する。sequence が最大値と同じ、`issued_at` が後退、失効の
+   一件が欠落という候補をそれぞれ拒否し、ストリームが空のままなのを確認する。
+   管理記録の条件を満たした基準でだけ実 CLI を一度実行して明示初期化し、root ID、
+   trust set、sequence、正規 digest を独立に読み合わせる。事前配置した基準を
+   配送の成功に数えず、後継の通常ミラーによる非ゼロ revision の CAS が公開確認
+   されてから、共通の 120 秒以内に A/B の耐久確定ログとストアを開き直した
+   読み戻しの一致を確認する。旧 pin の C は旧 pin と最終確定値を保持し、未切替
+   と記録する。C の再接続は拒否を実測するためのカナリア限定の負例であり、
+   実運用では未準備ホストの同期を再開させない。
+4. A/B を切断して再起動し、各新プロセスの同期ワーカーが保護ストアを読んだ
+   後の broker 接続失敗を待ってから、再取得なしに確定値と新 pin が保持される
+   ことを確認する。通常ミラーを止めて A/B を再接続し、旧 root 署名、下位
+   sequence、累積失効の欠落を一件ずつ投入する。各候補の取得 revision と拒否、
+   確定値と pin の不変を照合する。既存のローカル admission fixture で失効鍵の
+   拒否と有効鍵の受理を確認する。常駐 Agent の admission は試験対象外。
+
+証跡は `publisher-trust-gate4-switchover-<head SHA>-<run attempt>`（Linux）と
+`publisher-trust-gate4-switchover-macos-arm64-<head SHA>-<run attempt>` に分ける。
+上記の既存カナリアと同様に head SHA と試行を照合し、独立した後片付けと両ジョブの
+成功、テスト 1 件成功・ignored 0、全段階の完了、A/B の共通時間窓と C の未切替を
+確認する。ランナーが割り当てられずに取り消されたジョブは未実行。
+
+ローカル検証では、Windows の管理下の Cargo で Linux x86-64 向けに実バイナリと
+`nats_role_conformance` をビルドし、同ターゲットの `cargo clippy --locked
+--target x86_64-unknown-linux-gnu -p kanade-agent --test nats_role_conformance -- -D warnings`
+が成功した。WSL Linux 上で、固定版 NATS 2.14.3 とインストーラーが描画した ACL を使い、
+root 交代カナリアは 1 件成功・ignored 0、証跡は全 11 段階を通過した。
+macOS arm64 向けの同じ lint は依存 crate のネイティブビルドが
+`xcrun` を必要とするため Windows では完了せず、macOS の実行も未実施。
+ドラフト PR の hosted 両ジョブと実機カナリアはこの検証に含めない。
+
+使い捨てのネイティブ Linux または macOS arm64 VM では
+`python3 scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover gate4-switchover.json`
+で実行する。macOS では Gate 3 のローカル手順どおり新しい `GATE3_WORK_PARENT` を
+用意し、成否にかかわらず同じ `--publisher-trust-gate3-cleanup` を実行する。
+JSON 証跡パーサーの集中試験は
+`python3 -m unittest discover -s scripts/ci -p test_magi_e2e.py -k gate4`。
 
 実機 Linux/macOS の 120 秒カナリア、実環境での publisher の重複・失効、root の管理切替は
 未通過。使い捨ての検証でこれらを代用しない。最初の正常観測を含め欠落、期限接近（残り 24

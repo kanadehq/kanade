@@ -5,7 +5,7 @@ set -euo pipefail
 mode=$1
 scope=$2
 shift 2
-[[ "$scope" =~ ^/sys/fs/cgroup/kanade-gate3-[0-9]+-[0-9]+(-probe|-rotation)?$ ]]
+[[ "$scope" =~ ^/sys/fs/cgroup/kanade-gate3-[0-9]+-[0-9]+(-probe|-rotation|-switchover)?$ ]]
 
 enter_scope() {
   sudo mkdir -- "$scope" &&
@@ -15,7 +15,7 @@ enter_scope() {
 
 case "$mode" in
   enter)
-    if [[ "$scope" == *-rotation ]]; then
+    if [[ "$scope" == *-rotation || "$scope" == *-switchover ]]; then
       if ! enter_scope >/dev/null 2>&1; then
         echo 'Gate 4 failed: stage=prepare_workspace reason=supervision_unavailable' >&2
         exit 1
