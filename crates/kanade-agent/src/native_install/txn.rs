@@ -223,18 +223,18 @@ impl Installer {
         self.install_verified(store, inputs, pkg, approval, exec, None)
     }
 
-    /// Handoff of completed acquisition bytes. The guard checks the signed
-    /// command's start deadline using a live clock, including after lock wait.
+    /// Handoff of completed acquisition bytes. The guard checks cancellation
+    /// and deadlines, including after lock wait and before journal recovery.
     pub(crate) fn install_acquired(
         &self,
         store: &PublisherTrustStore,
         inputs: &InstallInputs<'_>,
         approval: &Approval,
         exec: &ExecContext,
-        guard: impl Fn() -> R<()>,
+        mut guard: impl FnMut() -> R<()>,
     ) -> R<InstallReport> {
         let pkg = self.prepare(store, inputs, exec, acquired_error)?;
-        self.install_verified(store, inputs, pkg, approval, exec, Some(&guard))
+        self.install_verified(store, inputs, pkg, approval, exec, Some(&mut guard))
     }
 
     fn prepare(
@@ -256,7 +256,7 @@ impl Installer {
         mut pkg: VerifiedPackage,
         approval: &Approval,
         exec: &ExecContext,
-        guard: Option<&dyn Fn() -> R<()>>,
+        mut guard: Option<&mut dyn FnMut() -> R<()>>,
     ) -> R<InstallReport> {
         let admission_error = if guard.is_some() {
             acquired_error
@@ -265,8 +265,8 @@ impl Installer {
         };
         // Archive validation can take time. Re-open current managed trust for
         // the verified signing key before crossing into installer filesystem I/O.
-        let check_handoff = |pkg: &VerifiedPackage| -> R<()> {
-            if let Some(guard) = guard {
+        let mut check_handoff = |pkg: &VerifiedPackage| -> R<()> {
+            if let Some(guard) = guard.as_mut() {
                 store
                     .authorize_acquired(pkg.admitted.publisher().as_str())
                     .map_err(|e| InstallError::ManagedTrust(e.into()))?;

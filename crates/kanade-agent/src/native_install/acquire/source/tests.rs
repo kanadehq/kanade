@@ -164,6 +164,14 @@ fn fixture() -> (DeployCliSpec, Source) {
     )
 }
 
+async fn fetch(
+    source: &impl PackageSource,
+    spec: &DeployCliSpec,
+    path: &Path,
+) -> Result<(Vec<u8>, Vec<u8>), FetchError> {
+    super::fetch(source, spec, path, Instant::now() + TOTAL).await
+}
+
 fn stage() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     #[cfg(unix)]
@@ -232,7 +240,13 @@ async fn mismatches_stop_at_the_first_uncommitted_part() {
             "{field}"
         );
         assert_eq!(s.calls.lock().unwrap().len(), opens, "{field}");
-        assert!(!dir.path().join(PARTIAL).exists());
+        #[cfg(unix)]
+        assert!(
+            dir.path()
+                .read_dir()
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() == LOCK)
+        );
     }
 }
 
@@ -318,7 +332,12 @@ async fn cancellation_releases_scratch_space_and_exclusivity_for_restart() {
     {
         let mut transfer = Box::pin(fetch(&waiting, &spec, &path));
         tokio::select! { _ = waiting.started.notified() => (), r = &mut transfer => panic!("unexpected completion: {r:?}") }
-        assert!(!path.join(PARTIAL).exists());
+        #[cfg(unix)]
+        assert!(
+            path.read_dir()
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() == LOCK)
+        );
         assert_eq!(fetch(&source, &spec, &path).await, Err(FetchError::Busy));
     }
     assert_eq!(
@@ -343,20 +362,40 @@ fn scratch_is_anonymous_and_private_before_writing() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn staging_refuses_substituted_names_and_nonprivate_directories() {
+async fn staging_refuses_substituted_locks_and_nonprivate_directories() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let dir = stage();
     let path = dir.path().canonicalize().unwrap();
     let (spec, s) = fixture();
     std::fs::write(path.join("keep"), b"untouched").unwrap();
-    symlink("keep", path.join(PARTIAL)).unwrap();
+    symlink("keep", path.join(LOCK)).unwrap();
     assert_eq!(fetch(&s, &spec, &path).await, Err(FetchError::Stage));
-    assert!(path.join(PARTIAL).is_symlink());
+    assert!(path.join(LOCK).is_symlink());
     assert_eq!(std::fs::read(path.join("keep")).unwrap(), b"untouched");
-    std::fs::remove_file(path.join(PARTIAL)).unwrap();
+    std::fs::remove_file(path.join(LOCK)).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(fetch(&s, &spec, &path).await, Err(FetchError::Stage));
     assert!(s.calls.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_ignores_empty_entries_left_before_unlink() {
+    let dir = stage();
+    let path = dir.path().canonicalize().unwrap();
+    let (spec, source) = fixture();
+    let old = path.join("acquire.partial");
+    let interrupted = path.join(uuid::Uuid::new_v4().to_string());
+    File::create_new(&old).unwrap();
+    File::create_new(&interrupted).unwrap();
+
+    assert_eq!(
+        fetch(&source, &spec, &path).await.unwrap(),
+        (source.manifest, PAYLOAD.to_vec())
+    );
+    for leftover in [old, interrupted] {
+        assert_eq!(leftover.metadata().unwrap().len(), 0);
+    }
 }
 
 #[tokio::test]

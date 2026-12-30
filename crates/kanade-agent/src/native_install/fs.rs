@@ -354,9 +354,12 @@ impl Dir {
     /// A scratch descriptor, never a reusable partial download. The name is
     /// removed before the first byte is written; closing the descriptor is
     /// sufficient even after cancellation or process death.
-    pub(super) fn anonymous_scratch(&self, name: &str) -> io::Result<File> {
-        let file = self.create_exclusive_with_access(name, libc::O_RDWR)?;
-        self.unlink(name)?;
+    pub(super) fn anonymous_scratch(&self) -> io::Result<File> {
+        // A crash between creation and unlink can leave an empty file, but
+        // the next acquisition neither reuses nor removes that name.
+        let name = uuid::Uuid::new_v4().to_string();
+        let file = self.create_exclusive_with_access(&name, libc::O_RDWR)?;
+        self.unlink(&name)?;
         Self::set_new_metadata(&file, 0o600, Owner::current())?;
         Ok(file)
     }

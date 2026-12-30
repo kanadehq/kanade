@@ -48,16 +48,30 @@ pub(super) async fn run(
     now: impl Fn() -> DateTime<Utc>,
 ) -> Result<InstallReport, &'static str> {
     let target = host_target().ok_or("unsupported_platform")?;
-    let bound = signed.verify(now()).map_err(|e| e.code())?;
+    #[cfg(unix)]
+    let started = tokio::time::Instant::now();
+    let checked_at = now();
+    let bound = signed.verify(checked_at).map_err(|e| e.code())?;
     if !target.matches(&bound.spec().artifact_identity) {
         return Err("target_mismatch");
     }
     #[cfg(unix)]
     {
+        use std::task::{Context, Waker};
+
+        use super::model::InstallError;
+
+        // Keep both deadlines anchored to the first verification, so a
+        // correction to the wall clock cannot extend the signed start window.
+        let start_window = (bound.start_deadline() - checked_at)
+            .to_std()
+            .map_err(|_| InstallError::StartDeadline.code())?;
+        let end = started + source::TOTAL;
+        let mut cancel = std::pin::pin!(cancel);
         let (manifest, archive) = tokio::select! {
             biased;
-            () = cancel => return Err("cancelled"),
-            result = source::fetch(source, bound.spec(), local.stage_dir) => result.map_err(|e| e.code())?,
+            () = &mut cancel => return Err("cancelled"),
+            result = source::fetch(source, bound.spec(), local.stage_dir, end) => result.map_err(|e| e.code())?,
         };
         let inputs = super::admit::InstallInputs {
             operation: bound.operation(),
@@ -69,13 +83,29 @@ pub(super) async fn run(
             .installer
             .install_acquired(local.store, &inputs, signed.approval, signed.exec, || {
                 let current = now();
-                if kanade_shared::wire::start_deadline_passed(bound.start_deadline(), current) {
-                    return Err(super::model::InstallError::StartDeadline);
+                let verified = signed.verify(current);
+                // The installer calls the guard synchronously, including
+                // under its lock. Poll once without waiting: after this
+                // boundary the transaction must run its normal recovery rules.
+                if cancel
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_ready()
+                {
+                    return Err(InstallError::AcquisitionCancelled);
                 }
-                signed
-                    .verify(current)
+                let monotonic = tokio::time::Instant::now();
+                if monotonic >= end {
+                    return Err(InstallError::AcquisitionTimeout);
+                }
+                if monotonic - started > start_window
+                    || kanade_shared::wire::start_deadline_passed(bound.start_deadline(), current)
+                {
+                    return Err(InstallError::StartDeadline);
+                }
+                verified
                     .map(|_| ())
-                    .map_err(|e| super::model::InstallError::Approval(e.code().into()))
+                    .map_err(|e| InstallError::Approval(e.code().into()))
             })
             .map_err(|e| e.code())
     }

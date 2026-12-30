@@ -530,6 +530,10 @@ pub enum InstallError {
     ManagedTrust(TrustRefusal),
     #[error("command start deadline passed")]
     StartDeadline,
+    #[error("package acquisition cancelled before installation")]
+    AcquisitionCancelled,
+    #[error("package acquisition deadline passed before installation")]
+    AcquisitionTimeout,
     #[error("approval refused: {0}")]
     Approval(String),
     #[error("archive refused: {0}")]
@@ -600,6 +604,8 @@ impl InstallError {
             InstallError::Admission(_) => "admission_refused",
             InstallError::ManagedTrust(reason) => reason.0,
             InstallError::StartDeadline => "start_deadline_passed",
+            InstallError::AcquisitionCancelled => "cancelled",
+            InstallError::AcquisitionTimeout => "package_timeout",
             InstallError::Approval(_) => "approval_refused",
             InstallError::Archive(_) => "archive_refused",
             InstallError::MachO(_) | InstallError::Elf(_) => "executable_refused",

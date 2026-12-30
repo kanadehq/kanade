@@ -5,6 +5,7 @@ use crate::native_install::acquire::{
     source::{Body, FetchError, PackageSource, Part, fixture_metadata},
 };
 use chrono::{DateTime, Utc};
+use std::cell::Cell;
 use std::future::pending;
 use std::io::Cursor;
 use std::pin::Pin;
@@ -268,4 +269,70 @@ async fn acquired_update_requires_current_trust_and_preserves_the_live_pair_on_r
         "trust_revoked"
     );
     assert_eq!(unchanged(), live);
+}
+
+#[tokio::test(start_paused = true)]
+async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery() {
+    let fx = Fx::new();
+    let target = acquire::host_target().unwrap();
+    let old = package(&fx, target, "1.0.0");
+    drive(&fx, &old, &Publication::new(&old), &fx.store, pending())
+        .await
+        .unwrap();
+    let pkg = package(&fx, target, "2.0.0");
+    let journal = fx.roots.deploy_dir.join(JOURNAL_NAME);
+    std::fs::write(journal, b"journal must not be read on refusal").unwrap();
+    let before = fx.snapshot();
+    let owner = Owner::current();
+    let deploy = Dir::open_absolute(&fx.roots.deploy_dir, None, owner).unwrap();
+
+    for expected in ["cancelled", "start_deadline_passed", "package_timeout"] {
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
+        let stop = Cell::new(Some(stop));
+        let wall_reads = Cell::new(0);
+        let evidence = Evidence::new(pkg.op.clone(), now());
+        let inst =
+            Installer::for_target(fx.roots.clone(), Box::new(Shared(fx.probe.clone())), target)
+                .with_clock(Box::new(Clock));
+        let result = acquire::run(
+            &evidence.signed(),
+            &Publication::new(&pkg),
+            Local {
+                stage_dir: &fx.base.join("incoming"),
+                store: &fx.store,
+                installer: &inst,
+                host: &fx.host,
+            },
+            async { cancelled.await.unwrap() },
+            || {
+                let read = wall_reads.get();
+                wall_reads.set(read + 1);
+                if read == 2 {
+                    assert!(
+                        FileLock::acquire(&deploy, LOCK_NAME, owner, Duration::ZERO)
+                            .unwrap()
+                            .is_none()
+                    );
+                    if expected == "cancelled" {
+                        stop.take().unwrap().send(()).unwrap();
+                    } else {
+                        let start_expired = expected == "start_deadline_passed";
+                        let elapsed = Duration::from_secs(if start_expired { 121 } else { 300 });
+                        let advance = tokio::time::advance(elapsed);
+                        // The clock moves on the first poll, before advance
+                        // yields to the runtime. No timer needs to be woken.
+                        let _ = std::pin::pin!(advance)
+                            .poll(&mut Context::from_waker(std::task::Waker::noop()));
+                        if start_expired {
+                            return now() - chrono::TimeDelta::milliseconds(1);
+                        }
+                    }
+                }
+                now()
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), expected);
+        assert_eq!(fx.snapshot(), before);
+    }
 }

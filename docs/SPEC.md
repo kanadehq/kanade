@@ -3176,6 +3176,8 @@ pub struct DeployCliSpec {
 
 **取得権限の境界 (#1725 / #1723)**: 既存の app-artifact HTTP GET は確定 metadata・manifest 原文・本体を提供するが、認証済みの `Feature::Apps` を要求する。対象 Agent が承認済みの一件だけを読める資格情報はなく、operator 資格の流用はしない。NATS の Agent role にも `OBJ_app_packages` 読取 grant はない。#1802 の publisher-trust KV 読取は package 読取権限ではない。従って内部の取得インターフェースまでとし、本番の endpoint・ACL・購読は増やさない。Windows は managed trust store が未実装のため取得・書込み前に `unsupported_platform` とする。
 
+取得の一時ファイルはランダムな名前で排他作成し、書き込む前に名前を外す。作成直後の異常終了で残った空ファイルは次回の取得を妨げず、次回の取得が削除することもない。署名済み開始期限は最初の検証時点から単調時計でも追跡する。インストーラのロック取得後、journal 復旧に入る前に、取消と取得全体の期限も再確認する。
+
 | OS | 管理対象成果物 | 配置先ディレクトリ | 実行ツール / API | 所有権・権限モデル |
 |---|---|---|---|---|
 | **Windows** | `kanade-backend.exe`, `kanade-client.exe`, `kanade.exe` | `%ProgramFiles%\Kanade\` (バイナリ)<br>`%ProgramData%\Kanade\` (設定・DB) | Windows Service Control Manager (Advapi32 API), 原子的ファイルスワップ | `NT AUTHORITY\SYSTEM`, Administrators フルコントロール |

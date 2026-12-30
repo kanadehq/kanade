@@ -23,9 +23,8 @@ use crate::native_install::archive::MAX_ARCHIVE_BYTES;
 
 const RECORD_LIMIT: usize = 8192;
 const IDLE: Duration = Duration::from_secs(10);
-const TOTAL: Duration = Duration::from_secs(300);
+pub(super) const TOTAL: Duration = Duration::from_secs(300);
 const BLOCK: usize = 32 * 1024;
-const PARTIAL: &str = "acquire.partial";
 const LOCK: &str = "acquire.lock";
 
 pub(crate) type Body = Box<dyn AsyncRead + Unpin + Send>;
@@ -147,9 +146,7 @@ fn scratch(path: &Path) -> Result<(crate::native_install::fs::FileLock, File), F
     let lock = FileLock::acquire(&dir, LOCK, owner, Duration::ZERO)
         .map_err(|_| FetchError::Stage)?
         .ok_or(FetchError::Busy)?;
-    let file = dir
-        .anonymous_scratch(PARTIAL)
-        .map_err(|_| FetchError::Stage)?;
+    let file = dir.anonymous_scratch().map_err(|_| FetchError::Stage)?;
     Ok((lock, file))
 }
 
@@ -174,8 +171,8 @@ pub(super) async fn fetch(
     source: &impl PackageSource,
     spec: &DeployCliSpec,
     stage_dir: &Path,
+    end: Instant,
 ) -> Result<(Vec<u8>, Vec<u8>), FetchError> {
-    let end = Instant::now() + TOTAL;
     let id = &spec.artifact_identity;
     if id.role() != ArtifactRole::Cli
         || !matches!(id.os(), TargetOs::Linux | TargetOs::Macos)
