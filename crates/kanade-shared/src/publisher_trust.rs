@@ -528,8 +528,18 @@ impl VerifiedTrustState {
     /// Is `key_id` allowed to sign at `now`? Fresh, active, unrevoked, inside
     /// its own window.
     pub fn authorize(&self, key_id: &str, now: u64) -> Result<AuthorizedPublisher, TrustError> {
+        self.authorize_with_floor(key_id, now, now)
+    }
+
+    fn authorize_with_floor(
+        &self,
+        key_id: &str,
+        now: u64,
+        expiry_floor: u64,
+    ) -> Result<AuthorizedPublisher, TrustError> {
         let c = &self.claims;
-        if now >= c.not_after {
+        let expiry_now = now.max(expiry_floor);
+        if expiry_now >= c.not_after {
             return Err(TrustError::Expired);
         }
         if now + CLOCK_TOLERANCE_SECS < c.issued_at {
@@ -543,7 +553,7 @@ impl VerifiedTrustState {
             .iter()
             .find(|p| p.key.key_id().as_str() == key_id)
             .ok_or(TrustError::UnknownPublisher)?;
-        if now < entry.not_before || now >= entry.not_after {
+        if now < entry.not_before || expiry_now >= entry.not_after {
             return Err(TrustError::PublisherOutsideWindow);
         }
         Ok(AuthorizedPublisher {
@@ -1332,6 +1342,28 @@ impl PublisherTrustStore {
     /// Is `key_id` (the claim of a manifest, not a trusted fact) authorised
     /// to publish right now? Fails closed on every uncertainty.
     pub fn authorize(&self, key_id: &str) -> Result<AuthorizedPublisher, TrustError> {
+        self.authorize_checked(key_id, false)
+    }
+
+    /// Acquisition may not revive a state or publisher whose validity has
+    /// already ended at the durable time floor, even after a tolerated rewind.
+    pub fn authorize_acquired(&self, key_id: &str) -> Result<AuthorizedPublisher, TrustError> {
+        self.authorize_checked(key_id, true)
+    }
+
+    fn authorize_checked(
+        &self,
+        key_id: &str,
+        use_expiry_floor: bool,
+    ) -> Result<AuthorizedPublisher, TrustError> {
+        let decide = |loaded: &Loaded, now| {
+            let floor = if use_expiry_floor {
+                loaded.high_water
+            } else {
+                now
+            };
+            loaded.state.authorize_with_floor(key_id, now, floor)
+        };
         let root = self.load_root()?;
         let loaded = self.load(&root)?.ok_or(TrustError::NoState)?;
         let now = self.checked_now(loaded.high_water)?;
@@ -1347,9 +1379,9 @@ impl PublisherTrustStore {
                 })?;
             }
             // A state applied while taking the lock may have revoked this key.
-            return again.state.authorize(key_id, now);
+            return decide(&again, now);
         }
-        loaded.state.authorize(key_id, now)
+        decide(&loaded, now)
     }
 
     pub fn status(&self) -> TrustStatus {
@@ -1980,6 +2012,25 @@ mod tests {
             state.authorize(&id, T0 + 30 * DAY).unwrap_err(),
             TrustError::Expired
         );
+    }
+
+    #[test]
+    fn acquisition_floor_never_revives_an_expired_key_or_activates_a_future_one() {
+        let signer = PublisherSigningKey::from_seed([1; 32]);
+        let publisher = PublisherSigningKey::from_seed([2; 32]);
+        let c = claims(1, T0, vec![entry(&publisher, T0 + 1, T0 + DAY)], &[]);
+        let state = verify_trust_state(
+            &sign_trust_state(&c, &signer),
+            &TrustRoot::from_signing_key(&signer),
+        )
+        .unwrap();
+        let id = kid(&publisher);
+        for (wall, floor) in [(T0 + DAY - 1, T0 + DAY), (T0, T0 + 1)] {
+            assert_eq!(
+                state.authorize_with_floor(&id, wall, floor).unwrap_err(),
+                TrustError::PublisherOutsideWindow
+            );
+        }
     }
 
     #[test]
@@ -3060,6 +3111,10 @@ mod tests {
         );
         assert_eq!(
             near.apply_synchronized(&state).unwrap_err(),
+            TrustError::Expired
+        );
+        assert_eq!(
+            near.authorize_acquired(&kid(&publisher)).unwrap_err(),
             TrustError::Expired
         );
         // Legacy authorization still uses wall time inside the tolerance.

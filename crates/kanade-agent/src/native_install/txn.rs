@@ -26,7 +26,9 @@ use std::time::Duration;
 use kanade_shared::artifact::ArtifactSha256;
 use kanade_shared::publisher_trust::{PublisherTrustStore, SystemClock, WallClock};
 
-use super::admit::{InstallInputs, VerifiedPackage, admit_inputs, verify_for_target};
+use super::admit::{
+    InstallInputs, VerifiedPackage, acquired_error, admit_inputs, offline_error, verify_for_target,
+};
 use super::archive::MAX_STREAM_BYTES;
 use super::fs::{Dir, FileLock, Kind, Owner, RenameMode, Stat};
 use super::macho;
@@ -217,11 +219,62 @@ impl Installer {
         approval: &Approval,
         exec: &ExecContext,
     ) -> R<InstallReport> {
+        let pkg = self.prepare(store, inputs, exec, offline_error)?;
+        self.install_verified(store, inputs, pkg, approval, exec, None)
+    }
+
+    /// Handoff of completed acquisition bytes. The guard checks the signed
+    /// command's start deadline using a live clock, including after lock wait.
+    pub(crate) fn install_acquired(
+        &self,
+        store: &PublisherTrustStore,
+        inputs: &InstallInputs<'_>,
+        approval: &Approval,
+        exec: &ExecContext,
+        guard: impl Fn() -> R<()>,
+    ) -> R<InstallReport> {
+        let pkg = self.prepare(store, inputs, exec, acquired_error)?;
+        self.install_verified(store, inputs, pkg, approval, exec, Some(&guard))
+    }
+
+    fn prepare(
+        &self,
+        store: &PublisherTrustStore,
+        inputs: &InstallInputs<'_>,
+        exec: &ExecContext,
+        admission_error: fn(kanade_shared::package_admission::AdmissionError) -> InstallError,
+    ) -> R<VerifiedPackage> {
         self.validate_roots()?;
         exec.validate()?;
-        // Cheap, side-effect-free rejection first: nothing is created for a
-        // package that would be refused anyway.
-        let mut pkg = verify_for_target(store, inputs, self.target)?;
+        verify_for_target(store, inputs, self.target, admission_error)
+    }
+
+    fn install_verified(
+        &self,
+        store: &PublisherTrustStore,
+        inputs: &InstallInputs<'_>,
+        mut pkg: VerifiedPackage,
+        approval: &Approval,
+        exec: &ExecContext,
+        guard: Option<&dyn Fn() -> R<()>>,
+    ) -> R<InstallReport> {
+        let admission_error = if guard.is_some() {
+            acquired_error
+        } else {
+            offline_error
+        };
+        // Archive validation can take time. Re-open current managed trust for
+        // the verified signing key before crossing into installer filesystem I/O.
+        let check_handoff = |pkg: &VerifiedPackage| -> R<()> {
+            if let Some(guard) = guard {
+                store
+                    .authorize_acquired(pkg.admitted.publisher().as_str())
+                    .map_err(|e| InstallError::ManagedTrust(e.into()))?;
+                guard()?;
+            }
+            Ok(())
+        };
+        check_handoff(&pkg)?;
         approval.validate(inputs.operation, exec, self.clock.unix_now() as i64)?;
         check_adoption_flag(&pkg, approval)?;
         let deploy = self
@@ -232,8 +285,9 @@ impl Installer {
         // revocation that landed while we waited is honoured.
         // The authenticated input slices are immutable; there is no need to
         // decompress and parse the same archive a second time.
-        pkg.admitted = admit_inputs(store, inputs, self.target)?.1;
+        pkg.admitted = admit_inputs(store, inputs, self.target, admission_error)?.1;
         approval.validate(inputs.operation, exec, self.clock.unix_now() as i64)?;
+        check_handoff(&pkg)?;
         enum Dirs<'a> {
             Live(Dir),
             All(Ctx<'a>),

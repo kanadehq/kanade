@@ -1,0 +1,271 @@
+use super::*;
+use crate::native_install::acquire::{
+    self, Local,
+    binding::test_support::Evidence,
+    source::{Body, FetchError, PackageSource, Part, fixture_metadata},
+};
+use chrono::{DateTime, Utc};
+use std::future::pending;
+use std::io::Cursor;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+
+fn now() -> DateTime<Utc> {
+    DateTime::from_timestamp(T0 as i64, 0).unwrap()
+}
+
+fn package(fx: &Fx, target: CliTarget, version: &str) -> Pkg {
+    let mut builder = B::new(fx, version);
+    builder.target = target;
+    if target.is_linux() {
+        // A single file-backed executable PT_LOAD. The temporary-root probe
+        // reads the version marker instead of running synthetic machine code.
+        let mut elf = vec![0; 120];
+        elf.extend_from_slice(format!("VERSION={version};").as_bytes());
+        let size = elf.len() as u64;
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16] = 2;
+        elf[18] = if target == CliTarget::LinuxX64 {
+            62
+        } else {
+            183
+        };
+        elf[20] = 1;
+        elf[24] = 120;
+        elf[32] = 64;
+        elf[52] = 64;
+        elf[54] = 56;
+        elf[56] = 1;
+        elf[64] = 1;
+        elf[68] = 5;
+        elf[96..104].copy_from_slice(&size.to_le_bytes());
+        elf[104..112].copy_from_slice(&size.to_le_bytes());
+        builder.payload = Some(elf);
+    }
+    builder.build()
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+struct Tail {
+    hook: Option<Hook>,
+    bytes: Cursor<Vec<u8>>,
+    stall: bool,
+}
+
+impl AsyncRead for Tail {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Some(hook) = self.hook.take() {
+            hook();
+        }
+        if self.stall {
+            Poll::Pending
+        } else {
+            Pin::new(&mut self.bytes).poll_read(cx, buf)
+        }
+    }
+}
+
+struct Publication {
+    metadata: Vec<u8>,
+    manifest: Vec<u8>,
+    archive: Vec<u8>,
+    hook: Mutex<Option<Hook>>,
+    stall: bool,
+}
+
+impl Publication {
+    fn new(pkg: &Pkg) -> Self {
+        let TypedOperation::DeployCli(spec) = &pkg.op else {
+            unreachable!()
+        };
+        Self {
+            metadata: fixture_metadata(spec, &pkg.manifest),
+            manifest: pkg.manifest.clone(),
+            archive: pkg.archive.clone(),
+            hook: Mutex::default(),
+            stall: false,
+        }
+    }
+}
+
+impl PackageSource for Publication {
+    async fn open(&self, _: &ArtifactIdentity, part: Part) -> Result<Body, FetchError> {
+        match part {
+            Part::Metadata => Ok(Box::new(Cursor::new(self.metadata.clone()))),
+            Part::Manifest => Ok(Box::new(Cursor::new(self.manifest.clone()))),
+            Part::Archive => {
+                let (head, rest) = self.archive.split_at(self.archive.len() / 2);
+                Ok(Box::new(Cursor::new(head.to_vec()).chain(Tail {
+                    hook: self.hook.lock().unwrap().take(),
+                    bytes: Cursor::new(rest.to_vec()),
+                    stall: self.stall,
+                })))
+            }
+        }
+    }
+}
+
+async fn drive(
+    fx: &Fx,
+    pkg: &Pkg,
+    source: &Publication,
+    store: &PublisherTrustStore,
+    cancel: impl Future<Output = ()>,
+) -> Result<InstallReport, &'static str> {
+    let stage = fx.base.join("incoming");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let evidence = Evidence::new(pkg.op.clone(), now());
+    let inst = Installer::for_target(
+        fx.roots.clone(),
+        Box::new(Shared(fx.probe.clone())),
+        acquire::host_target().unwrap(),
+    )
+    .with_clock(Box::new(Clock));
+    acquire::run(
+        &evidence.signed(),
+        source,
+        Local {
+            stage_dir: &stage,
+            store,
+            installer: &inst,
+            host: &fx.host,
+        },
+        cancel,
+        now,
+    )
+    .await
+}
+
+#[derive(Default)]
+struct Elapsed(Arc<AtomicU64>);
+impl WallClock for Elapsed {
+    fn unix_now(&self) -> u64 {
+        T0 + self.monotonic().as_secs()
+    }
+    fn monotonic(&self) -> Duration {
+        Duration::from_secs(self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn acquired_update_requires_current_trust_and_preserves_the_live_pair_on_refusal() {
+    let fx = Arc::new(Fx::new());
+    let target = acquire::host_target().unwrap();
+    let old = package(&fx, target, "1.0.0");
+    let installed = drive(&fx, &old, &Publication::new(&old), &fx.store, pending())
+        .await
+        .unwrap();
+    assert_eq!(installed.outcome, InstallOutcome::Installed);
+    assert_eq!(fx.exe().unwrap(), old.binary);
+    assert_eq!(fx.receipt().unwrap(), installed.receipt);
+    let unchanged = || (fx.exe().unwrap(), fx.receipt_raw().unwrap());
+    let live = unchanged();
+    let pkg = package(&fx, target, "2.0.0");
+    for (fault, reason) in [
+        ("identity", "package_identity_mismatch"),
+        ("size", "package_size_mismatch"),
+        ("manifest", "package_manifest_mismatch"),
+        ("digest", "package_digest_mismatch"),
+        ("truncated", "package_size_mismatch"),
+        ("oversize", "package_size_mismatch"),
+        ("stall", "package_timeout"),
+    ] {
+        let mut source = Publication::new(&pkg);
+        match fault {
+            "identity" => source.metadata = Publication::new(&old).metadata,
+            "size" => {
+                let mut meta: serde_json::Value = serde_json::from_slice(&source.metadata).unwrap();
+                meta["integrity"]["size_bytes"] = 1.into();
+                source.metadata = serde_json::to_vec(&meta).unwrap();
+            }
+            "stall" => source.stall = true,
+            "manifest" => source.manifest.push(b'\n'),
+            "digest" => source.archive[0] ^= 1,
+            "truncated" => {
+                source.archive.pop();
+            }
+            "oversize" => source.archive.push(0),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            drive(&fx, &pkg, &source, &fx.store, pending())
+                .await
+                .unwrap_err(),
+            reason,
+            "{fault}"
+        );
+        assert_eq!(unchanged(), live, "{fault}");
+    }
+    let absent = PublisherTrustStore::open(fx.base.join("absent"), Arc::new(Clock));
+    assert_eq!(
+        drive(&fx, &pkg, &Publication::new(&pkg), &absent, pending())
+            .await
+            .unwrap_err(),
+        "trust_missing"
+    );
+    assert_eq!(unchanged(), live);
+
+    let (cancel, stopped) = tokio::sync::oneshot::channel();
+    let mut partial = Publication::new(&pkg);
+    partial.stall = true;
+    partial.hook = Mutex::new(Some(Box::new(|| cancel.send(()).unwrap())));
+    assert_eq!(
+        drive(&fx, &pkg, &partial, &fx.store, async {
+            stopped.await.unwrap()
+        })
+        .await
+        .unwrap_err(),
+        "cancelled"
+    );
+    assert_eq!(unchanged(), live);
+    let updated = drive(&fx, &pkg, &Publication::new(&pkg), &fx.store, pending())
+        .await
+        .unwrap();
+    assert_eq!(updated.outcome, InstallOutcome::Updated);
+    assert_eq!(fx.exe().unwrap(), pkg.binary);
+    assert_eq!(fx.receipt().unwrap(), updated.receipt);
+    let live = unchanged();
+
+    // Change only the store's view of time in the middle of the transfer.
+    let elapsed = Elapsed::default();
+    let advance = elapsed.0.clone();
+    let store = PublisherTrustStore::open(fx.base.join("trust"), Arc::new(elapsed));
+    let source = Publication::new(&old);
+    let claims = TrustStateClaims::new(
+        "fleet".into(),
+        2,
+        T0,
+        T0 + 10,
+        vec![PublisherEntry::new(fx.publisher.trusted_key(), T0, T0 + 10).unwrap()],
+        vec![],
+    )
+    .unwrap();
+    store.apply(&sign_trust_state(&claims, &fx.root)).unwrap();
+    *source.hook.lock().unwrap() = Some(Box::new(move || advance.store(11, Ordering::SeqCst)));
+    assert_eq!(
+        drive(&fx, &old, &source, &store, pending())
+            .await
+            .unwrap_err(),
+        "trust_expired"
+    );
+    assert_eq!(unchanged(), live);
+
+    let revoke = Arc::clone(&fx);
+    *source.hook.lock().unwrap() =
+        Some(Box::new(move || revoke.trust(&[], &[&revoke.publisher], 3)));
+    assert_eq!(
+        drive(&fx, &old, &source, &fx.store, pending())
+            .await
+            .unwrap_err(),
+        "trust_revoked"
+    );
+    assert_eq!(unchanged(), live);
+}
