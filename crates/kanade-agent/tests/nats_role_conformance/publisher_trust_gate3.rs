@@ -335,7 +335,7 @@ fn exercise_protected_store(path: &Path, baseline: &State) {
         ));
     };
     let local = PublisherTrustStore::open_system(path);
-    owner_rejection(local.load_root().err().expect("local pin accepted"));
+    owner_rejection(local.load_root().expect_err("local pin accepted"));
     assert_eq!(local.status().health, "broken");
 
     // Publication opens the file before checking its owner. Give the test
@@ -354,7 +354,7 @@ fn exercise_protected_store(path: &Path, baseline: &State) {
     assert_eq!(pin.metadata().unwrap().mode() & 0o777, 0o600);
     assert_eq!(pin.metadata().unwrap().nlink(), 1);
     fs::File::open(&pin).expect("foreign pin must be readable for the publication probe");
-    owner_rejection(snapshot().err().expect("foreign publication pin accepted"));
+    owner_rejection(snapshot().expect_err("foreign publication pin accepted"));
     pin_acl("-a");
     chown(owner);
     healthy();
