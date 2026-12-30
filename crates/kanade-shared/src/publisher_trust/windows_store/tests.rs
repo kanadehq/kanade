@@ -216,6 +216,34 @@ fn native_relative_replace_and_handle_checks_on_ntfs() {
 }
 
 #[test]
+fn native_writer_waits_past_the_sharing_budget_on_ntfs() {
+    let defaults = Store::new(None).unwrap();
+    let fixture = tempfile::tempdir_in(&defaults.program_data).unwrap();
+    Volume::walk_start(fixture.path()).unwrap();
+    let path = fixture.path().join(LOCK_FILE);
+    let first = File::create(&path).unwrap();
+    let second = File::options()
+        .read(true)
+        .write(true)
+        .share_mode(PIN_SHARE.0)
+        .open(path)
+        .unwrap();
+    lock_writer(&first).unwrap();
+    let (started, ready) = mpsc::channel();
+    let (finished, result) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        finished.send(lock_writer(&second)).unwrap();
+    });
+    ready.recv_timeout(WAIT).unwrap();
+    let while_held = result.recv_timeout(WAIT + INTERVAL * 10);
+    drop(first);
+    assert!(matches!(while_held, Err(mpsc::RecvTimeoutError::Timeout)));
+    result.recv_timeout(WAIT * 3).unwrap().unwrap();
+    waiter.join().unwrap();
+}
+
+#[test]
 #[ignore = "requires elevated Windows on real local NTFS"]
 fn delivery_reads_do_not_open_the_private_installer_directory() {
     let fixture = Fixture::new();

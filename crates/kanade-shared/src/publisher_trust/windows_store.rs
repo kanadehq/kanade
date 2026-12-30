@@ -45,8 +45,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_STANDARD_INFO, FILE_TRAVERSE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA,
     FileAttributeTagInfo, FileDispositionInfo, FileIdInfo, FileStandardInfo, FlushFileBuffers,
     GetDriveTypeW, GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW,
-    GetVolumeInformationByHandleW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_GUID,
+    GetVolumeInformationByHandleW, LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, OPEN_EXISTING,
+    READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_GUID,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED};
@@ -191,31 +191,13 @@ impl Store {
             file = Some(opened);
         }
         let file = file.ok_or_else(|| broken("missing write.lock"))?;
-        loop {
-            // SAFETY: synchronous handle, zero offset, one fixed lock byte.
-            let result = unsafe {
-                LockFileEx(
-                    raw(&file),
-                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                    None,
-                    1,
-                    0,
-                    &mut OVERLAPPED::default(),
-                )
-            };
-            match result.map_err(win_io) {
-                Ok(()) => {
-                    // An excluded namespace can change while the writer waits.
-                    #[cfg(test)]
-                    checkpoint(4)?;
-                    dir.recheck()?;
-                    self.exclusions()?(&final_path(&dir.file)?)?;
-                    return Ok(file);
-                }
-                Err(e) if is_error(&e, ERROR_LOCK_VIOLATION.0) && wait(end) => {}
-                Err(e) => return Err(storage("acquire delivery write.lock", e)),
-            }
-        }
+        lock_writer(&file)?;
+        // An excluded namespace can change while the writer waits.
+        #[cfg(test)]
+        checkpoint(4)?;
+        dir.recheck()?;
+        self.exclusions()?(&final_path(&dir.file)?)?;
+        Ok(file)
     }
 
     pub(super) fn flush(&self) -> Result<(), TrustError> {
@@ -344,6 +326,24 @@ fn wait(end: Instant) -> bool {
     }
     std::thread::sleep(left.min(INTERVAL));
     Instant::now() < end
+}
+
+fn lock_writer(file: &File) -> Result<(), TrustError> {
+    // Like blocking flock, wait for the current transaction to finish. Only
+    // file sharing violations during open or replacement use the retry budget.
+    // SAFETY: the handle is synchronous; this locks one byte at offset zero
+    // and keeps the OVERLAPPED live until the blocking operation returns.
+    unsafe {
+        LockFileEx(
+            raw(file),
+            LOCKFILE_EXCLUSIVE_LOCK,
+            None,
+            1,
+            0,
+            &mut OVERLAPPED::default(),
+        )
+    }
+    .map_err(|e| storage("acquire delivery write.lock", win_io(e)))
 }
 
 fn retry_open<T>(end: Instant, mut open: impl FnMut() -> io::Result<T>) -> Result<T, TrustError> {

@@ -13,8 +13,8 @@ fn seed() -> String {
     base64::engine::general_purpose::STANDARD.encode(seed)
 }
 
-fn run(args: &[&str], stdin: Option<&str>) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kanade"))
+fn spawn_cli(args: &[&str]) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_kanade"))
         .env("KANADE_NO_AUTOUPDATE", "1")
         .env_remove("KANADE_AUTH_TOKEN")
         .args([
@@ -28,7 +28,11 @@ fn run(args: &[&str], stdin: Option<&str>) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+
+fn run(args: &[&str], stdin: Option<&str>) -> Output {
+    let mut child = spawn_cli(args);
     {
         let mut si = child.stdin.take().unwrap();
         if let Some(s) = stdin {
@@ -231,8 +235,8 @@ mod ntfs_contention {
     }
 
     // Cleanup also terminates a child if a failed assertion leaves it waiting on stdin.
-    struct Service(Child);
-    impl Drop for Service {
+    struct TestProcess(Child);
+    impl Drop for TestProcess {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
@@ -266,7 +270,7 @@ mod ntfs_contention {
         }
         assert!(fx.apply("s1").status.success());
 
-        let mut service = Service(
+        let mut service = TestProcess(
             Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -304,20 +308,24 @@ mod ntfs_contention {
         // Synchronization checks time once under the lock and once just
         // before rename. The parent controls both boundaries.
         observe("WRITER LOCK HELD");
-        let blocked = fx.apply("s3");
-        assert_eq!(blocked.status.code(), Some(1));
-        assert!(
-            text(&blocked.stderr).contains("write.lock"),
-            "{}",
-            text(&blocked.stderr)
-        );
+        let mut cli = TestProcess(spawn_cli(&[
+            "app",
+            "trust-store-apply",
+            "--dir",
+            &fx.store(),
+            "--state",
+            &fx.p("s3"),
+        ]));
+        // Hold past the previous writer deadline; the first CLI must still
+        // be waiting, not exit and require the operator to retry.
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(cli.0.try_wait().unwrap().is_none());
         assert!(fx.status().contains("sequence 1"));
         writeln!(service.0.stdin.as_mut().unwrap(), "continue").unwrap();
         observe("WRITER LOCK HELD");
         writeln!(service.0.stdin.as_mut().unwrap(), "continue").unwrap();
         observe("SERVICE COMMITTED");
-        assert!(fx.status().contains("sequence 2"));
-        assert!(fx.apply("s3").status.success());
+        assert!(cli.0.wait().unwrap().success());
         // The service's status rereads the CLI update; let its status clock run.
         writeln!(service.0.stdin.as_mut().unwrap(), "continue\ncontinue").unwrap();
         assert!(service.0.wait().unwrap().success());
