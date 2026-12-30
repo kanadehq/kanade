@@ -1,0 +1,553 @@
+//! The reconciliation over an in-memory store and a real SQLite ledger. It
+//! needs no broker, so it always runs, and it injects broker faults the real
+//! broker cannot be made to produce on demand: a publication stored with its
+//! acknowledgement lost, a publication that never arrived, a failed chunk
+//! write.
+use std::collections::BTreeMap;
+
+use anyhow::Context as _;
+use futures::future::BoxFuture;
+use kanade_shared::artifact::{ArtifactIdentity, ArtifactIntegrity};
+
+use super::*;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Publish {
+    #[default]
+    Normal,
+    /// The broker stores the ObjectInfo but its acknowledgement is lost.
+    LostAck,
+    /// The request fails before the broker stores anything.
+    Dropped,
+}
+
+type OnWrite = Arc<dyn Fn(usize) -> BoxFuture<'static, ()> + Send + Sync>;
+
+#[derive(Default)]
+struct State {
+    committed: BTreeMap<String, (ObjectInfo, Vec<u8>)>,
+    /// The delivery store: every message, by subject.
+    stored: BTreeMap<String, Vec<Vec<u8>>>,
+    publish: Publish,
+    /// Fail the write attempt with this (1-based) number.
+    fail_write: Option<usize>,
+    writes: usize,
+    publications: usize,
+    /// Runs after each stored chunk, with the number of writes so far.
+    on_write: Option<OnWrite>,
+}
+
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<State>>);
+
+impl Fake {
+    fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        f(&mut self.0.lock().unwrap())
+    }
+
+    /// The delivered bytes of `key`, checked as an Agent would.
+    fn read(&self, key: &str) -> Option<Vec<u8>> {
+        self.with(|s| {
+            let info: ObjectInfo =
+                serde_json::from_slice(s.stored.get(&meta_subject(key))?.last()?).unwrap();
+            delivered(&info, key).unwrap();
+            let chunks = &s.stored[&chunk_subject(&info.nuid)];
+            assert_eq!(chunks.len(), info.chunks);
+            Some(chunks.concat())
+        })
+    }
+
+    fn subjects(&self) -> Vec<String> {
+        self.with(|s| s.stored.keys().cloned().collect())
+    }
+
+    fn committed(&self) -> BTreeMap<String, (ObjectInfo, Vec<u8>)> {
+        self.with(|s| s.committed.clone())
+    }
+}
+
+fn body(bytes: Vec<u8>) -> Body {
+    Box::new(std::io::Cursor::new(bytes))
+}
+
+impl Objects for Fake {
+    async fn committed_info(&self, key: &str) -> Result<Option<ObjectInfo>> {
+        Ok(self.with(|s| s.committed.get(key).map(|(info, _)| info.clone())))
+    }
+
+    async fn committed_body(&self, key: &str, nuid: &str) -> Result<Body> {
+        let bytes = self.with(|s| {
+            s.committed
+                .get(key)
+                .filter(|(info, _)| info.nuid == nuid)
+                .map(|(_, bytes)| bytes.clone())
+        });
+        Ok(body(bytes.context("committed artifact changed")?))
+    }
+
+    async fn info(&self, key: &str) -> Result<Option<ObjectInfo>> {
+        self.with(|s| {
+            s.stored
+                .get(&meta_subject(key))
+                .and_then(|messages| messages.last())
+                .map(|payload| {
+                    serde_json::from_slice(payload)
+                        .context("deployment artifact metadata is malformed")
+                })
+                .transpose()
+        })
+    }
+
+    async fn has_chunks(&self, nuid: &str) -> Result<bool> {
+        Ok(self.with(|s| s.stored.contains_key(&chunk_subject(nuid))))
+    }
+
+    async fn body(&self, key: &str, nuid: &str) -> Result<Body> {
+        let info = self
+            .info(key)
+            .await?
+            .context("delivered metadata is missing")?;
+        ensure!(info.nuid == nuid, "delivered metadata changed");
+        Ok(body(self.with(|s| {
+            s.stored
+                .get(&chunk_subject(nuid))
+                .map(|chunks| chunks.concat())
+                .unwrap_or_default()
+        })))
+    }
+
+    async fn write_chunk(&self, nuid: &str, chunk: Vec<u8>) -> Result<()> {
+        let (hook, written) = self.with(|s| {
+            s.writes += 1;
+            if s.fail_write == Some(s.writes) {
+                bail!("injected chunk write failure");
+            }
+            s.stored.entry(chunk_subject(nuid)).or_default().push(chunk);
+            Ok((s.on_write.clone(), s.writes))
+        })?;
+        if let Some(hook) = hook {
+            hook(written).await;
+        }
+        Ok(())
+    }
+
+    async fn publish(&self, info: &ObjectInfo) -> Result<(), Cas> {
+        self.with(|s| {
+            if s.publish == Publish::Dropped {
+                return Err(Cas::Uncertain);
+            }
+            let subject = meta_subject(&info.name);
+            if s.stored.contains_key(&subject) {
+                return Err(Cas::Exists);
+            }
+            s.stored
+                .insert(subject, vec![serde_json::to_vec(info).unwrap()]);
+            s.publications += 1;
+            match s.publish {
+                Publish::LostAck => Err(Cas::Uncertain),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    async fn purge(&self, subject: String) -> Result<()> {
+        self.with(|s| s.stored.remove(&subject));
+        Ok(())
+    }
+
+    async fn subjects(&self) -> Result<Vec<String>> {
+        Ok(Fake::subjects(self))
+    }
+}
+
+struct Env {
+    fake: Fake,
+    pool: SqlitePool,
+    _db: tempfile::TempDir,
+    clock: Arc<AtomicI64>,
+}
+
+impl Env {
+    async fn new() -> Self {
+        let (pool, db) = ledger_pool().await;
+        Self {
+            fake: Fake::default(),
+            pool,
+            _db: db,
+            clock: Arc::new(AtomicI64::new(NOW)),
+        }
+    }
+
+    fn clock(&self) -> impl Fn() -> i64 + use<> {
+        let clock = self.clock.clone();
+        move || clock.load(Ordering::SeqCst)
+    }
+
+    /// A fresh worker over the same store and ledger: a restart.
+    fn worker(&self, max_bytes: u64) -> Worker<Fake> {
+        Worker::with_objects(self.fake.clone(), self.pool.clone(), Settings { max_bytes })
+    }
+
+    /// Commit a signed CLI publication to the committed store.
+    fn commit(&self, version: &str, len: usize) -> (PlanArtifact, Vec<u8>) {
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + version.len()) as u8).collect();
+        let identity = ArtifactIdentity::from_app_package_key(&format!(
+            "cli/{version}/linux-x86_64-musl.tar_gz"
+        ))
+        .unwrap();
+        let nuid = format!("committed{}", version.replace('.', ""));
+        let (artifact, info) = signed_plan_fixture(identity, ArtifactIntegrity::of(&bytes), &nuid);
+        self.fake
+            .with(|s| s.committed.insert(info.name.clone(), (info, bytes.clone())));
+        (artifact, bytes)
+    }
+
+    async fn approve(&self, plan_id: &str, artifact: &PlanArtifact, expires_at: i64) {
+        let catalog = ArtifactCatalog::fixed(self.fake.committed().into_values().map(|(i, _)| i));
+        approve(&self.pool, &catalog, plan_id, artifact, expires_at).await;
+    }
+
+    async fn revoke(&self, plan_id: &str) {
+        deploy_plans::revoke_plan(&self.pool, plan_id, "op", None, NOW)
+            .await
+            .unwrap();
+    }
+
+    async fn ledger(&self) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT object_key, state FROM deployment_artifacts ORDER BY object_key")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        self.fake.with(|s| (s.writes, s.publications))
+    }
+}
+
+#[tokio::test]
+async fn approved_artifacts_are_copied_shared_and_removed_with_the_last_plan() {
+    let env = Env::new().await;
+    let (artifact, bytes) = env.commit("1.0.0", 300_000);
+    let k = key(&artifact);
+    let committed = env.fake.committed();
+    let worker = env.worker(MIB);
+
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert!(report.copied.is_empty() && report.refused.is_empty());
+    assert!(env.fake.subjects().is_empty(), "no plan, no copy");
+
+    env.approve("p1", &artifact, NOW + 600).await;
+    env.approve("p2", &artifact, NOW + 1200).await;
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+    assert_eq!(env.fake.read(&k).as_deref(), Some(&bytes[..]));
+    assert_eq!(env.ledger().await, [(k.clone(), "ready".into())]);
+    let copied = env.counts();
+    assert_eq!(copied, (3, 1), "one chunk set and one publication");
+
+    // Idempotent: another pass and a restarted worker (which re-hashes the
+    // copy) keep the one copy without writing anything.
+    for worker in [&worker, &env.worker(MIB)] {
+        let report = worker.reconcile(env.clock()).await.unwrap();
+        assert!(
+            report.copied.is_empty() && report.removed.is_empty() && report.refused.is_empty(),
+            "{report:?}"
+        );
+    }
+    assert_eq!(env.counts(), copied);
+
+    // Revoking one of two plans keeps the shared artifact.
+    env.revoke("p1").await;
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(env.fake.read(&k).is_some());
+
+    // The other plan's expiry removes it, and nothing else.
+    env.clock.store(NOW + 1200, Ordering::SeqCst);
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.removed, vec![k.clone()], "{report:?}");
+    assert!(env.fake.subjects().is_empty());
+    assert!(env.ledger().await.is_empty());
+    assert_eq!(env.fake.committed(), committed, "committed store untouched");
+}
+
+#[tokio::test]
+async fn a_withdrawn_plan_stops_the_copy_at_the_next_recheck() {
+    let env = Env::new().await;
+    let len = 5 * MIB as usize;
+    let (artifact, _) = env.commit("1.0.0", len);
+    assert!(len.div_ceil(CHUNK_SIZE) > RECHECK_CHUNKS);
+
+    // Revoked or expired before the copy starts: nothing is written.
+    env.approve("p-before", &artifact, NOW + 600).await;
+    env.revoke("p-before").await;
+    let report = env.worker(8 * MIB).reconcile(env.clock()).await.unwrap();
+    assert!(report.copied.is_empty() && report.refused.is_empty());
+    assert_eq!(env.counts(), (0, 0));
+
+    for case in ["revoke", "expire"] {
+        let plan = format!("p-{case}");
+        env.approve(&plan, &artifact, NOW + 600).await;
+        let (pool, clock) = (env.pool.clone(), env.clock.clone());
+        env.fake.with(|s| {
+            s.writes = 0;
+            s.on_write = Some(Arc::new(move |n: usize| -> BoxFuture<'static, ()> {
+                let (pool, clock, plan) = (pool.clone(), clock.clone(), plan.clone());
+                Box::pin(async move {
+                    if n != 3 {
+                        return;
+                    }
+                    if case == "revoke" {
+                        deploy_plans::revoke_plan(&pool, &plan, "op", None, NOW)
+                            .await
+                            .unwrap();
+                    } else {
+                        clock.store(NOW + 600, Ordering::SeqCst);
+                    }
+                })
+            }));
+        });
+        let report = env.worker(8 * MIB).reconcile(env.clock()).await.unwrap();
+        assert!(
+            report.copied.is_empty() && report.refused.is_empty(),
+            "{case}: {report:?}"
+        );
+        assert_eq!(
+            env.counts(),
+            (RECHECK_CHUNKS, 0),
+            "{case}: stopped at the first re-check, not after the whole transfer"
+        );
+        assert!(env.fake.subjects().is_empty(), "{case}: chunks discarded");
+        assert!(env.ledger().await.is_empty(), "{case}");
+        env.fake.with(|s| s.on_write = None);
+        env.clock.store(NOW, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_publication_ack_adopts_the_stored_generation() {
+    let env = Env::new().await;
+    let (artifact, bytes) = env.commit("1.0.0", 300_000);
+    let k = key(&artifact);
+    env.approve("p1", &artifact, NOW + 600).await;
+
+    env.fake.with(|s| s.publish = Publish::LostAck);
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    assert!(report.copied.is_empty(), "{report:?}");
+    let [(refused, reason)] = &report.refused[..] else {
+        panic!("{report:?}")
+    };
+    assert_eq!(refused, &k);
+    assert!(reason.contains("outcome unknown"), "{reason}");
+    // The row stays `copying`: the outcome is decided by what the store holds.
+    assert_eq!(env.ledger().await, [(k.clone(), "copying".into())]);
+    let stored = env.counts();
+    assert_eq!(stored.1, 1);
+
+    env.fake.with(|s| s.publish = Publish::Normal);
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    assert!(
+        report.copied.is_empty() && report.refused.is_empty(),
+        "adopted, not copied again: {report:?}"
+    );
+    assert_eq!(env.counts(), stored, "nothing written or published again");
+    assert_eq!(env.ledger().await, [(k.clone(), "ready".into())]);
+    assert_eq!(env.fake.read(&k).as_deref(), Some(&bytes[..]));
+    assert_eq!(env.fake.subjects().len(), 2);
+}
+
+#[tokio::test]
+async fn failed_publications_and_chunk_writes_leave_nothing_behind() {
+    let env = Env::new().await;
+    let (first, first_bytes) = env.commit("1.0.0", 300_000);
+    let k = key(&first);
+    env.approve("p1", &first, NOW + 600).await;
+
+    // A publication that never reached the store: the generation is removed
+    // and copied afresh.
+    env.fake.with(|s| s.publish = Publish::Dropped);
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.refused.len(), 1, "{report:?}");
+    assert_eq!(env.ledger().await, [(k.clone(), "copying".into())]);
+    assert_eq!(env.fake.read(&k), None, "nothing is visible as complete");
+    env.fake.with(|s| s.publish = Publish::Normal);
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+    assert_eq!(env.fake.read(&k).as_deref(), Some(&first_bytes[..]));
+    assert_eq!(
+        env.fake.subjects().len(),
+        2,
+        "the abandoned chunks are gone"
+    );
+
+    // A failed chunk write discards what was written and refuses the copy.
+    let (second, second_bytes) = env.commit("2.0.0", 300_000);
+    env.approve("p2", &second, NOW + 600).await;
+    env.fake.with(|s| s.fail_write = Some(s.writes + 2));
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    let [(refused, reason)] = &report.refused[..] else {
+        panic!("{report:?}")
+    };
+    assert_eq!(refused, &key(&second));
+    assert!(reason.contains("injected chunk write failure"), "{reason}");
+    assert_eq!(env.ledger().await, [(k.clone(), "ready".into())]);
+    assert_eq!(env.fake.subjects().len(), 2);
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.copied, [key(&second)], "{report:?}");
+    assert_eq!(
+        env.fake.read(&key(&second)).as_deref(),
+        Some(&second_bytes[..])
+    );
+}
+
+#[tokio::test]
+async fn restarts_finish_interrupted_copies_and_removals() {
+    let env = Env::new().await;
+    let (artifact, bytes) = env.commit("1.0.0", 300_000);
+    let k = key(&artifact);
+    let mut plan = "p1".to_owned();
+    env.approve(&plan, &artifact, NOW + 600).await;
+
+    for at in [
+        Step::Recorded,
+        Step::ChunksWritten,
+        Step::Rechecked,
+        Step::Published,
+    ] {
+        let (hook, reached) = crash_at(at, k.clone());
+        crash(env.worker(MIB).with_hook(hook), env.clock(), reached).await;
+        // Nothing half-copied is ever visible as complete.
+        match env.fake.read(&k) {
+            None => assert_ne!(at, Step::Published),
+            Some(found) => assert_eq!(found, bytes, "{at:?}"),
+        }
+        let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+        assert!(report.refused.is_empty(), "{at:?}: {report:?}");
+        assert_eq!(env.fake.read(&k).as_deref(), Some(&bytes[..]), "{at:?}");
+        assert_eq!(env.ledger().await, [(k.clone(), "ready".into())], "{at:?}");
+        assert_eq!(env.fake.subjects().len(), 2, "{at:?}");
+        if at != Step::Published {
+            env.revoke(&plan).await;
+            env.worker(MIB).reconcile(env.clock()).await.unwrap();
+            assert!(env.fake.subjects().is_empty(), "{at:?}");
+            plan = format!("p1-{at:?}");
+            env.approve(&plan, &artifact, NOW + 600).await;
+        }
+    }
+
+    env.clock.store(NOW + 600, Ordering::SeqCst);
+    for at in [Step::MarkedDeleting, Step::MetadataPurged] {
+        let (hook, reached) = crash_at(at, k.clone());
+        crash(env.worker(MIB).with_hook(hook), env.clock(), reached).await;
+        assert_eq!(
+            env.ledger().await,
+            [(k.clone(), "deleting".into())],
+            "{at:?}"
+        );
+        if at == Step::MetadataPurged {
+            assert_eq!(env.fake.read(&k), None);
+        }
+        env.worker(MIB).reconcile(env.clock()).await.unwrap();
+        assert!(env.ledger().await.is_empty(), "{at:?}");
+        assert!(env.fake.subjects().is_empty(), "{at:?}");
+        if at == Step::MarkedDeleting {
+            env.clock.store(NOW, Ordering::SeqCst);
+            env.worker(MIB).reconcile(env.clock()).await.unwrap();
+            env.clock.store(NOW + 600, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_full_store_refuses_without_evicting_what_plans_need() {
+    let env = Env::new().await;
+    let (first, first_bytes) = env.commit("1.0.0", 300_000);
+    let (second, _) = env.commit("2.0.0", 300_000);
+    env.approve("p1", &first, NOW + 600).await;
+    let worker = env.worker(500_000);
+    worker.reconcile(env.clock()).await.unwrap();
+    env.approve("p2", &second, NOW + 600).await;
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    let [(refused, reason)] = &report.refused[..] else {
+        panic!("{report:?}")
+    };
+    assert_eq!(refused, &key(&second));
+    assert!(
+        reason.contains("deployment artifact store full"),
+        "{reason}"
+    );
+    assert_eq!(
+        env.fake.read(&key(&first)).as_deref(),
+        Some(&first_bytes[..])
+    );
+    assert_eq!(env.fake.read(&key(&second)), None);
+    env.revoke("p1").await;
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.removed, [key(&first)]);
+    assert_eq!(report.copied, [key(&second)]);
+}
+
+#[tokio::test]
+async fn tampered_missing_and_unrecorded_data_is_replaced_or_removed() {
+    let env = Env::new().await;
+    let (artifact, bytes) = env.commit("1.0.0", 300_000);
+    let k = key(&artifact);
+    env.approve("p1", &artifact, NOW + 600).await;
+    let worker = env.worker(MIB);
+    worker.reconcile(env.clock()).await.unwrap();
+    let nuid = || worker_nuid(&env.fake, &k);
+
+    // Changed chunk bytes are found when a restarted worker re-hashes.
+    let original = nuid();
+    env.fake.with(|s| {
+        s.stored.get_mut(&chunk_subject(&original)).unwrap()[0][1] ^= 1;
+    });
+    assert!(
+        worker
+            .reconcile(env.clock())
+            .await
+            .unwrap()
+            .copied
+            .is_empty(),
+        "the running worker already hashed this copy"
+    );
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+    assert_eq!(env.fake.read(&k).as_deref(), Some(&bytes[..]));
+    assert_ne!(nuid(), original);
+
+    // Missing chunks, and data the ledger never recorded.
+    let current = nuid();
+    env.fake.with(|s| {
+        s.stored.remove(&chunk_subject(&current));
+        s.stored
+            .insert(chunk_subject("0123456789abcdef"), vec![b"x".to_vec()]);
+        s.stored.insert(
+            meta_subject("cli/9.9.9/linux-x86_64-musl.tar_gz"),
+            vec![b"{}".to_vec()],
+        );
+    });
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+    assert_eq!(env.fake.read(&k).as_deref(), Some(&bytes[..]));
+    assert_eq!(env.fake.subjects().len(), 2);
+
+    // The committed artifact going missing stops delivery.
+    env.fake.with(|s| s.committed.clear());
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    let [(refused, reason)] = &report.refused[..] else {
+        panic!("{report:?}")
+    };
+    assert_eq!(refused, &k);
+    assert!(reason.contains("not admissible"), "{reason}");
+    assert!(env.fake.subjects().is_empty());
+}
+
+fn worker_nuid(fake: &Fake, key: &str) -> String {
+    fake.with(|s| {
+        let info: ObjectInfo =
+            serde_json::from_slice(s.stored[&meta_subject(key)].last().unwrap()).unwrap();
+        info.nuid
+    })
+}

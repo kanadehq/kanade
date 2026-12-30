@@ -43,7 +43,9 @@ worker は単一で直列に動く。起動時、承認・失効の直後、承�
 - **写す**: plan が確定済み成果物に束縛されていること（identity、integrity、
   署名付き manifest の digest）を確認する。台帳 `deployment_artifacts` に新しい
   nuid を `copying` として記録してから、digest と size を検証しつつチャンクを
-  書く。次に書き込みトランザクション内で plan を再確認し、ObjectInfo を
+  書く。32 チャンク（4 MiB）ごとに plan を読み直し、束縛する plan が
+  なくなっていればコピーを最後まで続けずに中断して、チャンクを削除する。
+  次に書き込みトランザクション内で plan を再確認し、ObjectInfo を
   expected-last-subject-sequence=0 で一度だけ公開する。ObjectInfo には
   確定レコード `kanade.artifact.v1`（manifest 原文を含む）をそのまま写す。
   再確認時点で plan が失効・期限切れなら何も公開せず、チャンクを削除する。
@@ -53,8 +55,10 @@ worker は単一で直列に動く。起動時、承認・失効の直後、承�
   削除する。並行する承認との順序は SQLite の書き込みで決まる。先に確定した
   承認は写しを残し、後から確定した承認には次回の調停で写し直す。
 - **再起動**: `copying` の行は、公開済みの ObjectInfo があれば採用し、
-  なければチャンクを削除する。`deleting` の行は削除を完了させる。台帳にない
-  ObjectInfo とチャンクは削除する。`ready` の行は ObjectInfo とチャンクの存在、
+  なければチャンクを削除する。broker が公開を受理して応答だけが失われた
+  場合も同じで、再公開せずに保存済みの世代を採用する。`deleting` の行は
+  削除を完了させる。台帳にない ObjectInfo とチャンクは削除する。
+  `ready` の行は ObjectInfo とチャンクの存在、
   確定レコード、digest を照合し、プロセスごとに一度は本体を再ハッシュする。
   欠損や改ざんがあれば作り直す。
 - **容量**: 新しい写しが上限を超える場合は
@@ -103,7 +107,12 @@ Linux は稼働中の broker を再起動しないので、反映には
 `native_install/acquire/source/nats.rs` の `NatsSource` が、既存の `PackageSource`
 境界を専用ストア上で実装する。対象は Linux x86_64/aarch64 と macOS arm64 の
 Admin CLI。各 part は同じ ObjectInfo から取り出し、最初に読んだ nuid と
-一致することを要求する。size、idle、全体時間、取消の各上限は既存の `fetch` が
+一致することを要求する。ObjectInfo は、専用 bucket であること、
+削除マーカーや link でないこと、nuid が英数字だけであること（subject の
+ワイルドカードや区切りにならない）、size が確定レコードと一致し 0 でないこと、
+チャンク数が size を 128 KiB で割った切り上げと一致すること、digest が確定
+レコードと一致することを満たさなければ拒否する。各チャンクも 128 KiB を
+超えてはならない。size、idle、全体時間、取消の各上限は既存の `fetch` が
 課す。Windows は取得や書込みの前に `unsupported_platform` で拒否する。
 本番の dispatch には接続していない。
 
@@ -112,10 +121,12 @@ Admin CLI。各 part は同じ ObjectInfo から取り出し、最初に読ん�
 | 範囲 | コマンド |
 | --- | --- |
 | Backend の調停（承認・失効・期限・共有・中断・容量・改ざん・確定ストア不変） | `cargo test -p kanade-backend --bin kanade-backend deployment_artifacts -- --include-ignored` |
+| 同じ調停をメモリ上のストアで（broker 不要、応答喪失・公開失敗・チャンク書込み失敗の注入） | `cargo test -p kanade-backend --bin kanade-backend deployment_artifacts::tests::fake` |
+| Agent が受け入れる ObjectInfo（拒否する形の列挙） | `cargo test -p kanade-shared --lib deployment_artifacts` |
 | Agent の読取（installer 出力の ACL を使う実 broker） | `cargo test -p kanade-agent --bins -- native_install::acquire::source::nats:: --ignored` |
 | Agent の取得とインストール（Linux / macOS、一時 root） | `cargo test -p kanade-agent --bins -- native_install::tests::acquisition::the_agent_installs_from_the_deployment_artifact_store --ignored` |
 | broker 権限 | `cargo test -p kanade-agent --test nats_role_conformance deployment_artifact_acl_is_an_exact_one_grant_opt_in -- --ignored` |
-| 配備スクリプト | `bash deploy/test-nats-auth-mode.sh`、`pwsh scripts/deploy/nats-users.Tests.ps1` |
+| 配備スクリプト（publisher trust との独立性を両方向で含む） | `bash deploy/test-nats-auth-mode.sh`、`pwsh scripts/deploy/nats-users.Tests.ps1` |
 
 broker を使うテストには、固定版 nats-server 2.14.3 が PATH 上に必要。
 CI（`CI` が設定された環境）では

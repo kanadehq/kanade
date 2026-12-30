@@ -2911,6 +2911,15 @@ async fn deployment_artifact_acl_is_an_exact_one_grant_opt_in() {
                     "$JS.API.CONSUMER.DURABLE.CREATE.OBJ_deployment_artifacts.reader",
                     &b"{}"[..],
                 ),
+                (
+                    "$JS.API.CONSUMER.INFO.OBJ_deployment_artifacts.reader",
+                    &b""[..],
+                ),
+                ("$JS.API.CONSUMER.LIST.OBJ_deployment_artifacts", &b"{}"[..]),
+                (
+                    "$JS.API.CONSUMER.DELETE.OBJ_deployment_artifacts.reader",
+                    &b""[..],
+                ),
                 ("$JS.API.STREAM.CREATE.OBJ_deployment_artifacts", &b"{}"[..]),
                 ("$JS.API.STREAM.UPDATE.OBJ_deployment_artifacts", &b"{}"[..]),
                 ("$JS.API.STREAM.DELETE.OBJ_deployment_artifacts", &b""[..]),
@@ -2927,15 +2936,32 @@ async fn deployment_artifact_acl_is_an_exact_one_grant_opt_in() {
                     &br#"{"seq":1}"#[..],
                 ),
                 ("$JS.API.CONSUMER.CREATE.OBJ_app_packages", &b"{}"[..]),
+                (
+                    "$JS.API.DIRECT.GET.OBJ_app_packages.$O.app_packages.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg==",
+                    &b""[..],
+                ),
+                // ...and by every write and management route.
+                ("$JS.API.STREAM.UPDATE.OBJ_app_packages", &b"{}"[..]),
+                ("$JS.API.STREAM.DELETE.OBJ_app_packages", &b""[..]),
+                ("$JS.API.STREAM.PURGE.OBJ_app_packages", &b"{}"[..]),
+                (
+                    "$JS.API.STREAM.MSG.DELETE.OBJ_app_packages",
+                    &br#"{"seq":1}"#[..],
+                ),
             ] {
                 trust_denial(&b, c, Op::Request(s), body, None).await;
             }
-            // Writes and deletes of objects, and reads by subscription.
+            // Writes and deletes of objects (a delete is a purge-marked
+            // ObjectInfo publish), and reads by subscription.
             for s in [
                 "$O.deployment_artifacts.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg==",
                 "$O.deployment_artifacts.C.forged",
+                "$O.app_packages.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg==",
+                "$O.app_packages.C.forged",
             ] {
-                trust_denial(&b, c, Op::Publish(s), b"{}", None).await;
+                for operation in [None, Some("PURGE")] {
+                    trust_denial(&b, c, Op::Publish(s), b"{}", operation).await;
+                }
             }
             for s in ["$O.deployment_artifacts.>", "$O.app_packages.>"] {
                 trust_denial(&b, c, Op::Subscribe(s), b"", None).await;

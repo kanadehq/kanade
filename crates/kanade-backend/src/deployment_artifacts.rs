@@ -22,6 +22,8 @@
 //!   sequence of zero, inside a write transaction that has just re-read the
 //!   plans. A revocation therefore lands either before the publication
 //!   (nothing is published) or after it (the next pass removes the copy).
+//!   The plans are also re-read every `RECHECK_CHUNKS` chunks, so a copy
+//!   that lost its plan stops early instead of transferring to the end.
 //! * Removal marks the ledger row `deleting` in the same kind of transaction
 //!   after re-checking that no plan references the key, so it cannot race an
 //!   approval into a missing artifact: an approval that commits first keeps
@@ -32,7 +34,9 @@
 //! * The total size is bounded. A copy that does not fit is refused with an
 //!   error; nothing an active plan needs is evicted to make room.
 //!
-//! The ledger assumes a single Backend process writes the store.
+//! The ledger assumes a single Backend process writes the store. Every
+//! broker operation goes through [`Objects`], so the reconciliation runs
+//! against an in-memory store in tests as well as against a real broker.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -49,7 +53,7 @@ use futures::TryStreamExt;
 use kanade_shared::artifact::ArtifactSha256;
 use kanade_shared::deploy_plan::PlanArtifact;
 use kanade_shared::deployment_artifacts::{
-    BUCKET, RECORD, ROLES, STREAM, chunk_subject, delivered, meta_subject,
+    BUCKET, CHUNK_SIZE, RECORD, ROLES, STREAM, chunk_subject, delivered, meta_subject,
 };
 use kanade_shared::kv::OBJECT_APP_PACKAGES;
 use sha2::{Digest, Sha256};
@@ -62,8 +66,9 @@ use crate::api::deploy_plans::{LoadError, approved_artifacts_on, next_approved_e
 
 const ENABLE: &str = "KANADE_DEPLOYMENT_ARTIFACT_DELIVERY";
 const MAX_BYTES: &str = "KANADE_DEPLOYMENT_ARTIFACT_MAX_BYTES";
-const CHUNK: usize = 128 * 1024;
 const TICK: Duration = Duration::from_secs(60);
+/// While copying, the plans are re-read after this many chunks (4 MiB).
+const RECHECK_CHUNKS: usize = 32;
 const RETRY: Duration = Duration::from_secs(5);
 /// Bounds each broker call, including the one made while holding the SQLite
 /// write lock (well under its 30-second busy timeout).
@@ -142,9 +147,40 @@ pub(crate) enum Step {
 type Hook =
     std::sync::Arc<dyn Fn(Step, &str) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
-pub(crate) struct Worker {
+/// A readable artifact body.
+pub(crate) type Body = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+
+/// Every broker operation the worker performs. Writes and purges reach the
+/// delivery store only; the committed store is only ever read.
+pub(crate) trait Objects: Send + Sync {
+    /// The committed ObjectInfo in `OBJ_app_packages`.
+    fn committed_info(&self, key: &str) -> impl Future<Output = Result<Option<ObjectInfo>>> + Send;
+    /// The committed bytes of `key`, provided its ObjectInfo still names `nuid`.
+    fn committed_body(&self, key: &str, nuid: &str) -> impl Future<Output = Result<Body>> + Send;
+    /// The delivered ObjectInfo, deletion markers included.
+    fn info(&self, key: &str) -> impl Future<Output = Result<Option<ObjectInfo>>> + Send;
+    /// Whether any chunk of `nuid` is stored.
+    fn has_chunks(&self, nuid: &str) -> impl Future<Output = Result<bool>> + Send;
+    /// The delivered bytes of `key`, provided its ObjectInfo still names `nuid`.
+    fn body(&self, key: &str, nuid: &str) -> impl Future<Output = Result<Body>> + Send;
+    /// Store one chunk of `nuid` and wait for its acknowledgement.
+    fn write_chunk(&self, nuid: &str, chunk: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
+    /// Publish `info` only if no ObjectInfo is stored under its key.
+    fn publish(&self, info: &ObjectInfo) -> impl Future<Output = Result<(), Cas>> + Send;
+    /// Remove every message on `subject`.
+    fn purge(&self, subject: String) -> impl Future<Output = Result<()>> + Send;
+    /// Every subject that holds a message.
+    fn subjects(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
+}
+
+/// The delivery store on the broker.
+pub(crate) struct Nats {
     js: Context,
     stream: Stream,
+}
+
+pub(crate) struct Worker<O = Nats> {
+    objects: O,
     pool: SqlitePool,
     settings: Settings,
     /// Keys whose chunk bytes this process re-hashed against the committed
@@ -154,10 +190,18 @@ pub(crate) struct Worker {
     hook: Option<Hook>,
 }
 
-enum Cas {
+/// Why a conditional ObjectInfo publication did not report success.
+pub(crate) enum Cas {
+    /// Something already occupied the key; nothing was written.
     Exists,
+    /// The outcome is unknown: the broker may have stored it.
     Uncertain,
 }
+
+/// Every plan that wanted the artifact went away while it was being copied.
+#[derive(Debug, thiserror::Error)]
+#[error("no approved plan binds the artifact any longer")]
+struct Withdrawn;
 
 async fn timed<T, E: std::fmt::Display>(
     what: &'static str,
@@ -234,18 +278,151 @@ async fn ensure_store(js: &Context, settings: Settings) -> Result<Stream> {
     Ok(stream)
 }
 
+impl Objects for Nats {
+    async fn committed_info(&self, key: &str) -> Result<Option<ObjectInfo>> {
+        read_object_info(&self.js, key)
+            .await
+            .map_err(|(_, e)| anyhow!(e))
+    }
+
+    async fn committed_body(&self, key: &str, nuid: &str) -> Result<Body> {
+        let source = self.js.get_object_store(OBJECT_APP_PACKAGES).await?;
+        let object = timed("committed artifact read", source.get(key)).await?;
+        ensure!(object.info().nuid == nuid, "committed artifact changed");
+        Ok(Box::new(object))
+    }
+
+    async fn info(&self, key: &str) -> Result<Option<ObjectInfo>> {
+        match tokio::time::timeout(
+            OP_TIMEOUT,
+            self.stream
+                .get_last_raw_message_by_subject(&meta_subject(key)),
+        )
+        .await
+        {
+            Err(_) => bail!("deployment artifact metadata read timed out"),
+            Ok(Ok(message)) => Ok(Some(
+                serde_json::from_slice(&message.payload)
+                    .context("deployment artifact metadata is malformed")?,
+            )),
+            Ok(Err(e))
+                if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound =>
+            {
+                Ok(None)
+            }
+            Ok(Err(e)) => Err(anyhow!("deployment artifact metadata read: {e}")),
+        }
+    }
+
+    async fn has_chunks(&self, nuid: &str) -> Result<bool> {
+        match tokio::time::timeout(
+            OP_TIMEOUT,
+            self.stream
+                .get_last_raw_message_by_subject(&chunk_subject(nuid)),
+        )
+        .await
+        {
+            Err(_) => bail!("deployment artifact chunk check timed out"),
+            Ok(Ok(_)) => Ok(true),
+            Ok(Err(e))
+                if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound =>
+            {
+                Ok(false)
+            }
+            Ok(Err(e)) => Err(anyhow!("deployment artifact chunk check: {e}")),
+        }
+    }
+
+    async fn body(&self, key: &str, nuid: &str) -> Result<Body> {
+        let store = self.js.get_object_store(BUCKET).await?;
+        let object = timed("deployment artifact read", store.get(key)).await?;
+        ensure!(object.info().nuid == nuid, "delivered metadata changed");
+        Ok(Box::new(object))
+    }
+
+    async fn write_chunk(&self, nuid: &str, chunk: Vec<u8>) -> Result<()> {
+        // A broker-side size rejection (discard-new) is the last defence
+        // behind the ledger's bound and lands here too.
+        let ack = timed(
+            "deployment artifact chunk publish",
+            self.js.publish(chunk_subject(nuid), chunk.into()),
+        )
+        .await?;
+        timed(
+            "deployment artifact chunk acknowledgement",
+            ack.into_future(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn publish(&self, info: &ObjectInfo) -> Result<(), Cas> {
+        use std::error::Error as _;
+
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
+        let payload = serde_json::to_vec(info).map_err(|_| Cas::Uncertain)?;
+        let ack = tokio::time::timeout(
+            OP_TIMEOUT,
+            self.js
+                .publish_with_headers(meta_subject(&info.name), headers, payload.into()),
+        )
+        .await
+        .map_err(|_| Cas::Uncertain)?
+        .map_err(|_| Cas::Uncertain)?;
+        match tokio::time::timeout(OP_TIMEOUT, ack).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error))
+                if error
+                    .source()
+                    .and_then(|s| s.downcast_ref::<jetstream::Error>())
+                    .is_some_and(|e| e.error_code() == ErrorCode::STREAM_WRONG_LAST_SEQUENCE) =>
+            {
+                Err(Cas::Exists)
+            }
+            _ => Err(Cas::Uncertain),
+        }
+    }
+
+    async fn purge(&self, subject: String) -> Result<()> {
+        timed(
+            "deployment artifact purge",
+            self.stream.purge().filter(subject).into_future(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn subjects(&self) -> Result<Vec<String>> {
+        let subjects: Vec<(String, usize)> = timed("deployment artifact subject listing", async {
+            self.stream
+                .info_with_subjects(format!("$O.{BUCKET}.>"))
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        })
+        .await?;
+        Ok(subjects.into_iter().map(|(subject, _)| subject).collect())
+    }
+}
+
 impl Worker {
     pub(crate) async fn start(js: Context, pool: SqlitePool, settings: Settings) -> Result<Self> {
         let stream = ensure_store(&js, settings).await?;
-        Ok(Self {
-            js,
-            stream,
+        Ok(Self::with_objects(Nats { js, stream }, pool, settings))
+    }
+}
+
+impl<O: Objects> Worker<O> {
+    pub(crate) fn with_objects(objects: O, pool: SqlitePool, settings: Settings) -> Self {
+        Self {
+            objects,
             pool,
             settings,
             verified: Mutex::default(),
             #[cfg(test)]
             hook: None,
-        })
+        }
     }
 
     #[cfg(test)]
@@ -334,34 +511,11 @@ impl Worker {
     }
 
     async fn info(&self, key: &str) -> Result<Option<ObjectInfo>> {
-        match tokio::time::timeout(
-            OP_TIMEOUT,
-            self.stream
-                .get_last_raw_message_by_subject(&meta_subject(key)),
-        )
-        .await
-        {
-            Err(_) => bail!("deployment artifact metadata read timed out"),
-            Ok(Ok(message)) => Ok(Some(
-                serde_json::from_slice(&message.payload)
-                    .context("deployment artifact metadata is malformed")?,
-            )),
-            Ok(Err(e))
-                if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound =>
-            {
-                Ok(None)
-            }
-            Ok(Err(e)) => Err(anyhow!("deployment artifact metadata read: {e}")),
-        }
+        self.objects.info(key).await
     }
 
     async fn purge(&self, subject: String) -> Result<()> {
-        timed(
-            "deployment artifact purge",
-            self.stream.purge().filter(subject).into_future(),
-        )
-        .await?;
-        Ok(())
+        self.objects.purge(subject).await
     }
 
     async fn purge_meta(&self, key: &str) -> Result<()> {
@@ -476,17 +630,9 @@ impl Worker {
         let rows = self.rows().await?;
         let keys: BTreeSet<_> = rows.iter().map(|r| URL_SAFE.encode(&r.key)).collect();
         let nuids: BTreeSet<_> = rows.iter().map(|r| r.nuid.as_str()).collect();
-        let subjects: Vec<(String, usize)> = timed("deployment artifact subject listing", async {
-            self.stream
-                .info_with_subjects(format!("$O.{BUCKET}.>"))
-                .await?
-                .try_collect::<Vec<_>>()
-                .await
-        })
-        .await?;
         let meta = format!("$O.{BUCKET}.M.");
         let chunks = format!("$O.{BUCKET}.C.");
-        for (subject, _) in subjects {
+        for subject in self.objects.subjects().await? {
             let orphan = if let Some(key) = subject.strip_prefix(&meta) {
                 !keys.contains(key)
             } else if let Some(nuid) = subject.strip_prefix(&chunks) {
@@ -515,9 +661,10 @@ impl Worker {
             "delivered metadata names other chunks"
         );
         delivered(&info, &row.key).map_err(|e| anyhow!("{e}"))?;
-        let committed = read_object_info(&self.js, &row.key)
-            .await
-            .map_err(|(_, e)| anyhow!(e))?
+        let committed = self
+            .objects
+            .committed_info(&row.key)
+            .await?
             .context("committed artifact is missing")?;
         ensure!(
             info.metadata.get(RECORD) == committed.metadata.get(RECORD)
@@ -525,20 +672,15 @@ impl Worker {
                 && info.size == committed.size,
             "delivered record differs from the committed publication"
         );
-        timed(
-            "deployment artifact chunk check",
-            self.stream
-                .get_last_raw_message_by_subject(&chunk_subject(&row.nuid)),
-        )
-        .await
-        .context("delivered chunks are missing")?;
+        ensure!(
+            self.objects.has_chunks(&row.nuid).await?,
+            "delivered chunks are missing"
+        );
         let id = (row.key.clone(), row.nuid.clone());
         if self.verified.lock().expect("verified set").contains(&id) {
             return Ok(());
         }
-        let store = self.js.get_object_store(BUCKET).await?;
-        let mut object = timed("deployment artifact read", store.get(&row.key)).await?;
-        ensure!(object.info().nuid == row.nuid, "delivered metadata changed");
+        let mut object = self.objects.body(&row.key, &row.nuid).await?;
         let (size, digest, _) = hash_body(&mut object, |_| async { Ok(()) }).await?;
         ensure!(
             size == info.size as u64 && Some(digest.to_object_store_digest()) == info.digest,
@@ -629,11 +771,14 @@ impl Worker {
         .execute(&self.pool)
         .await?;
         self.step(Step::Recorded, key).await;
-        let chunks = match self.write_chunks(&committed, &nuid).await {
+        let chunks = match self.write_chunks(&committed, &nuid, clock).await {
             Ok(chunks) => chunks,
             Err(error) => {
                 self.purge_chunks(&nuid).await?;
                 self.forget(&row).await?;
+                if error.is::<Withdrawn>() {
+                    return Ok(false);
+                }
                 return Err(error);
             }
         };
@@ -675,7 +820,7 @@ impl Worker {
             metadata,
             headers: None,
             options: Some(ObjectOptions {
-                max_chunk_size: Some(CHUNK),
+                max_chunk_size: Some(CHUNK_SIZE),
                 link: None,
             }),
             bucket: BUCKET.to_owned(),
@@ -686,7 +831,7 @@ impl Worker {
             digest: committed.digest.clone(),
             deleted: false,
         };
-        match self.publish(&info).await {
+        match self.objects.publish(&info).await {
             Ok(()) => {
                 sqlx::query(
                     "UPDATE deployment_artifacts SET state = 'ready', updated_at = ? \
@@ -723,9 +868,7 @@ impl Worker {
     /// The committed ObjectInfo, when at least one of the plans' artifacts is
     /// admissible against it.
     async fn admitted(&self, key: &str, artifacts: &[PlanArtifact]) -> Result<ObjectInfo> {
-        let committed = read_object_info(&self.js, key)
-            .await
-            .map_err(|(_, e)| anyhow!(e))?;
+        let committed = self.objects.committed_info(key).await?;
         let mut refusal = None;
         for artifact in artifacts {
             match admit_plan_artifact(artifact, committed.as_ref()) {
@@ -739,29 +882,37 @@ impl Worker {
         ))
     }
 
-    async fn write_chunks(&self, committed: &ObjectInfo, nuid: &str) -> Result<usize> {
-        let source = self.js.get_object_store(OBJECT_APP_PACKAGES).await?;
-        let mut object = timed("committed artifact read", source.get(&committed.name)).await?;
-        ensure!(
-            object.info().nuid == committed.nuid,
-            "committed artifact changed"
-        );
-        let subject = chunk_subject(nuid);
+    /// Whether an approved, unexpired plan still binds `committed`.
+    async fn still_bound(&self, committed: &ObjectInfo, now: i64) -> Result<bool> {
+        let mut conn = self.pool.acquire().await?;
+        Ok(approved_artifacts_on(&mut conn, ROLES, now)
+            .await
+            .map_err(plans_error)?
+            .iter()
+            .any(|a| admit_plan_artifact(a, Some(committed)).is_ok()))
+    }
+
+    /// Write the committed bytes as chunks of `nuid`, failing with
+    /// [`Withdrawn`] when a periodic re-check finds no plan binding them.
+    async fn write_chunks(
+        &self,
+        committed: &ObjectInfo,
+        nuid: &str,
+        clock: &impl Fn() -> i64,
+    ) -> Result<usize> {
+        let mut object = self
+            .objects
+            .committed_body(&committed.name, &committed.nuid)
+            .await?;
+        let mut written = 0usize;
         let (size, digest, chunks) = hash_body(&mut object, |chunk| {
-            let subject = subject.clone();
+            written += 1;
+            let recheck = written.is_multiple_of(RECHECK_CHUNKS);
             async move {
-                // A broker-side size rejection (discard-new) is the last
-                // defence behind the ledger's bound and lands here too.
-                let ack = timed(
-                    "deployment artifact chunk publish",
-                    self.js.publish(subject, chunk.into()),
-                )
-                .await?;
-                timed(
-                    "deployment artifact chunk acknowledgement",
-                    ack.into_future(),
-                )
-                .await?;
+                self.objects.write_chunk(nuid, chunk).await?;
+                if recheck && !self.still_bound(committed, clock()).await? {
+                    return Err(Withdrawn.into());
+                }
                 Ok(())
             }
         })
@@ -773,37 +924,9 @@ impl Worker {
         );
         Ok(chunks)
     }
-
-    async fn publish(&self, info: &ObjectInfo) -> Result<(), Cas> {
-        use std::error::Error as _;
-
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
-        let payload = serde_json::to_vec(info).map_err(|_| Cas::Uncertain)?;
-        let ack = tokio::time::timeout(
-            OP_TIMEOUT,
-            self.js
-                .publish_with_headers(meta_subject(&info.name), headers, payload.into()),
-        )
-        .await
-        .map_err(|_| Cas::Uncertain)?
-        .map_err(|_| Cas::Uncertain)?;
-        match tokio::time::timeout(OP_TIMEOUT, ack).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(error))
-                if error
-                    .source()
-                    .and_then(|s| s.downcast_ref::<jetstream::Error>())
-                    .is_some_and(|e| e.error_code() == ErrorCode::STREAM_WRONG_LAST_SEQUENCE) =>
-            {
-                Err(Cas::Exists)
-            }
-            _ => Err(Cas::Uncertain),
-        }
-    }
 }
 
-/// Stream `reader` in `CHUNK`-sized pieces through `each`, hashing as it
+/// Stream `reader` in `CHUNK_SIZE` pieces through `each`, hashing as it
 /// goes. Every read is bounded so a missing chunk cannot stall forever.
 async fn hash_body<F, Fut>(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
@@ -816,9 +939,9 @@ where
     let mut hash = Sha256::new();
     let (mut size, mut chunks) = (0u64, 0usize);
     loop {
-        let mut buf = vec![0; CHUNK];
+        let mut buf = vec![0; CHUNK_SIZE];
         let mut filled = 0;
-        while filled < CHUNK {
+        while filled < CHUNK_SIZE {
             let n = tokio::time::timeout(Duration::from_secs(30), reader.read(&mut buf[filled..]))
                 .await
                 .map_err(|_| anyhow!("artifact chunk read timed out"))??;

@@ -175,6 +175,12 @@ run "$ddisable"; rc=$?
 [ "$rc" -eq 0 ] && cmp -s "$usersf" "$tmp/trust-only.conf" && [ "$(cat "$aclf")" = enabled ] && [ "$(cat "$daclf")" = disabled ]; check "delivery ACL: disable leaves the publisher trust choice alone" $?
 run "$disable" "$denable"; rc=$?
 [ "$rc" -eq 0 ] && cmp -s "$usersf" "$tmp/delivery.conf"; check "delivery ACL: re-enable alone" $?
+# Independence, the other direction: the publisher trust knob changes only
+# its own two lines and its own record.
+run "$enable"; rc=$?
+[ "$rc" -eq 0 ] && cmp -s "$usersf" "$tmp/both.conf" && [ "$(cat "$daclf")" = enabled ]; check "independence: enabling publisher trust keeps the delivery grant" $?
+run "$disable"; rc=$?
+[ "$rc" -eq 0 ] && cmp -s "$usersf" "$tmp/delivery.conf" && [ "$(cat "$daclf")" = enabled ] && [ "$(cat "$aclf")" = disabled ]; check "independence: disabling publisher trust keeps the delivery grant" $?
 run "$ddisable" INTERRUPT_AFTER_USERS_CONFIG=1; rc=$?
 [ "$rc" -eq 73 ] && cmp -s "$usersf" "$bundled"; check "delivery ACL: interrupt after installing the disabled users config" $?
 run; rc=$?

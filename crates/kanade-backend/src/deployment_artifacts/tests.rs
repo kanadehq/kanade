@@ -1,6 +1,7 @@
 //! Real broker and SQLite: the worker is driven through the production
 //! approval, revocation and expiry paths, with interruptions injected
-//! between its steps.
+//! between its steps. `fake` runs the same reconciliation over an in-memory
+//! store, so it needs no broker and injects broker faults.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -16,6 +17,8 @@ use super::*;
 use crate::api::app_artifacts::signed_plan_fixture;
 use crate::api::deploy_plans::{self, ApprovePlan, ArtifactCatalog, CreatePlan, test_support::NOW};
 use crate::api::test_broker::TestBroker;
+
+mod fake;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -35,15 +38,7 @@ impl Fx {
         kanade_shared::bootstrap::ensure_jetstream_resources(&js)
             .await
             .unwrap();
-        let db = tempfile::tempdir().unwrap();
-        let path = db.path().join("kanade.db");
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(crate::shutdown::sqlite_options(path.to_str().unwrap()).unwrap())
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        deploy_plans::test_support::seed_agents(&pool).await;
+        let (pool, db) = ledger_pool().await;
         Self {
             _broker: broker,
             nats,
@@ -85,25 +80,8 @@ impl Fx {
     }
 
     async fn approve(&self, plan_id: &str, artifact: &PlanArtifact, expires_at: i64) {
-        let req = plan_request(plan_id, artifact, NOW, expires_at);
         let catalog = ArtifactCatalog::Store(Box::new(self.js.clone()));
-        let view = deploy_plans::create_plan_with_clock(&self.pool, &catalog, "op", &req, || NOW)
-            .await
-            .unwrap();
-        let approve = ApprovePlan {
-            plan_digest: req.plan_digest,
-            revision: view.revision,
-        };
-        deploy_plans::approve_plan_with_clock(
-            &self.pool,
-            &catalog,
-            plan_id,
-            "op",
-            &approve,
-            || NOW,
-        )
-        .await
-        .unwrap();
+        approve(&self.pool, &catalog, plan_id, artifact, expires_at).await;
     }
 
     async fn revoke(&self, plan_id: &str) {
@@ -163,6 +141,42 @@ impl Fx {
             .unwrap();
         stream.info().await.unwrap().state.messages
     }
+}
+
+/// The production migrations on a file database, so a hook can write while
+/// the worker holds a transaction.
+async fn ledger_pool() -> (SqlitePool, tempfile::TempDir) {
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("kanade.db");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(crate::shutdown::sqlite_options(path.to_str().unwrap()).unwrap())
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    deploy_plans::test_support::seed_agents(&pool).await;
+    (pool, db)
+}
+
+/// Create and approve a plan through the production plan API.
+async fn approve(
+    pool: &SqlitePool,
+    catalog: &ArtifactCatalog,
+    plan_id: &str,
+    artifact: &PlanArtifact,
+    expires_at: i64,
+) {
+    let req = plan_request(plan_id, artifact, NOW, expires_at);
+    let view = deploy_plans::create_plan_with_clock(pool, catalog, "op", &req, || NOW)
+        .await
+        .unwrap();
+    let approve = ApprovePlan {
+        plan_digest: req.plan_digest,
+        revision: view.revision,
+    };
+    deploy_plans::approve_plan_with_clock(pool, catalog, plan_id, "op", &approve, || NOW)
+        .await
+        .unwrap();
 }
 
 fn key(artifact: &PlanArtifact) -> String {
@@ -245,7 +259,7 @@ fn crash_at(
     (hook, reached)
 }
 
-async fn crash(worker: Worker, clock: impl Fn() -> i64, reached: Arc<Notify>) {
+async fn crash<O: Objects>(worker: Worker<O>, clock: impl Fn() -> i64, reached: Arc<Notify>) {
     tokio::select! {
         result = worker.reconcile(clock) => panic!("pass finished before the crash point: {result:?}"),
         () = reached.notified() => {}
@@ -638,7 +652,7 @@ async fn tampered_missing_and_unrecorded_objects_are_replaced_or_removed() {
         .filter(chunk_subject(&info.nuid))
         .await
         .unwrap();
-    for chunk in tampered.chunks(CHUNK) {
+    for chunk in tampered.chunks(CHUNK_SIZE) {
         fx.js
             .publish(chunk_subject(&info.nuid), chunk.to_vec().into())
             .await

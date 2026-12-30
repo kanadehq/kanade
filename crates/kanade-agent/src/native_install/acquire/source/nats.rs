@@ -17,7 +17,7 @@ use std::task::{Context, Poll, ready};
 use async_nats::{Client, Message};
 use kanade_shared::artifact::ArtifactIdentity;
 use kanade_shared::deployment_artifacts::{
-    DeliveredRecord, ReadError, delivered, read_chunk, read_info,
+    CHUNK_SIZE, DeliveredRecord, ReadError, delivered, read_chunk, read_info,
 };
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -148,7 +148,10 @@ impl AsyncRead for Chunks {
             let result = ready!(pending.as_mut().poll(cx));
             this.pending = None;
             match result {
-                Ok(Some((seq, message))) if !message.payload.is_empty() => {
+                // No chunk may exceed the size every chunk is written with.
+                Ok(Some((seq, message)))
+                    if !message.payload.is_empty() && message.payload.len() <= CHUNK_SIZE =>
+                {
                     this.bytes += message.payload.len() as u64;
                     if this.bytes > this.pinned.size {
                         return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));

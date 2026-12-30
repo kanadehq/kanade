@@ -152,6 +152,24 @@ if ($env:OS -eq 'Windows_NT') {
         Check 'delivery ACL: cannot be requested without an auth mode' (Throws {
             Resolve-NatsTrustAcl -Requested enabled -InstalledUsers $installed -Name $DeliveryValue
         })
+        # Independence, both directions: each opt-in changes only its own
+        # lines and its own record, and neither's grants count as the other's.
+        $trustOnly = $users.Replace($TrustMarker, '')
+        Check 'independence: publisher trust alone leaves the delivery grant commented' (
+            (Format-NatsUsersConf -Template $template -Hashes $hashes -PublisherTrustEnabled) -ceq $trustOnly)
+        $trustInstalled = Join-Path $tmp 'trust-only-users.conf'
+        [System.IO.File]::WriteAllText($trustInstalled, $trustOnly)
+        Check 'independence: installed publisher trust grants are not an unrecorded delivery grant' (
+            (Resolve-NatsTrustAcl -InstalledUsers $trustInstalled -Users -Name $DeliveryValue) -eq 'disabled')
+        Check 'independence: an installed delivery grant is not an unrecorded publisher trust grant' (
+            (Resolve-NatsTrustAcl -InstalledUsers $installed -Users) -eq 'disabled')
+        Set-NatsTrustAclRecord $root $record 'enabled'
+        Check 'independence: changing the trust record leaves the delivery record' (
+            (Get-NatsTrustAclRecord $root $record $DeliveryValue) -eq 'enabled')
+        Set-NatsTrustAclRecord $root $record 'disabled' $DeliveryValue
+        Check 'independence: changing the delivery record leaves the trust record' (
+            (Get-NatsTrustAclRecord $root $record) -eq 'enabled')
+        Set-NatsTrustAclRecord $root $record 'disabled'
         $key = $root.OpenSubKey($record, $true)
         try { $key.DeleteValue($DeliveryValue) } finally { $key.Dispose() }
         if ($natsServer) {
@@ -223,6 +241,20 @@ if ($env:OS -eq 'Windows_NT') {
                     $failure -eq 'injected broker start failure' -and [System.IO.File]::ReadAllText($usersPath) -ceq $users)
                 Install-TestNats -NoStart
                 Check 'delivery ACL: redeploy after a failed disable must not restore the grant' (
+                    [System.IO.File]::ReadAllText($usersPath) -ceq $users)
+                # Independence through the installer, in both directions.
+                Install-TestNats -PublisherTrustSync enabled -DeploymentArtifacts enabled -NoStart
+                Check 'independence: the installer renders both opt-ins together' (
+                    [System.IO.File]::ReadAllText($usersPath) -ceq $both)
+                Install-TestNats -PublisherTrustSync disabled -NoStart
+                Check 'independence: disabling publisher trust in the installer keeps the delivery grant' (
+                    [System.IO.File]::ReadAllText($usersPath) -ceq $users.Replace($DeliveryMarker, ''))
+                Install-TestNats -PublisherTrustSync enabled -NoStart
+                Install-TestNats -DeploymentArtifacts disabled -NoStart
+                Check 'independence: disabling delivery in the installer keeps the publisher trust grants' (
+                    [System.IO.File]::ReadAllText($usersPath) -ceq $trustOnly)
+                Install-TestNats -PublisherTrustSync disabled -NoStart
+                Check 'independence: both disabled in the installer renders the default users ACL' (
                     [System.IO.File]::ReadAllText($usersPath) -ceq $users)
             }
         }
