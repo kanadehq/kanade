@@ -258,7 +258,7 @@ jobs:
           for i in $(seq 1 "$CONFORMANCE_REPEAT"); do
             echo "::group::conformance run $i of $CONFORMANCE_REPEAT"
             start=$SECONDS
-            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture --skip gate3::delivery_canary
+            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture --skip gate3::
             rc=$?
             secs=$((SECONDS - start))
             echo "::endgroup::"

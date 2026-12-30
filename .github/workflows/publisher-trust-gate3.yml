@@ -18,6 +18,8 @@ on:
       - 'crates/kanade-backend/src/publisher_trust_mirror.rs'
       - 'crates/kanade-shared/src/publisher_trust*.rs'
       - 'crates/kanade-shared/src/publisher_trust/**'
+      - 'crates/kanade-shared/src/package_admission.rs'
+      - 'crates/kanade-shared/tests/common/package_admission_fixture.rs'
       - 'deploy/test-nats-auth-mode.sh'
       - 'deploy/linux/setup.sh'
       - 'configs/nats-server.users.conf'
@@ -61,6 +63,8 @@ jobs:
           echo "GATE3_WORK_PARENT=$RUNNER_TEMP/publisher-trust-gate3" >> "$GITHUB_ENV"
       - name: Test Gate 3 failure diagnostics and non-disclosure
         run: python3 -m unittest discover -s scripts/ci -p test_magi_e2e.py -k gate3
+      - name: Test Gate 4 evidence validation
+        run: python3 -m unittest discover -s scripts/ci -p test_magi_e2e.py -k gate4
       - name: Verify forced cleanup of a detached process
         run: |
           set -euo pipefail
@@ -91,7 +95,24 @@ jobs:
           fi
           bash scripts/ci/publisher-trust-gate3-scope.sh enter "$GATE3_CGROUP" \
             python3 scripts/ci/magi-e2e.py --publisher-trust-gate3 "$evidence/report.json"
+      - name: Run Gate 4 publisher rotation with the pinned users broker
+        id: rotation
+        run: |
+          if ! evidence=$(mktemp -d "$RUNNER_TEMP/publisher-trust-gate4.XXXXXX" 2>/dev/null); then
+            echo 'Gate 4 failed: stage=write_report reason=operation_failed' >&2
+            exit 1
+          fi
+          status=0
+          bash scripts/ci/publisher-trust-gate3-scope.sh enter "${GATE3_CGROUP}-rotation" \
+            python3 scripts/ci/magi-e2e.py --publisher-trust-gate4 "$evidence/report.json" || status=$?
+          if [[ -f "$evidence/report.json" ]] &&
+             ! printf 'evidence=%s/report.json\n' "$evidence" 2>/dev/null >> "$GITHUB_OUTPUT"; then
+            echo 'Gate 4 failed: stage=write_report reason=operation_failed' >&2
+            exit 1
+          fi
+          exit "$status"
       - name: Remove disposable state
+        id: cleanup
         if: always()
         run: |
           set -euo pipefail
@@ -99,6 +120,10 @@ jobs:
           for scope in "$GATE3_CGROUP" "${GATE3_CGROUP}-probe"; do
             bash scripts/ci/publisher-trust-gate3-scope.sh cleanup "$scope" || status=1
           done
+          if ! bash scripts/ci/publisher-trust-gate3-scope.sh cleanup "${GATE3_CGROUP}-rotation" >/dev/null 2>&1; then
+            echo 'Gate 4 failed: stage=cleanup reason=cleanup_failed' >&2
+            status=1
+          fi
           test "$status" -eq 0
           rm -rf -- "$RUNNER_TEMP/publisher-trust-gate3"
       - name: Upload only sanitized evidence
@@ -107,6 +132,14 @@ jobs:
         with:
           name: publisher-trust-gate3-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
           path: ${{ steps.canary.outputs.evidence }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload sanitized Gate 4 evidence
+        if: always() && steps.cleanup.outcome == 'success' && steps.rotation.outputs.evidence != '' && (steps.rotation.outcome == 'success' || steps.rotation.outcome == 'failure')
+        uses: actions/upload-artifact@v7
+        with:
+          name: publisher-trust-gate4-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.rotation.outputs.evidence }}
           if-no-files-found: error
           retention-days: 14
 
@@ -141,6 +174,8 @@ jobs:
           echo "GATE3_WORK_PARENT=$work" >> "$GITHUB_ENV"
       - name: Test Gate 3 diagnostics and bounded process-group cleanup
         run: python3 -m unittest discover -s scripts/ci -p test_magi_e2e.py -k gate3
+      - name: Test Gate 4 evidence validation
+        run: python3 -m unittest discover -s scripts/ci -p test_magi_e2e.py -k gate4
       - name: Run Gate 3 with the pinned users broker
         id: canary
         run: |
@@ -150,15 +185,41 @@ jobs:
             exit 1
           fi
           python3 scripts/ci/magi-e2e.py --publisher-trust-gate3 "$evidence/report.json"
+      - name: Run Gate 4 publisher rotation with the pinned users broker
+        id: rotation
+        run: |
+          if ! { work=$(umask 077; mktemp -d /private/tmp/k-g3.XXXXXX) &&
+                 printf 'GATE4_WORK_PARENT=%s\n' "$work" >> "$GITHUB_ENV"; } 2>/dev/null; then
+            echo 'Gate 4 failed: stage=prepare_workspace reason=operation_failed' >&2
+            exit 1
+          fi
+          if ! { evidence=$(mktemp -d "$RUNNER_TEMP/publisher-trust-gate4.XXXXXX") &&
+                 printf 'evidence=%s/report.json\n' "$evidence" >> "$GITHUB_OUTPUT"; } 2>/dev/null; then
+            echo 'Gate 4 failed: stage=write_report reason=operation_failed' >&2
+            exit 1
+          fi
+          GATE3_WORK_PARENT="$work" python3 scripts/ci/magi-e2e.py --publisher-trust-gate4 "$evidence/report.json"
       - name: Remove disposable state
         id: cleanup
         if: always() && env.GATE3_WORK_PARENT != ''
         run: python3 scripts/ci/magi-e2e.py --publisher-trust-gate3-cleanup
+      - name: Remove disposable Gate 4 state
+        id: cleanup_rotation
+        if: always() && env.GATE4_WORK_PARENT != ''
+        run: GATE3_WORK_PARENT="$GATE4_WORK_PARENT" python3 scripts/ci/magi-e2e.py --publisher-trust-gate3-cleanup
       - name: Upload only sanitized evidence
         if: always() && steps.cleanup.outcome == 'success' && steps.canary.outputs.evidence != '' && (steps.canary.outcome == 'success' || steps.canary.outcome == 'failure')
         uses: actions/upload-artifact@v7
         with:
           name: publisher-trust-gate3-macos-arm64-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
           path: ${{ steps.canary.outputs.evidence }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload sanitized Gate 4 evidence
+        if: always() && steps.cleanup_rotation.outcome == 'success' && steps.rotation.outputs.evidence != '' && (steps.rotation.outcome == 'success' || steps.rotation.outcome == 'failure')
+        uses: actions/upload-artifact@v7
+        with:
+          name: publisher-trust-gate4-macos-arm64-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.rotation.outputs.evidence }}
           if-no-files-found: error
           retention-days: 14

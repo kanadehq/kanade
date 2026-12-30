@@ -1,6 +1,7 @@
 """外部サービスなしで空振り検出を検証する。"""
 
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 import errno
 import importlib.util
 import io
@@ -210,6 +211,104 @@ class Gate3DiagnosticsTests(unittest.TestCase):
             with self.assertRaises(e2e.Gate3Failure) as rejected:
                 e2e.run_publisher_trust_gate3({})
         self.assertIs(rejected.exception.reason, e2e.Gate3Reason.UNSUPPORTED_HOST)
+
+
+class Gate4EvidenceTests(unittest.TestCase):
+    @staticmethod
+    def rows():
+        def state(sequence):
+            return {"root_id": "ed25519:" + "a" * 64, "trust_set": "gate3-fixture",
+                    "sequence": sequence, "revision": sequence + 10,
+                    "canonical_digest": str(sequence) * 64}
+
+        overlap, revoked = state(2), state(3)
+        both = {"old": "accepted", "new": "accepted"}
+        cutover = {"old": "revoked", "new": "accepted"}
+        offline = dict(cutover, offline_sync="broker_unreachable")
+        details = [
+            {"state": overlap, "hosts": {"a": dict(both, readback_ms=120_000),
+                                         "b": dict(both, readback_ms=0)}},
+            {"state": revoked, "updated_hosts": 1,
+             "hosts": {"a": dict(cutover, status="updated", readback_ms=1),
+                       "b": dict(both, status="not_yet_updated", retained=dict(overlap))},
+             "notice": "Revocation is not immediate for a disconnected host."},
+            {"state": dict(revoked), "updated_hosts": 2, "hosts": {"b": dict(cutover, readback_ms=120_000)}},
+            {"retained": dict(revoked), "hosts": {"a": dict(offline), "b": dict(offline)}},
+            {"candidate": state(4), "retained": dict(revoked), "hosts": {"a": "conflict", "b": "conflict"}},
+            {"candidate": state(5), "retained": dict(revoked), "hosts": {"a": "conflict", "b": "conflict"}},
+        ]
+        return [{"case": case, "passed": True, "details": row}
+                for case, row in zip(e2e.GATE4_CASES, details)]
+
+    def test_gate4_evidence_rejects_incomplete_out_of_order_or_unsubstantiated_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.jsonl"
+            valid = self.rows()
+
+            def verify(rows, expected, prefix_length):
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                accepted = []
+                self.assertIs(e2e.gate4_cases(path, accepted), expected)
+                self.assertEqual(accepted, valid[:prefix_length])
+
+            verify(valid, True, 6)
+            verify(valid[:-1], False, 5)
+            verify(valid + valid[:1], False, 6)
+            verify([valid[1], valid[0], *valid[2:]], False, 0)
+            missing_attempt = deepcopy(valid)
+            del missing_attempt[3]["details"]["hosts"]["b"]["offline_sync"]
+            verify(missing_attempt, False, 3)
+            for index, keys, value in (
+                (0, ("hosts", "b", "readback_ms"), 120_001),
+                (1, ("updated_hosts",), 2),
+                (1, ("updated_hosts",), True),
+                (1, ("hosts", "b", "status"), "updated"),
+                (1, ("hosts", "b", "retained", "sequence"), 3),
+                (1, ("state", "root_id"), "ed25519:" + "b" * 64),
+                (2, ("hosts", "b", "readback_ms"), 120_001),
+                (2, ("state", "revision"), 13.0),
+                (3, ("hosts", "b", "old"), "accepted"),
+                (3, ("hosts", "a", "offline_sync"), "worker_started"),
+                (4, ("candidate", "sequence"), 3),
+                (5, ("candidate", "revision"), 14),
+                (5, ("retained", "canonical_digest"), "5" * 64),
+            ):
+                with self.subTest(case=valid[index]["case"], keys=keys, value=value):
+                    rows = deepcopy(valid)
+                    target = rows[index]["details"]
+                    for key in keys[:-1]:
+                        target = target[key]
+                    target[keys[-1]] = value
+                    verify(rows, False, index)
+
+    def test_gate4_invalid_row_is_not_published_in_report_or_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path, report, summary = (root / name for name in ("cases", "report", "summary"))
+            rows = self.rows()
+            secret = "unallowlisted test payload"
+            rows[1]["details"]["hosts"]["b"]["extra"] = secret
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+            def run(record, *, rotation):
+                self.assertTrue(rotation)
+                record["stage"] = "canary"
+                if not e2e.gate4_cases(path, record["cases"]):
+                    raise e2e.Gate3Failure(e2e.Gate3Reason.INVALID_EVIDENCE)
+
+            stderr = io.StringIO()
+            with patch.object(e2e, "run_publisher_trust_gate3", side_effect=run), \
+                    patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)), redirect_stderr(stderr):
+                self.assertEqual(e2e.publisher_trust_gate4(report), 1)
+            raw = report.read_text(encoding="utf-8")
+            observed = json.loads(raw)
+            self.assertFalse(observed["passed"])
+            self.assertEqual(observed["cases"], rows[:1])
+            self.assertEqual(observed["next_case"], "revocation_with_offline_host")
+            self.assertEqual(stderr.getvalue(), "Gate 4 failed: stage=canary reason=invalid_evidence "
+                             "next_case=revocation_with_offline_host\n")
+            for text in (raw, summary.read_text(encoding="utf-8"), stderr.getvalue()):
+                self.assertNotIn(secret, text)
 
 
 GROUP_WORKER = """

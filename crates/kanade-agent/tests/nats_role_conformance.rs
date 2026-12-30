@@ -14,7 +14,7 @@
 //!
 //! ```text
 //! cargo build -p kanade-backend -p kanade-agent -p kanade
-//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3::delivery_canary
+//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3::
 //! ```
 //!
 //! Locally it skips cleanly when `nats-server` or a binary is absent. Under CI

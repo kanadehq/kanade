@@ -207,6 +207,12 @@ pub fn admit_package(
 }
 
 #[cfg(test)]
+#[path = "../tests/common/package_admission_fixture.rs"]
+mod admission_fixture;
+#[cfg(test)]
+use crate as shared;
+
+#[cfg(test)]
 mod tests {
     #[cfg(unix)]
     use std::sync::Arc;
@@ -215,9 +221,11 @@ mod tests {
     #[cfg(unix)]
     use std::time::Duration;
 
+    #[cfg(unix)]
+    use super::admission_fixture::admit;
+    use super::admission_fixture::{BYTES, identity, manifest, policy};
     use super::*;
-    use crate::artifact::{ArtifactRole, DistroAbi, PackageFormat};
-    use crate::package_manifest::{PublisherSigningKey, sign_manifest};
+    use crate::package_manifest::PublisherSigningKey;
     #[cfg(unix)]
     use crate::publisher_trust::{
         PublisherEntry, TrustRoot, TrustStateClaims, WallClock, sign_trust_state,
@@ -227,7 +235,6 @@ mod tests {
     const T0: u64 = 1_800_000_000;
     #[cfg(unix)]
     const DAY: u64 = 86_400;
-    const BYTES: &[u8] = b"package bytes";
 
     #[cfg(unix)]
     struct Clock(AtomicU64);
@@ -245,40 +252,6 @@ mod tests {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).unwrap();
         PublisherSigningKey::from_seed(seed)
-    }
-
-    fn identity(version: &str) -> ArtifactIdentity {
-        ArtifactIdentity::new(
-            ArtifactRole::Cli,
-            version.parse().unwrap(),
-            TargetOs::Macos,
-            TargetArch::Aarch64,
-            DistroAbi::Darwin,
-            PackageFormat::TarGz,
-        )
-        .unwrap()
-    }
-
-    fn policy(os_version: &str, caps: &[&str]) -> CompatibilityPolicy {
-        CompatibilityPolicy::new(
-            TargetOs::Macos,
-            TargetArch::Aarch64,
-            os_version.into(),
-            caps.iter().map(|s| (*s).to_owned()).collect(),
-        )
-        .unwrap()
-    }
-
-    fn manifest(k: &PublisherSigningKey, id: ArtifactIdentity, bytes: &[u8]) -> Vec<u8> {
-        let claims = ManifestClaims::new(
-            id,
-            "com.kanade.cli".into(),
-            "14.0".into(),
-            vec!["a_cap".into()],
-            ArtifactIntegrity::of(bytes),
-        )
-        .unwrap();
-        sign_manifest(claims, k).to_canonical_bytes()
     }
 
     #[cfg(unix)]
@@ -339,17 +312,7 @@ mod tests {
             id: &ArtifactIdentity,
             pol: &CompatibilityPolicy,
         ) -> Result<AdmittedPackage, AdmissionError> {
-            admit_package(
-                &self.store,
-                &AdmissionRequest {
-                    manifest_bytes: manifest,
-                    artifact_bytes: artifact,
-                    expected_identity: id,
-                    expected_integrity: &ArtifactIntegrity::of(BYTES),
-                    expected_package_id: "com.kanade.cli",
-                    policy: pol,
-                },
-            )
+            admit(&self.store, manifest, artifact, id, pol)
         }
     }
 

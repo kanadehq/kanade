@@ -5,13 +5,24 @@ set -euo pipefail
 mode=$1
 scope=$2
 shift 2
-[[ "$scope" =~ ^/sys/fs/cgroup/kanade-gate3-[0-9]+-[0-9]+(-probe)?$ ]]
+[[ "$scope" =~ ^/sys/fs/cgroup/kanade-gate3-[0-9]+-[0-9]+(-probe|-rotation)?$ ]]
+
+enter_scope() {
+  sudo mkdir -- "$scope" &&
+    test -f "$scope/cgroup.kill" &&
+    sudo tee "$scope/cgroup.procs" <<< "$$" >/dev/null
+}
 
 case "$mode" in
   enter)
-    sudo mkdir -- "$scope"
-    test -f "$scope/cgroup.kill"
-    sudo tee "$scope/cgroup.procs" <<< "$$" >/dev/null
+    if [[ "$scope" == *-rotation ]]; then
+      if ! enter_scope >/dev/null 2>&1; then
+        echo 'Gate 4 failed: stage=prepare_workspace reason=supervision_unavailable' >&2
+        exit 1
+      fi
+    else
+      enter_scope
+    fi
     exec "$@"
     ;;
   cleanup)

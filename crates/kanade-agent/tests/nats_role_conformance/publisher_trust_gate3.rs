@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 
+#[path = "publisher_trust_gate4.rs"]
+mod gate4;
+
 const SET: &str = "gate3-fixture";
 const WINDOW: Duration = Duration::from_secs(120);
 const MIRROR: &str = "publisher trust broker current verified";
@@ -62,7 +65,11 @@ impl State {
 }
 
 fn evidence(case: &str, details: Value) {
-    let path = std::env::var_os("KANADE_GATE3_CASES").expect("run through magi-e2e.py");
+    write_evidence("KANADE_GATE3_CASES", case, details);
+}
+
+fn write_evidence(output: &str, case: &str, details: Value) {
+    let path = std::env::var_os(output).expect("run through magi-e2e.py");
     let mut out = std::fs::OpenOptions::new().append(true).open(path).unwrap();
     writeln!(
         out,
@@ -132,6 +139,7 @@ async fn wait_log(
     fields: &[String],
 ) -> Instant {
     poll(fleet, deadline, message, || async {
+        assert!(proc.alive(), "log source exited during {message}");
         proc.sentinel
             .tail()
             .lines()
@@ -405,13 +413,7 @@ fn exercise_protected_store(path: &Path, baseline: &State) {
     }
 }
 
-#[tokio::test]
-#[ignore = "use magi-e2e.py --publisher-trust-gate3"]
-async fn delivery_canary() {
-    assert!(
-        std::env::var_os("KANADE_GATE3_CASES").is_some(),
-        "use the Gate 3 runner"
-    );
+async fn start_trust_broker() -> (Broker, RoleClient) {
     assert!(prerequisites());
     let fixtures =
         PathBuf::from(std::env::var_os("KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES").unwrap());
@@ -424,6 +426,34 @@ async fn delivery_canary() {
         .unwrap();
     assert!(current.is_none());
     assert_eq!((info.state.messages, info.state.last_sequence), (0, 0));
+    (broker, admin)
+}
+
+async fn initialize(fleet: &Fleet, config: &str, admin: &RoleClient, baseline: &State) {
+    let mut init = fleet.backend_command(config);
+    let result = trust_command(init.arg("publisher-trust-init")).await;
+    assert!(
+        result.status.success() && stdout_of(&result).contains("Verified current:"),
+        "explicit initialization failed"
+    );
+    broker_has(&admin.client, 1, &baseline.bytes).await;
+}
+
+async fn trust_command(command: &mut Command) -> std::process::Output {
+    tokio::time::timeout(OPERATION.bound(), command.kill_on_drop(true).output())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "use magi-e2e.py --publisher-trust-gate3"]
+async fn delivery_canary() {
+    assert!(
+        std::env::var_os("KANADE_GATE3_CASES").is_some(),
+        "use the Gate 3 runner"
+    );
+    let (broker, admin) = start_trust_broker().await;
     let proxy = Proxy::start(broker.port).await;
     let agent_url = format!("nats://127.0.0.1:{}", proxy.port);
     let mut fleet = Fleet::with_broker(broker, false, None).with_pc_id("trust-host");
@@ -461,19 +491,7 @@ async fn delivery_canary() {
     exercise_protected_store(&source, &baseline);
     let pin = file_stamp(&saved.join("root.json"));
     let state_file = saved.join("state.json");
-    let mut init = fleet.backend_command(&config);
-    let result = tokio::time::timeout(
-        OPERATION.bound(),
-        init.arg("publisher-trust-init").kill_on_drop(true).output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        result.status.success() && stdout_of(&result).contains("Verified current:"),
-        "explicit initialization failed"
-    );
-    broker_has(&admin.client, 1, &baseline.bytes).await;
+    initialize(&fleet, &config, &admin, &baseline).await;
     evidence(
         "independent_baseline_and_explicit_init",
         baseline.identity(1),
