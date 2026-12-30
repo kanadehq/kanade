@@ -1257,6 +1257,29 @@ fn abandon_persist_retries_do_not_consume_recovery_attempts() {
 
 #[test]
 fn terminal_conflicts_block_updates_but_not_verified_noop() {
+    const CHILD: &str = "KANADE_TEST_LINUX_TERMINAL_CONFLICTS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // A sibling test's fork can retain the flock after NoOp until it execs.
+        // Run the fixtures alone so a zero-wait reacquisition still detects a real leak.
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_install::tests::linux::terminal_conflicts_block_updates_but_not_verified_noop",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated terminal conflict test did not pass: {}\n{stdout}\n{}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+
     for terminal in Terminal::ALL {
         let fx = Fx::new();
         let a = build(&fx, TARGETS[0], "1.0.0").build();
