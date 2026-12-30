@@ -1,5 +1,6 @@
 use super::*;
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::oneshot;
 
@@ -224,6 +225,70 @@ async fn retire_stream(
         "publisher trust stream was replaced; stop delivery, review broker state, and restart"
     );
     writer
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AdministrativeRecord {
+    trust_set: String,
+    max_sequence: u64,
+    max_issued_at: u64,
+    revoked: Vec<String>,
+}
+
+impl AdministrativeRecord {
+    fn save(&self, path: &Path) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        serde_json::to_writer(&file, self).unwrap();
+        file.sync_all().unwrap();
+        std::fs::File::open(path.parent().unwrap())
+            .unwrap()
+            .sync_all()
+            .unwrap();
+    }
+
+    fn reopen(path: &Path) -> Self {
+        serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path).unwrap()))
+            .unwrap()
+    }
+}
+
+async fn initialize_recorded_baseline(
+    fleet: &Fleet,
+    config: &str,
+    admin: &RoleClient,
+    record_path: &Path,
+    source: &Path,
+    root: &TrustRoot,
+    baseline: &State,
+) -> Result<(), &'static str> {
+    let record = AdministrativeRecord::reopen(record_path);
+    let snapshot = PublisherTrustStore::open_system(source)
+        .publication_snapshot()
+        .unwrap();
+    assert_eq!(snapshot.canonical_bytes, baseline.bytes);
+    let verified = verify_trust_state(&snapshot.canonical_bytes, root).unwrap();
+    let claims = verified.claims();
+    assert_eq!(claims.trust_set_id(), record.trust_set);
+    if claims.sequence() <= record.max_sequence {
+        return Err("sequence_not_above_floor");
+    }
+    if claims.issued_at() < record.max_issued_at {
+        return Err("issued_at_below_floor");
+    }
+    if record
+        .revoked
+        .iter()
+        .any(|key| claims.revoked().binary_search(key).is_err())
+    {
+        return Err("missing_observed_revocation");
+    }
+    initialize(fleet, config, admin, baseline).await;
+    Ok(())
 }
 
 async fn provision(dir: &Path, root_file: &Path, staged: &Path, state: &State) {
@@ -453,19 +518,28 @@ async fn root_switchover_canary() {
     let revocations: Vec<_> = revocations.into_iter().collect();
     assert_eq!((max_sequence, max_issued_at), (4, now - 15));
     assert_eq!(revocations, revoked_both);
+    let record_path = admin_dir.join("administrative-record.json");
+    AdministrativeRecord {
+        trust_set: SET.into(),
+        max_sequence,
+        max_issued_at,
+        revoked: revocations,
+    }
+    .save(&record_path);
+    let record = AdministrativeRecord::reopen(&record_path);
     let baseline = signed(
         &new_signer,
         &new_root,
-        max_sequence + 1,
-        max_issued_at,
-        revocations.clone(),
+        record.max_sequence + 1,
+        record.max_issued_at,
+        record.revoked.clone(),
     );
     let successor = signed(
         &new_signer,
         &new_root,
-        max_sequence + 2,
+        baseline.sequence + 1,
         now,
-        revocations.clone(),
+        record.revoked.clone(),
     );
     std::fs::write(&root_file, new_root.to_root_json()).unwrap();
     provision(&new_source, &root_file, &staged, &baseline).await;
@@ -504,7 +578,7 @@ async fn root_switchover_canary() {
     verify_current(&admin, receipt.epoch, &old_root, &old_next, 2).await;
     evidence(
         "stale_current_refused",
-        json!({"current": old_identity, "hosts": {"a": "root_mismatch", "b": "root_mismatch"}, "mirror": "root_mismatch"}),
+        json!({"current": old_identity, "hosts": {"a": "root_mismatch", "b": "root_mismatch"}, "mirror": "verification_failed"}),
     );
     for host in &mut hosts[..2] {
         host.proxy.disconnect(true);
@@ -557,7 +631,72 @@ async fn root_switchover_canary() {
         (pristine.state.messages, pristine.state.last_sequence),
         (0, 0)
     );
-    initialize(&fleet, &new_config, &admin, &baseline).await;
+    // Each signed candidate is suitable for local provisioning, but falls
+    // short of exactly one administrative constraint. No CLI initialization
+    // may run until the reopened record accepts the actual Backend snapshot.
+    let refused = [
+        (
+            "sequence_not_above_floor",
+            record.max_sequence,
+            record.max_issued_at,
+            record.revoked.as_slice(),
+        ),
+        (
+            "issued_at_below_floor",
+            baseline.sequence,
+            record.max_issued_at - 1,
+            record.revoked.as_slice(),
+        ),
+        (
+            "missing_observed_revocation",
+            baseline.sequence,
+            record.max_issued_at,
+            &record.revoked[1..],
+        ),
+    ];
+    let mut reasons = Vec::new();
+    for (index, (reason, sequence, issued_at, revoked)) in refused.into_iter().enumerate() {
+        let candidate = signed(
+            &new_signer,
+            &new_root,
+            sequence,
+            issued_at,
+            revoked.to_vec(),
+        );
+        let source = admin_dir.join(format!("insufficient-{index}"));
+        provision(&source, &root_file, &staged, &candidate).await;
+        let error = initialize_recorded_baseline(
+            &fleet,
+            &config(&source),
+            &admin,
+            &record_path,
+            &source,
+            &new_root,
+            &candidate,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, reason);
+        let (empty, current) = read_current(&admin.client, &mut new_epoch).await.unwrap();
+        assert!(current.is_none());
+        assert_eq!((empty.state.messages, empty.state.last_sequence), (0, 0));
+        reasons.push(error);
+    }
+    evidence(
+        "administrative_baseline_refused",
+        json!({"generation": 2, "messages": 0, "last_sequence": 0, "reasons": reasons}),
+    );
+    initialize_recorded_baseline(
+        &fleet,
+        &new_config,
+        &admin,
+        &record_path,
+        &new_source,
+        &new_root,
+        &baseline,
+    )
+    .await
+    .unwrap();
     verify_current(&admin, &mut new_epoch, &new_root, &baseline, 1).await;
     for dir in [&new_source, &hosts[0].store, &hosts[1].store] {
         baseline.readback(dir);
@@ -692,6 +831,7 @@ async fn root_switchover_canary() {
         )
         .await;
     }
+    let revocations = record.revoked;
     let old_signed = signed(&old_signer, &old_root, 7, now, revocations.clone());
     // Match the confirmed successor's issued_at and revocations so only the
     // lower sequence can account for the rollback rejection.

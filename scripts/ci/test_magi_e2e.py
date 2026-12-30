@@ -327,9 +327,12 @@ class Gate4SwitchoverEvidenceTests(unittest.TestCase):
             ("old_cas_unresolved", {"current": old, "decision": "blocked"}),
             ("old_writer_fenced", {"current": old, "decision": "broker_readback_after_fence"}),
             ("stale_current_refused", {"current": old, "hosts": {"a": "root_mismatch", "b": "root_mismatch"},
-                                       "mirror": "root_mismatch"}),
+                                       "mirror": "verification_failed"}),
             ("key_only_deletion_refused", {"generation": 1, "last_sequence": 2, "messages": 0,
                                            "mirror": "current_missing", "initialize": "not_pristine"}),
+            ("administrative_baseline_refused", {"generation": 2, "messages": 0, "last_sequence": 0,
+                                                 "reasons": ["sequence_not_above_floor", "issued_at_below_floor",
+                                                             "missing_observed_revocation"]}),
             ("new_generation_initialized", {"state": init, "prior_messages": 0, "prior_last_sequence": 0}),
             ("prepared_hosts_resumed", {"state": new, "hosts": {
                 "a": {"status": "switched", "readback_ms": 0},
@@ -358,34 +361,38 @@ class Gate4SwitchoverEvidenceTests(unittest.TestCase):
                 self.assertIs(e2e.gate4_switchover_cases(path, accepted), passed)
                 self.assertEqual(accepted, valid[:length])
 
-            verify(lines, True, 10)
-            verify(lines[:-1], False, 9)
-            verify(lines + lines[:1], False, 10)
+            verify(lines, True, 11)
+            verify(lines[:-1], False, 10)
+            verify(lines + lines[:1], False, 11)
             verify([lines[1], lines[0], *lines[2:]], False, 0)
             duplicate = list(lines)
-            duplicate[5] = duplicate[5].replace('"readback_ms": 0', '"readback_ms": -1, "readback_ms": 0')
-            verify(duplicate, False, 5)
+            duplicate[6] = duplicate[6].replace('"readback_ms": 0', '"readback_ms": -1, "readback_ms": 0')
+            verify(duplicate, False, 6)
             for index, keys, value in (
                 (0, ("current", "generation"), True),
                 (1, ("current", "revision"), 2.0),
                 (2, ("current", "canonical_digest"), "f" * 64),
+                (2, ("mirror",), "root_mismatch"),
+                (2, ("hosts", "a"), "verification_failed"),
                 (3, ("last_sequence",), 4),
                 (3, ("messages",), False),
-                (4, ("prior_last_sequence",), 1),
-                (4, ("state", "root_id"), "ed25519:" + "a" * 64),
-                (4, ("state", "canonical_digest"), "a" * 64),
-                (5, ("hosts", "a", "readback_ms"), True),
-                (5, ("hosts", "b", "readback_ms"), 120_001),
-                (5, ("hosts", "c", "retained", "revision"), 0),
-                (5, ("hosts", "c", "retained", "root_id"), "ed25519:" + "b" * 64),
-                (5, ("hosts", "c", "retained", "canonical_digest"), "c" * 64),
-                (6, ("hosts", "a", "revoked"), "accepted"),
-                (6, ("retained", "sequence"), 5),
-                (7, ("candidate", "root_id"), "ed25519:" + "b" * 64),
-                (8, ("candidate", "canonical_digest"), "b" * 64),
-                (9, ("candidate", "canonical_digest"), "1" * 64),
-                (9, ("candidate", "canonical_digest"), "e" * 64),
-                (9, ("hosts", "b"), "rollback"),
+                (4, ("last_sequence",), 1),
+                (4, ("reasons",), ["sequence_not_above_floor", "issued_at_below_floor"]),
+                (5, ("prior_last_sequence",), 1),
+                (5, ("state", "root_id"), "ed25519:" + "a" * 64),
+                (5, ("state", "canonical_digest"), "a" * 64),
+                (6, ("hosts", "a", "readback_ms"), True),
+                (6, ("hosts", "b", "readback_ms"), 120_001),
+                (6, ("hosts", "c", "retained", "revision"), 0),
+                (6, ("hosts", "c", "retained", "root_id"), "ed25519:" + "b" * 64),
+                (6, ("hosts", "c", "retained", "canonical_digest"), "c" * 64),
+                (7, ("hosts", "a", "revoked"), "accepted"),
+                (7, ("retained", "sequence"), 5),
+                (8, ("candidate", "root_id"), "ed25519:" + "b" * 64),
+                (9, ("candidate", "canonical_digest"), "b" * 64),
+                (10, ("candidate", "canonical_digest"), "1" * 64),
+                (10, ("candidate", "canonical_digest"), "e" * 64),
+                (10, ("hosts", "b"), "rollback"),
             ):
                 with self.subTest(case=valid[index]["case"], keys=keys, value=value):
                     # Round trip just the row so editing a repeated observation
@@ -405,7 +412,7 @@ class Gate4SwitchoverEvidenceTests(unittest.TestCase):
             (profile / "kanade-agent").touch()
             report, summary = root / "report.json", root / "summary.md"
             valid = self.rows()
-            invalid = deepcopy(valid[5])
+            invalid = deepcopy(valid[6])
             secret = "unallowlisted switchover payload"
             invalid["details"]["hosts"]["c"]["extra"] = secret
 
@@ -422,7 +429,7 @@ class Gate4SwitchoverEvidenceTests(unittest.TestCase):
                     self.assertNotIn("KANADE_GATE3_CASES", env)
                     self.assertNotIn("KANADE_GATE4_CASES", env)
                     Path(env["KANADE_GATE4_SWITCHOVER_CASES"]).write_text(
-                        "".join(json.dumps(row) + "\n" for row in [*valid[:5], invalid, *valid[6:]]),
+                        "".join(json.dumps(row) + "\n" for row in [*valid[:6], invalid, *valid[7:]]),
                         encoding="utf-8")
                     return output(1, 1)
                 return ""
@@ -447,7 +454,7 @@ class Gate4SwitchoverEvidenceTests(unittest.TestCase):
             raw = report.read_text(encoding="utf-8")
             observed = json.loads(raw)
             self.assertFalse(observed["passed"])
-            self.assertEqual(observed["cases"], valid[:5])
+            self.assertEqual(observed["cases"], valid[:6])
             self.assertEqual(observed["next_case"], "prepared_hosts_resumed")
             self.assertEqual(diagnostics, "Gate 4 failed: stage=canary reason=invalid_evidence "
                              "next_case=prepared_hosts_resumed\n")

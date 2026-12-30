@@ -250,7 +250,8 @@ GATE4_CASES = (
 GATE4_SWITCHOVER_TEST = "gate3::gate4::switchover::root_switchover_canary"
 GATE4_SWITCHOVER_CASES = (
     "old_cas_unresolved", "old_writer_fenced", "stale_current_refused",
-    "key_only_deletion_refused", "new_generation_initialized", "prepared_hosts_resumed",
+    "key_only_deletion_refused", "administrative_baseline_refused", "new_generation_initialized",
+    "prepared_hosts_resumed",
     "offline_restart", "old_root_refused", "lower_sequence_refused", "dropped_revocation_refused",
 )
 
@@ -507,12 +508,14 @@ def gate4_switchover_cases(path, accepted):
         old_root = old["root_id"]
         digests.add(old["canonical_digest"])
         yield {"current": old, "decision": "broker_readback_after_fence"}
-        yield {"current": old, "hosts": both("root_mismatch"), "mirror": "root_mismatch"}
+        yield {"current": old, "hosts": both("root_mismatch"), "mirror": "verification_failed"}
         yield {"generation": 1, "last_sequence": old["revision"], "messages": 0,
                "mirror": "current_missing", "initialize": "not_pristine"}
+        yield {"generation": 2, "messages": 0, "last_sequence": 0,
+               "reasons": ["sequence_not_above_floor", "issued_at_below_floor", "missing_observed_revocation"]}
         yield {"state": identity(2, 5, 1, lambda value: root_id(value) and value != old_root),
                "prior_messages": 0, "prior_last_sequence": 0}
-        initialized = accepted[4]["details"]["state"]
+        initialized = accepted[-1]["details"]["state"]
         new_root = initialized["root_id"]
         digests.add(initialized["canonical_digest"])
 
@@ -520,7 +523,7 @@ def gate4_switchover_cases(path, accepted):
         yield {"state": identity(2, 6, 2, new_root),
                "hosts": {**both(switched), "c": {"status": "not_switched", "reason": "root_mismatch",
                                                 "retained": identity(1, 2, 1, old_root)}}}
-        prepared = accepted[5]["details"]
+        prepared = accepted[-1]["details"]
         current = prepared["state"]
         retained_old = prepared["hosts"]["c"]["retained"]["canonical_digest"]
         digests.update((current["canonical_digest"], retained_old))
@@ -542,7 +545,7 @@ def gate4_switchover_cases(path, accepted):
                 if not gate3_matches(row, {"case": GATE4_SWITCHOVER_CASES[index], "passed": True,
                                            "details": next(schemas)}):
                     return False
-                if index == 5:
+                if row["case"] == "prepared_hosts_resumed":
                     prepared = row["details"]
                     if prepared["state"]["canonical_digest"] == prepared["hosts"]["c"]["retained"]["canonical_digest"]:
                         return False

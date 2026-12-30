@@ -352,14 +352,20 @@ Backend・Agent・CLI と試験専用鍵を使う。管理切替であって、�
    確認した後、独立した管理接続で旧世代・revision・署名付き `current` を読み戻す。
 2. 検証した旧 `current` と各ストアを退避する。最大 sequence、最大 `issued_at`、
    追加の失効は異なる観測元に置き、一つの旧 state のコピーでは基準を満たせないようにする。
-   全観測を合わせ、同じ trust set、最大値より大きい sequence、最大値から後退しない
-   `issued_at`、全観測の失効の和集合を持つ基準を新 root で署名する。新 pin と基準は
-   別の保護ストアへ管理操作で耐久確定する。
-   残存する旧 `current` が新 pin で拒否され、`current` のキーだけを削除しても
-   履歴が残って通常ミラーも明示初期化も進まないことを確認する。この二つは
+   trust set、最大 sequence、最大 `issued_at`、失効の和集合を、旧ストリームの
+   退役前に所有者専用の管理記録へ保存して同期する。同じ trust set、最大値より大きい
+   sequence、後退しない `issued_at`、全観測の失効を持つ基準を新 root で署名し、
+   新 pin と基準を別の保護ストアへ管理操作で耐久確定する。
+   残存する旧 `current` が新 pin で拒否されることを確認する。証跡ではミラーの
+   署名済み state の検証失敗（`verification_failed`）と、Agent の `root_mismatch`
+   を区別する。また、`current` のキーだけを削除しても履歴が残って通常ミラーも
+   明示初期化も進まないことを確認する。この二つは
    使い捨て環境でのみ行う負例であり、上記の本番向け管理切替の手順ではない。
 3. 旧ストリームを退役させ、同じ ACL に適合し、件数と最終 sequence がともに
-   ゼロの新ストリームを作成する。実 CLI で一度だけ明示初期化して、root ID、
+   ゼロの新ストリームを作成する。管理記録を開き直し、Backend の保護ストアから
+   読んだ各基準と照合する。sequence が最大値と同じ、`issued_at` が後退、失効の
+   一件が欠落という候補をそれぞれ拒否し、ストリームが空のままなのを確認する。
+   管理記録の条件を満たした基準でだけ実 CLI を一度実行して明示初期化し、root ID、
    trust set、sequence、正規 digest を独立に読み合わせる。事前配置した基準を
    配送の成功に数えず、後継の通常ミラーによる非ゼロ revision の CAS が公開確認
    されてから、共通の 120 秒以内に A/B の耐久確定ログとストアを開き直した
@@ -383,7 +389,7 @@ Backend・Agent・CLI と試験専用鍵を使う。管理切替であって、�
 `nats_role_conformance` をビルドし、同ターゲットの `cargo clippy --locked
 --target x86_64-unknown-linux-gnu -p kanade-agent --test nats_role_conformance -- -D warnings`
 が成功した。WSL Linux 上で、固定版 NATS 2.14.3 とインストーラーが描画した ACL を使い、
-root 交代カナリアは 1 件成功・ignored 0、証跡は全 10 段階を通過した。
+root 交代カナリアは 1 件成功・ignored 0、証跡は全 11 段階を通過した。
 macOS arm64 向けの同じ lint は依存 crate のネイティブビルドが
 `xcrun` を必要とするため Windows では完了せず、macOS の実行も未実施。
 ドラフト PR の hosted 両ジョブと実機カナリアはこの検証に含めない。
