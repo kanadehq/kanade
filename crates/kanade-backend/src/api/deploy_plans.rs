@@ -480,12 +480,13 @@ async fn load_full_on(
 /// re-read through the same integrity checks as every other plan read. A
 /// record that fails them is reported and skipped, never trusted; storage
 /// failures fail closed. Run inside a write transaction this also orders the
-/// answer against concurrent approvals and revocations.
+/// answer against concurrent approvals and revocations. Each artifact comes
+/// with its plan's `expires_at`.
 pub(crate) async fn approved_artifacts_on(
     conn: &mut sqlx::SqliteConnection,
     roles: &[kanade_shared::artifact::ArtifactRole],
     now: i64,
-) -> Result<Vec<PlanArtifact>, LoadError> {
+) -> Result<Vec<(PlanArtifact, i64)>, LoadError> {
     let ids: Vec<(String, String)> = sqlx::query_as(
         "SELECT plan_id, role FROM deploy_plans WHERE state = 'approved' AND expires_at > ? \
          ORDER BY plan_id",
@@ -505,7 +506,8 @@ pub(crate) async fn approved_artifacts_on(
                     && record.content.expires_at > now
                     && roles.contains(&record.content.role) =>
             {
-                artifacts.push(record.content.artifact);
+                let expires_at = record.content.expires_at;
+                artifacts.push((record.content.artifact, expires_at));
             }
             Ok(_) | Err(LoadError::Missing) => {}
             Err(LoadError::Corrupt(reason)) => {

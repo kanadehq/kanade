@@ -24,12 +24,20 @@
 //!   (nothing is published) or after it (the next pass removes the copy).
 //!   The plans are also re-read every `RECHECK_CHUNKS` chunks, so a copy
 //!   that lost its plan stops early instead of transferring to the end.
-//! * Removal marks the ledger row `deleting` in the same kind of transaction
-//!   after re-checking that no plan references the key, so it cannot race an
-//!   approval into a missing artifact: an approval that commits first keeps
-//!   the copy, one that commits later is re-copied on the next pass.
-//! * Every interrupted step is recorded before it starts, so a restart
+//!   The publication also needs the binding plan to stay valid for longer
+//!   than the publication can take, and an expiry observed once it returns
+//!   removes the copy before the transaction ends.
+//! * Removal re-checks that no plan references the key and removes the
+//!   ObjectInfo, the chunks and the ledger row inside one write transaction,
+//!   so it cannot race an approval into a missing artifact: an approval that
+//!   commits first keeps the copy, one that commits later waits for the
+//!   removal to finish and is copied on the next pass. An interrupted
+//!   removal rolls back and is repeated, or the damaged copy rebuilt.
+//! * Every interrupted copy is recorded before it starts, so a restart
 //!   finishes it; objects and chunks with no ledger row are removed.
+//! * A broker or store error is never taken for damage: only data that was
+//!   read and found wrong (missing, malformed or with other bytes) removes a
+//!   copy. One key's failure does not stop the others in the same pass.
 //! * Only this store is ever written or purged. The committed store is read.
 //! * The total size is bounded. A copy that does not fit is refused with an
 //!   error; nothing an active plan needs is evicted to make room.
@@ -203,6 +211,65 @@ pub(crate) enum Cas {
 #[error("no approved plan binds the artifact any longer")]
 struct Withdrawn;
 
+/// A delivered ObjectInfo was read but does not decode: damage, not an
+/// unavailable broker.
+#[derive(Debug, thiserror::Error)]
+#[error("deployment artifact metadata is malformed")]
+pub(crate) struct MalformedMeta;
+
+/// A bounded read made no progress: the store may be unavailable, not damaged.
+#[derive(Debug, thiserror::Error)]
+#[error("artifact chunk read timed out")]
+struct ReadTimeout;
+
+/// The delivered ObjectInfo under a key, as read.
+enum Meta {
+    Absent,
+    Malformed,
+    Valid(Box<ObjectInfo>),
+}
+
+/// A ready copy as found on inspection. Errors reaching the store are not a
+/// health verdict and keep the copy.
+enum Health {
+    Intact,
+    Damaged(String),
+}
+
+/// The publication must be acknowledged with this much of the binding
+/// plan's validity left: two bounded broker waits.
+const PUBLISH_MARGIN_SECS: i64 = 2 * OP_TIMEOUT.as_secs() as i64;
+
+/// Start the worker, retrying while the broker is unavailable, then run it.
+/// A failed start never leaves an enabled Backend without delivery.
+pub(crate) async fn start_and_run(js: Context, pool: SqlitePool, settings: Settings) {
+    start_with_retry(|| Worker::start(js.clone(), pool.clone(), settings))
+        .await
+        .run()
+        .await;
+}
+
+async fn start_with_retry<W, Fut>(mut start: impl FnMut() -> Fut) -> W
+where
+    Fut: Future<Output = Result<W>>,
+{
+    let mut delay = RETRY;
+    loop {
+        match start().await {
+            Ok(worker) => return worker,
+            Err(error) => {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    retry_in_secs = delay.as_secs(),
+                    "deployment artifact delivery not started; retrying"
+                );
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(TICK);
+            }
+        }
+    }
+}
+
 async fn timed<T, E: std::fmt::Display>(
     what: &'static str,
     fut: impl Future<Output = Result<T, E>>,
@@ -302,8 +369,7 @@ impl Objects for Nats {
         {
             Err(_) => bail!("deployment artifact metadata read timed out"),
             Ok(Ok(message)) => Ok(Some(
-                serde_json::from_slice(&message.payload)
-                    .context("deployment artifact metadata is malformed")?,
+                serde_json::from_slice(&message.payload).map_err(|_| MalformedMeta)?,
             )),
             Ok(Err(e))
                 if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound =>
@@ -510,8 +576,14 @@ impl<O: Objects> Worker<O> {
         Ok(())
     }
 
-    async fn info(&self, key: &str) -> Result<Option<ObjectInfo>> {
-        self.objects.info(key).await
+    /// The delivered ObjectInfo. Only a failure to reach the store is an error.
+    async fn meta(&self, key: &str) -> Result<Meta> {
+        match self.objects.info(key).await {
+            Ok(None) => Ok(Meta::Absent),
+            Ok(Some(info)) => Ok(Meta::Valid(Box::new(info))),
+            Err(error) if error.is::<MalformedMeta>() => Ok(Meta::Malformed),
+            Err(error) => Err(error),
+        }
     }
 
     async fn purge(&self, subject: String) -> Result<()> {
@@ -528,37 +600,61 @@ impl<O: Objects> Worker<O> {
 
     /// One full pass. Crash recovery first, then orphans, then removal of
     /// copies nothing references, then copies the approved plans need.
+    /// Per-key failures are reported and leave that key for the next pass;
+    /// they never stop the other keys.
     pub(crate) async fn reconcile(&self, clock: impl Fn() -> i64) -> Result<Report> {
         let mut report = Report::default();
+        let refuse = |report: &mut Report, key: &str, error: anyhow::Error| {
+            report.refused.push((key.to_owned(), format!("{error:#}")));
+        };
         for row in self.rows().await? {
-            match row.state {
-                State::Deleting => self.finish_delete(&row).await?,
-                State::Copying => self.recover_copy(&row).await?,
-                State::Ready => {}
+            let recovered = match row.state {
+                State::Deleting => self.finish_delete(&row).await,
+                State::Copying => self.recover_copy(&row).await,
+                State::Ready => Ok(()),
+            };
+            if let Err(error) = recovered {
+                refuse(&mut report, &row.key, error);
             }
         }
         self.sweep_orphans().await?;
         let desired = self.desired(clock()).await?;
-        let mut ready = BTreeSet::new();
+        // Keys with a ledger row this pass leaves in place: never copied over.
+        let mut kept = BTreeSet::new();
         for row in self.rows().await? {
             if !desired.contains_key(&row.key) {
-                if self.remove(&row, &clock).await? {
-                    report.removed.push(row.key.clone());
+                match self.remove(&row, &clock).await {
+                    Ok(true) => report.removed.push(row.key.clone()),
+                    Ok(false) => {}
+                    Err(error) => refuse(&mut report, &row.key, error),
                 }
                 continue;
             }
-            match self.intact(&row).await {
-                Ok(()) => {
-                    ready.insert(row.key.clone());
+            if row.state != State::Ready {
+                // An unfinished recovery reported above; retried next pass.
+                kept.insert(row.key.clone());
+                continue;
+            }
+            match self.health(&row).await {
+                Ok(Health::Intact) => {
+                    kept.insert(row.key.clone());
                 }
-                Err(reason) => {
-                    tracing::warn!(key = %row.key, reason = %format!("{reason:#}"), "deployment artifact copy is damaged; replacing it");
-                    self.discard(&row).await?;
+                Ok(Health::Damaged(reason)) => {
+                    tracing::warn!(key = %row.key, %reason, "deployment artifact copy is damaged; replacing it");
+                    if let Err(error) = self.discard(&row).await {
+                        kept.insert(row.key.clone());
+                        refuse(&mut report, &row.key, error);
+                    }
+                }
+                Err(error) => {
+                    // The store could not be read: keep the copy as it is.
+                    kept.insert(row.key.clone());
+                    refuse(&mut report, &row.key, error);
                 }
             }
         }
         for (key, artifacts) in desired {
-            if ready.contains(&key) {
+            if kept.contains(&key) {
                 continue;
             }
             match self.copy(&key, &artifacts, &clock).await {
@@ -573,7 +669,7 @@ impl<O: Objects> Worker<O> {
     async fn desired(&self, now: i64) -> Result<BTreeMap<String, Vec<PlanArtifact>>> {
         let mut conn = self.pool.acquire().await?;
         let mut desired: BTreeMap<String, Vec<PlanArtifact>> = BTreeMap::new();
-        for artifact in approved_artifacts_on(&mut conn, ROLES, now)
+        for (artifact, _) in approved_artifacts_on(&mut conn, ROLES, now)
             .await
             .map_err(plans_error)?
         {
@@ -595,8 +691,8 @@ impl<O: Objects> Worker<O> {
     /// An interrupted copy either published its ObjectInfo (adopt it) or did
     /// not (remove its chunks).
     async fn recover_copy(&self, row: &Row_) -> Result<()> {
-        match self.info(&row.key).await? {
-            Some(info) if info.nuid == row.nuid && delivered(&info, &row.key).is_ok() => {
+        match self.meta(&row.key).await? {
+            Meta::Valid(info) if info.nuid == row.nuid && delivered(&info, &row.key).is_ok() => {
                 sqlx::query(
                     "UPDATE deployment_artifacts SET state = 'ready', updated_at = ? \
                      WHERE object_key = ? AND nuid = ? AND state = 'copying'",
@@ -608,7 +704,7 @@ impl<O: Objects> Worker<O> {
                 .await?;
                 Ok(())
             }
-            Some(info) => {
+            Meta::Valid(info) => {
                 // Unrecorded metadata under a recorded key is not ours to keep.
                 self.purge_meta(&row.key).await?;
                 if !info.nuid.is_empty() && info.nuid != row.nuid {
@@ -617,7 +713,12 @@ impl<O: Objects> Worker<O> {
                 self.purge_chunks(&row.nuid).await?;
                 self.forget(row).await
             }
-            None => {
+            Meta::Malformed => {
+                self.purge_meta(&row.key).await?;
+                self.purge_chunks(&row.nuid).await?;
+                self.forget(row).await
+            }
+            Meta::Absent => {
                 self.purge_chunks(&row.nuid).await?;
                 self.forget(row).await
             }
@@ -648,46 +749,56 @@ impl<O: Objects> Worker<O> {
         Ok(())
     }
 
-    /// The ready copy still matches the committed record, and its chunks are
-    /// present. The chunk bytes are re-hashed once per process.
-    async fn intact(&self, row: &Row_) -> Result<()> {
-        ensure!(row.state == State::Ready, "copy is not ready");
-        let info = self
-            .info(&row.key)
-            .await?
-            .context("delivered metadata is missing")?;
-        ensure!(
-            info.nuid == row.nuid,
-            "delivered metadata names other chunks"
-        );
-        delivered(&info, &row.key).map_err(|e| anyhow!("{e}"))?;
-        let committed = self
-            .objects
-            .committed_info(&row.key)
-            .await?
-            .context("committed artifact is missing")?;
-        ensure!(
-            info.metadata.get(RECORD) == committed.metadata.get(RECORD)
-                && info.digest == committed.digest
-                && info.size == committed.size,
-            "delivered record differs from the committed publication"
-        );
-        ensure!(
-            self.objects.has_chunks(&row.nuid).await?,
-            "delivered chunks are missing"
-        );
+    /// Whether the ready copy still matches the committed record with its
+    /// chunks present; the chunk bytes are re-hashed once per process. Only
+    /// what was read and found wrong is damage; a failed read is an error.
+    async fn health(&self, row: &Row_) -> Result<Health> {
+        let damaged = |reason: &str| Ok(Health::Damaged(reason.to_owned()));
+        let info = match self.meta(&row.key).await? {
+            Meta::Valid(info) => info,
+            Meta::Absent => return damaged("delivered metadata is missing"),
+            Meta::Malformed => return damaged("delivered metadata is malformed"),
+        };
+        if info.nuid != row.nuid {
+            return damaged("delivered metadata names other chunks");
+        }
+        if let Err(error) = delivered(&info, &row.key) {
+            return damaged(&error.to_string());
+        }
+        let Some(committed) = self.objects.committed_info(&row.key).await? else {
+            return damaged("committed artifact is missing");
+        };
+        if info.metadata.get(RECORD) != committed.metadata.get(RECORD)
+            || info.digest != committed.digest
+            || info.size != committed.size
+        {
+            return damaged("delivered record differs from the committed publication");
+        }
+        if !self.objects.has_chunks(&row.nuid).await? {
+            return damaged("delivered chunks are missing");
+        }
         let id = (row.key.clone(), row.nuid.clone());
         if self.verified.lock().expect("verified set").contains(&id) {
-            return Ok(());
+            return Ok(Health::Intact);
         }
         let mut object = self.objects.body(&row.key, &row.nuid).await?;
-        let (size, digest, _) = hash_body(&mut object, |_| async { Ok(()) }).await?;
-        ensure!(
-            size == info.size as u64 && Some(digest.to_object_store_digest()) == info.digest,
-            "delivered bytes differ from the committed digest"
-        );
+        let (size, digest, _) = match hash_body(&mut object, |_| async { Ok(()) }).await {
+            Ok(read) => read,
+            // async-nats checks the object digest as it reads.
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData) =>
+            {
+                return damaged(&format!("{error:#}"));
+            }
+            Err(error) => return Err(error),
+        };
+        if size != info.size as u64 || Some(digest.to_object_store_digest()) != info.digest {
+            return damaged("delivered bytes differ from the committed digest");
+        }
         self.verified.lock().expect("verified set").insert(id);
-        Ok(())
+        Ok(Health::Intact)
     }
 
     async fn discard(&self, row: &Row_) -> Result<()> {
@@ -703,30 +814,34 @@ impl<O: Objects> Worker<O> {
         self.finish_delete(row).await
     }
 
-    /// Remove a copy unless an approved plan references it now. The re-check
-    /// and the `deleting` mark share one write transaction.
+    /// Remove a copy unless an approved plan references it now. The re-check,
+    /// both purges and the ledger deletion share one write transaction, so
+    /// an approval commits either before the re-check (the copy stays) or
+    /// after the removal (the next pass copies again), never in between.
+    /// Interrupted, the transaction rolls back and the next pass repeats the
+    /// removal, or rebuilds the copy if a plan wants it by then.
     async fn remove(&self, row: &Row_, clock: &impl Fn() -> i64) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let referenced = approved_artifacts_on(&mut tx, ROLES, clock())
             .await
             .map_err(plans_error)?
             .iter()
-            .any(|a| a.identity.app_package_key().ok().as_deref() == Some(row.key.as_str()));
+            .any(|(a, _)| a.identity.app_package_key().ok().as_deref() == Some(row.key.as_str()));
         if referenced {
             return Ok(false);
         }
-        sqlx::query(
-            "UPDATE deployment_artifacts SET state = 'deleting', updated_at = ? \
-             WHERE object_key = ? AND nuid = ?",
-        )
-        .bind(clock())
-        .bind(&row.key)
-        .bind(&row.nuid)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
         self.step(Step::MarkedDeleting, &row.key).await;
-        self.finish_delete(row).await?;
+        // The ObjectInfo first, so no reader sees a complete object whose
+        // chunks are already gone.
+        self.purge_meta(&row.key).await?;
+        self.step(Step::MetadataPurged, &row.key).await;
+        self.purge_chunks(&row.nuid).await?;
+        sqlx::query("DELETE FROM deployment_artifacts WHERE object_key = ? AND nuid = ?")
+            .bind(&row.key)
+            .bind(&row.nuid)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(true)
     }
 
@@ -785,26 +900,33 @@ impl<O: Objects> Worker<O> {
         self.step(Step::ChunksWritten, key).await;
         let again = self.admitted(key, artifacts).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let bound = match &again {
+        // The latest expiry among the plans that still bind these bytes. A
+        // plan that would lapse before the publication can be acknowledged
+        // does not count: the write lock orders revocations, not time.
+        let checked_at = clock();
+        let valid_until = match &again {
             Ok(info)
                 if info.nuid == committed.nuid
                     && info.metadata.get(RECORD) == committed.metadata.get(RECORD) =>
             {
-                approved_artifacts_on(&mut tx, ROLES, clock())
+                approved_artifacts_on(&mut tx, ROLES, checked_at)
                     .await
                     .map_err(plans_error)?
                     .iter()
-                    .any(|a| admit_plan_artifact(a, Some(info)).is_ok())
+                    .filter(|(a, _)| admit_plan_artifact(a, Some(info)).is_ok())
+                    .map(|(_, expires_at)| *expires_at)
+                    .max()
+                    .filter(|expires_at| *expires_at > checked_at + PUBLISH_MARGIN_SECS)
             }
-            _ => false,
+            _ => None,
         };
         self.step(Step::Rechecked, key).await;
-        if !bound {
+        let Some(valid_until) = valid_until else {
             drop(tx);
             self.purge_chunks(&nuid).await?;
             self.forget(&row).await?;
             return Ok(false);
-        }
+        };
         let mut metadata = std::collections::HashMap::new();
         metadata.insert(
             RECORD.to_owned(),
@@ -832,6 +954,15 @@ impl<O: Objects> Worker<O> {
             deleted: false,
         };
         match self.objects.publish(&info).await {
+            Ok(()) if clock() >= valid_until => {
+                // The clock passed the last expiry during the publication:
+                // withdraw it before any revocation or approval can commit.
+                self.purge_meta(key).await?;
+                self.purge_chunks(&nuid).await?;
+                drop(tx);
+                self.forget(&row).await?;
+                Ok(false)
+            }
             Ok(()) => {
                 sqlx::query(
                     "UPDATE deployment_artifacts SET state = 'ready', updated_at = ? \
@@ -889,7 +1020,7 @@ impl<O: Objects> Worker<O> {
             .await
             .map_err(plans_error)?
             .iter()
-            .any(|a| admit_plan_artifact(a, Some(committed)).is_ok()))
+            .any(|(a, _)| admit_plan_artifact(a, Some(committed)).is_ok()))
     }
 
     /// Write the committed bytes as chunks of `nuid`, failing with
@@ -944,7 +1075,7 @@ where
         while filled < CHUNK_SIZE {
             let n = tokio::time::timeout(Duration::from_secs(30), reader.read(&mut buf[filled..]))
                 .await
-                .map_err(|_| anyhow!("artifact chunk read timed out"))??;
+                .map_err(|_| ReadTimeout)??;
             if n == 0 {
                 break;
             }

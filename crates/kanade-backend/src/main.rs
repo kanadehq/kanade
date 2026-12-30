@@ -1752,21 +1752,16 @@ async fn run_backend_inner(
     }
 
     // #1725: copy approved deployment artifacts into the Agent-readable
-    // delivery store. Off unless explicitly enabled; a misconfigured or
-    // unsafe store leaves delivery off and says why.
+    // delivery store. Off unless explicitly enabled. Invalid settings leave
+    // delivery off and say why; an unavailable broker or an unsafe store is
+    // retried in the background until the worker can start.
     match deployment_artifacts::settings_from_env() {
         Ok(None) => {}
-        Ok(Some(settings)) => {
-            match deployment_artifacts::Worker::start(jetstream.clone(), pool.clone(), settings)
-                .await
-            {
-                Ok(worker) => resources.spawn(worker.run()),
-                Err(e) => error!(
-                    error = %format!("{e:#}"),
-                    "deployment artifact delivery not started"
-                ),
-            }
-        }
+        Ok(Some(settings)) => resources.spawn(deployment_artifacts::start_and_run(
+            jetstream.clone(),
+            pool.clone(),
+            settings,
+        )),
         Err(e) => error!(
             error = %format!("{e:#}"),
             "deployment artifact delivery not started"

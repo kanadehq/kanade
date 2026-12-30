@@ -35,6 +35,8 @@ struct State {
     publications: usize,
     /// Runs after each stored chunk, with the number of writes so far.
     on_write: Option<OnWrite>,
+    /// Reading the committed store fails, as a broker timeout would.
+    committed_unavailable: bool,
 }
 
 #[derive(Clone, Default)]
@@ -72,7 +74,13 @@ fn body(bytes: Vec<u8>) -> Body {
 
 impl Objects for Fake {
     async fn committed_info(&self, key: &str) -> Result<Option<ObjectInfo>> {
-        Ok(self.with(|s| s.committed.get(key).map(|(info, _)| info.clone())))
+        self.with(|s| {
+            ensure!(
+                !s.committed_unavailable,
+                "committed artifact read timed out"
+            );
+            Ok(s.committed.get(key).map(|(info, _)| info.clone()))
+        })
     }
 
     async fn committed_body(&self, key: &str, nuid: &str) -> Result<Body> {
@@ -91,8 +99,7 @@ impl Objects for Fake {
                 .get(&meta_subject(key))
                 .and_then(|messages| messages.last())
                 .map(|payload| {
-                    serde_json::from_slice(payload)
-                        .context("deployment artifact metadata is malformed")
+                    serde_json::from_slice(payload).map_err(|_| anyhow::Error::new(MalformedMeta))
                 })
                 .transpose()
         })
@@ -440,11 +447,7 @@ async fn restarts_finish_interrupted_copies_and_removals() {
     for at in [Step::MarkedDeleting, Step::MetadataPurged] {
         let (hook, reached) = crash_at(at, k.clone());
         crash(env.worker(MIB).with_hook(hook), env.clock(), reached).await;
-        assert_eq!(
-            env.ledger().await,
-            [(k.clone(), "deleting".into())],
-            "{at:?}"
-        );
+        assert_eq!(env.ledger().await, [(k.clone(), "ready".into())], "{at:?}");
         if at == Step::MetadataPurged {
             assert_eq!(env.fake.read(&k), None);
         }
@@ -542,6 +545,163 @@ async fn tampered_missing_and_unrecorded_data_is_replaced_or_removed() {
     assert_eq!(refused, &k);
     assert!(reason.contains("not admissible"), "{reason}");
     assert!(env.fake.subjects().is_empty());
+}
+
+#[tokio::test]
+async fn a_removal_is_never_interleaved_with_an_approval() {
+    let env = Env::new().await;
+    let (artifact, bytes) = env.commit("1.0.0", 300_000);
+    let k = key(&artifact);
+    env.approve("p1", &artifact, NOW + 600).await;
+    env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    env.revoke("p1").await;
+    let (pool, committed) = (env.pool.clone(), env.fake.committed());
+    let approval = Arc::new(Mutex::new(None));
+    let started = approval.clone();
+    let worker = env
+        .worker(MIB)
+        .with_hook(move |step, _| -> BoxFuture<'static, ()> {
+            let (pool, committed, started) = (pool.clone(), committed.clone(), started.clone());
+            let a = artifact.clone();
+            Box::pin(async move {
+                if step != Step::MarkedDeleting {
+                    return;
+                }
+                let task = tokio::spawn(async move {
+                    let catalog = ArtifactCatalog::fixed(committed.into_values().map(|(i, _)| i));
+                    approve(&pool, &catalog, "p2", &a, NOW + 600).await;
+                });
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(!task.is_finished(), "the approval waits for the removal");
+                *started.lock().unwrap() = Some(task);
+            })
+        });
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.removed, vec![k.clone()], "{report:?}");
+    // The approval committed after the removal finished, so nothing it saw
+    // is removed afterwards: the next pass copies the artifact again.
+    let task = approval.lock().unwrap().take().unwrap();
+    task.await.unwrap();
+    assert_eq!(env.fake.read(&k), None);
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+    assert_eq!(env.fake.read(&k).as_deref(), Some(&bytes[..]));
+}
+
+#[tokio::test]
+async fn nothing_is_published_past_the_last_expiry() {
+    let env = Env::new().await;
+    let (artifact, _) = env.commit("1.0.0", 300_000);
+    let k = key(&artifact);
+
+    // Too little validity left to acknowledge a publication: not published.
+    env.approve("p-short", &artifact, NOW + PUBLISH_MARGIN_SECS)
+        .await;
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    assert!(
+        report.copied.is_empty() && report.refused.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(env.counts().1, 0, "no publication");
+    assert!(env.fake.subjects().is_empty() && env.ledger().await.is_empty());
+
+    // The clock reaches the expiry after the re-check, while publishing.
+    env.revoke("p-short").await;
+    env.approve("p-long", &artifact, NOW + 600).await;
+    let clock = env.clock.clone();
+    let worker = env
+        .worker(MIB)
+        .with_hook(move |step, _| -> BoxFuture<'static, ()> {
+            if step == Step::Rechecked {
+                clock.store(NOW + 600, Ordering::SeqCst);
+            }
+            Box::pin(std::future::ready(()))
+        });
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert!(
+        report.copied.is_empty() && report.refused.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(env.counts().1, 1, "published once, then withdrawn");
+    assert_eq!(env.fake.read(&k), None);
+    assert!(env.fake.subjects().is_empty() && env.ledger().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_unreachable_store_never_removes_a_healthy_copy() {
+    let env = Env::new().await;
+    let (artifact, bytes) = env.commit("1.0.0", 300_000);
+    let k = key(&artifact);
+    env.approve("p1", &artifact, NOW + 600).await;
+    env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    let copied = env.counts();
+
+    env.fake.with(|s| s.committed_unavailable = true);
+    // A restarted worker that has not re-hashed the copy yet, too.
+    for worker in [env.worker(MIB), env.worker(MIB)] {
+        let report = worker.reconcile(env.clock()).await.unwrap();
+        let [(refused, reason)] = &report.refused[..] else {
+            panic!("{report:?}")
+        };
+        assert_eq!(refused, &k);
+        assert!(reason.contains("timed out"), "{reason}");
+        assert!(report.removed.is_empty() && report.copied.is_empty());
+        assert_eq!(env.fake.read(&k).as_deref(), Some(&bytes[..]));
+        assert_eq!(env.ledger().await, [(k.clone(), "ready".into())]);
+    }
+    env.fake.with(|s| s.committed_unavailable = false);
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    assert!(
+        report.refused.is_empty() && report.copied.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(env.counts(), copied, "nothing rewritten");
+}
+
+#[tokio::test]
+async fn malformed_metadata_of_one_key_does_not_stop_the_others() {
+    let env = Env::new().await;
+    let (first, first_bytes) = env.commit("1.0.0", 300_000);
+    let (second, second_bytes) = env.commit("2.0.0", 300_000);
+    env.approve("p1", &first, NOW + 600).await;
+    // A lost acknowledgement leaves the row `copying`; the stored ObjectInfo
+    // is then damaged before the restart.
+    env.fake.with(|s| s.publish = Publish::LostAck);
+    env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    env.fake.with(|s| {
+        s.publish = Publish::Normal;
+        s.stored
+            .insert(meta_subject(&key(&first)), vec![b"{}".to_vec()]);
+    });
+    assert_eq!(env.ledger().await, [(key(&first), "copying".into())]);
+    env.approve("p2", &second, NOW + 600).await;
+    let report = env.worker(MIB).reconcile(env.clock()).await.unwrap();
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert_eq!(report.copied, vec![key(&first), key(&second)], "{report:?}");
+    assert_eq!(
+        env.fake.read(&key(&first)).as_deref(),
+        Some(&first_bytes[..])
+    );
+    assert_eq!(
+        env.fake.read(&key(&second)).as_deref(),
+        Some(&second_bytes[..])
+    );
+    assert_eq!(env.fake.subjects().len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_is_retried_until_the_broker_answers() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let started = start_with_retry(|| {
+        let n = calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            ensure!(n >= 3, "broker unavailable");
+            Ok(n)
+        }
+    })
+    .await;
+    assert_eq!(started, 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
 fn worker_nuid(fake: &Fake, key: &str) -> String {

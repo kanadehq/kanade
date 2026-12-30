@@ -491,11 +491,7 @@ async fn restarts_finish_interrupted_copies_and_removals() {
     for at in [Step::MarkedDeleting, Step::MetadataPurged] {
         let (hook, reached) = crash_at(at, k.clone());
         crash(fx.worker(MIB).await.with_hook(hook), fx.clock(), reached).await;
-        assert_eq!(
-            fx.ledger().await,
-            [(k.clone(), "deleting".into())],
-            "{at:?}"
-        );
+        assert_eq!(fx.ledger().await, [(k.clone(), "ready".into())], "{at:?}");
         if at == Step::MetadataPurged {
             assert_eq!(fx.delivered(&k).await, None);
         }
@@ -512,7 +508,7 @@ async fn restarts_finish_interrupted_copies_and_removals() {
 
 #[tokio::test]
 #[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
-async fn an_approval_during_removal_is_copied_again() {
+async fn an_approval_during_removal_waits_for_it_and_is_copied_again() {
     let fx = Fx::new().await;
     let (artifact, bytes) = fx.commit("1.0.0", 200_000).await;
     let k = key(&artifact);
@@ -522,10 +518,17 @@ async fn an_approval_during_removal_is_copied_again() {
     let js = fx.js.clone();
     let pool = fx.pool.clone();
     let a = artifact.clone();
+    let approval = Arc::new(std::sync::Mutex::new(None));
+    let started = approval.clone();
     let worker = fx.worker(MIB).await.with_hook(move |step, _| {
-        let (js, pool, a) = (js.clone(), pool.clone(), a.clone());
+        let (js, pool, a, started) = (js.clone(), pool.clone(), a.clone(), started.clone());
         Box::pin(async move {
-            if step == Step::MarkedDeleting {
+            if step != Step::MarkedDeleting {
+                return;
+            }
+            // The approval starts after the removal decided, and must not
+            // commit until the removal is finished.
+            let task = tokio::spawn(async move {
                 let req = plan_request("p2", &a, NOW, NOW + 600);
                 let catalog = ArtifactCatalog::Store(Box::new(js));
                 let view =
@@ -546,11 +549,16 @@ async fn an_approval_during_removal_is_copied_again() {
                 )
                 .await
                 .unwrap();
-            }
+            });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!task.is_finished(), "the approval waited for the removal");
+            *started.lock().unwrap() = Some(task);
         })
     });
     let report = worker.reconcile(fx.clock()).await.unwrap();
     assert_eq!(report.removed, vec![k.clone()]);
+    let task = approval.lock().unwrap().take().unwrap();
+    task.await.unwrap();
     let report = worker.reconcile(fx.clock()).await.unwrap();
     assert_eq!(report.copied, vec![k.clone()]);
     assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
