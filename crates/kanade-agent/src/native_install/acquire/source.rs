@@ -1,6 +1,8 @@
 //! Transport supplies raw committed objects, never locations or authorization.
 //! No implementation is connected to the daemon. Dropping `fetch` cancels
 //! the active read and closes the unlinked scratch file and admission lock.
+//! The NATS implementation (`nats`) reads the dedicated deployment artifact
+//! store; the Agent holds no HTTP client, Backend URL or download credential.
 use std::time::Duration;
 #[cfg(any(unix, test))]
 use std::{fs::File, path::Path};
@@ -283,6 +285,9 @@ pub(crate) fn fixture_metadata(spec: &DeployCliSpec, manifest: &[u8]) -> Vec<u8>
         "signed": {"manifest_sha256": spec.manifest_sha256, "publisher_key_id": claimed_key_id(manifest).unwrap()}
     })).unwrap()
 }
+
+#[cfg(any(unix, test))]
+pub(crate) mod nats;
 
 #[cfg(test)]
 mod tests;

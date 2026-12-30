@@ -707,6 +707,16 @@ class E2eTests(unittest.TestCase):
         self.assertTrue(any("startup::" in cmd and "session::" in cmd for cmd in commands))
         self.assertTrue(any("macos_lifecycle::" in cmd for cmd in commands))
 
+    def test_deployment_artifact_delivery_is_required_coverage(self):
+        commands = list(e2e.commands())
+        backend = next(cmd for cmd in commands if "api::agent_releases" in cmd)
+        self.assertIn("deployment_artifacts::tests::", backend)
+        agent = next(cmd for cmd in commands
+                     if "native_install::acquire::source::nats::" in cmd)
+        self.assertIn("--ignored", agent)
+        self.assertTrue(any("deployment_artifact_acl_is_an_exact_one_grant_opt_in" in cmd
+                            and "--exact" in cmd for cmd in commands))
+
     def test_nats_version_matches_actual_ci_pin(self):
         for version, valid in (("2.14.3", True), ("0.0.0", False)):
             with self.subTest(version=version), patch.object(

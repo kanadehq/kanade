@@ -154,6 +154,14 @@
   To switch an enabled broker to token mode, explicitly pass disabled with
   -UseNatsToken. Agent-mode binary updates do not change this setting.
 
+.PARAMETER DeploymentArtifacts
+  Set to enabled or disabled when rendering the users ACL with -UseNatsUsers.
+  Enabled adds one exact Agent read grant (direct GET) on the dedicated
+  deployment artifact store; every Agent shares the role, so every Agent can
+  read every delivered artifact. Same recording rules as -PublisherTrustSync:
+  omit on redeploy to keep the recorded choice (default off), and pass
+  disabled explicitly with -UseNatsToken to leave users mode.
+
 .EXAMPLE
   PS> $env:KANADE_NATS_AGENT_PASSWORD_HASH = '<hash>'   # likewise BACKEND, BREAKGLASS
   PS> .\deploy-nats.ps1 -UseNatsUsers
@@ -193,6 +201,7 @@ param(
     [switch]$UseNatsUsers,
     [switch]$UseNatsToken,
     [ValidateSet('enabled', 'disabled')][string]$PublisherTrustSync,
+    [ValidateSet('enabled', 'disabled')][string]$DeploymentArtifacts,
     [string]$AgentPasswordHash,
     [string]$BackendPasswordHash,
     [string]$BreakglassPasswordHash
@@ -291,45 +300,56 @@ $TrustInfo     = '"$JS.API.STREAM.INFO.KV_publisher_trust"'
 $TrustGet      = '"$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.current"'
 $TrustMarker   = '# PUBLISHER_TRUST_SYNC: '
 $TrustValue    = 'PublisherTrustSync'
+# Read-only Agent access to the dedicated deployment artifact store (#1725).
+$DeliveryGet    = '"$JS.API.DIRECT.GET.OBJ_deployment_artifacts"'
+$DeliveryMarker = '# DEPLOYMENT_ARTIFACTS: '
+$DeliveryValue  = 'DeploymentArtifacts'
+# Per opt-in: registry value / parameter name, label in messages, exact grants.
+$AclOptIns = @{
+    PublisherTrustSync  = @{ Label = 'publisher trust'; Grants = @($TrustInfo, $TrustGet) }
+    DeploymentArtifacts = @{ Label = 'deployment artifact'; Grants = @($DeliveryGet) }
+}
 
-function Get-NatsTrustAclRecord($Root, [string]$Path) {
+function Get-NatsTrustAclRecord($Root, [string]$Path, [string]$Name = $TrustValue) {
     $key = $Root.OpenSubKey($Path)
     if ($null -eq $key) { return }
     try {
-        if ($key.GetValueNames() -notcontains $TrustValue) { return }
-        $value = $key.GetValue($TrustValue, $null, 'DoNotExpandEnvironmentNames')
-        if ($key.GetValueKind($TrustValue) -ne 'String' -or $value -cnotin @('enabled', 'disabled')) {
-            throw 'Invalid publisher trust ACL record; inspect the broker deployment registry key.'
+        if ($key.GetValueNames() -notcontains $Name) { return }
+        $value = $key.GetValue($Name, $null, 'DoNotExpandEnvironmentNames')
+        if ($key.GetValueKind($Name) -ne 'String' -or $value -cnotin @('enabled', 'disabled')) {
+            throw "Invalid $($AclOptIns[$Name].Label) ACL record; inspect the broker deployment registry key."
         }
         return $value
     } finally { $key.Dispose() }
 }
 
-function Set-NatsTrustAclRecord($Root, [string]$Path, [string]$Value) {
+function Set-NatsTrustAclRecord($Root, [string]$Path, [string]$Value, [string]$Name = $TrustValue) {
     $key = $Root.CreateSubKey($Path)
-    try { $key.SetValue($TrustValue, $Value, 'String') }
+    try { $key.SetValue($Name, $Value, 'String') }
     finally { $key.Dispose() }
 }
 
 function Resolve-NatsTrustAcl {
     param([string]$Requested, [string]$Recorded, [string]$InstalledUsers,
-          [switch]$Users, [switch]$Token, [switch]$Force)
+          [switch]$Users, [switch]$Token, [switch]$Force, [string]$Name = $TrustValue)
+    $label = $AclOptIns[$Name].Label
+    $upper = $label.Substring(0, 1).ToUpperInvariant() + $label.Substring(1)
     if ($Requested -and -not ($Users -or $Token)) {
-        throw '-PublisherTrustSync requires -UseNatsUsers or -UseNatsToken.'
+        throw "-$Name requires -UseNatsUsers or -UseNatsToken."
     }
     $effective = if ($Requested) { $Requested.ToLowerInvariant() } elseif ($Recorded) { $Recorded } else { 'disabled' }
     if ($Token -and $effective -eq 'enabled') {
-        throw 'Publisher trust ACL requires users mode; switch to token with -PublisherTrustSync disabled.'
+        throw "$upper ACL requires users mode; switch to token with -$Name disabled."
     }
     if ($Force -and -not ($Users -or $Token) -and $effective -eq 'enabled') {
-        throw '-ForceConfig would replace the enabled publisher trust ACL; specify the authentication mode.'
+        throw "-ForceConfig would replace the enabled $label ACL; specify the authentication mode."
     }
     # Detect the old manual procedure only when replacing config; never infer approval from it.
     if (-not ($Requested -or $Recorded) -and ($Users -or $Token -or $Force) -and (Test-Path -LiteralPath $InstalledUsers)) {
         $installed = [System.IO.File]::ReadAllText($InstalledUsers)
-        foreach ($grant in $TrustInfo, $TrustGet) {
+        foreach ($grant in $AclOptIns[$Name].Grants) {
             if ($installed -cmatch ('(?m)^[ \t]*' + [regex]::Escape($grant) + '[, \t\r]*$')) {
-                throw 'Unrecorded publisher trust ACL; specify the auth mode and -PublisherTrustSync enabled or disabled explicitly.'
+                throw "Unrecorded $label ACL; specify the auth mode and -$Name enabled or disabled explicitly."
             }
         }
     }
@@ -398,13 +418,25 @@ function Format-NatsUsersConf {
     param(
         [Parameter(Mandatory)][string]$Template,
         [Parameter(Mandatory)][hashtable]$Hashes,
-        [switch]$PublisherTrustEnabled
+        [switch]$PublisherTrustEnabled,
+        [switch]$DeploymentArtifactsEnabled
     )
     $out = $Template
     $agentPublish = [regex]::Matches($Template, '(?ms)^      user: "agent"\r?\n[^\r\n]+\r?\n      permissions: \{\r?\n        publish: \{\r?\n          allow: \[\r?\n.*?^          \]')
     if ($agentPublish.Count -ne 1 -or [regex]::Matches($Template, '# PUBLISHER_TRUST_SYNC:').Count -ne 2 -or
         $Template -cmatch '(?m)^[ \t]*"\$JS\.API\.(STREAM\.INFO|DIRECT\.GET)\.KV_publisher_trust[." ]') {
         throw 'Expected two exact, commented publisher trust grants in the Agent publish allow list.'
+    }
+    $deliveryPattern = '(?m)^( {12})' + [regex]::Escape($DeliveryMarker + $DeliveryGet) + '(?=\r?$)'
+    if ([regex]::Matches($Template, '# DEPLOYMENT_ARTIFACTS:').Count -ne 1 -or
+        $Template -cmatch '(?m)^[ \t]*"[^"\r\n]*OBJ_deployment_artifacts"' -or
+        [regex]::Matches($agentPublish[0].Value, $deliveryPattern).Count -ne 1) {
+        throw 'Expected one exact, commented deployment artifact grant in the Agent publish allow list.'
+    }
+    if ($DeploymentArtifactsEnabled) {
+        $out = [regex]::Replace($out, $deliveryPattern, [System.Text.RegularExpressions.MatchEvaluator]{
+            param($m) $m.Groups[1].Value + $DeliveryGet
+        })
     }
     foreach ($grant in $TrustInfo, $TrustGet) {
         $pattern = '(?m)^( {12})' + [regex]::Escape($TrustMarker + $grant) + '(?=\r?$)'
@@ -492,7 +524,7 @@ trap {
 }
 
 if ($AgentSourceUrl) {
-    if ($UseNatsUsers -or $UseNatsToken -or $PublisherTrustSync -or $ForceConfig -or $NatsToken) {
+    if ($UseNatsUsers -or $UseNatsToken -or $PublisherTrustSync -or $DeploymentArtifacts -or $ForceConfig -or $NatsToken) {
         throw 'Agent-mode NATS deployment is binary-only; change broker configuration using the folder installer.'
     }
     if (-not $AgentSourceVersion) {
@@ -597,10 +629,16 @@ if ($UseNatsUsers -and $UseNatsToken) {
 # Use the same registry view regardless of the bitness of the invoking shell.
 $trustRegistryPath = 'SOFTWARE\Kanade\Nats'
 $trustRegistry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
-try { $trustRecorded = Get-NatsTrustAclRecord $trustRegistry $trustRegistryPath }
+try {
+    $trustRecorded = Get-NatsTrustAclRecord $trustRegistry $trustRegistryPath
+    $deliveryRecorded = Get-NatsTrustAclRecord $trustRegistry $trustRegistryPath $DeliveryValue
+}
 finally { $trustRegistry.Dispose() }
 $trustAcl = Resolve-NatsTrustAcl -Requested $PublisherTrustSync -Recorded $trustRecorded `
     -InstalledUsers $usersConfDst -Users:$UseNatsUsers -Token:$UseNatsToken -Force:$ForceConfig
+$deliveryAcl = Resolve-NatsTrustAcl -Requested $DeploymentArtifacts -Recorded $deliveryRecorded `
+    -InstalledUsers $usersConfDst -Users:$UseNatsUsers -Token:$UseNatsToken -Force:$ForceConfig `
+    -Name $DeliveryValue
 if ($UseNatsUsers) {
     if ($NatsToken) {
         throw '-NatsToken has no meaning with -UseNatsUsers (the users configuration carries no token). Use -UseNatsToken -NatsToken to go back.'
@@ -625,7 +663,8 @@ if ($UseNatsUsers) {
         throw "Missing '$UsersConfName' in '$SourceDir'. Re-stage with build-release.ps1 -Roles nats. Nothing was changed."
     }
     $usersText = Format-NatsUsersConf -Template ([System.IO.File]::ReadAllText($usersTemplateSrc)) `
-        -Hashes $usersHashes -PublisherTrustEnabled:($trustAcl -eq 'enabled')
+        -Hashes $usersHashes -PublisherTrustEnabled:($trustAcl -eq 'enabled') `
+        -DeploymentArtifactsEnabled:($deliveryAcl -eq 'enabled')
 }
 if ($UseNatsToken) {
     if (-not $NatsToken) {
@@ -639,6 +678,11 @@ if ($UseNatsToken) {
 if ($PublisherTrustSync -and $trustAcl -eq 'disabled') {
     $trustRegistry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
     try { Set-NatsTrustAclRecord $trustRegistry $trustRegistryPath $trustAcl }
+    finally { $trustRegistry.Dispose() }
+}
+if ($DeploymentArtifacts -and $deliveryAcl -eq 'disabled') {
+    $trustRegistry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try { Set-NatsTrustAclRecord $trustRegistry $trustRegistryPath $deliveryAcl $DeliveryValue }
     finally { $trustRegistry.Dispose() }
 }
 
@@ -907,6 +951,11 @@ token. The binary and the service are installed -- finish the job with:
 if ($PublisherTrustSync -and $trustAcl -eq 'enabled') {
     $trustRegistry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
     try { Set-NatsTrustAclRecord $trustRegistry $trustRegistryPath $trustAcl }
+    finally { $trustRegistry.Dispose() }
+}
+if ($DeploymentArtifacts -and $deliveryAcl -eq 'enabled') {
+    $trustRegistry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try { Set-NatsTrustAclRecord $trustRegistry $trustRegistryPath $deliveryAcl $DeliveryValue }
     finally { $trustRegistry.Dispose() }
 }
 

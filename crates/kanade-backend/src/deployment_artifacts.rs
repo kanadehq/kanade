@@ -1,0 +1,847 @@
+//! Delivery of approved deployment artifacts to Agents over NATS
+//! (SPEC §2.13, #1725).
+//!
+//! Agents speak only NATS and hold no read grant on the committed store
+//! (`OBJ_app_packages`). When explicitly enabled, this worker copies the
+//! committed, signed record and bytes of every artifact an approved,
+//! unexpired plan references into the dedicated `OBJ_deployment_artifacts`
+//! store, and removes each copy once no such plan references it. Agents read
+//! that store alone, with one exact direct GET grant.
+//!
+//! The copy is transport, never authority: the Agent re-verifies the signed
+//! envelope, the plan, current local publisher trust, the manifest, the
+//! digest and the size before installing. Every Agent shares one broker
+//! role, so every delivered artifact is readable by every Agent; plan
+//! targeting decides who installs it.
+//!
+//! Invariants:
+//!
+//! * One canonical ObjectInfo per key is the only completion point. Chunks are
+//!   written under a fresh nuid that the SQLite ledger records first; the
+//!   ObjectInfo naming them is published once, with an expected last subject
+//!   sequence of zero, inside a write transaction that has just re-read the
+//!   plans. A revocation therefore lands either before the publication
+//!   (nothing is published) or after it (the next pass removes the copy).
+//! * Removal marks the ledger row `deleting` in the same kind of transaction
+//!   after re-checking that no plan references the key, so it cannot race an
+//!   approval into a missing artifact: an approval that commits first keeps
+//!   the copy, one that commits later is re-copied on the next pass.
+//! * Every interrupted step is recorded before it starts, so a restart
+//!   finishes it; objects and chunks with no ledger row are removed.
+//! * Only this store is ever written or purged. The committed store is read.
+//! * The total size is bounded. A copy that does not fit is refused with an
+//!   error; nothing an active plan needs is evicted to make room.
+//!
+//! The ledger assumes a single Backend process writes the store.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use async_nats::jetstream::{
+    self, Context, ErrorCode,
+    object_store::{ObjectInfo, ObjectOptions},
+    stream::{DiscardPolicy, Stream},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE};
+use futures::TryStreamExt;
+use kanade_shared::artifact::ArtifactSha256;
+use kanade_shared::deploy_plan::PlanArtifact;
+use kanade_shared::deployment_artifacts::{
+    BUCKET, RECORD, ROLES, STREAM, chunk_subject, delivered, meta_subject,
+};
+use kanade_shared::kv::OBJECT_APP_PACKAGES;
+use sha2::{Digest, Sha256};
+use sqlx::{Row, SqlitePool};
+use tokio::io::AsyncReadExt;
+use tokio::sync::Notify;
+
+use crate::api::app_artifacts::{admit_plan_artifact, read_object_info};
+use crate::api::deploy_plans::{LoadError, approved_artifacts_on, next_approved_expiry};
+
+const ENABLE: &str = "KANADE_DEPLOYMENT_ARTIFACT_DELIVERY";
+const MAX_BYTES: &str = "KANADE_DEPLOYMENT_ARTIFACT_MAX_BYTES";
+const CHUNK: usize = 128 * 1024;
+const TICK: Duration = Duration::from_secs(60);
+const RETRY: Duration = Duration::from_secs(5);
+/// Bounds each broker call, including the one made while holding the SQLite
+/// write lock (well under its 30-second busy timeout).
+const OP_TIMEOUT: Duration = Duration::from_secs(10);
+
+static WAKE: Notify = Notify::const_new();
+
+/// Ask the worker for a pass now (after an approval or a revocation). A
+/// no-op when delivery is disabled.
+pub(crate) fn wake() {
+    WAKE.notify_one();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Settings {
+    pub max_bytes: u64,
+}
+
+/// `None` unless `KANADE_DEPLOYMENT_ARTIFACT_DELIVERY=enabled`; then
+/// `KANADE_DEPLOYMENT_ARTIFACT_MAX_BYTES` is required.
+pub(crate) fn settings_from_env() -> Result<Option<Settings>> {
+    settings(
+        std::env::var(ENABLE).ok().as_deref(),
+        std::env::var(MAX_BYTES).ok().as_deref(),
+    )
+}
+
+fn settings(enable: Option<&str>, max: Option<&str>) -> Result<Option<Settings>> {
+    match enable {
+        None | Some("" | "disabled") => Ok(None),
+        Some("enabled") => max
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0 && i64::try_from(*n).is_ok())
+            .map(|max_bytes| Some(Settings { max_bytes }))
+            .ok_or_else(|| {
+                anyhow!("{MAX_BYTES} must be a positive byte count when {ENABLE}=enabled")
+            }),
+        Some(_) => bail!("{ENABLE} must be 'enabled' or 'disabled'"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Copying,
+    Ready,
+    Deleting,
+}
+
+#[derive(Debug, Clone)]
+struct Row_ {
+    key: String,
+    state: State,
+    nuid: String,
+}
+
+/// What one pass did, for logs and tests.
+#[derive(Debug, Default)]
+pub(crate) struct Report {
+    pub copied: Vec<String>,
+    pub removed: Vec<String>,
+    pub refused: Vec<(String, String)>,
+}
+
+/// Points between the steps of a copy or a removal (fault injection in tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    Recorded,
+    ChunksWritten,
+    Rechecked,
+    Published,
+    MarkedDeleting,
+    MetadataPurged,
+}
+
+#[cfg(test)]
+type Hook =
+    std::sync::Arc<dyn Fn(Step, &str) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+pub(crate) struct Worker {
+    js: Context,
+    stream: Stream,
+    pool: SqlitePool,
+    settings: Settings,
+    /// Keys whose chunk bytes this process re-hashed against the committed
+    /// record. A restart verifies every ready copy once.
+    verified: Mutex<BTreeSet<(String, String)>>,
+    #[cfg(test)]
+    hook: Option<Hook>,
+}
+
+enum Cas {
+    Exists,
+    Uncertain,
+}
+
+async fn timed<T, E: std::fmt::Display>(
+    what: &'static str,
+    fut: impl Future<Output = Result<T, E>>,
+) -> Result<T> {
+    tokio::time::timeout(OP_TIMEOUT, fut)
+        .await
+        .map_err(|_| anyhow!("{what} timed out"))?
+        .map_err(|e| anyhow!("{what}: {e}"))
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn plans_error(e: LoadError) -> anyhow::Error {
+    anyhow!("deploy plan storage unavailable: {e:?}")
+}
+
+/// Create the store if needed and check the retention guarantees the ledger
+/// relies on: file storage, no expiry or message limits, discard-new, direct
+/// GET for Agents, and the configured size bound.
+async fn ensure_store(js: &Context, settings: Settings) -> Result<Stream> {
+    let max = i64::try_from(settings.max_bytes).context("store size")?;
+    if js.get_stream(STREAM).await.is_err() {
+        js.create_object_store(jetstream::object_store::Config {
+            bucket: BUCKET.to_owned(),
+            description: Some("approved deployment artifacts (read-only for Agents)".into()),
+            max_bytes: max,
+            storage: jetstream::stream::StorageType::File,
+            ..Default::default()
+        })
+        .await
+        .context("create deployment artifact store")?;
+    }
+    let mut stream = js
+        .get_stream(STREAM)
+        .await
+        .context("deployment artifact store")?;
+    let mut config = stream
+        .info()
+        .await
+        .context("deployment artifact store info")?
+        .config
+        .clone();
+    let subjects = [format!("$O.{BUCKET}.C.>"), format!("$O.{BUCKET}.M.>")];
+    ensure!(
+        config.subjects.len() == 2 && subjects.iter().all(|s| config.subjects.contains(s)),
+        "deployment artifact store has unexpected subjects"
+    );
+    ensure!(
+        config.storage == jetstream::stream::StorageType::File
+            && config.discard == DiscardPolicy::New
+            && config.max_age.is_zero()
+            && config.max_messages <= 0
+            && config.max_messages_per_subject <= 0
+            && config.allow_direct
+            && !config.mirror_direct
+            && !config.sealed
+            && !config.deny_purge
+            && config.mirror.is_none()
+            && config.sources.as_ref().is_none_or(Vec::is_empty)
+            && config.republish.is_none()
+            && config.subject_transform.is_none(),
+        "deployment artifact store requires file storage, discard-new, no expiry or \
+         message limits, direct GET and no forwarding"
+    );
+    if config.max_bytes != max {
+        config.max_bytes = max;
+        js.update_stream(&config)
+            .await
+            .context("apply deployment artifact store size bound")?;
+    }
+    Ok(stream)
+}
+
+impl Worker {
+    pub(crate) async fn start(js: Context, pool: SqlitePool, settings: Settings) -> Result<Self> {
+        let stream = ensure_store(&js, settings).await?;
+        Ok(Self {
+            js,
+            stream,
+            pool,
+            settings,
+            verified: Mutex::default(),
+            #[cfg(test)]
+            hook: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hook(
+        mut self,
+        hook: impl Fn(Step, &str) -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) -> Self {
+        self.hook = Some(std::sync::Arc::new(hook));
+        self
+    }
+
+    async fn step(&self, step: Step, key: &str) {
+        #[cfg(test)]
+        if let Some(hook) = &self.hook {
+            hook(step, key).await;
+        }
+        #[cfg(not(test))]
+        let _ = (step, key);
+    }
+
+    pub(crate) async fn run(self) {
+        tracing::info!(
+            max_bytes = self.settings.max_bytes,
+            "deployment artifact delivery enabled"
+        );
+        loop {
+            let delay = match self.reconcile(now).await {
+                Ok(report) => {
+                    for key in &report.copied {
+                        tracing::info!(%key, "deployment artifact delivered");
+                    }
+                    for key in &report.removed {
+                        tracing::info!(%key, "deployment artifact removed");
+                    }
+                    for (key, reason) in &report.refused {
+                        tracing::error!(%key, %reason, "deployment artifact not delivered");
+                    }
+                    let current = now();
+                    let until_expiry = next_approved_expiry(&self.pool, current).await.map(|at| {
+                        Duration::from_secs(u64::try_from(at - current).unwrap_or(0) + 1)
+                    });
+                    // Refusals (a full store, an unresolved publication) are
+                    // retried on the next periodic pass, not in a tight loop.
+                    until_expiry.map_or(TICK, |d| d.min(TICK))
+                }
+                Err(error) => {
+                    tracing::error!(error = %format!("{error:#}"), "deployment artifact reconcile failed");
+                    RETRY
+                }
+            };
+            tokio::select! {
+                () = WAKE.notified() => {}
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
+    async fn rows(&self) -> Result<Vec<Row_>> {
+        let rows = sqlx::query("SELECT object_key, state, nuid FROM deployment_artifacts")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|r| {
+                let state = match r.get::<String, _>("state").as_str() {
+                    "copying" => State::Copying,
+                    "ready" => State::Ready,
+                    "deleting" => State::Deleting,
+                    other => bail!("unknown deployment artifact state {other}"),
+                };
+                Ok(Row_ {
+                    key: r.get("object_key"),
+                    state,
+                    nuid: r.get("nuid"),
+                })
+            })
+            .collect()
+    }
+
+    async fn forget(&self, row: &Row_) -> Result<()> {
+        sqlx::query("DELETE FROM deployment_artifacts WHERE object_key = ? AND nuid = ?")
+            .bind(&row.key)
+            .bind(&row.nuid)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn info(&self, key: &str) -> Result<Option<ObjectInfo>> {
+        match tokio::time::timeout(
+            OP_TIMEOUT,
+            self.stream
+                .get_last_raw_message_by_subject(&meta_subject(key)),
+        )
+        .await
+        {
+            Err(_) => bail!("deployment artifact metadata read timed out"),
+            Ok(Ok(message)) => Ok(Some(
+                serde_json::from_slice(&message.payload)
+                    .context("deployment artifact metadata is malformed")?,
+            )),
+            Ok(Err(e))
+                if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound =>
+            {
+                Ok(None)
+            }
+            Ok(Err(e)) => Err(anyhow!("deployment artifact metadata read: {e}")),
+        }
+    }
+
+    async fn purge(&self, subject: String) -> Result<()> {
+        timed(
+            "deployment artifact purge",
+            self.stream.purge().filter(subject).into_future(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn purge_meta(&self, key: &str) -> Result<()> {
+        self.purge(meta_subject(key)).await
+    }
+
+    async fn purge_chunks(&self, nuid: &str) -> Result<()> {
+        self.purge(chunk_subject(nuid)).await
+    }
+
+    /// One full pass. Crash recovery first, then orphans, then removal of
+    /// copies nothing references, then copies the approved plans need.
+    pub(crate) async fn reconcile(&self, clock: impl Fn() -> i64) -> Result<Report> {
+        let mut report = Report::default();
+        for row in self.rows().await? {
+            match row.state {
+                State::Deleting => self.finish_delete(&row).await?,
+                State::Copying => self.recover_copy(&row).await?,
+                State::Ready => {}
+            }
+        }
+        self.sweep_orphans().await?;
+        let desired = self.desired(clock()).await?;
+        let mut ready = BTreeSet::new();
+        for row in self.rows().await? {
+            if !desired.contains_key(&row.key) {
+                if self.remove(&row, &clock).await? {
+                    report.removed.push(row.key.clone());
+                }
+                continue;
+            }
+            match self.intact(&row).await {
+                Ok(()) => {
+                    ready.insert(row.key.clone());
+                }
+                Err(reason) => {
+                    tracing::warn!(key = %row.key, reason = %format!("{reason:#}"), "deployment artifact copy is damaged; replacing it");
+                    self.discard(&row).await?;
+                }
+            }
+        }
+        for (key, artifacts) in desired {
+            if ready.contains(&key) {
+                continue;
+            }
+            match self.copy(&key, &artifacts, &clock).await {
+                Ok(true) => report.copied.push(key),
+                Ok(false) => {}
+                Err(reason) => report.refused.push((key, format!("{reason:#}"))),
+            }
+        }
+        Ok(report)
+    }
+
+    async fn desired(&self, now: i64) -> Result<BTreeMap<String, Vec<PlanArtifact>>> {
+        let mut conn = self.pool.acquire().await?;
+        let mut desired: BTreeMap<String, Vec<PlanArtifact>> = BTreeMap::new();
+        for artifact in approved_artifacts_on(&mut conn, ROLES, now)
+            .await
+            .map_err(plans_error)?
+        {
+            let key = artifact.identity.app_package_key()?;
+            desired.entry(key).or_default().push(artifact);
+        }
+        Ok(desired)
+    }
+
+    /// Finish an interrupted removal: the ObjectInfo first, so no reader sees
+    /// a complete object whose chunks are already gone, then the chunks.
+    async fn finish_delete(&self, row: &Row_) -> Result<()> {
+        self.purge_meta(&row.key).await?;
+        self.step(Step::MetadataPurged, &row.key).await;
+        self.purge_chunks(&row.nuid).await?;
+        self.forget(row).await
+    }
+
+    /// An interrupted copy either published its ObjectInfo (adopt it) or did
+    /// not (remove its chunks).
+    async fn recover_copy(&self, row: &Row_) -> Result<()> {
+        match self.info(&row.key).await? {
+            Some(info) if info.nuid == row.nuid && delivered(&info, &row.key).is_ok() => {
+                sqlx::query(
+                    "UPDATE deployment_artifacts SET state = 'ready', updated_at = ? \
+                     WHERE object_key = ? AND nuid = ? AND state = 'copying'",
+                )
+                .bind(now())
+                .bind(&row.key)
+                .bind(&row.nuid)
+                .execute(&self.pool)
+                .await?;
+                Ok(())
+            }
+            Some(info) => {
+                // Unrecorded metadata under a recorded key is not ours to keep.
+                self.purge_meta(&row.key).await?;
+                if !info.nuid.is_empty() && info.nuid != row.nuid {
+                    self.purge_chunks(&info.nuid).await?;
+                }
+                self.purge_chunks(&row.nuid).await?;
+                self.forget(row).await
+            }
+            None => {
+                self.purge_chunks(&row.nuid).await?;
+                self.forget(row).await
+            }
+        }
+    }
+
+    /// Remove metadata and chunks the ledger does not record, whatever left
+    /// them (a lost database, a manual write, a delayed publication).
+    async fn sweep_orphans(&self) -> Result<()> {
+        let rows = self.rows().await?;
+        let keys: BTreeSet<_> = rows.iter().map(|r| URL_SAFE.encode(&r.key)).collect();
+        let nuids: BTreeSet<_> = rows.iter().map(|r| r.nuid.as_str()).collect();
+        let subjects: Vec<(String, usize)> = timed("deployment artifact subject listing", async {
+            self.stream
+                .info_with_subjects(format!("$O.{BUCKET}.>"))
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        })
+        .await?;
+        let meta = format!("$O.{BUCKET}.M.");
+        let chunks = format!("$O.{BUCKET}.C.");
+        for (subject, _) in subjects {
+            let orphan = if let Some(key) = subject.strip_prefix(&meta) {
+                !keys.contains(key)
+            } else if let Some(nuid) = subject.strip_prefix(&chunks) {
+                !nuids.contains(nuid)
+            } else {
+                true
+            };
+            if orphan {
+                tracing::warn!(%subject, "removing unrecorded deployment artifact data");
+                self.purge(subject).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The ready copy still matches the committed record, and its chunks are
+    /// present. The chunk bytes are re-hashed once per process.
+    async fn intact(&self, row: &Row_) -> Result<()> {
+        ensure!(row.state == State::Ready, "copy is not ready");
+        let info = self
+            .info(&row.key)
+            .await?
+            .context("delivered metadata is missing")?;
+        ensure!(
+            info.nuid == row.nuid,
+            "delivered metadata names other chunks"
+        );
+        delivered(&info, &row.key).map_err(|e| anyhow!("{e}"))?;
+        let committed = read_object_info(&self.js, &row.key)
+            .await
+            .map_err(|(_, e)| anyhow!(e))?
+            .context("committed artifact is missing")?;
+        ensure!(
+            info.metadata.get(RECORD) == committed.metadata.get(RECORD)
+                && info.digest == committed.digest
+                && info.size == committed.size,
+            "delivered record differs from the committed publication"
+        );
+        timed(
+            "deployment artifact chunk check",
+            self.stream
+                .get_last_raw_message_by_subject(&chunk_subject(&row.nuid)),
+        )
+        .await
+        .context("delivered chunks are missing")?;
+        let id = (row.key.clone(), row.nuid.clone());
+        if self.verified.lock().expect("verified set").contains(&id) {
+            return Ok(());
+        }
+        let store = self.js.get_object_store(BUCKET).await?;
+        let mut object = timed("deployment artifact read", store.get(&row.key)).await?;
+        ensure!(object.info().nuid == row.nuid, "delivered metadata changed");
+        let (size, digest, _) = hash_body(&mut object, |_| async { Ok(()) }).await?;
+        ensure!(
+            size == info.size as u64 && Some(digest.to_object_store_digest()) == info.digest,
+            "delivered bytes differ from the committed digest"
+        );
+        self.verified.lock().expect("verified set").insert(id);
+        Ok(())
+    }
+
+    async fn discard(&self, row: &Row_) -> Result<()> {
+        sqlx::query(
+            "UPDATE deployment_artifacts SET state = 'deleting', updated_at = ? \
+             WHERE object_key = ? AND nuid = ?",
+        )
+        .bind(now())
+        .bind(&row.key)
+        .bind(&row.nuid)
+        .execute(&self.pool)
+        .await?;
+        self.finish_delete(row).await
+    }
+
+    /// Remove a copy unless an approved plan references it now. The re-check
+    /// and the `deleting` mark share one write transaction.
+    async fn remove(&self, row: &Row_, clock: &impl Fn() -> i64) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let referenced = approved_artifacts_on(&mut tx, ROLES, clock())
+            .await
+            .map_err(plans_error)?
+            .iter()
+            .any(|a| a.identity.app_package_key().ok().as_deref() == Some(row.key.as_str()));
+        if referenced {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE deployment_artifacts SET state = 'deleting', updated_at = ? \
+             WHERE object_key = ? AND nuid = ?",
+        )
+        .bind(clock())
+        .bind(&row.key)
+        .bind(&row.nuid)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.step(Step::MarkedDeleting, &row.key).await;
+        self.finish_delete(row).await?;
+        Ok(true)
+    }
+
+    /// Copy one committed artifact. `Ok(false)` when every plan that wanted it
+    /// went away during the copy.
+    async fn copy(
+        &self,
+        key: &str,
+        artifacts: &[PlanArtifact],
+        clock: &impl Fn() -> i64,
+    ) -> Result<bool> {
+        let committed = self.admitted(key, artifacts).await?;
+        let size = committed.size as u64;
+        let used: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM deployment_artifacts WHERE object_key != ?",
+        )
+        .bind(key)
+        .fetch_one(&self.pool)
+        .await?;
+        let used = u64::try_from(used)?;
+        if used.saturating_add(size) > self.settings.max_bytes {
+            bail!(
+                "deployment artifact store full (need {size} bytes, {used} of {} in use); \
+                 nothing an approved plan needs is evicted",
+                self.settings.max_bytes
+            );
+        }
+        let nuid = uuid::Uuid::new_v4().simple().to_string();
+        let row = Row_ {
+            key: key.to_owned(),
+            state: State::Copying,
+            nuid: nuid.clone(),
+        };
+        sqlx::query(
+            "INSERT INTO deployment_artifacts (object_key, state, nuid, size_bytes, updated_at) \
+             VALUES (?, 'copying', ?, ?, ?)",
+        )
+        .bind(key)
+        .bind(&nuid)
+        .bind(i64::try_from(size)?)
+        .bind(clock())
+        .execute(&self.pool)
+        .await?;
+        self.step(Step::Recorded, key).await;
+        let chunks = match self.write_chunks(&committed, &nuid).await {
+            Ok(chunks) => chunks,
+            Err(error) => {
+                self.purge_chunks(&nuid).await?;
+                self.forget(&row).await?;
+                return Err(error);
+            }
+        };
+        self.step(Step::ChunksWritten, key).await;
+        let again = self.admitted(key, artifacts).await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let bound = match &again {
+            Ok(info)
+                if info.nuid == committed.nuid
+                    && info.metadata.get(RECORD) == committed.metadata.get(RECORD) =>
+            {
+                approved_artifacts_on(&mut tx, ROLES, clock())
+                    .await
+                    .map_err(plans_error)?
+                    .iter()
+                    .any(|a| admit_plan_artifact(a, Some(info)).is_ok())
+            }
+            _ => false,
+        };
+        self.step(Step::Rechecked, key).await;
+        if !bound {
+            drop(tx);
+            self.purge_chunks(&nuid).await?;
+            self.forget(&row).await?;
+            return Ok(false);
+        }
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            RECORD.to_owned(),
+            committed
+                .metadata
+                .get(RECORD)
+                .cloned()
+                .context("committed record")?,
+        );
+        let info = ObjectInfo {
+            name: key.to_owned(),
+            description: None,
+            metadata,
+            headers: None,
+            options: Some(ObjectOptions {
+                max_chunk_size: Some(CHUNK),
+                link: None,
+            }),
+            bucket: BUCKET.to_owned(),
+            nuid: nuid.clone(),
+            size: committed.size,
+            chunks,
+            modified: None,
+            digest: committed.digest.clone(),
+            deleted: false,
+        };
+        match self.publish(&info).await {
+            Ok(()) => {
+                sqlx::query(
+                    "UPDATE deployment_artifacts SET state = 'ready', updated_at = ? \
+                     WHERE object_key = ? AND nuid = ?",
+                )
+                .bind(clock())
+                .bind(key)
+                .bind(&nuid)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                // The chunks were hashed as they were written.
+                self.verified
+                    .lock()
+                    .expect("verified set")
+                    .insert((key.to_owned(), nuid));
+                self.step(Step::Published, key).await;
+                Ok(true)
+            }
+            Err(Cas::Exists) => {
+                drop(tx);
+                // The key was occupied by data the ledger did not record.
+                // Remove it and this attempt; the next pass copies again.
+                self.purge_meta(key).await?;
+                self.purge_chunks(&nuid).await?;
+                self.forget(&row).await?;
+                bail!("deployment artifact key was occupied by unrecorded metadata; removed")
+            }
+            // The row stays `copying`: the next pass adopts or removes it.
+            Err(Cas::Uncertain) => bail!("deployment artifact publication outcome unknown"),
+        }
+    }
+
+    /// The committed ObjectInfo, when at least one of the plans' artifacts is
+    /// admissible against it.
+    async fn admitted(&self, key: &str, artifacts: &[PlanArtifact]) -> Result<ObjectInfo> {
+        let committed = read_object_info(&self.js, key)
+            .await
+            .map_err(|(_, e)| anyhow!(e))?;
+        let mut refusal = None;
+        for artifact in artifacts {
+            match admit_plan_artifact(artifact, committed.as_ref()) {
+                Ok(_) => return Ok(committed.expect("admitted publication")),
+                Err(e) => refusal = Some(e),
+            }
+        }
+        Err(anyhow!(
+            "approved plan artifact is not admissible: {}",
+            refusal.map_or_else(|| "no plan".to_owned(), |e| e.to_string())
+        ))
+    }
+
+    async fn write_chunks(&self, committed: &ObjectInfo, nuid: &str) -> Result<usize> {
+        let source = self.js.get_object_store(OBJECT_APP_PACKAGES).await?;
+        let mut object = timed("committed artifact read", source.get(&committed.name)).await?;
+        ensure!(
+            object.info().nuid == committed.nuid,
+            "committed artifact changed"
+        );
+        let subject = chunk_subject(nuid);
+        let (size, digest, chunks) = hash_body(&mut object, |chunk| {
+            let subject = subject.clone();
+            async move {
+                // A broker-side size rejection (discard-new) is the last
+                // defence behind the ledger's bound and lands here too.
+                let ack = timed(
+                    "deployment artifact chunk publish",
+                    self.js.publish(subject, chunk.into()),
+                )
+                .await?;
+                timed(
+                    "deployment artifact chunk acknowledgement",
+                    ack.into_future(),
+                )
+                .await?;
+                Ok(())
+            }
+        })
+        .await?;
+        ensure!(
+            size == committed.size as u64
+                && Some(digest.to_object_store_digest()) == committed.digest,
+            "committed artifact bytes do not match their digest"
+        );
+        Ok(chunks)
+    }
+
+    async fn publish(&self, info: &ObjectInfo) -> Result<(), Cas> {
+        use std::error::Error as _;
+
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
+        let payload = serde_json::to_vec(info).map_err(|_| Cas::Uncertain)?;
+        let ack = tokio::time::timeout(
+            OP_TIMEOUT,
+            self.js
+                .publish_with_headers(meta_subject(&info.name), headers, payload.into()),
+        )
+        .await
+        .map_err(|_| Cas::Uncertain)?
+        .map_err(|_| Cas::Uncertain)?;
+        match tokio::time::timeout(OP_TIMEOUT, ack).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error))
+                if error
+                    .source()
+                    .and_then(|s| s.downcast_ref::<jetstream::Error>())
+                    .is_some_and(|e| e.error_code() == ErrorCode::STREAM_WRONG_LAST_SEQUENCE) =>
+            {
+                Err(Cas::Exists)
+            }
+            _ => Err(Cas::Uncertain),
+        }
+    }
+}
+
+/// Stream `reader` in `CHUNK`-sized pieces through `each`, hashing as it
+/// goes. Every read is bounded so a missing chunk cannot stall forever.
+async fn hash_body<F, Fut>(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    mut each: F,
+) -> Result<(u64, ArtifactSha256, usize)>
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut hash = Sha256::new();
+    let (mut size, mut chunks) = (0u64, 0usize);
+    loop {
+        let mut buf = vec![0; CHUNK];
+        let mut filled = 0;
+        while filled < CHUNK {
+            let n = tokio::time::timeout(Duration::from_secs(30), reader.read(&mut buf[filled..]))
+                .await
+                .map_err(|_| anyhow!("artifact chunk read timed out"))??;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        buf.truncate(filled);
+        hash.update(&buf);
+        size += filled as u64;
+        chunks += 1;
+        each(buf).await?;
+    }
+    Ok((
+        size,
+        ArtifactSha256::from_bytes(hash.finalize().into()),
+        chunks,
+    ))
+}
+
+#[cfg(test)]
+mod tests;

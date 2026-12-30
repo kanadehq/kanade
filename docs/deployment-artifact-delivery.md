@@ -1,0 +1,124 @@
+# 承認済み deployment artifact の NATS 配送（#1725 / #1723）
+
+Agent は NATS だけを使う。HTTP クライアント、Backend URL、ダウンロード用の
+資格情報は持たず、Agent role には確定ストア `OBJ_app_packages` の読取権限もない。
+承認済み plan が参照する成果物だけを、Backend が専用 Object Store
+`deployment_artifacts`（stream `OBJ_deployment_artifacts`）へ写す。
+Agent はこの専用ストアだけを読む。
+
+**写しは配送経路であって、権限ではない。** Agent はインストール前に、#1820 の
+経路で署名済み envelope、承認済み plan、現在のローカル publisher trust、
+manifest、digest、size をすべて検証する。専用ストアに置かれたことは、
+インストールしてよい根拠にならない。
+
+## 全 Agent が読める
+
+Agent は全台で一つの broker role（`agent`）を共有する。broker は Agent を個別に
+区別できないため、専用ストアに置かれた承認済み成果物は**全 Agent から読める**。
+どの Agent がインストールするかは、plan の対象指定と Agent 側の検証で決まる。
+読めることは対象であることを意味しない。
+
+写しの作成中は、確定前のチャンクがランダムな nuid の subject に存在する。
+grant は専用 stream に限られた direct GET なので、nuid を推測した Agent は
+確定前のチャンクも読める。中身は、承認済み plan が参照する確定済み成果物の
+バイト列そのものである。
+
+## Backend（既定無効）
+
+| 環境変数 | 意味 |
+| --- | --- |
+| `KANADE_DEPLOYMENT_ARTIFACT_DELIVERY=enabled` | 明示的に有効化する。未設定または `disabled` なら、ストアの作成も worker の起動もしない |
+| `KANADE_DEPLOYMENT_ARTIFACT_MAX_BYTES=<bytes>` | 有効化時に必須。成果物本体の合計上限で、stream の `max_bytes` にも適用する |
+
+起動時にストアを作成または検査する。検査項目は file storage、discard-new、
+期限なし、メッセージ数上限なし、direct GET あり、転送設定なしの各条件である。
+合わない場合は配送を開始せず、理由をログに出す。
+
+worker は単一で直列に動く。起動時、承認・失効の直後、承認済み plan の
+最も近い期限、60 秒ごとの各時点で調停する。参照集合は毎回 SQLite から
+計算し直す。対象は `approved` かつ期限前で、配送対象 role（現在は Admin CLI
+のみ）の plan である。Client / Backend の成果物も同じ形式で扱えるが、
+有効にしているのは CLI だけ。Agent の self-update は従来の経路のまま。
+
+- **写す**: plan が確定済み成果物に束縛されていること（identity、integrity、
+  署名付き manifest の digest）を確認する。台帳 `deployment_artifacts` に新しい
+  nuid を `copying` として記録してから、digest と size を検証しつつチャンクを
+  書く。次に書き込みトランザクション内で plan を再確認し、ObjectInfo を
+  expected-last-subject-sequence=0 で一度だけ公開する。ObjectInfo には
+  確定レコード `kanade.artifact.v1`（manifest 原文を含む）をそのまま写す。
+  再確認時点で plan が失効・期限切れなら何も公開せず、チャンクを削除する。
+  公開直後の失効は、次回の調停で取り除く。
+- **消す**: 参照する plan がなくなったことを書き込みトランザクション内で
+  再確認してから `deleting` にする。その後、ObjectInfo、チャンク、台帳の順に
+  削除する。並行する承認との順序は SQLite の書き込みで決まる。先に確定した
+  承認は写しを残し、後から確定した承認には次回の調停で写し直す。
+- **再起動**: `copying` の行は、公開済みの ObjectInfo があれば採用し、
+  なければチャンクを削除する。`deleting` の行は削除を完了させる。台帳にない
+  ObjectInfo とチャンクは削除する。`ready` の行は ObjectInfo とチャンクの存在、
+  確定レコード、digest を照合し、プロセスごとに一度は本体を再ハッシュする。
+  欠損や改ざんがあれば作り直す。
+- **容量**: 新しい写しが上限を超える場合は
+  `deployment artifact store full` で拒否する。有効な plan が必要とする写しを
+  追い出すことはない。broker の discard-new は最後の防壁として働く。
+- **確定ストアには書かない**: `OBJ_app_packages` は読むだけで、削除や purge は
+  専用ストアに対してだけ行う。
+- **単一 Backend 前提**: 台帳は、このストアに書く Backend が一つだけであることを
+  前提にしている。
+
+## broker の明示 opt-in
+
+正本は `configs/nats-server.users.conf` にある Agent publish allow の一行で、
+既定ではコメントアウトしてある。
+
+```text
+# DEPLOYMENT_ARTIFACTS: "$JS.API.DIRECT.GET.OBJ_deployment_artifacts"
+```
+
+最小権限は固定版 NATS 2.14.3 で実測して決めた。ObjectInfo は last_by_subj で、
+チャンクは seq + next_by_subj で、どちらもこの subject の body 指定で読む。
+consumer 作成、stream info、stream 管理、書込み、削除、purge、subject 指定の
+direct GET、`OBJ_app_packages` の読取はすべて拒否される
+（`deployment_artifact_acl_is_an_exact_one_grant_opt_in`）。
+token モード、breakglass、既存の grant は変更しない。
+
+切替の規則は publisher trust（#1806 / #1808）と同じで、設定は独立している。
+
+| 操作 | Linux バンドル | Windows フォルダ配備 |
+| --- | --- | --- |
+| 有効化 | users モードで `KANADE_NATS_DEPLOYMENT_ARTIFACTS=enabled` を付けて `setup.sh` | `deploy-nats.ps1 -UseNatsUsers -DeploymentArtifacts enabled` |
+| 維持 | 指定せずに再配備 | `-DeploymentArtifacts` を省略（記録を再利用） |
+| 無効化 | `KANADE_NATS_DEPLOYMENT_ARTIFACTS=disabled` | `-UseNatsUsers -DeploymentArtifacts disabled` |
+| 有効な状態から token モードへ | `KANADE_NATS_AUTH_MODE=token` と `=disabled` を同じ実行で指定 | `-UseNatsToken -DeploymentArtifacts disabled -NatsToken <token>` |
+
+記録先は、Linux が `/etc/kanade/nats-deployment-artifacts`（root 所有、`0600`）、
+Windows が 64-bit `HKLM\SOFTWARE\Kanade\Nats` の `DeploymentArtifacts`。
+無効化は設定を書き換える前に記録するので、配備が途中で失敗しても、次の再配備で
+権限は復活しない。記録のないまま手で grant を有効にした設定は、明示指定が
+あるまで上書きを拒否する。token モードでの有効化も拒否する。
+Linux は稼働中の broker を再起動しないので、反映には
+`sudo systemctl restart nats-server` が必要。
+
+## Agent
+
+`native_install/acquire/source/nats.rs` の `NatsSource` が、既存の `PackageSource`
+境界を専用ストア上で実装する。対象は Linux x86_64/aarch64 と macOS arm64 の
+Admin CLI。各 part は同じ ObjectInfo から取り出し、最初に読んだ nuid と
+一致することを要求する。size、idle、全体時間、取消の各上限は既存の `fetch` が
+課す。Windows は取得や書込みの前に `unsupported_platform` で拒否する。
+本番の dispatch には接続していない。
+
+## 検証
+
+| 範囲 | コマンド |
+| --- | --- |
+| Backend の調停（承認・失効・期限・共有・中断・容量・改ざん・確定ストア不変） | `cargo test -p kanade-backend --bin kanade-backend deployment_artifacts -- --include-ignored` |
+| Agent の読取（installer 出力の ACL を使う実 broker） | `cargo test -p kanade-agent --bins -- native_install::acquire::source::nats:: --ignored` |
+| Agent の取得とインストール（Linux / macOS、一時 root） | `cargo test -p kanade-agent --bins -- native_install::tests::acquisition::the_agent_installs_from_the_deployment_artifact_store --ignored` |
+| broker 権限 | `cargo test -p kanade-agent --test nats_role_conformance deployment_artifact_acl_is_an_exact_one_grant_opt_in -- --ignored` |
+| 配備スクリプト | `bash deploy/test-nats-auth-mode.sh`、`pwsh scripts/deploy/nats-users.Tests.ps1` |
+
+broker を使うテストには、固定版 nats-server 2.14.3 が PATH 上に必要。
+CI（`CI` が設定された環境）では
+`KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES` を必須とする。値には、配備スクリプトが
+出力した `deployment-{default,enabled,redeployed,disabled}.conf` の
+ディレクトリを指定する。

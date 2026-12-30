@@ -1,0 +1,702 @@
+//! Real broker and SQLite: the worker is driven through the production
+//! approval, revocation and expiry paths, with interruptions injected
+//! between its steps.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use async_nats::jetstream::object_store::ObjectMetadata;
+use kanade_shared::artifact::{ArtifactIdentity, ArtifactIntegrity};
+use kanade_shared::deploy_plan::{
+    ExecutionPolicy, PLAN_RECORD_VERSION, PlanContent, job_manifest_digest,
+};
+use kanade_shared::deployment_artifacts as wire;
+use kanade_shared::manifest::Manifest;
+
+use super::*;
+use crate::api::app_artifacts::signed_plan_fixture;
+use crate::api::deploy_plans::{self, ApprovePlan, ArtifactCatalog, CreatePlan, test_support::NOW};
+use crate::api::test_broker::TestBroker;
+
+const MIB: u64 = 1024 * 1024;
+
+struct Fx {
+    _broker: TestBroker,
+    nats: async_nats::Client,
+    js: Context,
+    pool: SqlitePool,
+    _db: tempfile::TempDir,
+    clock: Arc<AtomicI64>,
+}
+
+impl Fx {
+    async fn new() -> Self {
+        let (nats, broker) = TestBroker::start().await;
+        let js = async_nats::jetstream::new(nats.clone());
+        kanade_shared::bootstrap::ensure_jetstream_resources(&js)
+            .await
+            .unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let path = db.path().join("kanade.db");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(crate::shutdown::sqlite_options(path.to_str().unwrap()).unwrap())
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        deploy_plans::test_support::seed_agents(&pool).await;
+        Self {
+            _broker: broker,
+            nats,
+            js,
+            pool,
+            _db: db,
+            clock: Arc::new(AtomicI64::new(NOW)),
+        }
+    }
+
+    fn clock(&self) -> impl Fn() -> i64 + use<> {
+        let clock = self.clock.clone();
+        move || clock.load(Ordering::SeqCst)
+    }
+
+    async fn worker(&self, max_bytes: u64) -> Worker {
+        Worker::start(self.js.clone(), self.pool.clone(), Settings { max_bytes })
+            .await
+            .unwrap()
+    }
+
+    /// Commit a signed CLI publication to `OBJ_app_packages`.
+    async fn commit(&self, version: &str, len: usize) -> (PlanArtifact, Vec<u8>) {
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + version.len()) as u8).collect();
+        let identity = ArtifactIdentity::from_app_package_key(&format!(
+            "cli/{version}/linux-x86_64-musl.tar_gz"
+        ))
+        .unwrap();
+        let (artifact, info) =
+            signed_plan_fixture(identity, ArtifactIntegrity::of(&bytes), "unused");
+        let store = self.js.get_object_store(OBJECT_APP_PACKAGES).await.unwrap();
+        let mut meta = ObjectMetadata {
+            name: info.name.clone(),
+            ..Default::default()
+        };
+        meta.metadata = info.metadata.clone();
+        store.put(meta, &mut &bytes[..]).await.unwrap();
+        (artifact, bytes)
+    }
+
+    async fn approve(&self, plan_id: &str, artifact: &PlanArtifact, expires_at: i64) {
+        let req = plan_request(plan_id, artifact, NOW, expires_at);
+        let catalog = ArtifactCatalog::Store(Box::new(self.js.clone()));
+        let view = deploy_plans::create_plan_with_clock(&self.pool, &catalog, "op", &req, || NOW)
+            .await
+            .unwrap();
+        let approve = ApprovePlan {
+            plan_digest: req.plan_digest,
+            revision: view.revision,
+        };
+        deploy_plans::approve_plan_with_clock(
+            &self.pool,
+            &catalog,
+            plan_id,
+            "op",
+            &approve,
+            || NOW,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn revoke(&self, plan_id: &str) {
+        deploy_plans::revoke_plan(&self.pool, plan_id, "op", None, NOW)
+            .await
+            .unwrap();
+    }
+
+    async fn delivered(&self, key: &str) -> Option<Vec<u8>> {
+        let info = wire::read_info(&self.nats, key).await.unwrap()?;
+        wire::delivered(&info, key).unwrap();
+        let mut bytes = Vec::new();
+        let mut next = 1;
+        for _ in 0..info.chunks {
+            let (seq, message) = wire::read_chunk(&self.nats, &info.nuid, next)
+                .await
+                .unwrap()
+                .expect("chunk");
+            bytes.extend_from_slice(&message.payload);
+            next = seq + 1;
+        }
+        assert!(
+            wire::read_chunk(&self.nats, &info.nuid, next)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        Some(bytes)
+    }
+
+    async fn ledger(&self) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT object_key, state FROM deployment_artifacts ORDER BY object_key")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn subjects(&self, stream: &str) -> Vec<String> {
+        let stream = self.js.get_stream(stream).await.unwrap();
+        let mut subjects: Vec<String> = stream
+            .info_with_subjects(">")
+            .await
+            .unwrap()
+            .map_ok(|(subject, _)| subject)
+            .try_collect()
+            .await
+            .unwrap();
+        subjects.sort();
+        subjects
+    }
+
+    async fn committed_messages(&self) -> u64 {
+        let mut stream = self
+            .js
+            .get_stream(format!("OBJ_{OBJECT_APP_PACKAGES}"))
+            .await
+            .unwrap();
+        stream.info().await.unwrap().state.messages
+    }
+}
+
+fn key(artifact: &PlanArtifact) -> String {
+    artifact.identity.app_package_key().unwrap()
+}
+
+fn job_json(artifact: &PlanArtifact, auth: (&str, &ArtifactSha256)) -> serde_json::Value {
+    serde_json::json!({
+        "id": "deploy-cli",
+        "version": "1.0.0",
+        "require_approval": true,
+        "deploy_authorization": {"plan_id": auth.0, "plan_digest": auth.1},
+        "execute": {
+            "kind": "typed_operation",
+            "payload_version": 1,
+            "timeout": "5m",
+            "operation": {"type": "deploy_cli", "spec": {
+                "artifact_identity": artifact.identity,
+                "package_object_key": key(artifact),
+                "artifact_sha256": artifact.integrity.sha256,
+                "artifact_size_bytes": artifact.integrity.size_bytes,
+                "package_id": "com.kanade.package",
+                "manifest_sha256": artifact.manifest_sha256,
+            }}
+        }
+    })
+}
+
+fn plan_request(plan_id: &str, artifact: &PlanArtifact, now: i64, expires_at: i64) -> CreatePlan {
+    let draft = job_json(artifact, ("x", &ArtifactSha256::of(b"x")));
+    let job: Manifest =
+        kanade_shared::strict::from_json_slice(&serde_json::to_vec(&draft).unwrap()).unwrap();
+    let typed = job.execute.typed().unwrap();
+    let content = PlanContent {
+        record_version: PLAN_RECORD_VERSION,
+        plan_id: plan_id.into(),
+        job_id: job.id.clone(),
+        job_manifest_digest: job_manifest_digest(&job).unwrap(),
+        role: typed.operation.expected_role(),
+        operation: typed.operation.clone(),
+        artifact: artifact.clone(),
+        targets: PlanContent::normalize_targets(&["PC-a".to_owned()]).unwrap(),
+        not_before: now - 10,
+        expires_at,
+        execution_policy: ExecutionPolicy::SingleUsePerTarget,
+    };
+    let digest = content.digest();
+    serde_json::from_value(serde_json::json!({
+        "plan_id": plan_id,
+        "plan_digest": digest,
+        "job": job_json(artifact, (plan_id, &digest)),
+        "artifact": artifact,
+        "targets": ["PC-a"],
+        "not_before": content.not_before,
+        "expires_at": expires_at,
+        "execution_policy": "single_use_per_target",
+    }))
+    .unwrap()
+}
+
+/// A hook that parks the pass forever at `at` (for `key`) after signalling,
+/// so the caller can drop it there: a crash between two steps.
+fn crash_at(
+    at: Step,
+    key: String,
+) -> (
+    impl Fn(Step, &str) -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
+    Arc<Notify>,
+) {
+    let reached = Arc::new(Notify::new());
+    let signal = reached.clone();
+    let hook = move |step: Step, k: &str| -> futures::future::BoxFuture<'static, ()> {
+        if step == at && k == key {
+            signal.notify_one();
+            Box::pin(std::future::pending())
+        } else {
+            Box::pin(std::future::ready(()))
+        }
+    };
+    (hook, reached)
+}
+
+async fn crash(worker: Worker, clock: impl Fn() -> i64, reached: Arc<Notify>) {
+    tokio::select! {
+        result = worker.reconcile(clock) => panic!("pass finished before the crash point: {result:?}"),
+        () = reached.notified() => {}
+    }
+}
+
+#[test]
+fn delivery_is_off_unless_explicitly_enabled_with_a_bound() {
+    assert_eq!(settings(None, Some("10")).unwrap(), None);
+    assert_eq!(settings(Some("disabled"), None).unwrap(), None);
+    assert_eq!(
+        settings(Some("enabled"), Some("4096")).unwrap(),
+        Some(Settings { max_bytes: 4096 })
+    );
+    for (enable, max) in [
+        (Some("enabled"), None),
+        (Some("enabled"), Some("0")),
+        (Some("enabled"), Some("-1")),
+        (Some("enabled"), Some("18446744073709551615")),
+        (Some("yes"), Some("10")),
+    ] {
+        assert!(settings(enable, max).is_err(), "{enable:?} {max:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn nothing_is_created_until_delivery_starts() {
+    let fx = Fx::new().await;
+    assert!(fx.js.get_stream(STREAM).await.is_err());
+    let _worker = fx.worker(MIB).await;
+    let mut stream = fx.js.get_stream(STREAM).await.unwrap();
+    let config = stream.info().await.unwrap().config.clone();
+    assert_eq!(config.max_bytes, MIB as i64);
+    assert_eq!(config.discard, DiscardPolicy::New);
+    assert!(config.allow_direct && config.max_age.is_zero());
+    // A changed bound is applied to the existing store.
+    let _worker = fx.worker(2 * MIB).await;
+    assert_eq!(
+        stream.info().await.unwrap().config.max_bytes,
+        2 * MIB as i64
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn approved_artifacts_are_copied_shared_and_removed_with_the_last_plan() {
+    let fx = Fx::new().await;
+    let (artifact, bytes) = fx.commit("1.0.0", 300_000).await;
+    let committed = fx.committed_messages().await;
+    let worker = fx.worker(MIB).await;
+
+    // Pending or unapproved plans deliver nothing.
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert!(report.copied.is_empty() && report.refused.is_empty());
+    assert_eq!(fx.delivered(&key(&artifact)).await, None);
+
+    fx.approve("p1", &artifact, NOW + 600).await;
+    fx.approve("p2", &artifact, NOW + 1200).await;
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.copied, [key(&artifact)], "{report:?}");
+    assert_eq!(
+        fx.delivered(&key(&artifact)).await.as_deref(),
+        Some(&bytes[..])
+    );
+    assert_eq!(fx.ledger().await, [(key(&artifact), "ready".into())]);
+
+    // Idempotent: a second pass and a restarted worker keep the one copy.
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert!(
+        report.copied.is_empty() && report.removed.is_empty(),
+        "{report:?}"
+    );
+    let report = fx.worker(MIB).await.reconcile(fx.clock()).await.unwrap();
+    assert!(
+        report.copied.is_empty() && report.removed.is_empty(),
+        "{report:?}"
+    );
+
+    // Revoking one of two plans keeps the shared artifact.
+    fx.revoke("p1").await;
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(fx.delivered(&key(&artifact)).await.is_some());
+
+    // The other plan's expiry removes it, and nothing else.
+    fx.clock.store(NOW + 1200, Ordering::SeqCst);
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.removed, [key(&artifact)], "{report:?}");
+    assert_eq!(fx.delivered(&key(&artifact)).await, None);
+    assert!(fx.ledger().await.is_empty());
+    assert!(fx.subjects(STREAM).await.is_empty());
+    assert_eq!(fx.committed_messages().await, committed);
+    assert!(
+        read_object_info(&fx.js, &key(&artifact))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn revocation_or_expiry_during_the_copy_publishes_nothing() {
+    let fx = Fx::new().await;
+    let (artifact, _) = fx.commit("1.0.0", 300_000).await;
+    let k = key(&artifact);
+    for case in ["revoke", "expire"] {
+        let plan = format!("p-{case}");
+        fx.approve(&plan, &artifact, NOW + 600).await;
+        let pool = fx.pool.clone();
+        let clock = fx.clock.clone();
+        let target = k.clone();
+        let plan_id = plan.clone();
+        let worker = fx.worker(MIB).await.with_hook(move |step, key| {
+            let (pool, clock, plan_id) = (pool.clone(), clock.clone(), plan_id.clone());
+            let hit = step == Step::ChunksWritten && key == target;
+            Box::pin(async move {
+                if !hit {
+                    return;
+                }
+                if case == "revoke" {
+                    deploy_plans::revoke_plan(&pool, &plan_id, "op", None, NOW)
+                        .await
+                        .unwrap();
+                } else {
+                    clock.store(NOW + 600, Ordering::SeqCst);
+                }
+            })
+        });
+        let report = worker.reconcile(fx.clock()).await.unwrap();
+        assert!(
+            report.copied.is_empty() && report.refused.is_empty(),
+            "{case}: {report:?}"
+        );
+        assert_eq!(fx.delivered(&k).await, None, "{case}");
+        assert!(fx.ledger().await.is_empty(), "{case}");
+        assert!(
+            fx.subjects(STREAM).await.is_empty(),
+            "{case}: no staged chunks"
+        );
+        fx.clock.store(NOW, Ordering::SeqCst);
+    }
+    // Revoked or expired before the copy starts: nothing is attempted.
+    fx.clock.store(NOW + 600, Ordering::SeqCst);
+    let report = fx.worker(MIB).await.reconcile(fx.clock()).await.unwrap();
+    assert!(
+        report.copied.is_empty() && report.refused.is_empty(),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn a_revocation_waits_for_the_publication_it_races() {
+    let fx = Fx::new().await;
+    let (artifact, _) = fx.commit("1.0.0", 200_000).await;
+    fx.approve("p1", &artifact, NOW + 600).await;
+    let pool = fx.pool.clone();
+    let revoked = Arc::new(Notify::new());
+    let done = revoked.clone();
+    let worker = fx.worker(MIB).await.with_hook(move |step, _| {
+        let (pool, done) = (pool.clone(), done.clone());
+        Box::pin(async move {
+            if step == Step::Rechecked {
+                // The write lock is held: the revocation lands after the
+                // publication and the next pass removes the copy.
+                tokio::spawn(async move {
+                    deploy_plans::revoke_plan(&pool, "p1", "op", None, NOW)
+                        .await
+                        .unwrap();
+                    done.notify_one();
+                });
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+    });
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.copied, [key(&artifact)]);
+    revoked.notified().await;
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.removed, [key(&artifact)]);
+    assert_eq!(fx.delivered(&key(&artifact)).await, None);
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn restarts_finish_interrupted_copies_and_removals() {
+    let fx = Fx::new().await;
+    let (artifact, bytes) = fx.commit("1.0.0", 300_000).await;
+    let k = key(&artifact);
+    let mut plan = "p1".to_owned();
+    fx.approve(&plan, &artifact, NOW + 600).await;
+
+    for at in [
+        Step::Recorded,
+        Step::ChunksWritten,
+        Step::Rechecked,
+        Step::Published,
+    ] {
+        let (hook, reached) = crash_at(at, k.clone());
+        crash(fx.worker(MIB).await.with_hook(hook), fx.clock(), reached).await;
+        // Nothing half-copied is ever visible as complete.
+        match fx.delivered(&k).await {
+            None => assert_ne!(at, Step::Published),
+            Some(found) => assert_eq!(found, bytes, "{at:?}"),
+        }
+        let report = fx.worker(MIB).await.reconcile(fx.clock()).await.unwrap();
+        assert!(report.refused.is_empty(), "{at:?}: {report:?}");
+        assert_eq!(
+            fx.delivered(&k).await.as_deref(),
+            Some(&bytes[..]),
+            "{at:?}"
+        );
+        assert_eq!(fx.ledger().await, [(k.clone(), "ready".into())], "{at:?}");
+        // Exactly one chunk set and one ObjectInfo survive the recovery.
+        assert_eq!(fx.subjects(STREAM).await.len(), 2, "{at:?}");
+        // Start the next case from an empty store.
+        if at != Step::Published {
+            fx.revoke(&plan).await;
+            fx.worker(MIB).await.reconcile(fx.clock()).await.unwrap();
+            assert!(fx.subjects(STREAM).await.is_empty(), "{at:?}");
+            plan = format!("p1-{at:?}");
+            fx.approve(&plan, &artifact, NOW + 600).await;
+        }
+    }
+
+    fx.clock.store(NOW + 600, Ordering::SeqCst);
+    for at in [Step::MarkedDeleting, Step::MetadataPurged] {
+        let (hook, reached) = crash_at(at, k.clone());
+        crash(fx.worker(MIB).await.with_hook(hook), fx.clock(), reached).await;
+        assert_eq!(
+            fx.ledger().await,
+            [(k.clone(), "deleting".into())],
+            "{at:?}"
+        );
+        if at == Step::MetadataPurged {
+            assert_eq!(fx.delivered(&k).await, None);
+        }
+        fx.worker(MIB).await.reconcile(fx.clock()).await.unwrap();
+        assert!(fx.ledger().await.is_empty(), "{at:?}");
+        assert!(fx.subjects(STREAM).await.is_empty(), "{at:?}");
+        if at == Step::MarkedDeleting {
+            fx.clock.store(NOW, Ordering::SeqCst);
+            fx.worker(MIB).await.reconcile(fx.clock()).await.unwrap();
+            fx.clock.store(NOW + 600, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn an_approval_during_removal_is_copied_again() {
+    let fx = Fx::new().await;
+    let (artifact, bytes) = fx.commit("1.0.0", 200_000).await;
+    let k = key(&artifact);
+    fx.approve("p1", &artifact, NOW + 600).await;
+    fx.worker(MIB).await.reconcile(fx.clock()).await.unwrap();
+    fx.revoke("p1").await;
+    let js = fx.js.clone();
+    let pool = fx.pool.clone();
+    let a = artifact.clone();
+    let worker = fx.worker(MIB).await.with_hook(move |step, _| {
+        let (js, pool, a) = (js.clone(), pool.clone(), a.clone());
+        Box::pin(async move {
+            if step == Step::MarkedDeleting {
+                let req = plan_request("p2", &a, NOW, NOW + 600);
+                let catalog = ArtifactCatalog::Store(Box::new(js));
+                let view =
+                    deploy_plans::create_plan_with_clock(&pool, &catalog, "op", &req, || NOW)
+                        .await
+                        .unwrap();
+                let approve = ApprovePlan {
+                    plan_digest: req.plan_digest,
+                    revision: view.revision,
+                };
+                deploy_plans::approve_plan_with_clock(
+                    &pool,
+                    &catalog,
+                    "p2",
+                    "op",
+                    &approve,
+                    || NOW,
+                )
+                .await
+                .unwrap();
+            }
+        })
+    });
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.removed, vec![k.clone()]);
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()]);
+    assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn a_full_store_refuses_without_evicting_what_plans_need() {
+    let fx = Fx::new().await;
+    let (first, first_bytes) = fx.commit("1.0.0", 300_000).await;
+    let (second, _) = fx.commit("2.0.0", 300_000).await;
+    fx.approve("p1", &first, NOW + 600).await;
+    let worker = fx.worker(500_000).await;
+    worker.reconcile(fx.clock()).await.unwrap();
+    fx.approve("p2", &second, NOW + 600).await;
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert!(report.copied.is_empty(), "{report:?}");
+    let [(refused, reason)] = &report.refused[..] else {
+        panic!("{report:?}")
+    };
+    assert_eq!(refused, &key(&second));
+    assert!(
+        reason.contains("deployment artifact store full"),
+        "{reason}"
+    );
+    assert_eq!(
+        fx.delivered(&key(&first)).await.as_deref(),
+        Some(&first_bytes[..])
+    );
+    assert_eq!(fx.delivered(&key(&second)).await, None);
+    // Space freed by the first plan's revocation is used on the next pass.
+    fx.revoke("p1").await;
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.removed, [key(&first)]);
+    assert_eq!(report.copied, [key(&second)]);
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn tampered_missing_and_unrecorded_objects_are_replaced_or_removed() {
+    let fx = Fx::new().await;
+    let (artifact, bytes) = fx.commit("1.0.0", 300_000).await;
+    let k = key(&artifact);
+    fx.approve("p1", &artifact, NOW + 600).await;
+    let worker = fx.worker(MIB).await;
+    worker.reconcile(fx.clock()).await.unwrap();
+    let stream = fx.js.get_stream(STREAM).await.unwrap();
+
+    // A changed record under the delivered key.
+    let mut info = wire::read_info(&fx.nats, &k).await.unwrap().unwrap();
+    info.metadata.insert(RECORD.into(), "{}".into());
+    fx.js
+        .publish(meta_subject(&k), serde_json::to_vec(&info).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    // Chunks and metadata nothing recorded.
+    fx.js
+        .publish(
+            chunk_subject("0123456789abcdef0123456789abcdef"),
+            "x".into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    fx.js
+        .publish(
+            meta_subject("cli/9.9.9/linux-x86_64-musl.tar_gz"),
+            "{}".into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+    assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+    assert_eq!(fx.subjects(STREAM).await.len(), 2);
+
+    // Missing chunks.
+    let info = wire::read_info(&fx.nats, &k).await.unwrap().unwrap();
+    stream
+        .purge()
+        .filter(chunk_subject(&info.nuid))
+        .await
+        .unwrap();
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+    assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+
+    // Changed chunk bytes are found when a restarted worker re-hashes.
+    let info = wire::read_info(&fx.nats, &k).await.unwrap().unwrap();
+    let mut tampered = bytes.clone();
+    tampered[1] ^= 1;
+    stream
+        .purge()
+        .filter(chunk_subject(&info.nuid))
+        .await
+        .unwrap();
+    for chunk in tampered.chunks(CHUNK) {
+        fx.js
+            .publish(chunk_subject(&info.nuid), chunk.to_vec().into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        worker.reconcile(fx.clock()).await.unwrap().copied,
+        Vec::<String>::new(),
+        "the running worker already hashed this copy"
+    );
+    let report = fx.worker(MIB).await.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()], "{report:?}");
+    assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+
+    // The committed artifact itself going missing stops delivery.
+    fx.js
+        .get_object_store(OBJECT_APP_PACKAGES)
+        .await
+        .unwrap()
+        .delete(&k)
+        .await
+        .unwrap();
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    let [(refused, reason)] = &report.refused[..] else {
+        panic!("{report:?}")
+    };
+    assert_eq!(refused, &k);
+    assert!(reason.contains("not admissible"), "{reason}");
+    assert_eq!(fx.delivered(&k).await, None);
+}
+
+#[tokio::test]
+#[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+async fn an_occupied_key_is_never_overwritten() {
+    let fx = Fx::new().await;
+    let (artifact, bytes) = fx.commit("1.0.0", 200_000).await;
+    let k = key(&artifact);
+    fx.approve("p1", &artifact, NOW + 600).await;
+    let js = fx.js.clone();
+    let target = k.clone();
+    let worker = fx.worker(MIB).await.with_hook(move |step, _| {
+        let (js, target) = (js.clone(), target.clone());
+        Box::pin(async move {
+            if step == Step::Rechecked {
+                js.publish(meta_subject(&target), "{}".into())
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap();
+            }
+        })
+    });
+    let report = worker.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.refused.len(), 1, "{report:?}");
+    assert!(fx.ledger().await.is_empty());
+    let report = fx.worker(MIB).await.reconcile(fx.clock()).await.unwrap();
+    assert_eq!(report.copied, vec![k.clone()]);
+    assert_eq!(fx.delivered(&k).await.as_deref(), Some(&bytes[..]));
+}

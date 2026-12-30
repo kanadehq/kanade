@@ -476,6 +476,60 @@ async fn load_full_on(
     Ok((record, r))
 }
 
+/// The artifacts that approved, unexpired plans of `roles` reference, each
+/// re-read through the same integrity checks as every other plan read. A
+/// record that fails them is reported and skipped, never trusted; storage
+/// failures fail closed. Run inside a write transaction this also orders the
+/// answer against concurrent approvals and revocations.
+pub(crate) async fn approved_artifacts_on(
+    conn: &mut sqlx::SqliteConnection,
+    roles: &[kanade_shared::artifact::ArtifactRole],
+    now: i64,
+) -> Result<Vec<PlanArtifact>, LoadError> {
+    let ids: Vec<(String, String)> = sqlx::query_as(
+        "SELECT plan_id, role FROM deploy_plans WHERE state = 'approved' AND expires_at > ? \
+         ORDER BY plan_id",
+    )
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|_| LoadError::Storage)?;
+    let mut artifacts = Vec::new();
+    for (plan_id, role) in ids {
+        if !roles.iter().any(|r| r.as_str() == role) {
+            continue;
+        }
+        match load_full_on(conn, &plan_id).await {
+            Ok((record, _))
+                if record.state == PlanState::Approved
+                    && record.content.expires_at > now
+                    && roles.contains(&record.content.role) =>
+            {
+                artifacts.push(record.content.artifact);
+            }
+            Ok(_) | Err(LoadError::Missing) => {}
+            Err(LoadError::Corrupt(reason)) => {
+                tracing::warn!(%plan_id, %reason, "approved deploy plan failed its integrity check; not delivered");
+            }
+            Err(LoadError::Storage) => return Err(LoadError::Storage),
+        }
+    }
+    Ok(artifacts)
+}
+
+/// The earliest future expiry among approved plans, so delivery cleanup can
+/// run when the first approval lapses instead of on the next periodic pass.
+pub(crate) async fn next_approved_expiry(pool: &SqlitePool, now: i64) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT MIN(expires_at) FROM deploy_plans WHERE state = 'approved' AND expires_at > ?",
+    )
+    .bind(now)
+    .fetch_one(pool)
+    .await
+    .ok()
+    .flatten()
+}
+
 fn view_of(record: PlanRecord, r: Row_, now: i64) -> PlanView {
     PlanView {
         plan_id: record.content.plan_id.clone(),
@@ -975,6 +1029,7 @@ pub async fn approve(
 ) -> Result<Json<PlanView>, Error> {
     let who = actor(&caller)?;
     let view = approve_plan_with_clock(&pool, &catalog, &plan_id, &who, &req, now).await?;
+    crate::deployment_artifacts::wake();
     audit_event(&sink, &caller, &who, "deploy_plan.approve", &view).await;
     Ok(Json(view))
 }
@@ -999,6 +1054,7 @@ pub async fn revoke(
         return Err(err(StatusCode::BAD_REQUEST, "reason is at most 256 bytes"));
     }
     let view = revoke_plan(&pool, &plan_id, &who, reason.as_deref(), now()).await?;
+    crate::deployment_artifacts::wake();
     audit_event(&sink, &caller, &who, "deploy_plan.revoke", &view).await;
     Ok(Json(view))
 }

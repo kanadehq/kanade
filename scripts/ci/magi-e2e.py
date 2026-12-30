@@ -49,7 +49,17 @@ def commands():
         yield from publisher_trust_mirror_commands()
     yield ["cargo", "test", "-p", "kanade-backend", "--",
            "api::agent_releases", "api::app_artifacts",
-           "api::exec::typed_gate_e2e", "--ignored", "--skip", OFFLINE_MIRROR_TEST]
+           "api::exec::typed_gate_e2e", "deployment_artifacts::tests::",
+           "--ignored", "--skip", OFFLINE_MIRROR_TEST]
+    # #1725: the Agent reads approved artifacts through its one exact grant,
+    # with the installer-rendered users ACL, and installs into temporary
+    # roots where the platform supports it.
+    agent_delivery = ["native_install::acquire::source::nats::"]
+    if os.name == "posix":
+        agent_delivery.append("native_install::tests::acquisition::the_agent_installs_from_the_deployment_artifact_store")
+    yield ["cargo", "test", "-p", "kanade-agent", "--bins", "--", *agent_delivery, "--ignored"]
+    yield ["cargo", "test", "-p", "kanade-agent", "--test", "nats_role_conformance", "--",
+           "deployment_artifact_acl_is_an_exact_one_grant_opt_in", "--ignored", "--exact"]
     for module in ("package_manifest", "publisher_trust", "package_admission",
                    "typed_operation", "wire::typed_command", "wire::envelope",
                    "wire::command"):
@@ -231,6 +241,24 @@ def prepare_nats(env):
     return env
 
 
+def render_acl_fixtures(env):
+    # The installer for this host renders the users ACL fixtures the broker
+    # tests start from, so a template-only fallback cannot pass for them.
+    parent = ROOT / "target" / "magi-tools"
+    parent.mkdir(parents=True, exist_ok=True)
+    fixtures = Path(tempfile.mkdtemp(prefix="acl-fixtures-", dir=parent))
+    if os.name == "posix":
+        command = ["bash", "deploy/test-nats-auth-mode.sh", str(fixtures)]
+    else:
+        command = ["pwsh", "-NoProfile", "-File", "scripts/deploy/nats-users.Tests.ps1",
+                   "-AclFixtures", str(fixtures)]
+    print(shlex.join(command), flush=True)
+    subprocess.run(command, cwd=ROOT, env=env, check=True, stdout=subprocess.DEVNULL)
+    env = env.copy()
+    env["KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES"] = str(fixtures)
+    return env
+
+
 def main(mirror_only=False):
     if sys.version_info < (3, 11):
         raise ValueError("ローカル E2E には tomllib を備えた Python 3.11 以上が必要です。")
@@ -240,7 +268,7 @@ def main(mirror_only=False):
     if mirror_only:
         check_nats(env=env)
     else:
-        env = prepare_nats(env)
+        env = render_acl_fixtures(prepare_nats(env))
     env["KANADE_APP_ARTIFACT_PUBLICATION"] = "backend-exclusive"
     env["CARGO_TERM_COLOR"] = "never"
     selected = publisher_trust_mirror_commands() if mirror_only else commands()

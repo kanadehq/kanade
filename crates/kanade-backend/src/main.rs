@@ -6,6 +6,7 @@ mod cleanup;
 mod command_publisher;
 mod controller;
 mod deploy_gate;
+mod deployment_artifacts;
 mod http_error;
 mod login_throttle;
 mod mail;
@@ -1748,6 +1749,28 @@ async fn run_backend_inner(
         resources.spawn(async move {
             projector::object_meta::run(pool, js, bucket).await;
         });
+    }
+
+    // #1725: copy approved deployment artifacts into the Agent-readable
+    // delivery store. Off unless explicitly enabled; a misconfigured or
+    // unsafe store leaves delivery off and says why.
+    match deployment_artifacts::settings_from_env() {
+        Ok(None) => {}
+        Ok(Some(settings)) => {
+            match deployment_artifacts::Worker::start(jetstream.clone(), pool.clone(), settings)
+                .await
+            {
+                Ok(worker) => resources.spawn(worker.run()),
+                Err(e) => error!(
+                    error = %format!("{e:#}"),
+                    "deployment artifact delivery not started"
+                ),
+            }
+        }
+        Err(e) => error!(
+            error = %format!("{e:#}"),
+            "deployment artifact delivery not started"
+        ),
     }
 
     let passkeys = Default::default();

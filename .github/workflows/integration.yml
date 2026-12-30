@@ -225,6 +225,7 @@ jobs:
           fixtures="$(mktemp -d "$RUNNER_TEMP/publisher-trust-acl.XXXXXX")"
           bash deploy/test-nats-auth-mode.sh "$fixtures"
           echo "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES=$fixtures" >> "$GITHUB_ENV"
+          echo "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES=$fixtures" >> "$GITHUB_ENV"
 
       - name: Broker auth-mode deploy script (deploy-nats.ps1 users config)
         if: always()
@@ -235,6 +236,7 @@ jobs:
             ./scripts/deploy/nats-users.Tests.ps1 -AclFixtures $fixtures.FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES=$($fixtures.FullName)" >> $env:GITHUB_ENV
+            "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES=$($fixtures.FullName)" >> $env:GITHUB_ENV
           } else {
             ./scripts/deploy/nats-users.Tests.ps1
           }
