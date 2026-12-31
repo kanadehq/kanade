@@ -19,6 +19,16 @@ enum Publish {
     LostAck,
     /// The request fails before the broker stores anything.
     Dropped,
+    /// The request is sent but held in flight; `deliver_held` lets it arrive.
+    Held,
+}
+
+/// A broker operation that never answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stall {
+    FirstWrite,
+    Publish,
+    Purge,
 }
 
 type OnWrite = Arc<dyn Fn(usize) -> BoxFuture<'static, ()> + Send + Sync>;
@@ -41,6 +51,10 @@ struct State {
     chunk_count_unavailable: bool,
     /// Runs after a publication is stored, before it is acknowledged.
     on_publish: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// A publication sent but still in flight.
+    held: Option<(String, Vec<u8>)>,
+    /// This operation hangs, after notifying.
+    stall: Option<(Stall, Arc<tokio::sync::Notify>)>,
 }
 
 #[derive(Clone, Default)]
@@ -69,6 +83,29 @@ impl Fake {
 
     fn committed(&self) -> BTreeMap<String, (ObjectInfo, Vec<u8>)> {
         self.with(|s| s.committed.clone())
+    }
+
+    /// The held publication reaches the broker, which checks it against
+    /// what the subject holds now.
+    fn deliver_held(&self) {
+        self.with(|s| {
+            let (subject, payload) = s.held.take().expect("a held publication");
+            s.stored.entry(subject).or_insert_with(|| vec![payload]);
+        });
+    }
+
+    /// Hang forever if `op` is the stalled operation.
+    async fn stall(&self, op: Stall) {
+        let stalled = self.with(|s| {
+            s.stall
+                .as_ref()
+                .filter(|(o, _)| *o == op)
+                .map(|(_, n)| n.clone())
+        });
+        if let Some(reached) = stalled {
+            reached.notify_one();
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -136,6 +173,9 @@ impl Objects for Fake {
     }
 
     async fn write_chunk(&self, nuid: &str, chunk: Vec<u8>) -> Result<()> {
+        if self.with(|s| s.writes) == 0 {
+            self.stall(Stall::FirstWrite).await;
+        }
         let (hook, written) = self.with(|s| {
             s.writes += 1;
             if s.fail_write == Some(s.writes) {
@@ -150,12 +190,23 @@ impl Objects for Fake {
         Ok(())
     }
 
-    async fn publish(&self, info: &ObjectInfo) -> Result<(), Cas> {
+    type Link = ();
+
+    async fn link(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn publish(&self, (): &(), info: &ObjectInfo) -> Result<(), Cas> {
+        self.stall(Stall::Publish).await;
         self.with(|s| {
             if s.publish == Publish::Dropped {
                 return Err(Cas::Uncertain);
             }
             let subject = meta_subject(&info.name);
+            if s.publish == Publish::Held {
+                s.held = Some((subject, serde_json::to_vec(info).unwrap()));
+                return Err(Cas::Uncertain);
+            }
             if s.stored.contains_key(&subject) {
                 return Err(Cas::Exists);
             }
@@ -178,7 +229,8 @@ impl Objects for Fake {
         Ok(self.with(|s| s.stored.get(subject).map(|m| m.len() as u64)))
     }
 
-    async fn purge(&self, subject: String, before: u64) -> Result<()> {
+    async fn purge(&self, (): &(), subject: String, before: u64) -> Result<()> {
+        self.stall(Stall::Purge).await;
         self.with(|s| {
             if let Some(messages) = s.stored.get_mut(&subject) {
                 let n = usize::try_from(before.saturating_sub(1))
@@ -930,4 +982,121 @@ async fn a_revocation_before_the_first_chunk_gets_nothing_written() {
         "no chunk written after the revocation"
     );
     assert!(env.fake.subjects().is_empty() && env.ledger().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_stalled_broker_never_holds_the_write_lock_past_other_writers() {
+    // Another Backend writer with a busy timeout well above the lock budget
+    // (the production pair is 20 s within 30 s). Without the budget, a
+    // broker that never answers keeps the lock until that writer fails.
+    let budget = std::time::Duration::from_millis(500);
+    let busy = std::time::Duration::from_secs(3);
+    for stall in [Stall::FirstWrite, Stall::Publish, Stall::Purge] {
+        let env = Env::new().await;
+        let (artifact, bytes) = env.commit("1.0.0", 300_000);
+        let k = key(&artifact);
+        env.approve("p1", &artifact, NOW + 600).await;
+        let worker = env.worker(MIB).with_lock_budget(budget);
+        if stall == Stall::Purge {
+            worker.reconcile(env.clock()).await.unwrap();
+            env.revoke("p1").await;
+        }
+        let (other, _) = env.commit("2.0.0", 1000);
+        let catalog = ArtifactCatalog::fixed(env.fake.committed().into_values().map(|(i, _)| i));
+        let path = env._db.path().join("kanade.db");
+        let writer = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                crate::shutdown::sqlite_options(path.to_str().unwrap())
+                    .unwrap()
+                    .busy_timeout(busy),
+            )
+            .await
+            .unwrap();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        env.fake.with(|s| s.stall = Some((stall, reached.clone())));
+
+        let (report, ()) = tokio::join!(worker.reconcile(env.clock()), async {
+            // The worker holds the write lock, waiting on the broker.
+            reached.notified().await;
+            approve(&writer, &catalog, "unrelated", &other, NOW + 600).await;
+        });
+        let report = report.unwrap();
+        let [(refused, reason)] = &report.refused[..] else {
+            panic!("{report:?}")
+        };
+        assert_eq!(refused, &k);
+        let row = || async {
+            env.ledger()
+                .await
+                .into_iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, state)| state)
+        };
+        match stall {
+            Stall::FirstWrite => {
+                assert!(reason.contains("lock budget"), "{reason}");
+                assert_eq!(row().await, None);
+            }
+            Stall::Publish => {
+                assert!(reason.contains("outcome unknown"), "{reason}");
+                assert_eq!(row().await.as_deref(), Some("copying"));
+            }
+            Stall::Purge => {
+                assert!(reason.contains("lock budget"), "{reason}");
+                assert_eq!(row().await.as_deref(), Some("deleting"));
+            }
+        }
+
+        // The broker answers again: the next pass settles the key.
+        env.fake.with(|s| s.stall = None);
+        let report = worker.reconcile(env.clock()).await.unwrap();
+        assert!(report.refused.is_empty(), "{report:?}");
+        if stall == Stall::Purge {
+            assert_eq!(row().await, None);
+            assert!(env.fake.read(&k).is_none());
+        } else {
+            assert!(report.copied.contains(&k), "{report:?}");
+            assert_eq!(env.fake.read(&k).as_deref(), Some(&bytes[..]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_publication_arriving_after_recovery_is_swept_and_a_later_approval_is_copied() {
+    let env = Env::new().await;
+    let (artifact, bytes) = env.commit("1.0.0", 300_000);
+    let k = key(&artifact);
+    env.approve("p1", &artifact, NOW + 600).await;
+    let worker = env.worker(MIB);
+
+    // The publication is sent but delayed past its wait.
+    env.fake.with(|s| s.publish = Publish::Held);
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert!(
+        report.refused[0].1.contains("outcome unknown"),
+        "{report:?}"
+    );
+    env.fake.with(|s| s.publish = Publish::Normal);
+
+    // Revoked meanwhile: recovery finds no ObjectInfo and removes the chunks.
+    env.revoke("p1").await;
+    worker.reconcile(env.clock()).await.unwrap();
+    assert!(env.ledger().await.is_empty() && env.fake.subjects().is_empty());
+
+    // Then the delayed publication arrives: complete metadata, no chunks,
+    // which an Agent cannot install.
+    env.fake.deliver_held();
+    assert_eq!(env.fake.subjects(), [meta_subject(&k)]);
+
+    // The orphan sweep removes it.
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert!(env.fake.subjects().is_empty());
+
+    // A later approval gets a working copy.
+    env.approve("p2", &artifact, NOW + 600).await;
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.copied, std::slice::from_ref(&k), "{report:?}");
+    assert_eq!(env.fake.read(&k).as_deref(), Some(&bytes[..]));
 }

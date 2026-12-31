@@ -83,9 +83,13 @@ const TICK: Duration = Duration::from_secs(60);
 /// While copying, the plans are re-read after this many chunks (4 MiB).
 const RECHECK_CHUNKS: usize = 32;
 const RETRY: Duration = Duration::from_secs(5);
-/// Bounds each broker call, including the one made while holding the SQLite
-/// write lock (well under its 30-second busy timeout).
+/// Bounds each broker call.
 const OP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounds all broker work done while one SQLite write transaction is held
+/// (publication, its withdrawal, removal, the first chunk), so a slow broker
+/// never keeps other Backend writers waiting until their busy timeout.
+const LOCK_BUDGET: Duration = Duration::from_secs(20);
+const _: () = assert!(LOCK_BUDGET.as_secs() < crate::shutdown::BUSY_TIMEOUT.as_secs());
 
 static WAKE: Notify = Notify::const_new();
 
@@ -178,17 +182,30 @@ pub(crate) trait Objects: Send + Sync {
     fn body(&self, key: &str, nuid: &str) -> impl Future<Output = Result<Body>> + Send;
     /// Store one chunk of `nuid` and wait for its acknowledgement.
     fn write_chunk(&self, nuid: &str, chunk: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
+    /// The connection publications and purges go out on, opened before the
+    /// write lock is taken.
+    type Link: Send + Sync;
+    fn link(&self) -> impl Future<Output = Result<Self::Link>> + Send;
     /// Publish `info` only if no ObjectInfo is stored under its key.
-    fn publish(&self, info: &ObjectInfo) -> impl Future<Output = Result<(), Cas>> + Send;
+    fn publish(
+        &self,
+        link: &Self::Link,
+        info: &ObjectInfo,
+    ) -> impl Future<Output = Result<(), Cas>> + Send;
     /// The sequence of the newest message on `subject`.
     fn last_seq(&self, subject: &str) -> impl Future<Output = Result<Option<u64>>> + Send;
     /// Remove the messages on `subject` with a sequence below `before`.
-    fn purge(&self, subject: String, before: u64) -> impl Future<Output = Result<()>> + Send;
+    fn purge(
+        &self,
+        link: &Self::Link,
+        subject: String,
+        before: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// Every subject that holds a message.
     fn subjects(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
 }
 
-/// Opens the connection one ObjectInfo publication or one purge goes out on.
+/// Opens the connection ObjectInfo publications and purges go out on.
 pub(crate) type Connect = std::sync::Arc<
     dyn Fn() -> futures::future::BoxFuture<'static, Result<async_nats::Client>> + Send + Sync,
 >;
@@ -209,6 +226,8 @@ pub(crate) struct Worker<O = Nats> {
     /// Keys whose chunk bytes this process re-hashed against the committed
     /// record. A restart verifies every ready copy once.
     verified: Mutex<BTreeSet<(String, String)>>,
+    /// [`LOCK_BUDGET`], shortened in tests.
+    lock_budget: Duration,
     #[cfg(test)]
     hook: Option<Hook>,
 }
@@ -254,8 +273,9 @@ enum Health {
 }
 
 /// The publication must be acknowledged with this much of the binding
-/// plan's validity left: three bounded broker waits (connect, send, ack).
-const PUBLISH_MARGIN_SECS: i64 = 3 * OP_TIMEOUT.as_secs() as i64;
+/// plan's validity left: it is sent and acknowledged within the lock budget
+/// (its connection is opened before the lock is taken).
+const PUBLISH_MARGIN_SECS: i64 = LOCK_BUDGET.as_secs() as i64;
 
 /// Upper bound on what the broker's file store counts against `max_bytes`
 /// for one message besides its subject, headers and payload (34 bytes in
@@ -467,21 +487,24 @@ impl Objects for Nats {
         Ok(())
     }
 
-    async fn publish(&self, info: &ObjectInfo) -> Result<(), Cas> {
+    // Not the shared client: it keeps a request queued across a reconnect
+    // and sends it later, possibly after the plan expired or was revoked, or
+    // after a removal gave up and an approval committed. This one never
+    // reconnects, so once an attempt returns, a request it has not written
+    // is never sent. The caller drops it before releasing the write lock.
+    type Link = async_nats::Client;
+
+    async fn link(&self) -> Result<async_nats::Client> {
+        timed("deployment artifact store connect", (self.connect)()).await
+    }
+
+    async fn publish(&self, link: &async_nats::Client, info: &ObjectInfo) -> Result<(), Cas> {
         use std::error::Error as _;
 
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
         let payload = serde_json::to_vec(info).map_err(|e| Cas::Unsent(e.into()))?;
-        // Not the shared client: it keeps a request queued across a
-        // reconnect and sends it later, possibly after the plan expired or
-        // was revoked. This one never reconnects, so once this attempt
-        // returns, a request it has not written is never sent. The client
-        // is dropped on return.
-        let client = timed("deployment artifact publication connect", (self.connect)())
-            .await
-            .map_err(Cas::Unsent)?;
-        let js = jetstream::new(client);
+        let js = jetstream::new(link.clone());
         let ack = tokio::time::timeout(
             OP_TIMEOUT,
             js.publish_with_headers(meta_subject(&info.name), headers, payload.into()),
@@ -521,12 +544,8 @@ impl Objects for Nats {
         }
     }
 
-    async fn purge(&self, subject: String, before: u64) -> Result<()> {
-        // Like the publication, never on the shared client: a purge it kept
-        // queued across a reconnect could remove a copy that an approval
-        // committed after this attempt gave up and released the write lock.
-        let client = timed("deployment artifact purge connect", (self.connect)()).await?;
-        let stream = jetstream::new(client)
+    async fn purge(&self, link: &async_nats::Client, subject: String, before: u64) -> Result<()> {
+        let stream = jetstream::new(link.clone())
             .get_stream_no_info(STREAM)
             .await
             .context("deployment artifact store")?;
@@ -582,9 +601,16 @@ impl<O: Objects> Worker<O> {
             pool,
             settings,
             verified: Mutex::default(),
+            lock_budget: LOCK_BUDGET,
             #[cfg(test)]
             hook: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_lock_budget(mut self, budget: Duration) -> Self {
+        self.lock_budget = budget;
+        self
     }
 
     #[cfg(test)]
@@ -686,8 +712,13 @@ impl<O: Objects> Worker<O> {
     /// message present, so a request that reaches the broker late never
     /// removes a generation published after this call.
     async fn purge(&self, subject: String) -> Result<()> {
+        let link = self.objects.link().await?;
+        self.purge_on(&link, subject).await
+    }
+
+    async fn purge_on(&self, link: &O::Link, subject: String) -> Result<()> {
         match self.objects.last_seq(&subject).await? {
-            Some(seq) => self.objects.purge(subject, seq + 1).await,
+            Some(seq) => self.objects.purge(link, subject, seq + 1).await,
             None => Ok(()),
         }
     }
@@ -932,7 +963,9 @@ impl<O: Objects> Worker<O> {
     /// Interrupted, the transaction rolls back and the next pass repeats the
     /// removal, or rebuilds the copy if a plan wants it by then.
     async fn remove(&self, row: &Row_, clock: &impl Fn() -> i64) -> Result<bool> {
+        let link = self.objects.link().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let deadline = tokio::time::Instant::now() + self.lock_budget;
         let referenced = approved_artifacts_on(&mut tx, ROLES, clock())
             .await
             .map_err(plans_error)?
@@ -943,13 +976,20 @@ impl<O: Objects> Worker<O> {
         }
         self.step(Step::MarkedDeleting, &row.key).await;
         // The ObjectInfo first, so no reader sees a complete object whose
-        // chunks are already gone.
-        let purged = async {
-            self.purge_meta(&row.key).await?;
+        // chunks are already gone. A purge cut off by the lock budget is a
+        // failed purge that may still reach the broker.
+        let purged = tokio::time::timeout_at(deadline, async {
+            self.purge_on(&link, meta_subject(&row.key)).await?;
             self.step(Step::MetadataPurged, &row.key).await;
-            self.purge_chunks(&row.nuid).await
-        }
-        .await;
+            self.purge_on(&link, chunk_subject(&row.nuid)).await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow!(
+                "deployment artifact removal exceeded its lock budget"
+            ))
+        });
+        drop(link);
         if let Err(error) = purged {
             // A purge that failed may still reach the broker. The copy can no
             // longer be trusted to stay, so record it as being deleted before
@@ -1071,8 +1111,17 @@ impl<O: Objects> Worker<O> {
             bail!("committed artifact was not read in whole chunks");
         }
         self.step(Step::ChunksWritten, key).await;
+        let link = match self.objects.link().await {
+            Ok(link) => link,
+            Err(error) => {
+                self.purge_chunks(&nuid).await?;
+                self.forget(&row).await?;
+                return Err(error.context("deployment artifact publication not sent"));
+            }
+        };
         let again = self.admitted(key, artifacts).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let deadline = tokio::time::Instant::now() + self.lock_budget;
         // The latest expiry among the plans that still bind these bytes. A
         // plan that would lapse before the publication can be acknowledged
         // does not count: the write lock orders revocations, not time.
@@ -1100,24 +1149,38 @@ impl<O: Objects> Worker<O> {
         // The margin covers the bounded publication wait itself.
         let valid_until = valid_until.filter(|until| *until > clock() + PUBLISH_MARGIN_SECS);
         let Some(valid_until) = valid_until else {
+            drop(link);
             drop(tx);
             self.purge_chunks(&nuid).await?;
             self.forget(&row).await?;
             return Ok(false);
         };
-        match self.objects.publish(&info).await {
+        // Cut off by the lock budget, the outcome is unknown.
+        let published = tokio::time::timeout_at(deadline, self.objects.publish(&link, &info))
+            .await
+            .unwrap_or(Err(Cas::Uncertain));
+        match published {
             Ok(()) if clock() >= valid_until => {
                 // Only a clock that jumped by more than the margin during the
                 // bounded publication lands here: withdraw it before any
-                // revocation or approval can commit. If a purge fails, the row
-                // stays `copying` and the next pass adopts and removes it.
-                self.purge_meta(key).await?;
-                self.purge_chunks(&nuid).await?;
+                // revocation or approval can commit. If a purge fails or runs
+                // out of the lock budget, the row stays `copying` and the
+                // next pass adopts and removes it.
+                let withdrawn = tokio::time::timeout_at(deadline, async {
+                    self.purge_on(&link, meta_subject(key)).await?;
+                    self.purge_on(&link, chunk_subject(&nuid)).await
+                })
+                .await;
+                drop(link);
+                withdrawn.map_err(|_| {
+                    anyhow!("deployment artifact withdrawal exceeded its lock budget")
+                })??;
                 drop(tx);
                 self.forget(&row).await?;
                 Ok(false)
             }
             Ok(()) => {
+                drop(link);
                 sqlx::query(
                     "UPDATE deployment_artifacts SET state = 'ready', updated_at = ? \
                      WHERE object_key = ? AND nuid = ?",
@@ -1137,6 +1200,7 @@ impl<O: Objects> Worker<O> {
                 Ok(true)
             }
             Err(Cas::Exists) => {
+                drop(link);
                 drop(tx);
                 // The key was occupied by data the ledger did not record.
                 // Remove it and this attempt; the next pass copies again.
@@ -1146,8 +1210,12 @@ impl<O: Objects> Worker<O> {
                 bail!("deployment artifact key was occupied by unrecorded metadata; removed")
             }
             // The row stays `copying`: the next pass adopts or removes it.
-            Err(Cas::Uncertain) => bail!("deployment artifact publication outcome unknown"),
+            Err(Cas::Uncertain) => {
+                drop(link);
+                bail!("deployment artifact publication outcome unknown")
+            }
             Err(Cas::Unsent(error)) => {
+                drop(link);
                 drop(tx);
                 self.purge_chunks(&nuid).await?;
                 self.forget(&row).await?;
@@ -1203,12 +1271,22 @@ impl<O: Objects> Worker<O> {
             async move {
                 if first {
                     let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+                    let deadline = tokio::time::Instant::now() + self.lock_budget;
                     if !bound_on(&mut tx, committed, clock()).await? {
                         return Err(Withdrawn.into());
                     }
                     // The transaction only orders this write against
                     // revocations; it changes nothing and rolls back.
-                    return self.objects.write_chunk(nuid, chunk).await;
+                    return tokio::time::timeout_at(
+                        deadline,
+                        self.objects.write_chunk(nuid, chunk),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(anyhow!(
+                            "first deployment artifact chunk write exceeded its lock budget"
+                        ))
+                    });
                 }
                 self.objects.write_chunk(nuid, chunk).await?;
                 if recheck && !self.still_bound(committed, clock()).await? {
