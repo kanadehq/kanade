@@ -170,7 +170,10 @@ python scripts/ci/magi-e2e.py --windows-publisher-trust
 実行件数と一致し、ignored が 0 件であることを確認する。保存境界、管理 CLI、
 Agent 同期（`nats_role_conformance` の `publisher_trust_agent::windows::`）を
 それぞれ別に集計する。Agent 同期は固定版 NATS 2.14.3 を `magi-e2e` と同じ方法で
-用意し、同時適用に使う `kanade` CLI を事前にビルドする。非昇格の試験は通常の CI
+用意し、同時適用に使う `kanade` CLI を事前にビルドする。Agent 同期は `--include-ignored`
+で実行し、必須の 4 ケース（`WINDOWS_AGENT_TRUST_CASES`）がそれぞれ名前で `ok` に
+なったことも確認する。`#[ignore]` が外れたり名前が変わったりしたケースが、件数の上では
+一致したまま実行対象から抜けることを防ぐためである。非昇格の試験は通常の CI
 と `magi-e2e` の CLI 検証（CLI のみ）で別に実行する。汎用の conformance 手順は
 `--skip publisher_trust_agent::windows::` で二重実行を避ける。
 

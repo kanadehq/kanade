@@ -654,13 +654,22 @@ class E2eTests(unittest.TestCase):
 
     def test_windows_trust_requires_every_elevated_harness(self):
         build = subprocess.CompletedProcess([], 0)
+        cases = [e2e.WINDOWS_AGENT_TRUST_FILTER + case
+                 for case in e2e.WINDOWS_AGENT_TRUST_CASES]
+        named = "".join(f"test {case} ... ok\n" for case in cases)
+        agent_ok = output(len(cases), len(cases)) + named
+        # A required case that was filtered out instead of run: the counts
+        # still agree, so only the names catch it.
+        filtered = (output(len(cases) - 1, len(cases) - 1)
+                    + "".join(f"test {case} ... ok\n" for case in cases[1:]))
         # A failed storage or CLI harness stops before the Agent harness.
         for shared, cli, agent, expected, reaches_agent in (
-            (output(9, 9), output(2, 2), output(2, 2), 0, True),
-            (output(0, 0), output(2, 2), output(2, 2), 1, False),
-            (output(9, 9), output(2, 1, 1), output(2, 2), 1, False),
+            (output(9, 9), output(2, 2), agent_ok, 0, True),
+            (output(0, 0), output(2, 2), agent_ok, 1, False),
+            (output(9, 9), output(2, 1, 1), agent_ok, 1, False),
             (output(9, 9), output(2, 2), output(0, 0), 1, True),
             (output(9, 9), output(2, 2), output(2, 1, 1), 1, True),
+            (output(9, 9), output(2, 2), filtered, 1, True),
         ):
             results = [subprocess.CompletedProcess([], 0, out)
                        for out in (shared, cli)]
@@ -674,7 +683,7 @@ class E2eTests(unittest.TestCase):
             if len(results) == 4:
                 agent_command = calls.call_args_list[-1].args[0]
                 self.assertIn(e2e.WINDOWS_AGENT_TRUST_FILTER, agent_command)
-                self.assertIn("--ignored", agent_command)
+                self.assertIn("--include-ignored", agent_command)
 
     def test_windows_trust_stops_when_the_cli_build_fails(self):
         with patch.object(e2e.os, "name", "nt"), \

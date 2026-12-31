@@ -104,6 +104,14 @@ def commands():
 
 
 WINDOWS_AGENT_TRUST_FILTER = "publisher_trust_agent::windows::"
+# Every elevated Agent case must pass by name: a case that lost `#[ignore]`
+# or was renamed would otherwise just drop out of the counts.
+WINDOWS_AGENT_TRUST_CASES = (
+    "agent_synchronizes_the_protected_ntfs_store",
+    "scm_stop_during_a_commit_keeps_one_complete_record",
+    "scm_stop_with_an_unreachable_broker_is_prompt_and_clean",
+    "scm_stop_with_sync_disabled_is_prompt_and_clean",
+)
 
 
 def windows_publisher_trust():
@@ -123,8 +131,11 @@ def windows_publisher_trust():
     build = subprocess.run(["cargo", "build", "--locked", "-p", "kanade"], cwd=ROOT, env=env)
     if build.returncode:
         return max(1, build.returncode)
+    # `--include-ignored`, not `--ignored`: a case without `#[ignore]` still runs.
     return run(["cargo", "test", "--locked", "-p", "kanade-agent", "--test",
-                "nats_role_conformance", "--", "--ignored", WINDOWS_AGENT_TRUST_FILTER], env)
+                "nats_role_conformance", "--", "--include-ignored",
+                WINDOWS_AGENT_TRUST_FILTER], env,
+               [WINDOWS_AGENT_TRUST_FILTER + case for case in WINDOWS_AGENT_TRUST_CASES])
 
 
 def executed_tests(output):
@@ -143,7 +154,13 @@ def executed_tests(output):
                     for _, failed, ignored in results))
 
 
-def run(command, env):
+def missing_tests(output, required):
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    passed = set(re.findall(r"^test (\S+) \.\.\. ok\s*$", output, re.MULTILINE))
+    return [name for name in required if name not in passed]
+
+
+def run(command, env, required=()):
     print(shlex.join(command), flush=True)
     result = subprocess.run(command, cwd=ROOT, env=env, text=True,
                             encoding="utf-8", errors="replace",
@@ -153,6 +170,11 @@ def run(command, env):
         return max(1, result.returncode)
     if not executed_tests(result.stdout):
         print("ERROR: テストが 0 件、ignored を含む、または実行・成功件数が不一致です。",
+              file=sys.stderr)
+        return 1
+    missing = missing_tests(result.stdout, required)
+    if missing:
+        print("ERROR: 必須テストが実行・成功していません: " + ", ".join(missing),
               file=sys.stderr)
         return 1
     return 0
