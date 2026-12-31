@@ -291,13 +291,16 @@ impl Dir {
                     let d = Dir {
                         fd: unsafe { OwnedFd::from_raw_fd(fd) },
                     };
-                    if owner.uid == unsafe { libc::geteuid() } {
-                        // mkdirat is masked by umask; make the mode exact.
-                        check(unsafe { libc::fchmod(d.raw(), mode as libc::mode_t) })?;
-                    } else {
+                    // A new directory takes its parent's group on macOS (and
+                    // under a setgid parent on Linux): make the owner exact,
+                    // as for new files, so an `admin`-group parent does not
+                    // leave a Kanade directory that is not the principal's.
+                    let st = d.stat_self()?;
+                    if st.uid != owner.uid || st.gid != owner.gid {
                         d.chown(owner)?;
-                        check(unsafe { libc::fchmod(d.raw(), mode as libc::mode_t) })?;
                     }
+                    // mkdirat is masked by umask; make the mode exact.
+                    check(unsafe { libc::fchmod(d.raw(), mode as libc::mode_t) })?;
                     #[cfg(target_os = "linux")]
                     {
                         d.fsync()?;
