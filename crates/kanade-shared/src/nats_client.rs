@@ -1365,7 +1365,7 @@ where
     connect_user_once(role, url, user, cb).await
 }
 
-#[cfg(all(unix, feature = "test-util"))]
+#[cfg(feature = "test-util")]
 pub async fn connect_role_user_once_for_test<F, Fut>(
     role: NatsRole,
     url: &str,

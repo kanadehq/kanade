@@ -9,9 +9,23 @@ use kanade_shared::package_manifest::PublisherSigningKey;
 use kanade_shared::publisher_trust::{
     MAX_DELIVERY_STATE_BYTES, PublisherEntry, PublisherTrustStore, StateSummary, SystemClock,
     TrustRoot, TrustStateClaims, hold_trust_store_lock_for_test, sign_trust_state,
+    verify_trust_state,
 };
+use kanade_shared::publisher_trust_broker::{StreamEpoch, read_current};
 
 const SYNC: &str = "publisher trust sync";
+/// Every Backend mirror line starts with this; nothing else the Backend
+/// logs does.
+const MIRROR: &str = "publisher trust";
+const VERIFIED: &str = "publisher trust broker current verified";
+const DRAINED: &str = "publisher trust mirror stopped";
+/// Logged only when the stop hook ends the mirror's local I/O in flight.
+const STOPPED_COMMIT: &str = "publisher trust mirror local I/O stopped";
+/// The delivery budget from a committed source change to the Agent's
+/// durable commit.
+const DELIVERY: Duration = Duration::from_secs(120);
+/// The SCM stop budget `scripts/deploy/backend.ps1` waits for.
+const BACKEND_STOP: Duration = Duration::from_secs(30);
 
 /// A store under ProgramData, whose ancestors the protected store accepts.
 struct NtfsStore(PathBuf);
@@ -48,6 +62,16 @@ impl NtfsStore {
 
     fn record(&self) -> Vec<u8> {
         std::fs::read(self.0.join("state.json")).unwrap()
+    }
+
+    /// The committed record verifies against the pin, expired or not.
+    fn verified(&self) -> (StateSummary, String) {
+        let status = self.open().status();
+        assert!(
+            matches!(status.health.as_str(), "ok" | "expired"),
+            "{status:?}"
+        );
+        (status.state.unwrap(), status.health)
     }
 
     fn assert_retained(&self, sequence: u64, record: &[u8]) {
@@ -184,6 +208,26 @@ fn start(url: &str, dir: &Path, store: &Path) -> Proc {
     Proc::spawn(cmd, "[agent-trust-ntfs]")
 }
 
+/// Prints a measured value and, when `KANADE_TRUST_MEASUREMENTS` names a file
+/// (`magi-e2e.py --windows-publisher-trust`), appends it there as one JSON
+/// line, so a passing run still reports what it observed.
+fn measure(case: &str, what: &str, value: serde_json::Value) {
+    let line = serde_json::json!({ "case": case, "what": what, "value": value }).to_string();
+    eprintln!("measurement {line}");
+    if let Some(path) = std::env::var_os("KANADE_TRUST_MEASUREMENTS") {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+    }
+}
+
+fn secs(elapsed: Duration) -> serde_json::Value {
+    serde_json::json!((elapsed.as_secs_f64() * 1000.0).round() / 1000.0)
+}
+
 /// Every worker line, across Agent restarts and daily log files.
 fn sync_lines(dir: &Path) -> Vec<String> {
     log_lines(dir, SYNC)
@@ -276,9 +320,21 @@ async fn next_sync(
     step: &str,
     matches: impl Fn(&str) -> bool,
 ) -> (usize, String) {
+    next_line(watch, step, from, || sync_lines(dir), matches).await
+}
+
+/// Waits for an element of `lines()` at or after `from` satisfying
+/// `matches`; returns the position after it and the line.
+async fn next_line(
+    watch: Vec<Sentinel>,
+    step: &str,
+    from: usize,
+    lines: impl Fn() -> Vec<String>,
+    matches: impl Fn(&str) -> bool,
+) -> (usize, String) {
     let mut found = None;
     wait_until(Waiter::new(&CATCH_UP, step, watch), || {
-        let lines = sync_lines(dir);
+        let lines = lines();
         let result = match lines
             .iter()
             .enumerate()
@@ -794,17 +850,42 @@ fn sc(args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-/// A temporary own-process service running the Agent as LocalSystem.
+/// A temporary own-process service running the Agent or the Backend as
+/// LocalSystem.
 struct Service(String);
 
 impl Service {
-    fn install(dir: &Path, config: &Path) -> Self {
+    fn agent(dir: &Path, config: &Path) -> Self {
+        Self::install(
+            &agent_exe(),
+            config,
+            Role::Agent,
+            &[
+                format!("KANADE_AGENT_DATA_DIR={}", dir.join("data").display()),
+                "RUST_LOG=info".to_owned(),
+                "NO_COLOR=1".to_owned(),
+            ],
+        )
+    }
+
+    fn backend(dir: &Path, config: &Path) -> Self {
+        Self::install(
+            &backend_exe(),
+            config,
+            Role::Backend,
+            &[
+                format!("KANADE_AGENT_DATA_DIR={}", dir.join("data").display()),
+                "KANADE_AUTH_DISABLE=1".to_owned(),
+                "RUST_LOG=info".to_owned(),
+                "NO_COLOR=1".to_owned(),
+            ],
+        )
+    }
+
+    /// `role`'s credentials plus `environment` (`NAME=value` entries).
+    fn install(exe: &Path, config: &Path, role: Role, environment: &[String]) -> Self {
         let name = format!("kanade-trust-test-{}", uuid::Uuid::new_v4().simple());
-        let bin = format!(
-            "\"{}\" --config \"{}\"",
-            agent_exe().display(),
-            config.display()
-        );
+        let bin = format!("\"{}\" --config \"{}\"", exe.display(), config.display());
         let out = sc(&["create", &name, "binPath=", &bin, "start=", "demand"]);
         assert!(
             out.status.success(),
@@ -813,12 +894,13 @@ impl Service {
         );
         let service = Self(name);
         let environment = [
-            format!("KANADE_NATS_USER={}", Role::Agent.user()),
-            format!("KANADE_NATS_PASSWORD={}", Role::Agent.password()),
-            format!("KANADE_AGENT_DATA_DIR={}", dir.join("data").display()),
-            "RUST_LOG=info".to_owned(),
-            "NO_COLOR=1".to_owned(),
+            format!("KANADE_NATS_USER={}", role.user()),
+            format!("KANADE_NATS_PASSWORD={}", role.password()),
         ]
+        .iter()
+        .chain(environment)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
         .join("\\0");
         let out = std::process::Command::new("reg.exe")
             .args([
@@ -926,7 +1008,7 @@ async fn scm_stop_during_a_commit_keeps_one_complete_record() {
     let signer = Signer::new();
     store.provision(&signer, &signer.active(1));
     publish(&writer, &signer.active(2)).await;
-    let service = Service::install(
+    let service = Service::agent(
         dir.path(),
         &write_config(dir.path(), &broker.url(), &store.0),
     );
@@ -957,7 +1039,11 @@ async fn scm_stop_during_a_commit_keeps_one_complete_record() {
     .await;
     let pid = service.pid();
     let stopped = service.stop();
-    eprintln!("SCM reported Stopped {stopped:?} after the stop request, during a commit");
+    measure(
+        "scm_stop_during_a_commit_keeps_one_complete_record",
+        "agent_scm_stop_secs",
+        secs(stopped),
+    );
     assert!(
         stopped < Duration::from_secs(5),
         "the stop overran its 5 s budget: {stopped:?}"
@@ -1030,7 +1116,7 @@ async fn scm_stop_with_an_unreachable_broker_is_prompt_and_clean() {
     store.provision(&signer, &signer.active(1));
     let record = store.record();
     // Nothing listens on the discard port: every connect is refused.
-    let service = Service::install(
+    let service = Service::agent(
         dir.path(),
         &write_config(dir.path(), "nats://127.0.0.1:9", &store.0),
     );
@@ -1044,7 +1130,11 @@ async fn scm_stop_with_an_unreachable_broker_is_prompt_and_clean() {
     })
     .await;
     let stopped = service.stop();
-    eprintln!("SCM reported Stopped {stopped:?} after the stop request, broker unreachable");
+    measure(
+        "scm_stop_with_an_unreachable_broker_is_prompt_and_clean",
+        "agent_scm_stop_secs",
+        secs(stopped),
+    );
     assert!(
         stopped < Duration::from_secs(3),
         "the stop waited on the drain budget: {stopped:?}"
@@ -1067,7 +1157,7 @@ async fn scm_stop_with_sync_disabled_is_prompt_and_clean() {
     let config = write_config(dir.path(), &broker.url(), &store.0);
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text.replace("enabled = true", "enabled = false")).unwrap();
-    let service = Service::install(dir.path(), &config);
+    let service = Service::agent(dir.path(), &config);
     service.start();
     wait_until(
         Waiter::new(&CATCH_UP, "agent subscribed", vec![broker.sentinel.clone()]),
@@ -1099,9 +1189,543 @@ async fn scm_stop_with_sync_disabled_is_prompt_and_clean() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let stopped = started.elapsed();
-    eprintln!("SCM reported Stopped {stopped:?} after the stop request, sync disabled");
+    measure(
+        "scm_stop_with_sync_disabled_is_prompt_and_clean",
+        "agent_scm_stop_secs",
+        secs(stopped),
+    );
     assert!(stopped < Duration::from_secs(3), "{stopped:?}");
     assert_eq!(service.exit_code(), 0, "a deliberate stop must exit 0");
     assert!(sync_lines(logs).is_empty(), "{:?}", sync_lines(logs));
     assert!(!store.0.exists(), "the disabled Agent created the store");
+}
+
+// ─────────────────────────── real Backend mirror ───────────────────────────
+
+const E2E: &str = "backend_mirror_reaches_the_agent_durably_within_120_seconds";
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .expect("http port")
+}
+
+/// The Backend's file log lands in `dir/logs`, like the Agent's, so
+/// [`log_lines`] reads both. `keep_days` as in [`write_config`].
+fn write_backend_config(
+    dir: &Path,
+    broker: &Broker,
+    http_port: u16,
+    store: &Path,
+    mirror: bool,
+) -> PathBuf {
+    let config = dir.join("backend.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\nbind = '127.0.0.1:{http_port}'\n\
+             [nats]\nurl = '{}'\nmonitor_url = 'http://127.0.0.1:{}'\n\
+             [db]\nsqlite_path = {:?}\n\
+             [log]\npath = {:?}\nlevel = 'info'\nkeep_days = 7\n\
+             [publisher_trust_mirror]\nenabled = {mirror}\nstore_dir = {:?}\n",
+            broker.url(),
+            broker.http_port,
+            dir.join("backend.db"),
+            dir.join("logs").join("backend.log"),
+            store,
+        ),
+    )
+    .unwrap();
+    config
+}
+
+/// The real Backend binary with the Backend role's credentials and no
+/// artifact trust store, so only the mirror's store is involved.
+fn backend_command(dir: &Path, config: &Path) -> Command {
+    let mut cmd = Command::new(backend_exe());
+    cmd.arg("--config")
+        .arg(config)
+        .env("KANADE_AGENT_DATA_DIR", dir.join("data"))
+        .env("KANADE_AUTH_DISABLE", "1")
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .env_remove("KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR")
+        .env_remove("KANADE_BACKEND_CONFIG");
+    creds_env(&mut cmd, Role::Backend, false);
+    cmd
+}
+
+/// Runs the real `kanade-backend publisher-trust-init`; returns its
+/// `Verified current:` line.
+async fn publisher_trust_init(dir: &Path, config: &Path, watch: Vec<Sentinel>) -> String {
+    let mut cmd = backend_command(dir, config);
+    cmd.arg("publisher-trust-init")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let out = guarded(&OPERATION, "publisher-trust-init", watch, cmd.output())
+        .await
+        .expect("run publisher-trust-init");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "publisher-trust-init failed\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+        .lines()
+        .find(|line| line.starts_with("Verified current:"))
+        .unwrap_or_else(|| panic!("no verified current reported: {stdout}"))
+        .to_owned()
+}
+
+/// Backend snapshots that failed on local storage, such as a replacement
+/// whose sharing budget ran out (the mirror logs only this fixed category).
+fn storage_failures(dir: &Path) -> usize {
+    log_lines(dir, "publisher trust source unavailable")
+        .iter()
+        .filter(|line| line.contains("local storage verification or sync failed"))
+        .count()
+}
+
+/// Waits for a Backend `current verified` line at or after `from` (counted
+/// among those lines) carrying every `key=value` in `fields`.
+async fn next_verified(
+    watch: Vec<Sentinel>,
+    dir: &Path,
+    from: usize,
+    fields: &[&str],
+) -> (usize, String) {
+    next_line(
+        watch,
+        &format!("Backend current verified {}", fields.join(" ")),
+        from,
+        || log_lines(dir, VERIFIED),
+        |line| fields.iter().all(|field| has(line, field)),
+    )
+    .await
+}
+
+/// The broker's current revision and payload, read as the stream admin.
+async fn broker_current(writer: &RoleClient) -> (u64, Vec<u8>) {
+    let (_, current) = guarded(
+        &OPERATION,
+        "read broker current",
+        vec![],
+        read_current(&writer.client, &mut StreamEpoch::default()),
+    )
+    .await
+    .expect("read broker current");
+    let current = current.expect("broker current is present");
+    (current.revision, current.payload().to_vec())
+}
+
+/// The bytes the mirror publishes for `state`.
+fn canonical(signer: &Signer, state: &[u8]) -> Vec<u8> {
+    verify_trust_state(state, &TrustRoot::from_signing_key(&signer.root))
+        .unwrap()
+        .canonical_bytes()
+        .to_vec()
+}
+
+fn high_water(record: &[u8]) -> u64 {
+    serde_json::from_slice::<serde_json::Value>(record).unwrap()["high_water"]
+        .as_u64()
+        .expect("record high_water")
+}
+
+/// Applies `state` with the real CLI and returns when it has exited.
+async fn cli_apply_ok(store: &Path, dir: &Path, sequence: u64, state: &[u8]) -> Instant {
+    let path = dir.join(format!("sequence-{sequence}.json"));
+    std::fs::write(&path, state).unwrap();
+    let output = guarded(
+        &OPERATION,
+        "CLI trust-store-apply",
+        vec![],
+        cli_apply(store, &path).wait_with_output(),
+    )
+    .await
+    .unwrap();
+    let exited = Instant::now();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    exited
+}
+
+async fn wait_exited(pid: u32) {
+    let exit = Instant::now();
+    while !process_exited(pid) {
+        assert!(
+            exit.elapsed() < Duration::from_secs(10),
+            "service process still running"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// End to end on real NTFS stores: the administrator's CLI changes the
+/// Backend store, the real Backend mirror publishes it, and the real Agent
+/// commits it durably to its own store, also after the Backend is gone.
+#[tokio::test]
+#[ignore = "requires elevated Windows on real local NTFS and pinned nats-server 2.14.3 in PATH"]
+async fn backend_mirror_reaches_the_agent_durably_within_120_seconds() {
+    let mut broker = Broker::start_with_users_conf(Auth::Users, &trust_sync_users_conf()).await;
+    // Creates the stream as the administrator would; read-back only below.
+    let admin = trust_stream_writer(&broker).await;
+    let url = broker.url();
+    let signer = Signer::new();
+    let backend_store = NtfsStore::new();
+    let agent_store = NtfsStore::new();
+    backend_store.provision(&signer, &signer.active(1));
+    agent_store.provision(&signer, &signer.active(1));
+    let backend_dir = TempDir::new().unwrap();
+    let agent_dir = TempDir::new().unwrap();
+    let (backend_logs, agent_logs) = (backend_dir.path(), agent_dir.path());
+    let config = write_backend_config(backend_logs, &broker, free_port(), &backend_store.0, true);
+
+    // Initialize the pristine stream from the Backend store.
+    let init = publisher_trust_init(backend_logs, &config, vec![broker.sentinel.clone()]).await;
+    let first = backend_store.committed();
+    assert_eq!(first.sequence, 1);
+    assert!(
+        has(&init, "sequence=1") && has(&init, &format!("digest={}", first.digest)),
+        "{init}"
+    );
+    let (revision, current) = broker_current(&admin).await;
+    assert!(has(&init, &format!("revision={revision}")), "{init}");
+    assert_eq!(current, canonical(&signer, &signer.active(1)));
+
+    let mut backend = Proc::spawn(
+        backend_command(backend_logs, &config),
+        "[backend-trust-mirror]",
+    );
+    let mut agent = start(&url, agent_logs, &agent_store.0);
+    let watch = |backend: Option<&Proc>, agent: Option<&Proc>| {
+        let mut watch = vec![broker.sentinel.clone()];
+        watch.extend(backend.map(|p| p.sentinel.clone()));
+        watch.extend(agent.map(|p| p.sentinel.clone()));
+        watch
+    };
+    let (verified, _) = next_verified(
+        watch(Some(&backend), Some(&agent)),
+        backend_logs,
+        0,
+        &["sequence=1", &format!("revision={revision}")],
+    )
+    .await;
+    let (mut mark, _) = next_with(
+        watch(Some(&backend), Some(&agent)),
+        agent_logs,
+        0,
+        &["result=durable_unchanged", "sequence=1"],
+    )
+    .await;
+
+    // Sequence 2 through the CLI, the Backend and the broker to the Agent.
+    let applied = cli_apply_ok(&backend_store.0, backend_logs, 2, &signer.active(2)).await;
+    let source = backend_store.committed();
+    assert_eq!(source.sequence, 2);
+    let line;
+    (mark, line) = next_with(
+        watch(Some(&backend), Some(&agent)),
+        agent_logs,
+        mark,
+        &["result=durable_advanced", "sequence=2"],
+    )
+    .await;
+    let took = applied.elapsed();
+    measure(E2E, "agent_durable_after_cli_apply_secs", secs(took));
+    measure(
+        E2E,
+        "agent_volume_flushes_after_sequence_2",
+        volume_flushes(&line).into(),
+    );
+    assert!(took < DELIVERY, "delivery took {took:?}");
+    assert!(has(&line, &format!("digest={}", source.digest)), "{line}");
+    let delivered = agent_store.committed();
+    assert_eq!(
+        (delivered.sequence, delivered.digest),
+        (2, source.digest.clone())
+    );
+
+    // Sequence 3 while the Agent is gone; then the Backend goes too.
+    agent.stop().await;
+    cli_apply_ok(&backend_store.0, backend_logs, 3, &signer.active(3)).await;
+    let source = backend_store.committed();
+    assert_eq!(source.sequence, 3);
+    let (_, line) = next_verified(
+        watch(Some(&backend), None),
+        backend_logs,
+        verified,
+        &["sequence=3"],
+    )
+    .await;
+    assert!(has(&line, &format!("digest={}", source.digest)), "{line}");
+    backend.stop().await;
+
+    let restarted = Instant::now();
+    agent = start(&url, agent_logs, &agent_store.0);
+    let (_, line) = next_with(
+        watch(None, Some(&agent)),
+        agent_logs,
+        mark,
+        &["result=durable_advanced", "sequence=3"],
+    )
+    .await;
+    let took = restarted.elapsed();
+    measure(
+        E2E,
+        "agent_durable_after_restart_backend_down_secs",
+        secs(took),
+    );
+    measure(
+        E2E,
+        "agent_volume_flushes_after_sequence_3",
+        volume_flushes(&line).into(),
+    );
+    assert!(took < DELIVERY, "delivery took {took:?}");
+    assert!(has(&line, &format!("digest={}", source.digest)), "{line}");
+    let delivered = agent_store.committed();
+    assert_eq!(
+        (delivered.sequence, delivered.digest),
+        (3, source.digest.clone())
+    );
+    agent.stop().await;
+
+    let source = backend_store.committed();
+    assert_eq!(source.sequence, 3);
+    assert_eq!(
+        broker_current(&admin).await.1,
+        canonical(&signer, &signer.active(3))
+    );
+    assert_eq!(
+        agent_store.names(),
+        ["root.json", "state.json", "write.lock"]
+    );
+    assert_eq!(
+        backend_store.names(),
+        ["root.json", "state.json", "write.lock"]
+    );
+    broker.stop().await;
+}
+
+/// An idle Backend service stops well inside the deploy script's budget,
+/// whether or not the mirror is enabled, and a deliberate stop exits 0.
+#[tokio::test]
+#[ignore = "requires elevated Windows on real local NTFS and pinned nats-server 2.14.3 in PATH"]
+async fn backend_scm_stop_when_idle_is_prompt_with_and_without_the_opt_in() {
+    let broker = Broker::start_with_users_conf(Auth::Users, &trust_sync_users_conf()).await;
+    let _admin = trust_stream_writer(&broker).await;
+    let store = NtfsStore::new();
+    let signer = Signer::new();
+    store.provision(&signer, &signer.active(1));
+    let record = store.record();
+    let watch = || vec![broker.sentinel.clone()];
+
+    for mirror in [true, false] {
+        let run = if mirror {
+            "mirror_enabled"
+        } else {
+            "mirror_disabled"
+        };
+        let dir = TempDir::new().unwrap();
+        let logs = dir.path();
+        let port = free_port();
+        let config = write_backend_config(logs, &broker, port, &store.0, mirror);
+        if mirror {
+            let init = publisher_trust_init(logs, &config, watch()).await;
+            assert!(has(&init, "sequence=1"), "{init}");
+        }
+        let service = Service::backend(logs, &config);
+        service.start();
+        if mirror {
+            next_verified(watch(), logs, 0, &["sequence=1"]).await;
+        } else {
+            wait_until(
+                Waiter::new(&BACKEND_READY, "Backend service HTTP answers", watch()),
+                || async move {
+                    match http_request(port, "GET", "/api/jobs", None, "").await.0 {
+                        200 => Ok(()),
+                        st => Err(format!("GET /api/jobs gave status {st}")),
+                    }
+                },
+            )
+            .await;
+        }
+        let pid = service.pid();
+        let stopped = service.stop();
+        measure(
+            "backend_scm_stop_when_idle_is_prompt_with_and_without_the_opt_in",
+            &format!("backend_scm_stop_secs_{run}"),
+            secs(stopped),
+        );
+        assert!(stopped < BACKEND_STOP, "{run}: {stopped:?}");
+        assert_eq!(
+            service.exit_code(),
+            0,
+            "{run}: a deliberate stop must exit 0"
+        );
+        wait_exited(pid).await;
+        store.assert_retained(1, &record);
+        assert_eq!(store.names(), ["root.json", "state.json", "write.lock"]);
+        let lines = log_lines(logs, MIRROR);
+        if mirror {
+            assert!(
+                lines.iter().any(|line| line.contains(DRAINED)),
+                "{}",
+                lines.join("\n")
+            );
+        } else {
+            assert!(lines.is_empty(), "{}", lines.join("\n"));
+        }
+    }
+}
+
+/// A stop while the mirror retries its expiry checkpoint against a reader
+/// that does not share delete: the staged record is discarded, the old
+/// complete record stays, and the next start records the checkpoint
+/// without publishing the expired state.
+#[tokio::test]
+#[ignore = "requires elevated Windows on real local NTFS and pinned nats-server 2.14.3 in PATH"]
+async fn backend_scm_stop_during_a_checkpoint_keeps_one_complete_record() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+
+    let broker = Broker::start_with_users_conf(Auth::Users, &trust_sync_users_conf()).await;
+    let admin = trust_stream_writer(&broker).await;
+    let dir = TempDir::new().unwrap();
+    let logs = dir.path();
+    let store = NtfsStore::new();
+    let signer = Signer::new();
+    let now = chrono::Utc::now().timestamp() as u64;
+    let not_after = now + 50;
+    let claims =
+        TrustStateClaims::new("fleet".into(), 1, now - 60, not_after, vec![], vec![]).unwrap();
+    let state = sign_trust_state(&claims, &signer.root);
+    store.provision(&signer, &state);
+    let config = write_backend_config(logs, &broker, free_port(), &store.0, true);
+    let watch = || vec![broker.sentinel.clone()];
+    let init = publisher_trust_init(logs, &config, watch()).await;
+    assert!(has(&init, "sequence=1"), "{init}");
+    let published = broker_current(&admin).await;
+    assert_eq!(published.1, canonical(&signer, &state));
+
+    let service = Service::backend(logs, &config);
+    service.start();
+    next_verified(watch(), logs, 0, &["sequence=1"]).await;
+    let record = store.record();
+    assert!(
+        high_water(&record) < not_after,
+        "verified only after expiry; provision a later not_after"
+    );
+
+    // A reader that does not share delete keeps the record open. Once the
+    // state expires the mirror stages its checkpoint and retries the
+    // replacement for its 2 s sharing budget; the stop is sent while the
+    // staging file exists. The stop must reach that very commit: the mirror
+    // then logs `result="stopped" stage="commit"`, which only the stop hook
+    // inside a commit produces. A stop that arrives after the budget ran out
+    // is not this case; restart and try again with the next attempt.
+    let blocker = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(store.0.join("state.json"))
+        .unwrap();
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let interrupted = log_lines(logs, STOPPED_COMMIT).len();
+        let exhausted = storage_failures(logs);
+        wait_until(
+            Waiter::new(&CATCH_UP, "expiry checkpoint staged", watch()),
+            || {
+                let names = store.names();
+                std::future::ready(if names.iter().any(|name| staging(name)) {
+                    Ok(())
+                } else {
+                    Err(format!("{names:?}"))
+                })
+            },
+        )
+        .await;
+        let pid = service.pid();
+        let stopped = service.stop();
+        measure(
+            "backend_scm_stop_during_a_checkpoint_keeps_one_complete_record",
+            &format!("backend_scm_stop_secs_attempt_{attempt}"),
+            secs(stopped),
+        );
+        assert!(stopped < BACKEND_STOP, "{stopped:?}");
+        wait_exited(pid).await;
+        assert_eq!(service.exit_code(), 0, "a deliberate stop must exit 0");
+        assert_eq!(store.names(), ["root.json", "state.json", "write.lock"]);
+        assert_eq!(store.record(), record, "the committed record changed");
+        let lines = log_lines(logs, STOPPED_COMMIT);
+        if lines.len() > interrupted {
+            assert!(
+                lines[interrupted..]
+                    .iter()
+                    .any(|line| has(line, "result=stopped") && has(line, "stage=commit")),
+                "{lines:?}"
+            );
+            break;
+        }
+        // Only a budget that ran out before the stop explains a miss.
+        assert!(
+            storage_failures(logs) > exhausted,
+            "the stop neither interrupted the commit nor followed an exhausted budget: {:?}",
+            log_lines(logs, MIRROR)
+        );
+        assert!(attempt < 3, "the stop missed the commit {attempt} times");
+        service.start();
+    }
+    let drained = log_lines(logs, DRAINED);
+    assert_eq!(drained.len(), attempt, "{:?}", log_lines(logs, MIRROR));
+    assert_eq!(store.names(), ["root.json", "state.json", "write.lock"]);
+    assert_eq!(store.record(), record, "the committed record changed");
+    assert_eq!(store.verified().0.sequence, 1);
+    assert_eq!(broker_current(&admin).await, published);
+    drop(blocker);
+
+    // The next start records the expiry and publishes nothing.
+    let verified = log_lines(logs, VERIFIED).len();
+    let unavailable = log_lines(logs, "publisher trust source unavailable").len();
+    service.start();
+    wait_until(
+        Waiter::new(&CATCH_UP, "expiry checkpoint recorded", watch()),
+        || {
+            let seen = high_water(&store.record());
+            std::future::ready(if seen >= not_after {
+                Ok(())
+            } else {
+                Err(format!("high_water {seen} < not_after {not_after}"))
+            })
+        },
+    )
+    .await;
+    next_line(
+        watch(),
+        "Backend source reported expired",
+        unavailable,
+        || log_lines(logs, "publisher trust source unavailable"),
+        |line| line.contains("local state expired"),
+    )
+    .await;
+    // Publication waits for a ready source; give it a cycle's chance.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (committed, health) = store.verified();
+    assert_eq!((committed.sequence, health.as_str()), (1, "expired"));
+    assert_eq!(store.names(), ["root.json", "state.json", "write.lock"]);
+    assert_eq!(
+        log_lines(logs, VERIFIED).len(),
+        verified,
+        "the expired state was verified or published"
+    );
+    assert_eq!(broker_current(&admin).await, published);
+    let stopped = service.stop();
+    assert!(stopped < BACKEND_STOP, "{stopped:?}");
+    assert_eq!(service.exit_code(), 0);
 }

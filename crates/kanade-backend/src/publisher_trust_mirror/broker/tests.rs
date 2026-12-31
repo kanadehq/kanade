@@ -1,7 +1,9 @@
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use async_nats::jetstream::stream::{Config, DiscardPolicy, Info, StorageType, Stream};
+#[cfg(unix)]
+use async_nats::jetstream::stream::Info;
+use async_nats::jetstream::stream::{Config, DiscardPolicy, StorageType, Stream};
 use kanade_shared::package_manifest::PublisherSigningKey;
 use kanade_shared::publisher_trust::{TrustStateClaims, sign_trust_state};
 use kanade_shared::publisher_trust_broker::{Current, MAX_MESSAGE_BYTES};
@@ -12,6 +14,7 @@ use super::*;
 use crate::api::test_broker::TestBroker;
 
 mod durability;
+#[cfg(unix)]
 mod freshness;
 
 async fn broker() -> (Client, TestBroker) {
@@ -105,7 +108,11 @@ async fn run_with_epoch(
     .expect("reconcile exceeded worker deadline")
 }
 
-async fn put(client: &Client, payload: Vec<u8>, headers: HeaderMap) -> u64 {
+pub(in crate::publisher_trust_mirror) async fn put(
+    client: &Client,
+    payload: Vec<u8>,
+    headers: HeaderMap,
+) -> u64 {
     let reply = client
         .request_with_headers(CURRENT, headers, payload.into())
         .await
@@ -115,7 +122,7 @@ async fn put(client: &Client, payload: Vec<u8>, headers: HeaderMap) -> u64 {
         .sequence
 }
 
-async fn confirmed(client: &Client) -> Current {
+pub(in crate::publisher_trust_mirror) async fn confirmed(client: &Client) -> Current {
     read_current(client, &mut StreamEpoch::default())
         .await
         .unwrap()
@@ -610,7 +617,7 @@ async fn a_valid_ack_does_not_hide_a_malformed_new_current() {
     }
 }
 
-async fn intercept_publish_acks(
+pub(in crate::publisher_trust_mirror) async fn intercept_publish_acks(
     listener: &TcpListener,
     port: u16,
     forward_ack: impl AsyncFn(PublishAck) -> bool,
