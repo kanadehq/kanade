@@ -482,6 +482,10 @@ const DURABLE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30
 /// reported while the record could still be run again after a restart.
 async fn finish(job: &Job, outcome: &Outcome, started_at: chrono::DateTime<chrono::Utc>) {
     if let Some(hold) = test_hold() {
+        info!(
+            request_id = job.ticket.request_id(),
+            "typed deployment outcome held"
+        );
         let deadline = std::time::Instant::now() + TEST_HOLD_MAX;
         while !hold.exists() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

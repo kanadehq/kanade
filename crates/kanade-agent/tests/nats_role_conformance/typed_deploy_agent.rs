@@ -33,9 +33,9 @@ use kanade_shared::publisher_trust::{
 };
 use kanade_shared::signing::{Signer, encode_public, generate_keypair};
 use kanade_shared::typed_operation::{DeployCliSpec, TypedOperation};
-use kanade_shared::wire::{
-    EXIT_TYPED_ACCEPTED, TypedCommand, TypedCommandRequest, sign_typed_envelope,
-};
+#[cfg(target_os = "linux")]
+use kanade_shared::wire::EXIT_TYPED_ACCEPTED;
+use kanade_shared::wire::{TypedCommand, TypedCommandRequest, sign_typed_envelope};
 use std::os::unix::fs::PermissionsExt;
 
 pub(super) const PC_ID: &str = "typed-host";
@@ -638,6 +638,7 @@ async fn the_agent_installs_a_signed_cli_deployment_from_the_delivery_store() {
 #[tokio::test]
 #[ignore = "requires pinned nats-server 2.14.3 in PATH"]
 async fn a_broker_outage_and_an_agent_restart_neither_lose_nor_repeat_the_reports() {
+    use std::os::unix::fs::MetadataExt;
     let Some(mut rig) = Rig::start().await else {
         return;
     };
@@ -648,14 +649,19 @@ async fn a_broker_outage_and_an_agent_restart_neither_lose_nor_repeat_the_report
     rig.wait_enabled(&first).await;
     let (body, headers) = signed_command(&rig.signer, &rig.pkg.spec);
     rig.publish(&body, &headers).await;
-    // A publish is not a delivery: the broker may die before it reaches the
-    // Agent or its command stream. Wait until the Agent has admitted the
-    // deployment, so the outage below lands on a deployment that is running.
+    // A publish is not a delivery, and admission is not the end of the
+    // broker's part: the package is fetched from the delivery store after it.
+    // Wait until the worker is at the hold point, with the install done and
+    // only its terminal outcome left, before taking the broker away.
     wait_until(
-        Waiter::new(&OPERATION, "typed deployment accepted", rig.watch(&first)),
+        Waiter::new(
+            &OPERATION,
+            "typed deployment outcome held",
+            rig.watch(&first),
+        ),
         || async {
             let log = first.sentinel.tail();
-            if log.contains("typed deployment accepted") {
+            if log.contains("typed deployment outcome held") {
                 Ok(())
             } else {
                 Err(log)
@@ -663,6 +669,17 @@ async fn a_broker_outage_and_an_agent_restart_neither_lose_nor_repeat_the_report
         },
     )
     .await;
+    let installed = rig.root.join("bin").join("kanade");
+    let receipt = rig.root.join("deploy").join("cli.receipt.json");
+    let installation = || {
+        let meta = std::fs::metadata(&installed).unwrap();
+        (
+            meta.ino(),
+            meta.modified().unwrap(),
+            std::fs::read(&receipt).unwrap(),
+        )
+    };
+    let first_installation = installation();
 
     // Accepted is delivered; the terminal result does not exist yet.
     let rig_ref = &rig;
@@ -678,15 +695,16 @@ async fn a_broker_outage_and_an_agent_restart_neither_lose_nor_repeat_the_report
         },
     )
     .await;
+
+    // The broker goes away with the terminal result undelivered (the last
+    // look at the stream is the moment before), then the outcome is released:
+    // it can reach only the ledger and the result outbox.
     let before = rig.stored_results().await.unwrap();
+    rig.broker.stop().await;
     assert!(
         before.iter().all(|r| r.exit_code == EXIT_TYPED_ACCEPTED),
         "the terminal result was delivered before the outage: {before:#?}"
     );
-
-    // The broker goes away, then the outcome is released: it can reach only
-    // the ledger and the result outbox.
-    rig.broker.stop().await;
     std::fs::write(&hold, b"").unwrap();
     wait_until(
         Waiter::new(
@@ -737,25 +755,33 @@ async fn a_broker_outage_and_an_agent_restart_neither_lose_nor_repeat_the_report
     tokio::time::sleep(Duration::from_secs(5)).await;
     let stored = rig.stored_results().await.unwrap();
 
-    // The raw stream holds exactly one Accepted and one terminal result:
-    // nothing is deduplicated away before this count.
-    assert_eq!(stored.len(), 2, "{stored:#?}");
-    let accepted: Vec<_> = stored
-        .iter()
-        .filter(|r| r.exit_code == EXIT_TYPED_ACCEPTED)
-        .collect();
-    let terminal: Vec<_> = stored
-        .iter()
-        .filter(|r| r.exit_code != EXIT_TYPED_ACCEPTED)
-        .collect();
+    // Results are delivered at least once, so copies may repeat; what must
+    // not is a second report: one Accepted and one terminal result by
+    // result id, every copy of each the same.
+    let distinct = |accepted: bool| {
+        let mut ids: Vec<&ExecResult> = stored
+            .iter()
+            .filter(|r| (r.exit_code == EXIT_TYPED_ACCEPTED) == accepted)
+            .collect();
+        assert!(
+            ids.iter()
+                .all(|r| r.result_id == ids[0].result_id && r.stdout == ids[0].stdout),
+            "{stored:#?}"
+        );
+        ids.dedup_by(|a, b| a.result_id == b.result_id);
+        ids
+    };
+    let (accepted, terminal) = (distinct(true), distinct(false));
     assert_eq!((accepted.len(), terminal.len()), (1, 1), "{stored:#?}");
     assert_ne!(accepted[0].result_id, terminal[0].result_id);
     let report: serde_json::Value = serde_json::from_str(&terminal[0].stdout).unwrap();
     // The install finished while the terminal outcome was held back.
     assert_eq!(report["status"], "installed_verified", "{report}");
     assert_eq!(terminal[0].exit_code, 0);
-    let installed = rig.root.join("bin").join("kanade");
+    // Exactly one installation: neither the restarted Agent's recovery nor
+    // the replayed command installed again.
     assert_eq!(std::fs::read(&installed).unwrap(), rig.pkg.binary);
+    assert_eq!(installation(), first_installation);
     assert!(second.alive());
     second.stop().await;
 }

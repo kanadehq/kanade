@@ -2047,3 +2047,50 @@ mod production_policy {
         assert_eq!(fx.receipt_raw(), receipt);
     }
 }
+
+/// The Linux half of `a_lost_journal_write_then_a_stop_after_any_later_step_ends_in_a_whole_pair`:
+/// the same lost journal writes and stops, through the Linux transaction and
+/// `recover_linux`.
+#[test]
+fn a_lost_journal_write_then_a_stop_after_any_later_step_ends_in_a_whole_linux_pair() {
+    use super::{LOSABLE_JOURNAL_WRITES, journal_loss};
+    let target = TARGETS[0];
+    for rollback in [false, true] {
+        for sticky in [false, true] {
+            for phase in LOSABLE_JOURNAL_WRITES {
+                for stop in 0.. {
+                    let case = format!("{phase:?} sticky={sticky} rollback={rollback} stop={stop}");
+                    let fx = Fx::new();
+                    let a = build(&fx, target, "1.0.0").build();
+                    let b = build(&fx, target, "2.0.0").build();
+                    run(&fx, &inst(&fx, target), &a).unwrap();
+                    let (hook, loss) = journal_loss(phase, sticky, rollback, stop);
+                    let faulty = inst(&fx, target).with_faults(Box::new(Hook(Box::new(hook))));
+                    let first = run(&fx, &faulty, &b);
+                    let (injected, stopped) = {
+                        let l = loss.lock().unwrap();
+                        (l.injected, l.stopped)
+                    };
+                    assert!(
+                        !matches!(first, Err(InstallError::RecoveryRequired(_))),
+                        "{case}: {first:?}"
+                    );
+                    inst(&fx, target)
+                        .recover_linux()
+                        .unwrap_or_else(|e| panic!("{case}: restart: {e:?}"));
+                    let exe = fx.exe().unwrap();
+                    assert!(exe == a.binary || exe == b.binary, "{case}");
+                    assert_eq!(
+                        fx.receipt().unwrap().body.binary_sha256,
+                        ArtifactSha256::of(&exe),
+                        "{case}"
+                    );
+                    assert_eq!(inst(&fx, target).recover_linux().unwrap(), None, "{case}");
+                    if !injected || !stopped {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}

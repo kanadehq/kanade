@@ -1522,6 +1522,112 @@ fn a_displaced_original_whose_mode_changed_is_restored_from_the_backup() {
     );
 }
 
+/// The journal writes of the swap and of the rollback, any of which a full
+/// disk can cost.
+pub(super) const LOSABLE_JOURNAL_WRITES: [Phase; 6] = [
+    Phase::Swapping,
+    Phase::Swapped,
+    Phase::ReceiptWritten,
+    Phase::Committed,
+    Phase::RollingBack,
+    Phase::RolledBack,
+];
+
+/// What [`journal_loss`] did during one run.
+#[derive(Default)]
+pub(super) struct Loss {
+    injected: bool,
+    steps: usize,
+    stopped: bool,
+}
+
+/// A fault plan: ENOSPC on the write of the `phase` journal (and, when
+/// `sticky`, on every journal write after it: the disk stays full), then a
+/// stop dead at the `stop`-th fault point after that write. `rollback` also
+/// fails the receipt write with ENOSPC, so the rollback's own journal writes
+/// are reached.
+pub(super) fn journal_loss(
+    phase: Phase,
+    sticky: bool,
+    rollback: bool,
+    stop: usize,
+) -> (
+    impl Fn(Point) -> Fault + Send + Sync + 'static,
+    std::sync::Arc<std::sync::Mutex<Loss>>,
+) {
+    let loss = std::sync::Arc::new(std::sync::Mutex::new(Loss::default()));
+    let seen = loss.clone();
+    let hook = move |q: Point| {
+        let mut s = seen.lock().unwrap();
+        if !s.injected && q == Point::BeforePhase(phase) {
+            s.injected = true;
+            return Fault::Errno(ENOSPC);
+        }
+        if s.injected && !s.stopped {
+            let step = s.steps;
+            s.steps += 1;
+            if step == stop {
+                s.stopped = true;
+                return Fault::Crash;
+            }
+            if sticky && matches!(q, Point::BeforePhase(_)) {
+                return Fault::Errno(ENOSPC);
+            }
+        }
+        if rollback && q == Point::ReceiptWrite {
+            return Fault::Errno(ENOSPC);
+        }
+        Fault::Pass
+    };
+    (hook, loss)
+}
+
+/// A lost journal write, then a stop after each later step and a restart:
+/// the restart always ends with a whole pair, never `recovery_required`,
+/// because every file stays provable.
+#[test]
+fn a_lost_journal_write_then_a_stop_after_any_later_step_ends_in_a_whole_pair() {
+    for rollback in [false, true] {
+        for sticky in [false, true] {
+            for phase in LOSABLE_JOURNAL_WRITES {
+                for stop in 0.. {
+                    let case = format!("{phase:?} sticky={sticky} rollback={rollback} stop={stop}");
+                    let fx = Fx::new();
+                    let v1 = Pkg::new(&fx, "1.0.0");
+                    let v2 = Pkg::new(&fx, "1.1.0");
+                    fx.ok(&v1);
+                    let (hook, loss) = journal_loss(phase, sticky, rollback, stop);
+                    let first = fx.run(&fx.installer_with(hook), &v2);
+                    let (injected, stopped) = {
+                        let l = loss.lock().unwrap();
+                        (l.injected, l.stopped)
+                    };
+                    assert!(
+                        !matches!(first, Err(InstallError::RecoveryRequired(_))),
+                        "{case}: {first:?}"
+                    );
+                    if !stopped {
+                        // Ran to its end: whichever pair it reported is whole.
+                        let exe = fx.exe().unwrap();
+                        assert!(exe == v1.binary || exe == v2.binary, "{case}");
+                        assert_eq!(
+                            fx.receipt().unwrap().body.binary_sha256,
+                            ArtifactSha256::of(&exe),
+                            "{case}"
+                        );
+                    }
+                    fx.run(&fx.installer(), &v2)
+                        .unwrap_or_else(|e| panic!("{case}: restart: {e:?}"));
+                    assert_consistent(&fx, &v2);
+                    if !injected || !stopped {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ======================= verification failure, rollback, rollback failure ============
 
 #[test]
@@ -2130,11 +2236,9 @@ fn interrupted_restore_exchange_preserves_unverified_displaced_paths() {
             assert!(result.recovered.is_some());
             assert!(fx.staging_entries().is_empty());
         } else {
-            let displaced = fx
-                .roots
-                .install_dir
-                .join(STAGING_DIR)
-                .join("kanade.restore");
+            // The restore exchanged the displaced original straight back, so
+            // what it displaced in turn is under the name it came from.
+            let displaced = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
             for _ in 0..2 {
                 assert!(matches!(
                     fx.run(&fx.installer(), &v1),

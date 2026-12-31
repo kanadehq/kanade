@@ -320,7 +320,7 @@ host を直す。
 | `unsafe_staging_dir` / `unsafe_backup_dir` | `/usr/local/bin/.kanade-deploy-staging` または `backup` が 0700 root でない。中身を確認してから整える |
 | `read_only_filesystem` / `noexec_filesystem` | 配置先・状態・lock が read-only、または `/usr/local/bin` が noexec の mount |
 | `unmanaged_existing` / `foreign_path` | receipt のない `/usr/local/bin/kanade`、または symlink・他者所有・多重リンク |
-| `lock_timeout` | 他の installer が lock を持っている（最大 60 秒待って延期） |
+| `lock_timeout` | 他の installer が lock を持っている（最大 60 秒待って延期）。何も変えず journal を保持する。既知の制限として、Agent が SIGKILL された瞬間に exec 前だった子 process は、exec か終了まで lock の複製を持つ。特権者がその子を停止させない限りすぐ解け、systemd / launchd の既定設定は再起動前に片付ける |
 
 systemd unit（`deploy/linux/systemd/kanade-agent.service`）は `ProtectSystem` /
 `ReadWritePaths` を持たず `/usr/local/bin` と `/var/lib/kanade-agent` に書けるため変更して
@@ -350,6 +350,11 @@ adopt は従来どおり明示的で plan に束縛される。Agent・Backend�
 - Agent の crash・SIGKILL・再起動後は、同じ二重 lock 下で journal から実結果を読み戻し
   （再実行はしない）、旧対か新対のどちらかに揃える。判定できない状態は
   `recovery_required` のまま、journal と backup を保持して止まる。
+- 巻き戻しは、交換で staging に退避された元の CLI（journal の device・inode・size・
+  digest・mode・所有者と一致するもの）をそのまま交換し戻すため、空き容量を必要としない。
+  一致しない場合だけ backup からコピーする。ディスクが一杯で journal の書込みが失われ
+  ても、退避先の名前は `Swapping` の journal が既に説明する交換の両側のどちらかなので、
+  再起動後の復旧が完全な対に揃える。
 - 手作業の前に `flock <runtime lock>` の後 `flock <状態>/cli.install.lock` の順で両方を取る。
   `recovery_required`（frozen journal）の operator 解除手順は SPEC §2.13.6 の未了事項の
   ままで、この変更では定義しない。証拠（journal・backup・staging）を保存し、`backup/` を
@@ -367,7 +372,18 @@ GitHub-hosted の使い捨て runner（Linux x86_64 / arm64、macOS arm64）だ�
 再起動を模し、lock ディレクトリの再作成を確認する。runner の `/usr/local` と
 `/usr/local/bin` が root 所有でない、または group/other 書込み可能な場合は、管理された
 ホストと同じ形に揃えてから実行し、その前後を証跡（`install-dirs.txt`、upload artifact）
-に記録する。再起動は runtime ディレクトリの削除で模しただけで、実機の再起動は未検証。
+に記録する。揃えるのは所有者を root にし group/other の書込みを外すことだけだが、
+そのため **runner の未加工の layout そのものは試験していない**。何を変えたかは各 run の
+`install-dirs.txt` に残る（変更しなかった directory は `->` のない行になる）。
+再起動は runtime ディレクトリの削除で模しただけで、実機の再起動は未検証。
+
+**macOS の `/usr/local/bin` が root 所有でない Mac は拒否される。** 例えば Intel 版
+Homebrew の導入などで `/usr/local/bin`（または `/usr/local`）が利用者所有、または
+group/other 書込み可能になっている Mac では、Agent は `unsafe_install_dir` で配置を
+拒否し、directory には触れない（Apple Silicon の Homebrew は `/opt/homebrew` を使い、
+`/usr/local/bin` を変えない）。この検査は緩めない。配置するには operator が
+`/usr/local/bin` とその祖先を root 所有・group/other 書込みなしに戻す必要があり、
+そこに他の package manager の管理物がある場合はその影響を先に確認する。
 
 ## 検証
 
@@ -379,7 +395,7 @@ GitHub-hosted の使い捨て runner（Linux x86_64 / arm64、macOS arm64）だ�
 | Agent の読取（installer 出力の ACL を使う実 broker） | `cargo test -p kanade-agent --bins -- native_install::acquire::source::nats:: --ignored` |
 | Agent の取得とインストール（Linux / macOS、一時 root） | `cargo test -p kanade-agent --bins -- native_install::tests::acquisition::the_agent_installs_from_the_deployment_artifact_store --ignored` |
 | typed コマンドの受信・ledger・crash 復旧（Linux / macOS） | `cargo test -p kanade-agent --bin kanade-agent -- typed_deploy` |
-| 実 Agent プロセスによる署名済みコマンドの受信からインストールまで、および broker 停止中に終端結果を保留したまま Agent を再起動しても、再接続後に Accepted と終端結果が RESULTS に 1 件ずつだけ届くこと（Linux、debug build と一時 root） | `cargo test -p kanade-agent --test nats_role_conformance -- typed_deploy:: --ignored` |
+| 実 Agent プロセスによる署名済みコマンドの受信からインストールまで、および worker が保留点に着いて（取得と配置を終えて）から broker を止め、終端結果が未配送のまま Agent を再起動しても、再接続後に Accepted と終端結果が result id ごとに 1 件ずつだけ届き（at-least-once の重複は同一内容に限る）、配置は 1 回だけであること（Linux、debug build と一時 root） | `cargo test -p kanade-agent --test nats_role_conformance -- typed_deploy:: --ignored` |
 | 実 release Agent（root）による本番 root への install・update・非管理ファイルの拒否・SIGKILL 後の復旧（使い捨て hosted runner のみ） | `.github/workflows/typed-deploy-production.yml`（`scripts/ci/typed_deploy_production.py`） |
 | 本番 root の検証・lock・fault 注入（一時 layout） | `cargo test -p kanade-agent --bin kanade-agent -- native_install::production native_install::tests::linux::production_policy native_install::fs::tests native_install::txn::lock_tests` |
 | broker 権限 | `cargo test -p kanade-agent --test nats_role_conformance deployment_artifact_acl_is_an_exact_one_grant_opt_in -- --ignored` |

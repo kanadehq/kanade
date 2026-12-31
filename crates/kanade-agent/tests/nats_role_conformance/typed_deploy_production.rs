@@ -107,19 +107,24 @@ impl Host {
                 "{path} exists: not a clean disposable host"
             );
         }
-        let mut created = vec![PathBuf::from(RUNTIME)];
         // The data directory the real service unit and setup script make.
         #[cfg(target_os = "linux")]
-        if !Path::new("/var/lib/kanade-agent").exists() {
+        let data = (!Path::new("/var/lib/kanade-agent").exists()).then(|| {
             std::fs::create_dir("/var/lib/kanade-agent").unwrap();
             std::fs::set_permissions(
                 "/var/lib/kanade-agent",
                 std::fs::Permissions::from_mode(0o700),
             )
             .unwrap();
-            created.push(PathBuf::from("/var/lib/kanade-agent"));
+            PathBuf::from("/var/lib/kanade-agent")
+        });
+        #[cfg(not(target_os = "linux"))]
+        let data = None;
+        Self {
+            created: std::iter::once(PathBuf::from(RUNTIME))
+                .chain(data)
+                .collect(),
         }
-        Self { created }
     }
 
     /// An unmanaged executable, as the native install script or a package

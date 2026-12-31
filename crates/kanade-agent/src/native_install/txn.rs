@@ -1425,6 +1425,29 @@ impl Installer {
         // treating the old CLI as restored or replacing/cleaning staging.
         let restored = matches!((&j.prev, &cur),
             (Some(p), Some((_, sha))) if *sha == p.binary_sha256);
+        // What the exchange displaced: the new executable once the original
+        // went back, or the original itself (by identity, not bytes alone:
+        // a foreign file carrying the old version's bytes is not ours).
+        let displaced = ctx.staging.stat(STAGED).map_err(|e| {
+            RollbackStop::Failed(format!("cannot inspect rollback staging {STAGED}: {e}"))
+        })?;
+        if displaced.is_some() {
+            let ours = ctx
+                .staging
+                .read_file(STAGED, MAX_STREAM_BYTES)
+                .is_ok_and(|(bytes, st)| {
+                    let sha = digest(&bytes);
+                    sha == new_sha
+                        || j.prev.as_ref().is_some_and(|p| {
+                            p.file_id == Some([st.dev, st.ino]) && sha == p.binary_sha256
+                        })
+                });
+            if !ours {
+                return Err(RollbackStop::Failed(format!(
+                    "unverified rollback file retained in staging: {STAGED}"
+                )));
+            }
+        }
         for (name, expected) in [
             (
                 RESTORE,
@@ -1515,10 +1538,16 @@ impl Installer {
         new_sha: ArtifactSha256,
     ) -> Result<(), RollbackStop> {
         let fail = |m: String| RollbackStop::Failed(m);
-        // The exchange left the original executable in staging. Putting that
-        // inode back needs no free space, which a rollback after ENOSPC lacks;
-        // the copy from the backup is only for when it is gone.
-        if !self.stage_displaced_original(ctx, p)? {
+        // The exchange left the original executable in staging. Exchanging
+        // that inode straight back needs no free space, which a rollback after
+        // ENOSPC lacks, and it never gives the original a name that a
+        // recovery from an older journal phase would not look under: before
+        // and after, the pair is either side of the one exchange `Swapping`
+        // already describes. The copy from the backup is only for when the
+        // original is gone or no longer what was journalled.
+        let source = if self.displaced_original(ctx, p) {
+            STAGED
+        } else {
             let (bytes, _) = ctx
                 .backup
                 .read_file(BACKUP_BIN, MAX_STREAM_BYTES)
@@ -1537,7 +1566,8 @@ impl Installer {
                 .remove_if_exists(RESTORE)
                 .and_then(|_| ctx.staging.write_new(RESTORE, &bytes, p.mode, ctx.owner))
                 .map_err(|e| fail(format!("cannot stage the restore: {e}")))?;
-        }
+            RESTORE
+        };
         match self.hit(Point::RestoreSwap) {
             Err(InstallError::Interrupted) => return Err(RollbackStop::Crash),
             Err(e) => return Err(fail(e.to_string())),
@@ -1545,7 +1575,7 @@ impl Installer {
         }
         if exists {
             ctx.staging
-                .rename_to(RESTORE, &ctx.install, INSTALL_NAME, RenameMode::Swap)
+                .rename_to(source, &ctx.install, INSTALL_NAME, RenameMode::Swap)
                 .map_err(|e| fail(format!("cannot swap the previous executable back: {e}")))?;
             match self.hit(Point::AfterRestoreSwap) {
                 Err(InstallError::Interrupted) => return Err(RollbackStop::Crash),
@@ -1553,61 +1583,45 @@ impl Installer {
                 Ok(()) => {}
             }
             // What came out must be ours; if not, put the other party's file back.
-            let out = ctx.staging.read_file(RESTORE, MAX_STREAM_BYTES);
+            let out = ctx.staging.read_file(source, MAX_STREAM_BYTES);
             if !matches!(&out, Ok((b, _)) if digest(b) == new_sha) {
-                let _ =
-                    ctx.staging
-                        .rename_to(RESTORE, &ctx.install, INSTALL_NAME, RenameMode::Swap);
+                let _ = ctx
+                    .staging
+                    .rename_to(source, &ctx.install, INSTALL_NAME, RenameMode::Swap);
                 return Err(fail(
                     "the install path changed during rollback; left as found".into(),
                 ));
             }
             ctx.staging
-                .unlink(RESTORE)
+                .unlink(source)
                 .map_err(|e| fail(format!("cannot clean the restore area: {e}")))
         } else {
             ctx.staging
-                .rename_to(RESTORE, &ctx.install, INSTALL_NAME, RenameMode::NoReplace)
+                .rename_to(source, &ctx.install, INSTALL_NAME, RenameMode::NoReplace)
                 .map_err(|e| fail(format!("cannot place the previous executable: {e}")))
         }
     }
 
-    /// Make the journalled original inode the file to restore, if it is still
-    /// in staging: already under `RESTORE` (an earlier attempt moved it), or
-    /// still where the exchange displaced it. Only that exact file qualifies
-    /// (same device and inode as journalled, its digest, a single link, and
-    /// the journalled mode and the installer principal as owner, which the
-    /// backup copy would be given); anything else leaves the backup copy to
-    /// do the job.
-    fn stage_displaced_original(&self, ctx: &Ctx, p: &PrevState) -> Result<bool, RollbackStop> {
+    /// Whether the file the exchange displaced into staging is still the
+    /// journalled original: the same device and inode, size and digest, a
+    /// single link, the journalled mode and the installer principal as owner
+    /// (which the backup copy would be given). Anything else is left to the
+    /// backup copy.
+    fn displaced_original(&self, ctx: &Ctx, p: &PrevState) -> bool {
         let Some(id) = p.file_id else {
-            return Ok(false);
+            return false;
         };
-        let original = |name: &str| {
-            ctx.staging
-                .read_file(name, MAX_STREAM_BYTES)
-                .is_ok_and(|(bytes, st)| {
-                    [st.dev, st.ino] == id
-                        && st.nlink == 1
-                        && st.mode == p.mode
-                        && st.uid == ctx.owner.uid
-                        && st.gid == ctx.owner.gid
-                        && digest(&bytes) == p.binary_sha256
-                })
-        };
-        if original(RESTORE) {
-            return Ok(true);
-        }
-        let restore_absent = ctx.staging.stat(RESTORE).is_ok_and(|s| s.is_none());
-        if !restore_absent || !original(STAGED) {
-            return Ok(false);
-        }
         ctx.staging
-            .rename_to(STAGED, &ctx.staging, RESTORE, RenameMode::NoReplace)
-            .map_err(|e| {
-                RollbackStop::Failed(format!("cannot stage the displaced executable: {e}"))
-            })?;
-        Ok(true)
+            .read_file(STAGED, MAX_STREAM_BYTES)
+            .is_ok_and(|(bytes, st)| {
+                [st.dev, st.ino] == id
+                    && st.nlink == 1
+                    && st.size == p.binary_size_bytes
+                    && st.mode == p.mode
+                    && st.uid == ctx.owner.uid
+                    && st.gid == ctx.owner.gid
+                    && digest(&bytes) == p.binary_sha256
+            })
     }
 
     fn restore_receipt(&self, ctx: &Ctx, j: &JournalBody) -> Result<(), RollbackStop> {
@@ -1728,6 +1742,12 @@ impl Installer {
                 }
                 (None, Ok((bytes, _)), Ok(None)) => digest(bytes) == j.new_receipt.binary_sha256,
                 (None, Err(_), _) => ctx.staging.stat(STAGED).is_ok_and(|s| s.is_none()),
+                // A rollback exchanged the original back and removed what it
+                // displaced: the install path holds the journalled original.
+                (Some(prev), Err(_), Ok(Some(cur))) => {
+                    prev.file_id == Some([cur.dev, cur.ino])
+                        && ctx.staging.stat(STAGED).is_ok_and(|s| s.is_none())
+                }
                 _ => false,
             };
             if !known {
@@ -1769,12 +1789,15 @@ impl Installer {
         let rcpt = self.read_receipt(ctx.deploy)?;
         if is_prev && !is_new {
             if matches!(&rcpt, RcptState::Valid { receipt, .. } if receipt.body == j.new_receipt) {
-                return Err(self.freeze(
-                    ctx,
-                    &mut j,
-                    "the receipt is new but the executable is not",
-                    &cause,
-                ));
+                // Only a rollback stopped between putting the executable back
+                // and restoring the receipt leaves this, possibly with its own
+                // journal write lost to a full disk. The retained receipt
+                // backup proves the old half; finish that rollback.
+                return match self.rollback(ctx, &mut j) {
+                    Ok(()) => Ok(Some("an interrupted rollback was completed".into())),
+                    Err(RollbackStop::Crash) => Err(InstallError::Interrupted),
+                    Err(RollbackStop::Failed(why)) => Err(self.freeze(ctx, &mut j, &why, &cause)),
+                };
             }
             self.clean_staging(ctx)?;
             j.note = Some("the swap had not happened".into());
