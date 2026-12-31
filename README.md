@@ -609,7 +609,7 @@ with `nats-server` in `PATH`:
 
 ```sh
 cargo build -p kanade-backend -p kanade-agent -p kanade
-cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3:: --skip publisher_trust_agent::windows::
+cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3:: --skip publisher_trust_agent::windows:: --skip typed_deploy_production::
 ```
 
 The switch scenario needs a signal-driven reload and runs on Unix only; the

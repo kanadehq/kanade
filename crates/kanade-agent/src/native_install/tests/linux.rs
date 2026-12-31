@@ -28,33 +28,6 @@ fn assert_clean(fx: &Fx) {
     }
 }
 
-fn run_isolated(test: &str) -> bool {
-    const CHILD: &str = "KANADE_TEST_LINUX_INSTALLER_LOCK_CHILD";
-    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test)) {
-        return false;
-    }
-
-    // A sibling's fork can retain a flock after the guard drops, until exec.
-    // Run the full fixture alone without weakening its zero-wait assertions.
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("native_install::tests::linux::{test}"),
-            "--nocapture",
-        ])
-        .env(CHILD, test)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(
-        result.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
-        "isolated test {test} did not pass: {}\n{stdout}\n{}",
-        result.status,
-        String::from_utf8_lossy(&result.stderr)
-    );
-    true
-}
-
 fn operator_lock(fx: &Fx) -> FileLock {
     let dir = Dir::open_absolute(&fx.roots.deploy_dir, None, fx.roots.owner).unwrap();
     FileLock::acquire(&dir, LOCK_NAME, fx.roots.owner, Duration::ZERO)
@@ -496,9 +469,6 @@ fn refuses_explicit_adoption_even_when_the_install_path_is_empty_or_managed() {
 
 #[test]
 fn committed_cleanup_retains_a_substituted_staging_inode() {
-    if run_isolated("committed_cleanup_retains_a_substituted_staging_inode") {
-        return;
-    }
     for target in TARGETS {
         let fx = Fx::new();
         let installer = inst(&fx, target);
@@ -750,9 +720,6 @@ fn rollback_restores_live_pair_when_journal_cannot_be_written() {
 
 #[test]
 fn pre_swap_cleanup_retains_same_bytes_on_an_unidentified_inode() {
-    if run_isolated("pre_swap_cleanup_retains_same_bytes_on_an_unidentified_inode") {
-        return;
-    }
     for target in TARGETS {
         for receipt in [false, true] {
             let fx = Fx::new();
@@ -982,9 +949,6 @@ fn frozen_state_preserves_evidence_on_wrong_target_drift_and_failed_restore() {
 
 #[test]
 fn native_flock_blocks_install_and_recovery_and_posix_acls_are_refused() {
-    if run_isolated("native_flock_blocks_install_and_recovery_and_posix_acls_are_refused") {
-        return;
-    }
     let fx = Fx::new();
     let target = CliTarget::LinuxX64;
     let pkg = build(&fx, target, "1.0.0").build();
@@ -1293,9 +1257,6 @@ fn abandon_persist_retries_do_not_consume_recovery_attempts() {
 
 #[test]
 fn terminal_conflicts_block_updates_but_not_verified_noop() {
-    if run_isolated("terminal_conflicts_block_updates_but_not_verified_noop") {
-        return;
-    }
 
     for terminal in Terminal::ALL {
         let fx = Fx::new();
@@ -1348,9 +1309,6 @@ fn terminal_conflicts_block_updates_but_not_verified_noop() {
 
 #[test]
 fn terminal_cleanup_does_not_need_backup_install_or_staging_directory() {
-    if run_isolated("terminal_cleanup_does_not_need_backup_install_or_staging_directory") {
-        return;
-    }
     for missing in [None, Some(false), Some(true)] {
         let fx = Fx::new();
         let a = build(&fx, TARGETS[0], "1.0.0").build();
@@ -1390,9 +1348,6 @@ fn terminal_cleanup_does_not_need_backup_install_or_staging_directory() {
 
 #[test]
 fn orphan_check_runs_after_plan_and_never_starts_prepared() {
-    if run_isolated("orphan_check_runs_after_plan_and_never_starts_prepared") {
-        return;
-    }
     let fx = Fx::new();
     let a = build(&fx, TARGETS[0], "1.0.0").build();
     let b = build(&fx, TARGETS[0], "2.0.0").build();
@@ -1434,9 +1389,6 @@ fn orphan_check_runs_after_plan_and_never_starts_prepared() {
 
 #[test]
 fn cleanup_restarts_after_each_unlink_boundary_including_reappearing_names() {
-    if run_isolated("cleanup_restarts_after_each_unlink_boundary_including_reappearing_names") {
-        return;
-    }
     for (point, remaining) in [
         (Point::UnlinkStaging(RCPT_TMP), [false, true]),
         (Point::SyncStagingCleanup(BIN_TMP), [false, false]),
@@ -1638,9 +1590,6 @@ fn repeated_crashes_before_restoration_still_exhaust_recovery() {
 
 #[test]
 fn prepared_intent_refuses_symlink_or_directory_and_keeps_both_names() {
-    if run_isolated("prepared_intent_refuses_symlink_or_directory_and_keeps_both_names") {
-        return;
-    }
     for (idx, name) in [(0, BIN_TMP), (1, RCPT_TMP)] {
         for directory in [false, true] {
             let fx = Fx::new();
@@ -1875,4 +1824,199 @@ fn native_fixed_path_probe_executes_a_static_elf_on_this_host() {
             line: "kanade 1.0.0".into()
         }
     );
+}
+
+// ---- the production policy, over a temporary layout ---------------------------------
+
+mod production_policy {
+    use super::super::super::production::{Layout, Step, admin, admin_made, owned};
+    use super::*;
+
+    const INSTALL: &[Step] = &[admin_made("usr-local-bin")];
+    const STATE: &[Step] = &[owned("deploy")];
+    const LOCK: &[Step] = &[admin("run"), admin_made("kanade")];
+
+    fn prod(fx: &Fx, target: CliTarget) -> Installer {
+        let run_dir = fx.base.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Installer::for_layout(
+            Layout::under(fx.base.clone(), INSTALL, STATE, LOCK),
+            fx.roots.clone(),
+            Box::new(Shared(fx.probe.clone())),
+            target,
+        )
+        .with_clock(Box::new(Clock))
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn installs_updates_and_leaves_an_unmanaged_executable_alone() {
+        for target in TARGETS {
+            let fx = Fx::new();
+            let installer = prod(&fx, target);
+            let a = build(&fx, target, "1.0.0").build();
+            let b = build(&fx, target, "2.0.0").build();
+            assert_eq!(
+                run(&fx, &installer, &a).unwrap().outcome,
+                InstallOutcome::Installed
+            );
+            assert_eq!(mode(&fx.roots.deploy_dir), 0o700);
+            assert_eq!(mode(&fx.base.join("run/kanade/deploy.lock")), 0o600);
+            assert_eq!(mode(&fx.exe_path()), 0o755);
+            assert_eq!(
+                run(&fx, &installer, &b).unwrap().outcome,
+                InstallOutcome::Updated
+            );
+            assert_eq!(fx.exe().unwrap(), b.binary);
+
+            // Something else put a CLI there: it is refused, byte for byte intact.
+            let other = Fx::new();
+            let installer = prod(&other, target);
+            let theirs = b"installed by the native script".to_vec();
+            std::fs::create_dir(&other.roots.install_dir).unwrap();
+            std::fs::set_permissions(
+                &other.roots.install_dir,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::fs::write(other.exe_path(), &theirs).unwrap();
+            std::fs::set_permissions(other.exe_path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert!(matches!(
+                run(&other, &installer, &a),
+                Err(InstallError::UnmanagedExisting(_))
+            ));
+            assert_eq!(other.exe().unwrap(), theirs);
+            assert_eq!(other.receipt_raw(), None);
+            assert!(other.probe.calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_directory_that_does_not_qualify_is_refused_and_not_repaired() {
+        let fx = Fx::new();
+        let installer = prod(&fx, TARGETS[0]);
+        std::fs::create_dir(&fx.roots.install_dir).unwrap();
+        std::fs::set_permissions(
+            &fx.roots.install_dir,
+            std::fs::Permissions::from_mode(0o775),
+        )
+        .unwrap();
+        let pkg = build(&fx, TARGETS[0], "1.0.0").build();
+        assert_eq!(
+            run(&fx, &installer, &pkg).unwrap_err(),
+            InstallError::Refused("unsafe_install_dir")
+        );
+        assert_eq!(mode(&fx.roots.install_dir), 0o775);
+        assert_eq!(fx.exe(), None);
+        assert!(fx.probe.calls().is_empty());
+    }
+
+    #[test]
+    fn the_locks_are_taken_in_one_order_and_one_bound_and_the_runtime_directory_returns() {
+        let target = TARGETS[0];
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        let installer = prod(&fx, target).with_lock_wait(Duration::ZERO);
+        run(&fx, &installer, &a).unwrap();
+        let owner = fx.roots.owner;
+        let runtime = || {
+            let dir = Dir::open_absolute(&fx.base.join("run/kanade"), None, owner).unwrap();
+            FileLock::acquire(&dir, "deploy.lock", owner, Duration::ZERO).unwrap()
+        };
+
+        // The runtime lock is the outer one: while it is held nothing of the
+        // state lock is taken.
+        let held = runtime().unwrap();
+        assert_eq!(run(&fx, &installer, &b), Err(InstallError::LockTimeout));
+        assert_eq!(installer.recover_linux(), Err(InstallError::LockTimeout));
+        drop(operator_lock(&fx));
+        drop(held);
+
+        // The legacy lock alone also blocks, and releases the runtime lock.
+        let legacy = operator_lock(&fx);
+        assert_eq!(run(&fx, &installer, &b), Err(InstallError::LockTimeout));
+        drop(runtime().expect("a timed-out attempt keeps no lock"));
+        drop(legacy);
+
+        // The wait is bounded as a whole.
+        let held = runtime().unwrap();
+        let waiting = prod(&fx, target).with_lock_wait(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        assert_eq!(run(&fx, &waiting, &b), Err(InstallError::LockTimeout));
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(held);
+
+        // After a reboot the runtime directory is gone and made again.
+        std::fs::remove_dir_all(fx.base.join("run/kanade")).unwrap();
+        run(&fx, &installer, &b).unwrap();
+        assert!(fx.base.join("run/kanade/deploy.lock").exists());
+    }
+
+    #[test]
+    fn every_crash_and_disk_fault_ends_with_the_whole_old_pair_or_the_whole_new_one() {
+        let target = TARGETS[0];
+        let phases = [
+            Phase::Prepared,
+            Phase::Staged,
+            Phase::BackedUp,
+            Phase::Swapping,
+            Phase::Swapped,
+            Phase::ReceiptWritten,
+            Phase::Committed,
+        ];
+        for update in [false, true] {
+            let crashes = phases
+                .into_iter()
+                .filter(|&p| update || p != Phase::BackedUp)
+                .flat_map(|p| [Point::BeforePhase(p), Point::AfterPhase(p)])
+                .chain([
+                    Point::StageWrite,
+                    Point::Swap,
+                    Point::ReceiptWrite,
+                    Point::AfterReceiptSwap,
+                ])
+                .map(|p| (p, Fault::Crash));
+            let full_disk = [
+                Point::StageWrite,
+                Point::BackupWrite,
+                Point::Swap,
+                Point::ReceiptWrite,
+            ]
+            .into_iter()
+            .filter(|&p| update || p != Point::BackupWrite)
+            .map(|p| (p, Fault::Errno(ENOSPC)));
+            for (point, fault) in crashes.chain(full_disk) {
+                let fx = Fx::new();
+                let a = build(&fx, target, "1.0.0").build();
+                let b = build(&fx, target, "2.0.0").build();
+                if update {
+                    run(&fx, &prod(&fx, target), &a).unwrap();
+                }
+                let (old, receipt) = (fx.exe(), fx.receipt_raw());
+                let faulty = prod(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+                    if p == point { fault } else { Fault::Pass }
+                }))));
+                assert!(run(&fx, &faulty, &b).is_err(), "{point:?} {fault:?}");
+                prod(&fx, target).recover_linux().unwrap();
+                if (point, fault) == (Point::AfterPhase(Phase::Committed), Fault::Crash) {
+                    assert_eq!(fx.exe().unwrap(), b.binary);
+                    assert_eq!(
+                        fx.receipt().unwrap().body.identity.version().as_str(),
+                        "2.0.0"
+                    );
+                } else {
+                    assert_eq!(fx.exe(), old, "{point:?} {fault:?}");
+                    assert_eq!(fx.receipt_raw(), receipt, "{point:?} {fault:?}");
+                }
+                assert_eq!(prod(&fx, target).recover_linux().unwrap(), None);
+            }
+        }
+    }
 }

@@ -750,7 +750,7 @@ impl<O: Objects> Worker<O> {
                 refuse(&mut report, &row.key, error);
             }
         }
-        self.sweep_orphans().await?;
+        self.sweep_orphans(&mut report).await?;
         let desired = self.desired(clock()).await?;
         // Keys with a ledger row this pass leaves in place: never copied over.
         let mut kept = BTreeSet::new();
@@ -860,7 +860,11 @@ impl<O: Objects> Worker<O> {
 
     /// Remove metadata and chunks the ledger does not record, whatever left
     /// them (a lost database, a manual write, a delayed publication).
-    async fn sweep_orphans(&self) -> Result<()> {
+    ///
+    /// Listing the subjects is all-or-nothing; each purge is not. One
+    /// subject that cannot be purged is reported and left for the next pass,
+    /// and the others are still removed.
+    async fn sweep_orphans(&self, report: &mut Report) -> Result<()> {
         let rows = self.rows().await?;
         let keys: BTreeSet<_> = rows.iter().map(|r| URL_SAFE.encode(&r.key)).collect();
         let nuids: BTreeSet<_> = rows.iter().map(|r| r.nuid.as_str()).collect();
@@ -876,7 +880,9 @@ impl<O: Objects> Worker<O> {
             };
             if orphan {
                 tracing::warn!(%subject, "removing unrecorded deployment artifact data");
-                self.purge(subject).await?;
+                if let Err(error) = self.purge(subject.clone()).await {
+                    report.refused.push((subject, format!("{error:#}")));
+                }
             }
         }
         Ok(())

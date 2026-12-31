@@ -960,7 +960,8 @@ fn startup_eligibility_fails_closed() {
             &Ok::<_, ()>(TypedDeploySection::default()),
             &store(abs),
             true,
-            root()
+            root(),
+            true
         ),
         Ok(None)
     );
@@ -992,23 +993,31 @@ fn startup_eligibility_fails_closed() {
             on.clone(),
             store(abs),
             true,
-            None,
-            "production_roots_unsupported",
-        ),
-        (
-            on.clone(),
-            store(abs),
-            true,
             Some(PathBuf::from("rel")),
             "absolute_root_required",
         ),
     ] {
-        assert_eq!(eligibility(&section, &trust, supported, root), Err(reason));
+        assert_eq!(
+            eligibility(&section, &trust, supported, root, true),
+            Err(reason)
+        );
     }
     assert!(
-        eligibility(&on, &store(abs), true, root())
+        eligibility(&on, &store(abs), true, root(), true)
             .unwrap()
             .is_some()
+    );
+    // No disposable root means the fixed production roots, for root only.
+    assert_eq!(
+        eligibility(&on, &store(abs), true, None, true)
+            .unwrap()
+            .unwrap()
+            .root,
+        Root::Production
+    );
+    assert_eq!(
+        eligibility(&on, &store(abs), true, None, false),
+        Err("root_required")
     );
 }
 

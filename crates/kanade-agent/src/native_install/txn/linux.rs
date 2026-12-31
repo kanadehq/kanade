@@ -70,7 +70,7 @@ impl Installer {
         let deploy = match self.open_deploy(None) {
             Ok(deploy) => deploy,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(InstallError::UnsafeRoot(format!("deploy directory: {e}"))),
+            Err(e) => return Err(super::dir_error("deploy directory", e)),
         };
         let _lock = self.lock(&deploy)?;
         let (recovered, cleanup) =

@@ -650,20 +650,51 @@ pub fn fstat_file(f: &File) -> io::Result<Stat> {
     Ok(Stat::from_raw(&unsafe { st.assume_init() }))
 }
 
+/// Mount properties of a directory's filesystem that stop an installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MountFlags {
+    pub read_only: bool,
+    pub no_exec: bool,
+}
+
 /// An exclusive advisory lock on a file in a private directory. Released when
 /// dropped — including when the owning process dies.
+///
+/// The descriptor is close-on-exec, but a process forked on another thread
+/// holds a copy of it until its own `exec`, and a `flock` belongs to the open
+/// file description, not to the descriptor. Dropping therefore unlocks
+/// explicitly: no child can keep the lock alive past its release.
 #[derive(Debug)]
 pub struct FileLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // SAFETY: valid fd owned by self. Failure leaves the close below to
+        // release the lock.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl FileLock {
-    /// Try to take the lock until `deadline`; returns `Ok(None)` on timeout.
+    /// Try to take the lock for at most `wait`; returns `Ok(None)` on timeout.
     pub fn acquire(
         dir: &Dir,
         name: &str,
         owner: Owner,
         wait: std::time::Duration,
+    ) -> io::Result<Option<FileLock>> {
+        Self::acquire_until(dir, name, owner, std::time::Instant::now() + wait)
+    }
+
+    /// Try to take the lock until `deadline`, so several locks can share one
+    /// bound. Returns `Ok(None)` on timeout.
+    pub fn acquire_until(
+        dir: &Dir,
+        name: &str,
+        owner: Owner,
+        deadline: std::time::Instant,
     ) -> io::Result<Option<FileLock>> {
         // Concurrent O_CREAT of the same name can report a spurious ENOENT on
         // some filesystems (observed on APFS); the directory handle is valid,
@@ -679,11 +710,10 @@ impl FileLock {
                 Err(e) => return Err(e),
             }
         };
-        let deadline = std::time::Instant::now() + wait;
         loop {
             // SAFETY: valid fd.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Some(FileLock { _file: file }));
+                return Ok(Some(FileLock { file }));
             }
             let e = io::Error::last_os_error();
             if e.kind() != io::ErrorKind::WouldBlock {
@@ -825,6 +855,50 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// A process forked on another thread holds a copy of every open
+    /// descriptor until its own `exec`, and `flock` belongs to the open file
+    /// description. Children that linger between `fork` and `exec` while the
+    /// lock is taken and released must not keep it alive.
+    #[test]
+    fn a_child_forked_elsewhere_never_keeps_a_released_lock_alive() {
+        use std::os::unix::process::CommandExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_t, d) = tmp();
+        let o = Owner::current();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let spawner = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut spawned = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let mut child = std::process::Command::new("true");
+                    // SAFETY: only usleep runs between fork and exec.
+                    unsafe {
+                        child.pre_exec(|| {
+                            libc::usleep(3000);
+                            Ok(())
+                        });
+                    }
+                    if let Ok(mut c) = child.spawn() {
+                        let _ = c.wait();
+                        spawned += 1;
+                    }
+                }
+                spawned
+            })
+        };
+        for round in 0..1500 {
+            let lock = FileLock::acquire(&d, "l", o, std::time::Duration::ZERO)
+                .unwrap()
+                .unwrap_or_else(|| panic!("round {round}: a lingering child kept the lock"));
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            drop(lock);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(spawner.join().unwrap() > 10, "no child was ever spawned");
     }
 
     #[test]

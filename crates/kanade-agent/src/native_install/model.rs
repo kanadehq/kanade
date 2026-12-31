@@ -599,6 +599,10 @@ pub enum InstallError {
     Probe(String),
     #[error("install location is unsafe: {0}")]
     UnsafeRoot(String),
+    /// A fixed production root was refused for a fixed reason (see
+    /// `production.rs`); the operator corrects the host, Kanade never does.
+    #[error("production root refused: {0}")]
+    Refused(&'static str),
     #[error("timed out waiting for another installer")]
     LockTimeout,
     #[error(
@@ -663,6 +667,7 @@ impl InstallError {
             InstallError::VersionMismatch { .. } => "version_mismatch",
             InstallError::Probe(_) => "probe_failed",
             InstallError::UnsafeRoot(_) => "unsafe_root",
+            InstallError::Refused(reason) => reason,
             InstallError::LockTimeout => "lock_timeout",
             InstallError::UnmanagedExisting(_) => "unmanaged_existing",
             InstallError::AdoptionMismatch(_) => "adoption_mismatch",

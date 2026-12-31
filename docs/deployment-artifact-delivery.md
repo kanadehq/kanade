@@ -277,11 +277,12 @@ enabled = true
   これまでどおり全て拒否する。無効のまま再起動すると、残った typed 記録は
   未開始なら `typed_deploy_disabled`（`refused`）、開始済みなら
   `disabled_after_launch`（`recovery_required`）で閉じる。
-- installer は本番の配置先（`/usr/local/bin` など）をまだ受け付けない。
-  install root を与える手段は debug build だけが読む
-  `KANADE_TEST_TYPED_DEPLOY_ROOT`（一時ディレクトリに限る）しかないため、
-  release build では有効化しても `production_roots_unsupported` で無効のまま
-  になる。
+- **root の Agent だけ**が有効にできる。root でなければ起動時に `root_required`
+  で無効のままになり、ログに固定理由が出る。
+- 配置先は OS ごとの固定値で、コマンド・環境変数・config・plan からは取らない
+  （下の「固定の本番配置先」）。debug build だけが読む
+  `KANADE_TEST_TYPED_DEPLOY_ROOT`（一時ディレクトリに限る）は試験用で、release
+  build では選べない。オフライン・試験用の installer 入口は本番 root を拒否する。
 - **plan 失効の限界**: 署名後に Backend で失効された plan は、Agent が kill または
   `script_status` の失効を受け取らない限り、envelope か plan の期限まで実行
   できる。配送ストアから写しが消えることも失効の保証ではない。
@@ -290,8 +291,71 @@ enabled = true
 
 **未実装**: Backend からの typed コマンドの発行（dispatch 障壁、plan 消費、
 `deploy apply` は変更なし）、heartbeat での deploy capability の広告
-（`END_TO_END_DEPLOY_READY` は false のまま）、本番の install root、Windows、
-Client、Backend、Agent role。
+（`END_TO_END_DEPLOY_READY` は false のまま）、Windows、Client、Backend、
+Agent role。
+
+## 固定の本番配置先（#1726）
+
+| | Linux | macOS (arm64) |
+| --- | --- | --- |
+| CLI | `/usr/local/bin/kanade`（root:root 0755） | `/usr/local/bin/kanade`（root:wheel 0755） |
+| 状態（journal・receipt・backup） | `/var/lib/kanade-agent/deploy/cli/`（0700） | `/Library/Application Support/Kanade/deploy/`（0700） |
+| 排他 | `/run/kanade/deploy.lock` と `…/deploy/cli/cli.install.lock` | `/var/run/kanade/deploy.lock` と `…/deploy/cli.install.lock` |
+
+Agent は処理前に毎回、`/` から各 directory を fd 相対・no-follow で開いて検査する
+（root 所有・group/other 書込みなし・ACL なし・symlink なし。macOS の標準 `/var` →
+`private/var` と `/private/var/run` の root:daemon 0775 だけ例外）。Kanade が作るのは
+状態の `deploy`・`cli`（macOS は `Kanade`・`deploy`）、`/usr/local/bin/.kanade-deploy-staging`、
+`backup`、runtime の `kanade` と macOS の `/usr/local/bin` だけで、既存の他者所有 directory を
+修復・緩和することはない。基準を満たさない場合は次の固定理由で拒否し、operator が
+host を直す。
+
+| 理由 | 意味と対処 |
+| --- | --- |
+| `root_required` | Agent が root でない。root で動かす |
+| `unsafe_install_dir` | `/usr/local/bin` またはその祖先が root 所有でない・group/other 書込み可・ACL あり・symlink。所有者と mode を直す（Debian 系で `/usr/local` が `root:staff` 2775 の場合も該当） |
+| `install_dir_missing` | Linux に `/usr/local/bin` が無い。作成してから再試行する（macOS は `/usr/local` があれば作る） |
+| `unsafe_state_dir` / `state_dir_missing` | 状態領域の基準違反、または Linux の `/var/lib/kanade-agent` が無い。Kanade は後者を作らない |
+| `unsafe_lock_dir` | `/run/kanade`（macOS は `/var/run/kanade`）が root 所有でない・他者書込み可・symlink |
+| `unsafe_staging_dir` / `unsafe_backup_dir` | `/usr/local/bin/.kanade-deploy-staging` または `backup` が 0700 root でない。中身を確認してから整える |
+| `read_only_filesystem` / `noexec_filesystem` | 配置先・状態・lock が read-only、または `/usr/local/bin` が noexec の mount |
+| `unmanaged_existing` / `foreign_path` | receipt のない `/usr/local/bin/kanade`、または symlink・他者所有・多重リンク |
+| `lock_timeout` | 他の installer が lock を持っている（最大 60 秒待って延期） |
+
+systemd unit（`deploy/linux/systemd/kanade-agent.service`）は `ProtectSystem` /
+`ReadWritePaths` を持たず `/usr/local/bin` と `/var/lib/kanade-agent` に書けるため変更して
+いない。保護付きの override を入れた環境では書込みが read-only mount 相当で拒否されるか
+`io_error` で巻き戻る。launchd plist にも書込み制限はない。いずれの保護も弱めていない。
+
+### 既存の CLI（移行要件）
+
+receipt のない `/usr/local/bin/kanade`（native install script・package manager・手動
+コピー）は、上書き・移動・削除をしない。**Linux の adopt は未対応**で、Kanade 管理へ移すには
+operator が既存の CLI を撤去（または package manager で削除）してから配置する。macOS の
+adopt は従来どおり明示的で plan に束縛される。Agent・Backend・Client の binary、service、
+ユーザー設定、認証情報、PATH には触れない。実行中の旧 CLI process は旧 inode で動き続ける。
+
+### 状態の確認と復旧
+
+- 結果は ledger を通して `installed_verified`（`installed` / `updated`）、`rolled_back`、
+  `recovery_required`、`refused` などで報告される。理由 code は結果 JSON の `code`。
+- 確認: `<状態>/cli.receipt.json`（現在の対）、`<状態>/cli.journal.json`（`body.phase` と
+  `body.exec_id`）、`<状態>/backup/`、`/usr/local/bin/.kanade-deploy-staging/`。
+  CLI と receipt の `binary_sha256` が一致すれば完全な対である。
+- Agent の crash・SIGKILL・再起動後は、同じ二重 lock 下で journal から実結果を読み戻し
+  （再実行はしない）、旧対か新対のどちらかに揃える。判定できない状態は
+  `recovery_required` のまま、journal と backup を保持して止まる。
+- 手作業の前に `flock <runtime lock>` の後 `flock <状態>/cli.install.lock` の順で両方を取る。
+  `recovery_required`（frozen journal）の operator 解除手順は SPEC §2.13.6 の未了事項の
+  ままで、この変更では定義しない。証拠（journal・backup・staging）を保存し、`backup/` を
+  消さずに調査する。
+
+### 未検証の範囲
+
+実電源断、実 fleet ホスト、実 broker と実 key、macOS の実機（hosted runner 以外）、
+Windows の magi gate 上の Unix 限定試験は未検証。実 release Agent の e2e は
+GitHub-hosted の使い捨て runner（Linux x86_64 / arm64、macOS arm64）だけで走る
+（`.github/workflows/typed-deploy-production.yml`）。
 
 ## 検証
 
@@ -303,7 +367,9 @@ Client、Backend、Agent role。
 | Agent の読取（installer 出力の ACL を使う実 broker） | `cargo test -p kanade-agent --bins -- native_install::acquire::source::nats:: --ignored` |
 | Agent の取得とインストール（Linux / macOS、一時 root） | `cargo test -p kanade-agent --bins -- native_install::tests::acquisition::the_agent_installs_from_the_deployment_artifact_store --ignored` |
 | typed コマンドの受信・ledger・crash 復旧（Linux / macOS） | `cargo test -p kanade-agent --bin kanade-agent -- typed_deploy` |
-| 実 Agent プロセスによる署名済みコマンドの受信からインストールまで、および実行中の broker 切断と Agent 再起動で Accepted と終端結果が 1 件ずつ届くこと（Linux） | `cargo test -p kanade-agent --test nats_role_conformance -- typed_deploy:: --ignored` |
+| 実 Agent プロセスによる署名済みコマンドの受信からインストールまで、および broker 停止中に終端結果を保留したまま Agent を再起動しても、再接続後に Accepted と終端結果が RESULTS に 1 件ずつだけ届くこと（Linux、debug build と一時 root） | `cargo test -p kanade-agent --test nats_role_conformance -- typed_deploy:: --ignored` |
+| 実 release Agent（root）による本番 root への install・update・非管理ファイルの拒否・SIGKILL 後の復旧（使い捨て hosted runner のみ） | `.github/workflows/typed-deploy-production.yml`（`scripts/ci/typed_deploy_production.py`） |
+| 本番 root の検証・lock・fault 注入（一時 layout） | `cargo test -p kanade-agent --bin kanade-agent -- native_install::production native_install::tests::linux::production_policy native_install::fs::tests` |
 | broker 権限 | `cargo test -p kanade-agent --test nats_role_conformance deployment_artifact_acl_is_an_exact_one_grant_opt_in -- --ignored` |
 | 配備スクリプト（publisher trust との独立性を両方向で含む） | `bash deploy/test-nats-auth-mode.sh`、`pwsh scripts/deploy/nats-users.Tests.ps1` |
 

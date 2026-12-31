@@ -36,6 +36,7 @@ use super::fs::{Dir, FileLock, Kind, Owner, RenameMode, Stat};
 use super::macho;
 use super::model::*;
 use super::probe::{VersionProbe, expected_line};
+use super::production::{self, Layout, Which};
 
 mod linux;
 use linux::CreatedStaging;
@@ -123,8 +124,26 @@ fn digest(b: &[u8]) -> ArtifactSha256 {
     ArtifactSha256::of(b)
 }
 
+/// Which roots an installer may open.
+enum Policy {
+    /// Caller-supplied roots, refused unless they are temporary directories:
+    /// the offline and test entry points.
+    Offline,
+    /// The fixed production roots. Only [`Installer::for_production`] makes
+    /// one, and it needs a [`crate::typed_deploy::ProductionGrant`].
+    Production(Layout),
+}
+
+/// The locks one transaction holds, released in the reverse of the order they
+/// were taken: the legacy per-state lock first, then the runtime lock.
+struct Locks {
+    _legacy: FileLock,
+    _runtime: Option<FileLock>,
+}
+
 pub struct Installer {
     target: CliTarget,
+    policy: Policy,
     roots: Roots,
     probe: Box<dyn VersionProbe>,
     faults: Box<dyn Faults>,
@@ -193,6 +212,7 @@ impl Installer {
     ) -> Self {
         Self {
             target,
+            policy: Policy::Offline,
             roots,
             probe,
             faults: Box::new(NoFaults),
@@ -322,7 +342,7 @@ impl Installer {
         check_adoption_flag(&pkg, approval)?;
         let deploy = self
             .open_deploy(Some(0o700))
-            .map_err(|e| InstallError::UnsafeRoot(format!("deploy directory: {e}")))?;
+            .map_err(|e| dir_error("deploy directory", e))?;
         let _lock = self.lock(&deploy)?;
         // Trust and admission are re-evaluated while holding the lock, so a
         // revocation that landed while we waited is honoured.
@@ -413,7 +433,7 @@ impl Installer {
         let deploy = match self.open_deploy(None) {
             Ok(deploy) => deploy,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Resolved::NotStarted),
-            Err(e) => return Err(InstallError::UnsafeRoot(format!("deploy directory: {e}"))),
+            Err(e) => return Err(dir_error("deploy directory", e)),
         };
         let _lock = self.lock(&deploy)?;
         let ours = |j: &JournalBody| {
@@ -476,7 +496,7 @@ impl Installer {
                 })
         {
             return Err(InstallError::UnsafeRoot(
-                "production Linux CLI roots are not supported by the offline installer".into(),
+                "the offline installer does not accept production CLI roots".into(),
             ));
         }
         self.roots.validate_offline()
@@ -484,6 +504,9 @@ impl Installer {
 
     fn open_deploy(&self, create: Option<u32>) -> std::io::Result<Dir> {
         let owner = self.roots.owner;
+        if let Policy::Production(layout) = &self.policy {
+            return layout.open(Which::State, create.is_some());
+        }
         if Owner::current().uid != owner.uid {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -493,17 +516,56 @@ impl Installer {
         Dir::open_absolute(&self.roots.deploy_dir, create, owner)
     }
 
-    fn lock(&self, deploy: &Dir) -> R<FileLock> {
+    /// Take every lock this transaction needs, always in the same order: the
+    /// runtime `deploy.lock` (production only), then the `cli.install.lock`
+    /// of the state directory. One deadline bounds the whole wait.
+    fn lock(&self, deploy: &Dir) -> R<Locks> {
         let owner = self.roots.owner;
-        require_private_dir(deploy, owner, "deploy directory")?;
-        FileLock::acquire(deploy, LOCK_NAME, owner, self.lock_wait)
-            .map_err(|e| InstallError::UnsafeRoot(format!("lock file: {e}")))?
-            .ok_or(InstallError::LockTimeout)
+        require_private_dir(deploy, owner, "deploy directory")
+            .map_err(|e| self.refine(e, "unsafe_state_dir"))?;
+        let deadline = std::time::Instant::now() + self.lock_wait.min(production::MAX_LOCK_WAIT);
+        let runtime = match &self.policy {
+            Policy::Production(layout) => {
+                let dir = layout
+                    .open(Which::Lock, true)
+                    .map_err(|e| dir_error("lock directory", e))?;
+                Some(
+                    FileLock::acquire_until(&dir, production::LOCK_NAME, owner, deadline)
+                        .map_err(|e| {
+                            self.refine(
+                                InstallError::UnsafeRoot(format!("lock file: {e}")),
+                                "unsafe_lock_dir",
+                            )
+                        })?
+                        .ok_or(InstallError::LockTimeout)?,
+                )
+            }
+            Policy::Offline => None,
+        };
+        let legacy = FileLock::acquire_until(deploy, LOCK_NAME, owner, deadline)
+            .map_err(|e| {
+                self.refine(
+                    InstallError::UnsafeRoot(format!("lock file: {e}")),
+                    "unsafe_state_dir",
+                )
+            })?
+            .ok_or(InstallError::LockTimeout)?;
+        Ok(Locks {
+            _legacy: legacy,
+            _runtime: runtime,
+        })
+    }
+
+    /// In production an unsafe-root refusal carries its fixed reason.
+    fn refine(&self, e: InstallError, code: &'static str) -> InstallError {
+        match (&self.policy, e) {
+            (Policy::Production(_), InstallError::UnsafeRoot(_)) => InstallError::Refused(code),
+            (_, e) => e,
+        }
     }
 
     fn open_install(&self, create: Option<u32>) -> R<Dir> {
-        let install = Dir::open_absolute(&self.roots.install_dir, create, self.roots.owner)
-            .map_err(install_dir_error)?;
+        let install = self.open_install_dir(create).map_err(install_dir_error)?;
         self.check_install_dir(&install)?;
         Ok(install)
     }
@@ -529,12 +591,14 @@ impl Installer {
         let owner = self.roots.owner;
         let staging = install
             .open_dir(STAGING_DIR, create.then_some(0o700), owner)
-            .map_err(|e| InstallError::UnsafeRoot(format!("staging directory: {e}")))?;
-        require_private_dir(&staging, owner, "staging directory")?;
+            .map_err(|e| InstallError::UnsafeRoot(format!("staging directory: {e}")))
+            .and_then(|d| require_private_dir(&d, owner, "staging directory").map(|()| d))
+            .map_err(|e| self.refine(e, "unsafe_staging_dir"))?;
         let backup = deploy
             .open_dir(BACKUP_DIR, create.then_some(0o700), owner)
-            .map_err(|e| InstallError::UnsafeRoot(format!("backup directory: {e}")))?;
-        require_private_dir(&backup, owner, "backup directory")?;
+            .map_err(|e| InstallError::UnsafeRoot(format!("backup directory: {e}")))
+            .and_then(|d| require_private_dir(&d, owner, "backup directory").map(|()| d))
+            .map_err(|e| self.refine(e, "unsafe_backup_dir"))?;
         Ok(Ctx {
             install,
             deploy,
@@ -558,6 +622,10 @@ impl Installer {
             )),
             Some(s) if s.kind != Kind::Regular => Err(InstallError::ForeignPath(
                 "the install path is not a regular file".into(),
+            )),
+            Some(s) if s.size > MAX_STREAM_BYTES => Err(InstallError::ForeignPath(
+                "the existing executable is larger than any packaged CLI (externally managed)"
+                    .into(),
             )),
             Some(_) => {
                 let (bytes, stat) = install
@@ -800,6 +868,7 @@ impl Installer {
         receipt_raw: Option<Vec<u8>>,
         adopted_from: Option<ExistingObservation>,
     ) -> R<InstallReport> {
+        self.confirm_roots(ctx)?;
         if self.target.is_linux() {
             self.check_linux_staging_absent(Some(&ctx.staging), ctx.deploy)?;
         }
@@ -1021,6 +1090,7 @@ impl Installer {
         };
         self.persist(ctx, j, Phase::Swapping).map_err(Stop::pre)?;
         self.hit(Point::Swap).map_err(Stop::pre)?;
+        self.confirm_roots(ctx).map_err(Stop::pre)?;
         if self.target.is_linux() {
             self.linux_before_swap(ctx, j)
                 .map_err(|e| Stop::Frozen(self.freeze(ctx, j, "swap inputs changed", &e)))?;
@@ -1695,7 +1765,16 @@ enum RollbackStop {
 }
 
 fn install_dir_error(e: std::io::Error) -> InstallError {
-    InstallError::UnsafeRoot(format!("install directory: {e}"))
+    dir_error("install directory", e)
+}
+
+/// A directory could not be opened: a fixed production reason when it has
+/// one, the generic unsafe-root refusal otherwise.
+fn dir_error(what: &str, e: std::io::Error) -> InstallError {
+    match production::reason(&e) {
+        Some(reason) => InstallError::Refused(reason),
+        None => InstallError::UnsafeRoot(format!("{what}: {e}")),
+    }
 }
 
 fn require_private_dir(d: &Dir, owner: Owner, what: &str) -> R<()> {

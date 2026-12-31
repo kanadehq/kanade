@@ -4,7 +4,7 @@ This record tracks the independent offline acceptance slice for the Linux `x86_6
 
 ## Scope and Trust Boundaries
 
-- **Offline disposable roots only:** Production paths (`/usr/local/bin/kanade`, `/var/lib/kanade-agent/deploy/cli/`, `/run/kanade/deploy.lock`), existing hosts, capability advertising, `kanade deploy apply`, and existing deploy scripts are not modified or exercised.
+- **Offline disposable roots only:** This record covers the offline entry points. The opt-in Agent path that works in the production roots (#1726) is described in [deployment-artifact-delivery.md](deployment-artifact-delivery.md). Production paths (`/usr/local/bin/kanade`, `/var/lib/kanade-agent/deploy/cli/`, `/run/kanade/deploy.lock`), existing hosts, capability advertising, `kanade deploy apply`, and existing deploy scripts are not modified or exercised.
 - **試験専用の信頼設定:** 対象リリースに公式署名付き `package.manifest.json` はない。Rust は無改変のアーカイブを隔離した試験鍵で署名する（拒否試験は既存の installer 用 fixture、正のライフサイクル試験は `test-only-linux-cli-acceptance`）。公式 publisher trust や本番ロールアウトを検証するものではない。
 - **完全性の照合範囲:** GitHub Releases API のタグ、資産名、`id`、`size`、`digest`（SHA-256）、`browser_download_url` と `state=uploaded` を照合した。Python と Rust は同じ固定ピンを読み、両方がアーカイブのサイズと SHA-256 を照合する。API はローカルでのハッシュ計算とは独立しているが、配布元と同じ GitHub の情報であり、公式署名やビルド来歴の証明ではない。
 - **Interruption boundary:** Interrupted-update recovery uses deterministic `Fault::Crash` injection at `Point::AfterPhase(Phase::ReceiptWritten)` (after both executable and receipt swap, before commit). That verifies transaction interruption recovery, **not** real `SIGKILL` or power-loss behavior.
