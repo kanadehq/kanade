@@ -205,7 +205,9 @@ pub(crate) fn precheck(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {
     InstalledVerified,
-    NoOp,
+    /// The package was already installed and the CLI was not executed
+    /// (`no_op_not_observed`): reported, never counted as a success.
+    Unverified,
     Refused,
     Deferred,
     Failed,
@@ -220,7 +222,7 @@ impl Status {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::InstalledVerified => "installed_verified",
-            Self::NoOp => "no_op",
+            Self::Unverified => "unverified",
             Self::Refused => "refused",
             Self::Deferred => "deferred",
             Self::Failed => "failed",
@@ -546,9 +548,6 @@ mod worker {
             .get_key_value(kanade_shared::kv::BUCKET_SCRIPT_STATUS)
             .await
             .ok();
-        if revoked(status.as_ref(), &job.job_id).await {
-            return Outcome::with_status(Status::Refused, "revoked");
-        }
         // Kill and revocation both end the run before the installer is
         // entered; once inside, the installer's own handoff checks apply.
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(None::<&'static str>);
@@ -556,6 +555,7 @@ mod worker {
         let watcher = {
             let stop_tx = stop_tx.clone();
             let job_id = job.job_id.clone();
+            let status = status.clone();
             tokio::spawn(async move {
                 let poll = async {
                     loop {
@@ -584,7 +584,8 @@ mod worker {
             host: &env.host,
             stage_dir: &env.stage_dir,
         };
-        let mut outcome = execute(&ctx, job, &source, cancel, Utc::now).await;
+        let revoked_now = revoked(status.as_ref(), &job.job_id);
+        let mut outcome = execute(&ctx, job, &source, revoked_now, cancel, Utc::now).await;
         watcher.abort();
         if outcome.code == "cancelled"
             && let Some(why) = *stop_tx.borrow()
@@ -594,17 +595,23 @@ mod worker {
         outcome
     }
 
-    /// One live run against `source`, with the wall clock injected. The
-    /// ledger moves to `Launching` only once the package is fetched, right
-    /// before the installer is entered: a crash before that re-runs the
-    /// deployment from the recorded bytes, one after it never does.
+    /// One live run against `source`, with the wall clock injected. A job
+    /// whose `script_status` reads revoked (`revoked`) is refused before
+    /// anything is opened or fetched. The ledger moves to `Launching` only
+    /// once the package is fetched, right before the installer is entered: a
+    /// crash before that re-runs the deployment from the recorded bytes, one
+    /// after it never does.
     pub(crate) async fn execute(
         ctx: &Ctx<'_>,
         job: &Job,
         source: &impl PackageSource,
+        revoked: impl Future<Output = bool>,
         cancel: impl Future<Output = ()>,
         now: impl Fn() -> chrono::DateTime<Utc>,
     ) -> Outcome {
+        if revoked.await {
+            return Outcome::with_status(Status::Refused, "revoked");
+        }
         if let Err(e) = ctx.installer.check_roots() {
             return Outcome::code(e.code());
         }
@@ -634,19 +641,22 @@ mod worker {
         .await;
         match result {
             Ok(report) => {
-                let mut outcome = Outcome::with_status(
-                    if report.outcome == InstallOutcome::NoOp {
-                        Status::NoOp
-                    } else {
-                        Status::InstalledVerified
-                    },
-                    match report.outcome {
-                        InstallOutcome::Installed => "installed",
-                        InstallOutcome::Updated => "updated",
-                        InstallOutcome::Adopted => "adopted",
-                        InstallOutcome::NoOp => "no_op",
-                    },
-                );
+                // A no-op never executes the installed CLI, so its version is
+                // not observed: it is reported apart and is not a success.
+                let mut outcome = match report.outcome {
+                    InstallOutcome::Installed => {
+                        Outcome::with_status(Status::InstalledVerified, "installed")
+                    }
+                    InstallOutcome::Updated => {
+                        Outcome::with_status(Status::InstalledVerified, "updated")
+                    }
+                    InstallOutcome::Adopted => {
+                        Outcome::with_status(Status::InstalledVerified, "adopted")
+                    }
+                    InstallOutcome::NoOp => {
+                        Outcome::with_status(Status::Unverified, "no_op_not_observed")
+                    }
+                };
                 outcome.version = Some(report.receipt.body.identity.version().as_str().to_owned());
                 outcome.binary_sha256 = Some(report.receipt.body.binary_sha256.into());
                 outcome.execution = match &report.execution {

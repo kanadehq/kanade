@@ -795,6 +795,20 @@ class E2eTests(unittest.TestCase):
         self.assertTrue(any("deployment_artifact_acl_is_an_exact_one_grant_opt_in" in cmd
                             and "--exact" in cmd for cmd in commands))
 
+    def test_typed_deployment_unix_filters_are_required_coverage(self):
+        for name, platform, unit, broker in (
+                ("posix", "linux", True, True),
+                ("posix", "darwin", True, False),
+                ("nt", "win32", False, False)):
+            with self.subTest(platform=platform), patch.object(e2e.os, "name", name), \
+                    patch.object(e2e.sys, "platform", platform):
+                commands = list(e2e.commands())
+                self.assertEqual(unit, ["cargo", "test", "-p", "kanade-agent", "--bins",
+                                        "--", "typed_deploy"] in commands)
+                self.assertEqual(broker, any("nats_role_conformance" in cmd
+                                             and "typed_deploy::" in cmd
+                                             and "--ignored" in cmd for cmd in commands))
+
     def test_nats_version_matches_actual_ci_pin(self):
         for version, valid in (("2.14.3", True), ("0.0.0", False)):
             with self.subTest(version=version), patch.object(

@@ -572,7 +572,7 @@ fn only_a_verified_installation_reports_success() {
     let now = Utc::now();
     for (code, status) in [
         ("installed", Status::InstalledVerified),
-        ("no_op", Status::NoOp),
+        ("no_op_not_observed", Status::Unverified),
         ("trust_revoked", Status::Refused),
         ("approval_refused", Status::Refused),
         ("lock_timeout", Status::Deferred),
@@ -587,7 +587,7 @@ fn only_a_verified_installation_reports_success() {
         ("journal_corrupt", Status::RecoveryRequired),
     ] {
         let outcome = Outcome::with_status(status, code);
-        if status != Status::InstalledVerified && status != Status::NoOp {
+        if status != Status::InstalledVerified && status != Status::Unverified {
             assert_eq!(Status::of_code(code), status, "{code}");
         }
         let r = render(&job, &outcome, now, now);

@@ -10,10 +10,12 @@ use crate::admission_ledger::tests_support::Fixture as LedgerFx;
 use crate::admission_ledger::{AdmitOutcome, Ledger, NewTypedAdmission, RecoveredTyped};
 use crate::native_install::acquire;
 use crate::native_install::acquire::binding::test_support::{backend_signer, command, sign};
+use crate::native_install::acquire::source::{Body, FetchError, PackageSource, Part};
 use crate::typed_deploy::{Ctx, Job, Outcome, Status, execute, resolve};
+use kanade_shared::artifact::ArtifactIdentity;
 use kanade_shared::signing::{KeyRing, Signer};
-use std::future::pending;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::future::{pending, ready};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 /// The pc_id the ledger fixture opens for.
 const PC: &str = "PC1";
@@ -104,15 +106,26 @@ impl Run {
         cancel: impl Future<Output = ()>,
         clock: impl Fn() -> chrono::DateTime<chrono::Utc>,
     ) -> Outcome {
-        let ctx = Ctx {
+        execute(
+            &self.ctx(installer),
+            job,
+            source,
+            ready(false),
+            cancel,
+            clock,
+        )
+        .await
+    }
+
+    fn ctx<'a>(&'a self, installer: &'a Installer) -> Ctx<'a> {
+        Ctx {
             pc_id: PC,
             keys: &self.ring,
             store: &self.fx.store,
             installer,
             host: &self.fx.host,
             stage_dir: &self.stage,
-        };
-        execute(&ctx, job, source, cancel, clock).await
+        }
     }
 
     /// What a restart hands back for this ledger.
@@ -311,6 +324,135 @@ async fn a_crash_inside_the_installer_is_settled_from_its_journal() {
             let again = resolve(&r.installer(), &exec(), &job.plan_digest);
             assert_ne!(again.status, Status::InstalledVerified, "{point:?}");
         }
+    }
+}
+
+/// A source that must never be read.
+struct NoFetch;
+
+impl PackageSource for NoFetch {
+    async fn open(&self, _: &ArtifactIdentity, _: Part) -> Result<Body, FetchError> {
+        panic!("a revoked job opened the deployment store")
+    }
+}
+
+#[tokio::test]
+async fn a_job_revoked_in_script_status_is_refused_before_any_fetch() {
+    let r = setup();
+    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
+    let inst = r.installer();
+    let outcome = execute(&r.ctx(&inst), &job, &NoFetch, ready(true), pending(), now).await;
+    assert_eq!((outcome.status, outcome.code), (Status::Refused, "revoked"));
+    // Never reached the installer: the record stays rerunnable, the install
+    // path untouched.
+    assert!(!r.restart()[0].launched);
+    assert!(r.fx.exe().is_none());
+    assert!(r.fx.receipt_raw().is_none());
+}
+
+#[tokio::test]
+async fn a_second_plan_for_the_installed_version_is_unverified_not_a_success() {
+    let r = setup();
+    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let inst = r.installer();
+    let first = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
+    let outcome = r
+        .execute(&first, &inst, &Publication::new(&pkg), pending(), now)
+        .await;
+    assert_eq!(outcome.status, Status::InstalledVerified, "{outcome:?}");
+    let live = r.fx.snapshot();
+
+    let second = r.job(&pkg, "req-2", "plan-2", now().timestamp() + 240);
+    let outcome = r
+        .execute(&second, &inst, &Publication::new(&pkg), pending(), now)
+        .await;
+    // The CLI was not executed, so the version was not observed.
+    assert_eq!(
+        (outcome.status, outcome.code),
+        (Status::Unverified, "no_op_not_observed")
+    );
+    assert_eq!(outcome.execution, None);
+    assert_eq!(r.fx.snapshot(), live);
+}
+
+// One worker thread, as tight as the daemon's runtime can get: the run is
+// spawned onto it like the real worker, so an install that held the thread
+// would starve the ticker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn installing_does_not_stall_heartbeats_or_other_tasks() {
+    let r = Arc::new(setup());
+    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
+    // A heartbeat-like ticker on the same runtime as the worker.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticker = {
+        let ticks = ticks.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
+    // The installer blocks inside its transaction for a while.
+    let during = Arc::new(AtomicUsize::new(0));
+    let slow = {
+        let (ticks, during) = (ticks.clone(), during.clone());
+        r.installer().with_faults(Box::new(Hook(Box::new(move |p| {
+            if p == Point::AfterPhase(Phase::Staged) {
+                let before = ticks.load(Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(800));
+                during.store(ticks.load(Ordering::SeqCst) - before, Ordering::SeqCst);
+            }
+            Fault::Pass
+        }))))
+    };
+    let outcome = tokio::spawn({
+        let r = r.clone();
+        async move {
+            r.execute(&job, &slow, &Publication::new(&pkg), pending(), now)
+                .await
+        }
+    })
+    .await
+    .unwrap();
+    ticker.abort();
+    assert_eq!(outcome.status, Status::InstalledVerified, "{outcome:?}");
+    let during = during.load(Ordering::SeqCst);
+    assert!(
+        during >= 10,
+        "the ticker stalled during the install: {during} ticks"
+    );
+}
+
+#[tokio::test]
+async fn a_committed_journal_without_its_receipt_is_never_a_success() {
+    let r = setup();
+    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
+    let crashing =
+        r.installer()
+            .with_faults(Box::new(Hook(Box::new(crash_at(Point::AfterPhase(
+                Phase::Committed,
+            ))))));
+    let outcome = r
+        .execute(&job, &crashing, &Publication::new(&pkg), pending(), now)
+        .await;
+    assert_eq!(outcome.code, "interrupted");
+    drop(job);
+    // The journal says committed, but the receipt it names is gone: the
+    // journal and the ledger alone cannot vouch for the installation.
+    std::fs::remove_file(r.fx.roots.deploy_dir.join(RECEIPT_NAME)).unwrap();
+
+    let recovered = r.restart();
+    assert!(recovered[0].launched);
+    let job = Job::from(recovered.into_iter().next().unwrap());
+    for _ in 0..2 {
+        let settled = resolve(&r.installer(), &exec(), &job.plan_digest);
+        assert_eq!(settled.status, Status::RecoveryRequired, "{settled:?}");
+        assert!(settled.recovered);
+        assert_eq!(settled.version, None);
     }
 }
 

@@ -226,11 +226,12 @@ enabled = true
   `<request_id>.accepted.json`（終了コード 120、`skipped: true`、決定的な
   result id）で、終端結果とは別の行になる。終端結果の stdout は
   `kanade.typed_deploy.v1` の JSON で、`status` は `installed_verified`、
-  `no_op`、`refused`、`deferred`、`failed`、`timeout`、`cancelled`、
+  `unverified`、`refused`、`deferred`、`failed`、`timeout`、`cancelled`、
   `rolled_back`、`interrupted`、`recovery_required` のいずれか。`code` は固定の
   理由コードで、例外の文言、パス、署名済みの証拠、秘密は含めない。
-  終了コード 0 は `installed_verified` だけ。`no_op` は版を実行して確かめて
-  いないので成功に数えない。
+  終了コード 0 は `installed_verified` だけ。既に同じ版が導入済みの no-op は
+  CLI を実行しないので版が観測されておらず、`unverified`（理由コード
+  `no_op_not_observed`）として成功と区別する。
 - 再起動時は、ledger の `Pending` を現在の鍵・trust・plan 期限で再検証して
   再実行する。`Launching` は再取得も再インストールもしない。installer の lock
   を取り、installer 自身の journal 復旧を通してから、journal と実際の receipt・
