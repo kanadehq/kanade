@@ -2018,4 +2018,32 @@ mod production_policy {
             }
         }
     }
+
+    /// The exchange works through the held staging handle, and recovery
+    /// opens the path afresh. A staging directory replaced or mounted over
+    /// between the two would hide the displaced executable, so it is refused
+    /// before the exchange and the old pair stays.
+    #[test]
+    fn a_staging_directory_replaced_before_the_exchange_is_refused() {
+        let target = TARGETS[0];
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        run(&fx, &prod(&fx, target), &a).unwrap();
+        let (old, receipt) = (fx.exe(), fx.receipt_raw());
+        let staging = fx.roots.install_dir.join(STAGING_DIR);
+        let aside = fx.base.join("staging-aside");
+        let faulty = prod(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+            if p == Point::Swap {
+                std::fs::rename(&staging, &aside).unwrap();
+                std::fs::create_dir(&staging).unwrap();
+                std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            Fault::Pass
+        }))));
+        let err = run(&fx, &faulty, &b).unwrap_err();
+        assert_eq!(err.code(), "unsafe_staging_dir", "{err}");
+        assert_eq!(fx.exe(), old);
+        assert_eq!(fx.receipt_raw(), receipt);
+    }
 }

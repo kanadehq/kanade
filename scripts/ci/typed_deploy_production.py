@@ -27,7 +27,9 @@ prepared like a managed host first, and what that changed is written to the
 evidence directory (`--evidence-dir`), with the test output.
 
 `--cleanup` removes what a run could have left (for the workflow's final
-`always()` step); it applies the same refusal rules.
+`always()` step); it applies the same refusal rules, and acts only on the
+claim a run records in `RUNNER_TEMP` after finding the host clean, so a
+refused run never leads to removing what predates it.
 
 Exit 0 = every required test passed, 1 = a check failed, 2 = refused to run.
 """
@@ -240,6 +242,36 @@ def prepare_install_dirs(evidence, lstat=os.lstat, chown=None, chmod=os.chmod):
     return notes
 
 
+# Written once the host has been found clean and before anything is changed,
+# removed after the run's own cleanup. Its presence is what lets the
+# workflow's always-run cleanup step act at all: without it no run claimed
+# this host, and whatever is there predates the job and is left alone.
+CLAIM_NAME = "kanade-typed-deploy-production.claim.json"
+
+
+def claim_path(env):
+    temp = env.get("RUNNER_TEMP")
+    return Path(temp) / CLAIM_NAME if temp else None
+
+
+def write_claim(path, existed):
+    path.write_text(json.dumps({"existed": sorted(existed)}), encoding="utf-8")
+
+
+def read_claim(path):
+    """The paths that existed before the claiming run, or None if no run
+    claimed this host (or the record is unreadable: then nothing is safe)."""
+    if path is None:
+        return None
+    try:
+        existed = json.loads(path.read_text(encoding="utf-8"))["existed"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(existed, list) or not all(isinstance(p, str) for p in existed):
+        return None
+    return set(existed)
+
+
 def cleanup(key, existed):
     for path in OWNED_PATHS[key]:
         if path in existed:
@@ -273,12 +305,23 @@ def main(env=None, euid=None, platform=sys.platform, argv=()):
     args = parse_args(argv)
     if args is None:
         return 2
+    claim = claim_path(env)
     if args.cleanup:
-        # The workflow's last step, whatever happened before it: a disposable
-        # runner has none of these paths to begin with (the run refused
-        # otherwise), so everything a run could have left is removed.
-        cleanup(key, set())
+        # The workflow's last step, whatever happened before it. Only a run
+        # that found the host clean leaves a claim; a refused run (or none at
+        # all) leaves none, and then nothing here is ours to remove.
+        existed = read_claim(claim)
+        if existed is None:
+            print("no run claimed this host; nothing removed", flush=True)
+            return 0
+        cleanup(key, existed)
+        claim.unlink(missing_ok=True)
         return 0
+    if claim is None:
+        print("ERROR: RUNNER_TEMP is required to record what predates the run",
+              file=sys.stderr)
+        return 2
+    claim.unlink(missing_ok=True)
     dirty = clean_host(key)
     if dirty:
         print("ERROR: not a clean disposable host: " + ", ".join(dirty), file=sys.stderr)
@@ -300,6 +343,7 @@ def main(env=None, euid=None, platform=sys.platform, argv=()):
     if evidence is not None:
         evidence.mkdir(parents=True, exist_ok=True)
     existed = {path for path in OWNED_PATHS[key] if os.path.lexists(path)}
+    write_claim(claim, existed)
     env["KANADE_E2E_DISPOSABLE_HOST"] = "github-hosted"
     env["CI"] = "true"
     scratch = tempfile.mkdtemp(prefix="kanade-typed-production.")
@@ -329,6 +373,7 @@ def main(env=None, euid=None, platform=sys.platform, argv=()):
         return 0
     finally:
         cleanup(key, existed)
+        claim.unlink(missing_ok=True)
         shutil.rmtree(scratch, ignore_errors=True)
 
 

@@ -951,6 +951,69 @@ mod tests {
         assert!(spawner.join().unwrap() > 10, "no child was ever spawned");
     }
 
+    /// A holder killed outright never runs `Drop`: the kernel closes its
+    /// descriptors without an unlock. A child forked from it just before keeps
+    /// the open file description, and so the lock, until its own `exec`
+    /// closes the close-on-exec copy, and no longer: a restarted holder's
+    /// bounded wait then takes it.
+    #[test]
+    fn a_killed_holders_lock_outlives_it_only_until_a_pre_exec_child_execs() {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::process::CommandExt;
+
+        let (_t, d) = tmp();
+        let o = Owner::current();
+        let lock = FileLock::acquire(&d, "l", o, std::time::Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let mut fds = [0; 2];
+        // SAFETY: valid out-array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (forked, signal) = (fds[0], fds[1]);
+        let spawner = std::thread::spawn(move || {
+            let mut child = std::process::Command::new("sleep");
+            child.arg("30");
+            // SAFETY: only write(2) and usleep run between fork and exec.
+            unsafe {
+                child.pre_exec(move || {
+                    libc::write(signal, b"x".as_ptr().cast(), 1);
+                    libc::usleep(400_000);
+                    Ok(())
+                });
+            }
+            child.spawn().unwrap()
+        });
+        let mut byte = 0u8;
+        // SAFETY: valid fd and buffer; blocks until the child has forked.
+        assert_eq!(unsafe { libc::read(forked, (&raw mut byte).cast(), 1) }, 1);
+        // The holder dies: its descriptor closes with no unlock.
+        let file = {
+            let lock = std::mem::ManuallyDrop::new(lock);
+            // SAFETY: `lock` is never used or dropped again.
+            unsafe { std::ptr::read(&lock.file) }
+        };
+        // SAFETY: closing the descriptor we own.
+        unsafe { libc::close(file.into_raw_fd()) };
+        assert!(
+            FileLock::acquire(&d, "l", o, std::time::Duration::ZERO)
+                .unwrap()
+                .is_none(),
+            "the forked copy holds the lock before exec"
+        );
+        let started = std::time::Instant::now();
+        let again = FileLock::acquire(&d, "l", o, std::time::Duration::from_secs(10)).unwrap();
+        let mut child = spawner.join().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        // SAFETY: closing our pipe ends.
+        unsafe {
+            libc::close(forked);
+            libc::close(signal);
+        }
+        assert!(again.is_some(), "the lock outlived the child's exec");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
     #[test]
     fn a_hardlinked_or_loose_lock_file_is_refused() {
         let (t, d) = tmp();

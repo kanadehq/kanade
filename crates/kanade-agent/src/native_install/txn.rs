@@ -544,7 +544,11 @@ impl Installer {
         self.roots.validate_offline()
     }
 
-    /// For production roots: `held` is still what its path names.
+    /// For production roots: every directory the transaction holds open is
+    /// still what its path names. The staging and backup directories are
+    /// checked too: the exchange works through the held handles, so a
+    /// directory mounted over one of them would hide the displaced file from
+    /// a later recovery, which opens the path afresh.
     fn confirm_roots(&self, ctx: &Ctx) -> R<()> {
         let Policy::Production(layout) = &self.policy else {
             return Ok(());
@@ -552,7 +556,38 @@ impl Installer {
         layout
             .confirm(Which::Install, &ctx.install)
             .and_then(|()| layout.confirm(Which::State, ctx.deploy))
-            .map_err(|e| dir_error("production roots", e))
+            .map_err(|e| dir_error("production roots", e))?;
+        for (parent, name, held, code) in [
+            (
+                &ctx.install,
+                STAGING_DIR,
+                &ctx.staging,
+                "unsafe_staging_dir",
+            ),
+            (ctx.deploy, BACKUP_DIR, &ctx.backup, "unsafe_backup_dir"),
+        ] {
+            let same = parent
+                .open_dir(name, None, ctx.owner)
+                .and_then(|now| Ok(now.stat_self()?.same_file(&held.stat_self()?)));
+            match same {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(InstallError::Refused {
+                        code,
+                        detail: format!(
+                            "the {name} directory was replaced, moved or mounted over since it was opened"
+                        ),
+                    });
+                }
+                Err(e) => {
+                    return Err(InstallError::Refused {
+                        code,
+                        detail: format!("the {name} directory cannot be confirmed: {e}"),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn open_install_dir(&self, create: Option<u32>) -> std::io::Result<Dir> {
@@ -1480,24 +1515,29 @@ impl Installer {
         new_sha: ArtifactSha256,
     ) -> Result<(), RollbackStop> {
         let fail = |m: String| RollbackStop::Failed(m);
-        let (bytes, _) = ctx
-            .backup
-            .read_file(BACKUP_BIN, MAX_STREAM_BYTES)
-            .map_err(|e| fail(format!("the retained backup is unreadable: {e}")))?;
-        if digest(&bytes) != p.binary_sha256 {
-            return Err(fail(
-                "the retained backup does not match the journal".into(),
-            ));
+        // The exchange left the original executable in staging. Putting that
+        // inode back needs no free space, which a rollback after ENOSPC lacks;
+        // the copy from the backup is only for when it is gone.
+        if !self.stage_displaced_original(ctx, p)? {
+            let (bytes, _) = ctx
+                .backup
+                .read_file(BACKUP_BIN, MAX_STREAM_BYTES)
+                .map_err(|e| fail(format!("the retained backup is unreadable: {e}")))?;
+            if digest(&bytes) != p.binary_sha256 {
+                return Err(fail(
+                    "the retained backup does not match the journal".into(),
+                ));
+            }
+            match self.hit(Point::RestoreWrite) {
+                Err(InstallError::Interrupted) => return Err(RollbackStop::Crash),
+                Err(e) => return Err(fail(e.to_string())),
+                Ok(()) => {}
+            }
+            ctx.staging
+                .remove_if_exists(RESTORE)
+                .and_then(|_| ctx.staging.write_new(RESTORE, &bytes, p.mode, ctx.owner))
+                .map_err(|e| fail(format!("cannot stage the restore: {e}")))?;
         }
-        match self.hit(Point::RestoreWrite) {
-            Err(InstallError::Interrupted) => return Err(RollbackStop::Crash),
-            Err(e) => return Err(fail(e.to_string())),
-            Ok(()) => {}
-        }
-        ctx.staging
-            .remove_if_exists(RESTORE)
-            .and_then(|_| ctx.staging.write_new(RESTORE, &bytes, p.mode, ctx.owner))
-            .map_err(|e| fail(format!("cannot stage the restore: {e}")))?;
         match self.hit(Point::RestoreSwap) {
             Err(InstallError::Interrupted) => return Err(RollbackStop::Crash),
             Err(e) => return Err(fail(e.to_string())),
@@ -1530,6 +1570,37 @@ impl Installer {
                 .rename_to(RESTORE, &ctx.install, INSTALL_NAME, RenameMode::NoReplace)
                 .map_err(|e| fail(format!("cannot place the previous executable: {e}")))
         }
+    }
+
+    /// Make the journalled original inode the file to restore, if it is still
+    /// in staging: already under `RESTORE` (an earlier attempt moved it), or
+    /// still where the exchange displaced it. Only that exact file qualifies
+    /// (same device and inode as journalled, its digest, a single link);
+    /// anything else leaves the backup copy to do the job.
+    fn stage_displaced_original(&self, ctx: &Ctx, p: &PrevState) -> Result<bool, RollbackStop> {
+        let Some(id) = p.file_id else {
+            return Ok(false);
+        };
+        let original = |name: &str| {
+            ctx.staging
+                .read_file(name, MAX_STREAM_BYTES)
+                .is_ok_and(|(bytes, st)| {
+                    [st.dev, st.ino] == id && st.nlink == 1 && digest(&bytes) == p.binary_sha256
+                })
+        };
+        if original(RESTORE) {
+            return Ok(true);
+        }
+        let restore_absent = ctx.staging.stat(RESTORE).is_ok_and(|s| s.is_none());
+        if !restore_absent || !original(STAGED) {
+            return Ok(false);
+        }
+        ctx.staging
+            .rename_to(STAGED, &ctx.staging, RESTORE, RenameMode::NoReplace)
+            .map_err(|e| {
+                RollbackStop::Failed(format!("cannot stage the displaced executable: {e}"))
+            })?;
+        Ok(true)
     }
 
     fn restore_receipt(&self, ctx: &Ctx, j: &JournalBody) -> Result<(), RollbackStop> {

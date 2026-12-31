@@ -1453,6 +1453,35 @@ fn disk_full_while_writing_the_receipt_rolls_the_pair_back() {
     );
 }
 
+#[test]
+fn disk_full_rollback_puts_the_displaced_original_back_without_writing_a_copy() {
+    use std::os::unix::fs::MetadataExt;
+    let fx = Fx::new();
+    let v1 = Pkg::new(&fx, "1.0.0");
+    fx.ok(&v1);
+    let receipt = fx.receipt_raw().unwrap();
+    let original = std::fs::metadata(fx.exe_path()).unwrap().ino();
+    // The disk stays full: any new copy of the old executable would fail too.
+    let err = fx
+        .run(
+            &fx.installer_with(|q| {
+                if matches!(q, Point::ReceiptWrite | Point::RestoreWrite) {
+                    Fault::Errno(ENOSPC)
+                } else {
+                    Fault::Pass
+                }
+            }),
+            &Pkg::new(&fx, "1.1.0"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, InstallError::RolledBack { .. }), "{err:?}");
+    assert_eq!(fx.exe().unwrap(), v1.binary);
+    assert_eq!(std::fs::metadata(fx.exe_path()).unwrap().ino(), original);
+    assert_eq!(fx.receipt_raw().unwrap(), receipt);
+    assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
+    assert!(fx.staging_entries().is_empty());
+}
+
 // ======================= verification failure, rollback, rollback failure ============
 
 #[test]
@@ -1573,14 +1602,18 @@ fn rollback_failure_freezes_with_backups_and_stops_retrying() {
 
 #[test]
 fn a_missing_backup_makes_a_failed_rollback_recovery_required_not_a_guess() {
+    // Neither the retained backup nor the displaced original inode is left
+    // to restore from.
     let fx = Fx::new();
     fx.ok(&Pkg::new(&fx, "1.0.0"));
     let exe = fx.exe_path();
     fx.probe.fail_when(move |p| p == exe);
     let backup = fx.roots.deploy_dir.join(BACKUP_DIR).join("kanade.prev");
+    let displaced = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
     let inst = fx.installer_with(move |q| {
         if q == Point::BeforePhase(Phase::Swapped) {
             std::fs::remove_file(&backup).unwrap();
+            std::fs::remove_file(&displaced).unwrap();
         }
         Fault::Pass
     });

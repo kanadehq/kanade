@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -113,6 +114,39 @@ class InstallDirs(unittest.TestCase):
         notes = harness.prepare_install_dirs(None, lstat=lstat, chown=chown, chmod=chown)
         self.assertEqual(notes, ["/usr/local: absent", "/usr/local/bin: absent"])
         chown.assert_not_called()
+
+
+class Cleanup(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.env = {**HOSTED, "RUNNER_TEMP": self.temp.name}
+        self.claim = Path(self.temp.name) / harness.CLAIM_NAME
+
+    def main(self, *argv):
+        return harness.main(env=self.env, euid=0, platform="linux", argv=argv)
+
+    def test_a_refused_run_leaves_no_claim_and_cleanup_removes_nothing(self):
+        self.claim.write_text('{"existed": []}', encoding="utf-8")  # stale
+        with mock.patch.object(harness, "clean_host", return_value=["/usr/local/bin/kanade"]), \
+                mock.patch.object(harness, "cleanup") as cleanup:
+            self.assertEqual(self.main(), 2)
+            self.assertFalse(self.claim.exists())
+            self.assertEqual(self.main("--cleanup"), 0)
+        cleanup.assert_not_called()
+
+    def test_cleanup_without_runner_temp_removes_nothing(self):
+        del self.env["RUNNER_TEMP"]
+        with mock.patch.object(harness, "cleanup") as cleanup:
+            self.assertEqual(self.main("--cleanup"), 0)
+        cleanup.assert_not_called()
+
+    def test_cleanup_spares_what_the_claim_says_predated_the_run(self):
+        self.claim.write_text('{"existed": ["/etc/kanade"]}', encoding="utf-8")
+        with mock.patch.object(harness, "cleanup") as cleanup:
+            self.assertEqual(self.main("--cleanup"), 0)
+        cleanup.assert_called_once_with("linux", {"/etc/kanade"})
+        self.assertFalse(self.claim.exists())
 
 
 if __name__ == "__main__":
