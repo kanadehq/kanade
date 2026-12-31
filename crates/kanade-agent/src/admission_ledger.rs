@@ -546,6 +546,13 @@ impl Ledger {
 
     fn read(&self, path: &Path) -> Result<Option<Record>, LedgerError> {
         self.confirm(&self.dir, &self.records_unsynced)?;
+        self.read_unconfirmed(path)
+    }
+
+    /// [`Self::read`] without repeating a failed directory sync. Only for
+    /// recovery, which must hand every record without an outcome back even
+    /// while the sync fails, and reports nothing from them until it succeeds.
+    fn read_unconfirmed(&self, path: &Path) -> Result<Option<Record>, LedgerError> {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -852,9 +859,25 @@ impl Ledger {
     pub fn recover(self: &Arc<Self>) -> Recovery {
         let mut out = Recovery::default();
         let mut pending: Vec<(DateTime<Utc>, RecoveredPending)> = Vec::new();
+        // Until the first directory sync succeeds nothing read here may be
+        // reported: what a previous process renamed may not survive a power
+        // loss. Records without an outcome are still handed back, because
+        // recovery runs once; every step they take next (launching, finishing)
+        // writes through the ledger, which repeats the sync first. Queued
+        // reports are left to maintenance, which reads through it too.
+        let synced = match self
+            .confirm(&self.dir, &self.records_unsynced)
+            .and_then(|()| self.confirm(&self.dir.join(PLAN_CLAIMS), &self.claims_unsynced))
+        {
+            Ok(()) => true,
+            Err(e) => {
+                error!(error = %e, "admission ledger: directory sync failed at startup; nothing is reported until it succeeds");
+                false
+            }
+        };
         for path in self.record_paths() {
             let mut stats = lock(&self.inner);
-            let rec = match self.read(&path) {
+            let rec = match self.read_unconfirmed(&path) {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
                 Err(e) => {
@@ -863,7 +886,7 @@ impl Ledger {
                 }
             };
             if rec.typed.is_some() {
-                self.recover_typed_locked(&mut stats, &path, rec, &mut out);
+                self.recover_typed_locked(&mut stats, &path, rec, &mut out, synced);
                 continue;
             }
             let Some(command) = rec.command.clone() else {
@@ -871,6 +894,10 @@ impl Ledger {
                 continue;
             };
             match &rec.state {
+                State::Finished {
+                    outbox_enqueued: false,
+                    ..
+                } if !synced => {}
                 State::Finished {
                     outbox_enqueued: false,
                     ..
@@ -969,18 +996,27 @@ impl Ledger {
         path: &Path,
         rec: Record,
         out: &mut Recovery,
+        synced: bool,
     ) {
-        let rec = match self.queue_accepted_locked(stats, path, rec.clone()) {
-            Ok(rec) => rec,
-            Err(e) => {
-                warn!(request_id = %rec.request_id, error = %e, "typed deploy: could not queue the Accepted report; will retry");
-                rec
+        let rec = if !synced {
+            rec
+        } else {
+            match self.queue_accepted_locked(stats, path, rec.clone()) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    warn!(request_id = %rec.request_id, error = %e, "typed deploy: could not queue the Accepted report; will retry");
+                    rec
+                }
             }
         };
         let Some(typed) = rec.typed.clone() else {
             return;
         };
         let launched = match &rec.state {
+            State::Finished {
+                outbox_enqueued: false,
+                ..
+            } if !synced => return,
             State::Finished {
                 outbox_enqueued: false,
                 ..

@@ -617,15 +617,47 @@ fn a_transition_whose_directory_sync_failed_is_not_taken_as_done_on_retry() {
 }
 
 #[test]
-fn a_restart_trusts_nothing_on_disk_before_a_first_directory_sync() {
+fn a_restart_reports_nothing_before_a_first_directory_sync_and_strands_nothing() {
     let fx = Fixture::new();
-    admit(&fx.open(), "req-1", "plan-1");
-    // A previous process may have died between a rename and its sync.
+    let ledger = fx.open();
+    admit(&ledger, "req-p", "plan-p");
+    let finished = admit(&ledger, "req-f", "plan-f");
+    // An outcome recorded while the outbox was down: durable, not queued.
+    std::fs::remove_dir_all(fx.outbox_dir()).unwrap();
+    std::fs::write(fx.outbox_dir(), b"down").unwrap();
+    let job = job_for(finished.clone(), "exec-1");
+    let now = Utc::now();
+    finished
+        .finish_durable(render(&job, &Outcome::code("trust_revoked"), now, now))
+        .unwrap();
+    std::fs::remove_file(fx.outbox_dir()).unwrap();
+    drop((job, finished, ledger));
+
+    // A previous process may have died between a rename and its sync. While
+    // the first sync fails, nothing read back is reported...
     let restarted = fx.open();
     restarted.fail_sync_of(Some(fx.ledger_dir()));
-    assert!(restarted.recover().typed.is_empty());
+    let recovered = restarted.recover();
+    assert!(fx.outbox_files().is_empty());
+    // ...but the record without an outcome is still handed back, and it
+    // cannot launch until the sync succeeds.
+    let typed: Vec<_> = recovered
+        .typed
+        .iter()
+        .map(|t| (t.ticket.request_id().to_owned(), t.launched))
+        .collect();
+    assert_eq!(typed, [("req-p".to_owned(), false)]);
+    let ticket = &recovered.typed[0].ticket;
+    assert!(ticket.mark_launching().is_err());
+    // Once the storage recovers, maintenance reports the queued outcome and
+    // the handed-back record launches: nothing waits for the next restart.
     restarted.fail_sync_of(None);
-    assert_eq!(restarted.recover().typed.len(), 1);
+    assert_eq!(restarted.requeue_unsent(), 1);
+    assert_eq!(
+        terminal_reports(&fx),
+        [("refused".to_owned(), "trust_revoked".to_owned())]
+    );
+    ticket.mark_launching().unwrap();
 }
 
 #[test]
