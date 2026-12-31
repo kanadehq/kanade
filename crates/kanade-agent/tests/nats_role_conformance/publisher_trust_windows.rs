@@ -208,6 +208,26 @@ fn start(url: &str, dir: &Path, store: &Path) -> Proc {
     Proc::spawn(cmd, "[agent-trust-ntfs]")
 }
 
+/// Prints a measured value and, when `KANADE_TRUST_MEASUREMENTS` names a file
+/// (`magi-e2e.py --windows-publisher-trust`), appends it there as one JSON
+/// line, so a passing run still reports what it observed.
+fn measure(case: &str, what: &str, value: serde_json::Value) {
+    let line = serde_json::json!({ "case": case, "what": what, "value": value }).to_string();
+    eprintln!("measurement {line}");
+    if let Some(path) = std::env::var_os("KANADE_TRUST_MEASUREMENTS") {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+    }
+}
+
+fn secs(elapsed: Duration) -> serde_json::Value {
+    serde_json::json!((elapsed.as_secs_f64() * 1000.0).round() / 1000.0)
+}
+
 /// Every worker line, across Agent restarts and daily log files.
 fn sync_lines(dir: &Path) -> Vec<String> {
     log_lines(dir, SYNC)
@@ -1019,7 +1039,11 @@ async fn scm_stop_during_a_commit_keeps_one_complete_record() {
     .await;
     let pid = service.pid();
     let stopped = service.stop();
-    eprintln!("SCM reported Stopped {stopped:?} after the stop request, during a commit");
+    measure(
+        "scm_stop_during_a_commit_keeps_one_complete_record",
+        "agent_scm_stop_secs",
+        secs(stopped),
+    );
     assert!(
         stopped < Duration::from_secs(5),
         "the stop overran its 5 s budget: {stopped:?}"
@@ -1106,7 +1130,11 @@ async fn scm_stop_with_an_unreachable_broker_is_prompt_and_clean() {
     })
     .await;
     let stopped = service.stop();
-    eprintln!("SCM reported Stopped {stopped:?} after the stop request, broker unreachable");
+    measure(
+        "scm_stop_with_an_unreachable_broker_is_prompt_and_clean",
+        "agent_scm_stop_secs",
+        secs(stopped),
+    );
     assert!(
         stopped < Duration::from_secs(3),
         "the stop waited on the drain budget: {stopped:?}"
@@ -1161,7 +1189,11 @@ async fn scm_stop_with_sync_disabled_is_prompt_and_clean() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let stopped = started.elapsed();
-    eprintln!("SCM reported Stopped {stopped:?} after the stop request, sync disabled");
+    measure(
+        "scm_stop_with_sync_disabled_is_prompt_and_clean",
+        "agent_scm_stop_secs",
+        secs(stopped),
+    );
     assert!(stopped < Duration::from_secs(3), "{stopped:?}");
     assert_eq!(service.exit_code(), 0, "a deliberate stop must exit 0");
     assert!(sync_lines(logs).is_empty(), "{:?}", sync_lines(logs));
@@ -1169,6 +1201,8 @@ async fn scm_stop_with_sync_disabled_is_prompt_and_clean() {
 }
 
 // ─────────────────────────── real Backend mirror ───────────────────────────
+
+const E2E: &str = "backend_mirror_reaches_the_agent_durably_within_120_seconds";
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -1403,7 +1437,12 @@ async fn backend_mirror_reaches_the_agent_durably_within_120_seconds() {
     )
     .await;
     let took = applied.elapsed();
-    eprintln!("sequence 2 durable on the Agent {took:?} after the CLI exited");
+    measure(E2E, "agent_durable_after_cli_apply_secs", secs(took));
+    measure(
+        E2E,
+        "agent_volume_flushes_after_sequence_2",
+        volume_flushes(&line).into(),
+    );
     assert!(took < DELIVERY, "delivery took {took:?}");
     assert!(has(&line, &format!("digest={}", source.digest)), "{line}");
     let delivered = agent_store.committed();
@@ -1437,7 +1476,16 @@ async fn backend_mirror_reaches_the_agent_durably_within_120_seconds() {
     )
     .await;
     let took = restarted.elapsed();
-    eprintln!("sequence 3 durable on the Agent {took:?} after its restart, Backend down");
+    measure(
+        E2E,
+        "agent_durable_after_restart_backend_down_secs",
+        secs(took),
+    );
+    measure(
+        E2E,
+        "agent_volume_flushes_after_sequence_3",
+        volume_flushes(&line).into(),
+    );
     assert!(took < DELIVERY, "delivery took {took:?}");
     assert!(has(&line, &format!("digest={}", source.digest)), "{line}");
     let delivered = agent_store.committed();
@@ -1479,9 +1527,9 @@ async fn backend_scm_stop_when_idle_is_prompt_with_and_without_the_opt_in() {
 
     for mirror in [true, false] {
         let run = if mirror {
-            "mirror enabled"
+            "mirror_enabled"
         } else {
-            "mirror disabled"
+            "mirror_disabled"
         };
         let dir = TempDir::new().unwrap();
         let logs = dir.path();
@@ -1509,7 +1557,11 @@ async fn backend_scm_stop_when_idle_is_prompt_with_and_without_the_opt_in() {
         }
         let pid = service.pid();
         let stopped = service.stop();
-        eprintln!("SCM reported Stopped {stopped:?} after the stop request, {run}");
+        measure(
+            "backend_scm_stop_when_idle_is_prompt_with_and_without_the_opt_in",
+            &format!("backend_scm_stop_secs_{run}"),
+            secs(stopped),
+        );
         assert!(stopped < BACKEND_STOP, "{run}: {stopped:?}");
         assert_eq!(
             service.exit_code(),
@@ -1601,7 +1653,11 @@ async fn backend_scm_stop_during_a_checkpoint_keeps_one_complete_record() {
         .await;
         let pid = service.pid();
         let stopped = service.stop();
-        eprintln!("SCM reported Stopped {stopped:?} after the stop request, during a checkpoint");
+        measure(
+            "backend_scm_stop_during_a_checkpoint_keeps_one_complete_record",
+            &format!("backend_scm_stop_secs_attempt_{attempt}"),
+            secs(stopped),
+        );
         assert!(stopped < BACKEND_STOP, "{stopped:?}");
         wait_exited(pid).await;
         assert_eq!(service.exit_code(), 0, "a deliberate stop must exit 0");

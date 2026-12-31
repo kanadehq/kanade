@@ -116,6 +116,24 @@ WINDOWS_AGENT_TRUST_CASES = (
     "backend_scm_stop_when_idle_is_prompt_with_and_without_the_opt_in",
     "backend_scm_stop_during_a_checkpoint_keeps_one_complete_record",
 )
+WINDOWS_STORE_TRUST_FILTER = "publisher_trust::windows_store::tests::"
+WINDOWS_STORE_TRUST_CASES = (
+    "delivery_reads_do_not_open_the_private_installer_directory",
+    "sharing_contention_is_bounded_and_preserves_the_record",
+    "successor_expiring_during_sharing_retry_checkpoints_the_baseline",
+    "indeterminate_commit_resynchronizes_and_retains_trust_rules",
+    "unsafe_owner_dacl_reparse_and_hard_links_are_refused",
+    "process_termination_before_and_after_rename_leaves_complete_records",
+    "confirmed_unchanged_records_are_not_flushed_again",
+    "stopped_writer_abandons_the_lock_wait_and_does_not_start_a_commit",
+    "synchronization_refuses_a_missing_or_unsafe_lock_without_repair",
+    "artifact_alias_created_during_lock_acquisition_blocks_writer",
+    # The Windows Backend publication source.
+    "publication_snapshot_flushes_only_new_records_and_checkpoints",
+    "publication_source_refuses_other_operations_and_stops_waiting",
+    "publication_source_proves_separation_by_handle_identity",
+    "publication_source_is_separate_from_the_installer_area",
+)
 WINDOWS_BACKEND_MIRROR_FILTER = "publisher_trust_mirror::windows::"
 WINDOWS_BACKEND_MIRROR_CASES = (
     "disabled_mirror_starts_nothing_and_touches_no_store",
@@ -133,27 +151,58 @@ WINDOWS_BACKEND_MIRROR_CASES = (
 
 
 def release_backend(env):
-    # A debug Backend overflows the 1 MiB main-thread stack on Windows; the
-    # conformance cases run the release binary, as shipped.
-    target = Path(env.get("CARGO_TARGET_DIR") or ROOT / "target")
-    return target / "release" / "kanade-backend.exe"
+    # A debug Backend overflows the 1 MiB main-thread stack on Windows (a
+    # property of main, not of the mirror); the conformance cases run the
+    # release binary, as shipped. Plain strings: a unit test may patch
+    # `os.name`, which makes `pathlib.Path()` pick a flavour the host lacks.
+    target = env.get("CARGO_TARGET_DIR") or os.path.join(str(ROOT), "target")
+    return os.path.join(target, "release", "kanade-backend.exe")
+
+
+def measurement_file():
+    # The elevated cases append one JSON line per measured delivery time,
+    # SCM stop time and volume flush count; printed after the run.
+    fd, path = tempfile.mkstemp(prefix="windows-trust-", suffix=".jsonl")
+    os.close(fd)
+    return path
+
+
+def print_measurements(path):
+    try:
+        with open(path, encoding="utf-8") as lines:
+            for line in lines:
+                print("MEASUREMENT " + line.rstrip("\n"), flush=True)
+    finally:
+        os.remove(path)
 
 
 def windows_publisher_trust():
     if os.name != "nt":
         raise ValueError("Windows publisher trust storage requires an elevated Windows runner")
-    for args, helper in (
-        (["-p", "kanade-shared", "--lib", "publisher_trust::windows_store::tests"], "process_helper"),
-        (["-p", "kanade", "--test", "app_trust_cli"], "service_process"),
+    # `--ignored`: a store case that lost `#[ignore]` is not selected and
+    # then fails the by-name check, like a renamed or removed one.
+    for args, helper, required in (
+        (["-p", "kanade-shared", "--lib", "publisher_trust::windows_store::tests"], "process_helper",
+         [WINDOWS_STORE_TRUST_FILTER + case for case in WINDOWS_STORE_TRUST_CASES]),
+        (["-p", "kanade", "--test", "app_trust_cli"], "service_process", ()),
     ):
         command = ["cargo", "test", "--locked", *args, "--", "--ignored", "--skip", helper]
-        result = run(command, os.environ.copy())
+        result = run(command, os.environ.copy(), required)
         if result:
             return result
     # The Backend mirror and Agent sync cases need the pinned broker; the
     # conformance cases also need the real CLI and the release Backend. Each
     # harness has its own count check, and every case must pass by name.
     env = prepare_nats(os.environ.copy())
+    measurements = measurement_file()
+    env["KANADE_TRUST_MEASUREMENTS"] = measurements
+    try:
+        return windows_mirror_and_agent(env)
+    finally:
+        print_measurements(measurements)
+
+
+def windows_mirror_and_agent(env):
     # `--include-ignored`, not `--ignored`: a case without `#[ignore]` still runs.
     result = run(["cargo", "test", "--locked", "-p", "kanade-backend", "--bin",
                   "kanade-backend", "--", "--include-ignored",
@@ -166,7 +215,7 @@ def windows_publisher_trust():
         built = subprocess.run(build, cwd=ROOT, env=env)
         if built.returncode:
             return max(1, built.returncode)
-    env.setdefault("KANADE_CONFORMANCE_BACKEND_BIN", str(release_backend(env)))
+    env.setdefault("KANADE_CONFORMANCE_BACKEND_BIN", release_backend(env))
     return run(["cargo", "test", "--locked", "-p", "kanade-agent", "--test",
                 "nats_role_conformance", "--", "--include-ignored",
                 WINDOWS_AGENT_TRUST_FILTER], env,

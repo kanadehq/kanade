@@ -652,34 +652,37 @@ class E2eTests(unittest.TestCase):
                           subprocess.CompletedProcess([], 0, output(0, 0))):
             self.assertEqual(e2e.run(["cargo"], {}), 1)
 
+    @staticmethod
+    def named_ok(prefix, names):
+        cases = [prefix + case for case in names]
+        # A required case that was filtered out instead of run: the counts
+        # still agree, so only the names catch it.
+        filtered = (output(len(cases) - 1, len(cases) - 1)
+                    + "".join(f"test {case} ... ok\n" for case in cases[1:]))
+        return (output(len(cases), len(cases))
+                + "".join(f"test {case} ... ok\n" for case in cases)), filtered
+
     def test_windows_trust_requires_every_elevated_harness(self):
         build = subprocess.CompletedProcess([], 0)
-
-        def named_ok(prefix, names):
-            cases = [prefix + case for case in names]
-            # A required case that was filtered out instead of run: the
-            # counts still agree, so only the names catch it.
-            filtered = (output(len(cases) - 1, len(cases) - 1)
-                        + "".join(f"test {case} ... ok\n" for case in cases[1:]))
-            return (output(len(cases), len(cases))
-                    + "".join(f"test {case} ... ok\n" for case in cases)), filtered
-
-        agent_ok, agent_filtered = named_ok(e2e.WINDOWS_AGENT_TRUST_FILTER,
-                                            e2e.WINDOWS_AGENT_TRUST_CASES)
-        mirror_ok, mirror_filtered = named_ok(e2e.WINDOWS_BACKEND_MIRROR_FILTER,
-                                              e2e.WINDOWS_BACKEND_MIRROR_CASES)
+        store_ok, store_filtered = self.named_ok(e2e.WINDOWS_STORE_TRUST_FILTER,
+                                                 e2e.WINDOWS_STORE_TRUST_CASES)
+        agent_ok, agent_filtered = self.named_ok(e2e.WINDOWS_AGENT_TRUST_FILTER,
+                                                 e2e.WINDOWS_AGENT_TRUST_CASES)
+        mirror_ok, mirror_filtered = self.named_ok(e2e.WINDOWS_BACKEND_MIRROR_FILTER,
+                                                   e2e.WINDOWS_BACKEND_MIRROR_CASES)
         # A failed harness stops before the next one; the builds sit between
         # the Backend mirror harness and the Agent harness.
         for shared, cli, mirror, agent, expected, reached in (
-            (output(9, 9), output(2, 2), mirror_ok, agent_ok, 0, 6),
+            (store_ok, output(2, 2), mirror_ok, agent_ok, 0, 6),
             (output(0, 0), output(2, 2), mirror_ok, agent_ok, 1, 1),
-            (output(9, 9), output(2, 1, 1), mirror_ok, agent_ok, 1, 2),
-            (output(9, 9), output(2, 2), output(0, 0), agent_ok, 1, 3),
-            (output(9, 9), output(2, 2), output(2, 1, 1), agent_ok, 1, 3),
-            (output(9, 9), output(2, 2), mirror_filtered, agent_ok, 1, 3),
-            (output(9, 9), output(2, 2), mirror_ok, output(0, 0), 1, 6),
-            (output(9, 9), output(2, 2), mirror_ok, output(2, 1, 1), 1, 6),
-            (output(9, 9), output(2, 2), mirror_ok, agent_filtered, 1, 6),
+            (store_filtered, output(2, 2), mirror_ok, agent_ok, 1, 1),
+            (store_ok, output(2, 1, 1), mirror_ok, agent_ok, 1, 2),
+            (store_ok, output(2, 2), output(0, 0), agent_ok, 1, 3),
+            (store_ok, output(2, 2), output(2, 1, 1), agent_ok, 1, 3),
+            (store_ok, output(2, 2), mirror_filtered, agent_ok, 1, 3),
+            (store_ok, output(2, 2), mirror_ok, output(0, 0), 1, 6),
+            (store_ok, output(2, 2), mirror_ok, output(2, 1, 1), 1, 6),
+            (store_ok, output(2, 2), mirror_ok, agent_filtered, 1, 6),
         ):
             results = [subprocess.CompletedProcess([], 0, out)
                        for out in (shared, cli, mirror)]
@@ -688,40 +691,58 @@ class E2eTests(unittest.TestCase):
             with self.subTest(shared=shared, cli=cli, mirror=mirror, agent=agent), \
                     patch.object(e2e.os, "name", "nt"), \
                     patch.object(e2e, "prepare_nats", return_value={}), \
+                    patch.object(e2e, "measurement_file", return_value="measurements"), \
+                    patch.object(e2e, "print_measurements") as printed, \
                     patch.object(e2e.subprocess, "run", side_effect=results) as calls:
                 self.assertEqual(e2e.windows_publisher_trust(), expected)
             self.assertEqual(calls.call_count, reached)
+            # Measurements are printed whenever the measured harnesses ran.
+            self.assertEqual(printed.call_count, int(reached >= 3))
             if reached >= 3:
                 mirror_command = calls.call_args_list[2].args[0]
                 self.assertIn(e2e.WINDOWS_BACKEND_MIRROR_FILTER, mirror_command)
                 self.assertIn("--include-ignored", mirror_command)
+                self.assertEqual(
+                    calls.call_args_list[2].kwargs["env"]["KANADE_TRUST_MEASUREMENTS"],
+                    "measurements")
             if reached == 6:
                 self.assertIn("--release", calls.call_args_list[4].args[0])
                 agent_command = calls.call_args_list[5].args[0]
                 self.assertIn(e2e.WINDOWS_AGENT_TRUST_FILTER, agent_command)
                 self.assertIn("--include-ignored", agent_command)
-                self.assertEqual(
-                    calls.call_args_list[5].kwargs["env"]["KANADE_CONFORMANCE_BACKEND_BIN"],
-                    str(e2e.release_backend({})))
+                env = calls.call_args_list[5].kwargs["env"]
+                self.assertEqual(env["KANADE_CONFORMANCE_BACKEND_BIN"],
+                                 e2e.release_backend({}))
+                self.assertEqual(env["KANADE_TRUST_MEASUREMENTS"], "measurements")
 
     def test_windows_trust_stops_when_a_build_fails(self):
-        mirror = output(len(e2e.WINDOWS_BACKEND_MIRROR_CASES),
-                        len(e2e.WINDOWS_BACKEND_MIRROR_CASES)) + "".join(
-            f"test {e2e.WINDOWS_BACKEND_MIRROR_FILTER}{case} ... ok\n"
-            for case in e2e.WINDOWS_BACKEND_MIRROR_CASES)
+        store, _ = self.named_ok(e2e.WINDOWS_STORE_TRUST_FILTER, e2e.WINDOWS_STORE_TRUST_CASES)
+        mirror, _ = self.named_ok(e2e.WINDOWS_BACKEND_MIRROR_FILTER,
+                                  e2e.WINDOWS_BACKEND_MIRROR_CASES)
         for builds in ([subprocess.CompletedProcess([], 101)],
                        [subprocess.CompletedProcess([], 0),
                         subprocess.CompletedProcess([], 101)]):
             with self.subTest(builds=len(builds)), \
                     patch.object(e2e.os, "name", "nt"), \
                     patch.object(e2e, "prepare_nats", return_value={}), \
+                    patch.object(e2e, "measurement_file", return_value="measurements"), \
+                    patch.object(e2e, "print_measurements"), \
                     patch.object(e2e.subprocess, "run", side_effect=[
-                        subprocess.CompletedProcess([], 0, output(9, 9)),
+                        subprocess.CompletedProcess([], 0, store),
                         subprocess.CompletedProcess([], 0, output(2, 2)),
                         subprocess.CompletedProcess([], 0, mirror),
                         *builds,
                     ]):
                 self.assertEqual(e2e.windows_publisher_trust(), 101)
+
+    def test_windows_trust_measurements_are_printed_and_removed(self):
+        path = e2e.measurement_file()
+        with open(path, "w", encoding="utf-8") as out:
+            out.write('{"case":"x","secs":1.5}\n')
+        with patch("builtins.print") as printed:
+            e2e.print_measurements(path)
+        printed.assert_called_once_with('MEASUREMENT {"case":"x","secs":1.5}', flush=True)
+        self.assertFalse(os.path.exists(path))
 
     def test_stage_filters_and_socket_opt_in(self):
         commands = list(e2e.commands())

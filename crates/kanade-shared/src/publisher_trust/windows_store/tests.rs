@@ -1065,3 +1065,155 @@ fn publication_source_proves_separation_by_handle_identity() {
     // The artifact store is never written by the publication source.
     artifact.read(1, BASE);
 }
+
+/// A disposable stand-in for ProgramData, protected like the real one, so
+/// the installer area `<root>\Kanade\deploy` can be exercised without
+/// touching the real `%ProgramData%\Kanade`.
+struct ProgramDataRoot(PathBuf);
+
+impl ProgramDataRoot {
+    fn new() -> Self {
+        let root = Self(
+            Store::new(None)
+                .unwrap()
+                .program_data
+                .join(format!("kanade-trust-test-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&root.0).unwrap();
+        for args in [
+            &["/setowner", "*S-1-5-32-544"][..],
+            &[
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                "*S-1-5-32-545:(OI)(CI)RX",
+            ],
+        ] {
+            let out = Command::new("icacls.exe")
+                .arg(&root.0)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        root
+    }
+
+    /// The publication source as the Backend opens it, with this root in
+    /// place of the ProgramData known folder.
+    fn source(&self, dir: &Path) -> Store {
+        let mut source = Store::new(Some(dir.to_owned()))
+            .unwrap()
+            .with_stop(Arc::new(|| false))
+            .for_publication(None);
+        source.program_data = self.0.clone();
+        source
+    }
+
+    fn publication(&self, dir: &Path) -> PublisherTrustStore {
+        PublisherTrustStore::with_storage(
+            StoreStorage::WindowsDelivery(Box::new(self.source(dir))),
+            Arc::new(Clock(BASE + 10)),
+        )
+    }
+}
+
+impl Drop for ProgramDataRoot {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("could not clean test directory: {e}");
+        }
+    }
+}
+
+fn provision(dir: &Path) {
+    let s = store(dir, BASE);
+    s.provision_root(&TrustRoot::from_signing_key(&root()).to_root_json())
+        .unwrap();
+    assert_eq!(s.apply(&signed(1, false)).unwrap(), ApplyOutcome::Advanced);
+}
+
+#[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn publication_source_is_separate_from_the_installer_area() {
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let inside = ProgramDataRoot::new();
+    let deploy = inside.0.join("Kanade").join("deploy");
+    std::fs::create_dir_all(&deploy).unwrap();
+    let nested = deploy.join("delivery");
+    provision(&nested);
+    // The delivery store itself named `Kanade`, so it contains the installer.
+    let containing = ProgramDataRoot::new();
+    let kanade = containing.0.join("Kanade");
+    provision(&kanade);
+    std::fs::create_dir(kanade.join("deploy")).unwrap();
+
+    let wide = wide_z(nested.as_os_str());
+    let mut short = vec![0u16; 1024];
+    // SAFETY: NUL-terminated input and a writable output buffer.
+    let len = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut short)) } as usize;
+    let short = PathBuf::from(OsString::from_wide(&short[..len]));
+    let mut cases = vec![
+        (&inside, nested.clone(), "inside the installer directory"),
+        (
+            &inside,
+            PathBuf::from(nested.to_string_lossy().to_uppercase()),
+            "inside it, other letter case",
+        ),
+        (
+            &containing,
+            kanade.clone(),
+            "containing the installer directory",
+        ),
+    ];
+    if len > 0 && short != nested {
+        cases.push((&inside, short, "inside it, 8.3 short name"));
+    } else {
+        eprintln!("8.3 names unavailable on this volume; short-name alias not exercised");
+    }
+    for (root, path, case) in cases {
+        let real = if root.0 == inside.0 { &nested } else { &kanade };
+        let record = std::fs::read(real.join(STATE_FILE)).unwrap();
+        let before = names(real);
+        // The handle-identity check on its own, without the name check that
+        // runs before it in `directory()`.
+        let (dir, missing) = walk_existing(&path).unwrap();
+        assert!(!missing, "{case}");
+        let error = root.source(&path).check_identity(&dir).unwrap_err();
+        assert!(
+            matches!(&error, TrustError::Broken(m) if m.contains("installer")),
+            "{case}: {error:?}"
+        );
+        drop(dir);
+        // The whole publication source: refused, and nothing is written.
+        let s = root.publication(&path);
+        let result = s.publication_snapshot();
+        assert!(
+            matches!(&result, Err(TrustError::Broken(m)) if m.contains("installer")),
+            "{case}: {result:?}"
+        );
+        assert_eq!(s.delivery_volume_flushes(), 0, "{case}");
+        assert_eq!(
+            std::fs::read(real.join(STATE_FILE)).unwrap(),
+            record,
+            "{case}"
+        );
+        assert_eq!(names(real), before, "{case}");
+    }
+
+    // Control: a sibling of the installer area under the same root.
+    let sibling = inside.0.join("delivery");
+    provision(&sibling);
+    let (dir, _) = walk_existing(&sibling).unwrap();
+    inside.source(&sibling).check_identity(&dir).unwrap();
+    drop(dir);
+    let s = inside.publication(&sibling);
+    assert_eq!(s.publication_snapshot().unwrap().sequence, 1);
+    assert_eq!(s.delivery_volume_flushes(), 1);
+}

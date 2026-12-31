@@ -483,14 +483,43 @@ Windows Agent 同期の受入記録は、この表の後続コミットの Windo
 | `publisher_trust::windows_store::tests::publication_snapshot_flushes_only_new_records_and_checkpoints` | 公開元の初回確認で flush 1 回、同値と CAS 前の取り直しで 0 回、CLI 置換・1 時間のチェックポイント・期限到達で各 1 回。時計後退の両ケース |
 | `publisher_trust::windows_store::tests::publication_source_refuses_other_operations_and_stops_waiting` | 公開元での apply・同期適用・provision・状態表示の拒否、同期用ストアでの公開拒否、停止によるロック待ちの放棄、`write.lock` を再作成しないこと |
 | `publisher_trust::windows_store::tests::publication_source_proves_separation_by_handle_identity` | 同一パス・大文字小文字違い・祖先・存在しない artifact・symlink・8.3 名（ボリュームが短い名前を持つ場合）の拒否と、分離した保護ストアでの成功 |
+| `publisher_trust::windows_store::tests::publication_source_is_separate_from_the_installer_area` | ProgramData の代わりの使い捨て保護ディレクトリ（試験専用、実行時の上書きはない）で、installer 領域 `Kanade\deploy` の内側の配送先、installer 領域を含む配送先、内側の配送先の別名（大文字小文字違い、8.3 名）を、名前の検査を経ないハンドル実体の検査単独でも、公開元全体でも拒否し、何も書かないこと。兄弟の配送先では成功すること |
 | `publisher_trust_agent::windows::backend_mirror_reaches_the_agent_durably_within_120_seconds` | 実 `publisher-trust-init`、実 Backend、実 Agent、実 CLI。CLI 適用の完了から 120 秒以内に Agent が `durable_advanced` を記録し、Agent の保護ストアを開き直して sequence と digest が Backend ストアと一致すること。Agent を止めて次の sequence を適用し、Backend の確認後に Backend を止めて Agent を再起動すると、再起動から 120 秒以内に同様に耐久確定すること |
 | `publisher_trust_agent::windows::backend_scm_stop_when_idle_is_prompt_with_and_without_the_opt_in` | LocalSystem の一時サービスとして Backend を起動し、ミラーの有効・無効それぞれで実 SCM 停止が 30 秒未満、終了コード 0、ストア不変。無効時はミラーのログが一行も出ないこと |
 | `publisher_trust_agent::windows::backend_scm_stop_during_a_checkpoint_keeps_one_complete_record` | 期限到達のチェックポイントの置換を削除共有なしの読み手で妨げ、staging を確認してから実 SCM 停止し、その置換が停止で中断されたこと（`stage="commit"` の行）を確認する。30 秒未満で停止し、staging を残さず旧レコードが検証でき、`current` が変わらないこと。再起動後は期限到達を記録し、期限切れの state を公開しないこと |
 
-**観測**: これらの昇格試験は、この変更の作成環境（非昇格、PATH の `nats-server` が 2.15.0）では
-実行していない。作成環境で実行したのは昇格不要の 2 ケース（`disabled_mirror_starts_nothing_and_touches_no_store`、
-非昇格の分岐を通る `init_refuses_without_elevation_before_any_io`）と、昇格試験のコンパイルだけである。
-Windows Integration での合格は、この節を更新して記録するまで主張しない。
+保存境界の harness も、Backend ミラーと Agent の harness と同じく必須ケース
+（`WINDOWS_STORE_TRUST_CASES`）を名前で照合する。`--ignored` で実行するため、`#[ignore]` が
+外れたケースも選ばれずに名前の照合で失敗する。
+
+**観測（CI）**: [Windows Integration](https://github.com/kanadehq/kanade/actions/runs/52933370632/job/163881400347)
+（`06515f00` と当時の main のマージ、固定版 NATS 2.14.3）で `magi-e2e.py --windows-publisher-trust`
+の四 harness がすべて 0 ignored で合格した。
+
+| harness | 合格件数 | 所要時間 |
+| --- | ---: | ---: |
+| 保存境界（上表の `windows_store` の 13 件。installer 領域の試験はこの実行の後に追加したため含まない） | 13 | 7.36 秒 |
+| 管理 CLI | 2 | 4.07 秒 |
+| Backend ミラー（上表の `publisher_trust_mirror::windows::` 11 件） | 11 | 9.23 秒 |
+| Agent（上表の Backend の 3 件、既存の Agent 試験 4 件、非昇格の 1 件） | 8 | 404.91 秒 |
+
+この実行で観測できたのは、各ケースが断言を満たして合格したことだけである。つまり、
+CLI 適用の完了から Agent の耐久確定まで、および Agent の再起動（Backend 停止中）から耐久確定までが
+いずれも 120 秒未満、Backend の実 SCM 停止はミラーの有効・無効とも、チェックポイント中も 30 秒未満、
+Backend ミラーの flush 数は初回確認で 1、後継で 2、失効で 3、再起動後の初回確認で 1（同値の周期では
+増えない）。個々の配送時間と停止時間は、合格したテストの出力を libtest が表示しないため、
+この実行では記録されていない。以後の実行では、各試験が `KANADE_TRUST_MEASUREMENTS` に測定値
+（配送時間、SCM 停止時間、Agent と Backend の `volume_flushes`）を書き、`magi-e2e.py` が
+`MEASUREMENT {...}` 行として出力する。その値は、測定値を出力する実行の結果としてここに追記する。
+この表は記録した実行のコミットの結果であり、後続コミットの合格を意味しない。
+
+**debug ビルドの Backend とスタック**: 通し試験と SCM 試験が release ビルドの Backend を使うのは、
+debug ビルドが Windows の 1 MiB の主スレッドスタックを溢れさせるためで、この変更で導入したものではない。
+`main`（`60f6a98f`）でも、`nats_role_conformance.rs` の `backend_exe()` と `integration.yml` に
+`783bfcc7` 以降同じ記述があり、conformance 手順は release ビルドを使っている。作成環境（Windows、
+非昇格、ミラーは未設定）で `60f6a98f` とこの変更のそれぞれの debug ビルドを同じ最小設定で起動し、
+どちらも JetStream の bootstrap の直後に `thread 'main' has overflowed its stack` で終了することを
+確認した。既存の問題として報告するにとどめ、この変更では直さない。
 `backend_scm_stop_during_a_checkpoint_keeps_one_complete_record` は、停止がその置換を中断したことを
 ログで確認する。停止フックが処理中のコミットを止めた場合に限り、ミラーは
 `publisher trust mirror local I/O stopped`（`result="stopped" stage="commit"`、ロック待ちの放棄は

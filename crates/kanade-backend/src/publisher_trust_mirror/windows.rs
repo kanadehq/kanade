@@ -252,6 +252,21 @@ impl Drop for Fixture {
     }
 }
 
+/// Prints a measured value and, when `KANADE_TRUST_MEASUREMENTS` names a file
+/// (`magi-e2e.py --windows-publisher-trust`), appends it as one JSON line.
+fn measure(case: &str, what: &str, value: u64) {
+    let line = serde_json::json!({ "case": case, "what": what, "value": value }).to_string();
+    eprintln!("measurement {line}");
+    if let Some(path) = std::env::var_os("KANADE_TRUST_MEASUREMENTS") {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+    }
+}
+
 fn credentials() -> NatsCredentials {
     NatsCredentials::new(
         None,
@@ -704,6 +719,11 @@ async fn successor_unchanged_and_revocation_flush_only_new_records() {
         assert_eq!(nats.last_sequence().await, sequence, "unchanged rewrite");
         assert_eq!(mirror.flushes(), sequence, "one flush per new record");
     }
+    measure(
+        "successor_unchanged_and_revocation_flush_only_new_records",
+        "backend_volume_flushes_after_baseline_successor_and_revocation",
+        mirror.flushes(),
+    );
     let current = confirmed(&nats.client).await.verify(&root()).unwrap();
     assert_eq!(current.claims().revoked(), [publisher_id()]);
     mirror.stop().await;
@@ -855,6 +875,11 @@ async fn broker_disconnect_reconnect_and_backend_restart_keep_the_value() {
     let restarted = Mirror::start(&f, Clock::at(0), &nats.url);
     log.wait(1, 1, log.count(1, 1) + 4).await;
     assert_eq!(restarted.flushes(), 1, "the restart confirms exactly once");
+    measure(
+        "broker_disconnect_reconnect_and_backend_restart_keep_the_value",
+        "backend_volume_flushes_after_restart",
+        restarted.flushes(),
+    );
     restarted.stop().await;
     assert_eq!(nats.last_sequence().await, 1, "current was rewritten");
     assert_eq!(confirmed(&nats.client).await.payload(), signed(1));
