@@ -1014,17 +1014,22 @@ fn publication_source_proves_separation_by_handle_identity() {
 
     let f = Fixture::new();
     let old = f.read(1, BASE);
-    let refused = |artifact: PathBuf, case: &str| {
+    // A reparse point in the artifact path is refused by the checked walk,
+    // which reports it as a storage error naming the artifact setting.
+    let refused_as = |artifact: PathBuf, case: &str, reparse: bool| {
         let s = publication(&f.0, Some(artifact), BASE + 10);
         let result = s.publication_snapshot();
-        assert!(
-            matches!(result, Err(TrustError::Broken(_))),
-            "{case}: {result:?}"
-        );
+        let reason = match &result {
+            Err(TrustError::Broken(_)) => !reparse,
+            Err(TrustError::Storage(e)) => reparse && e.contains(ARTIFACT_TRUST_DIR_ENV),
+            _ => false,
+        };
+        assert!(reason, "{case}: {result:?}");
         assert_eq!(s.delivery_volume_flushes(), 0, "{case}");
         assert_eq!(f.read(1, BASE), old, "{case}");
         assert_eq!(names(&f.0), [ROOT_FILE, STATE_FILE, LOCK_FILE], "{case}");
     };
+    let refused = |artifact: PathBuf, case: &str| refused_as(artifact, case, false);
     refused(f.0.clone(), "same path");
     let upper = PathBuf::from(f.0.to_string_lossy().to_uppercase());
     refused(upper, "different letter case");
@@ -1032,8 +1037,13 @@ fn publication_source_proves_separation_by_handle_identity() {
     refused(f.0.with_extension("missing"), "missing artifact directory");
     let alias = f.0.with_extension("alias");
     std::os::windows::fs::symlink_dir(&f.0, &alias).unwrap();
-    refused(alias.clone(), "directory symbolic link");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        refused_as(alias.clone(), "directory symbolic link", true)
+    }));
     std::fs::remove_dir(&alias).unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
     // An 8.3 alias names the same directory without any reparse point; only
     // the handle identity can tell. Volumes without short names skip it.
     let wide = wide_z(f.0.as_os_str());

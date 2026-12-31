@@ -26,6 +26,25 @@ pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(25);
 #[cfg(windows)]
 pub(crate) const MIRROR_DRAIN_BUDGET: Duration = Duration::from_secs(3);
 
+/// Set when the mirror's blocking I/O outlived [`MIRROR_DRAIN_BUDGET`]. The
+/// runtime owner must then shut down without waiting for blocking tasks:
+/// a normal runtime drop would wait for that I/O without any bound.
+#[cfg(windows)]
+static MIRROR_IO_ABANDONED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Drop `runtime` after [`BackendResources::close`]. Unchanged (a normal
+/// drop) unless the mirror's I/O was abandoned at its drain budget; then the
+/// blocking task is left to process exit instead of being waited for.
+#[cfg(windows)]
+pub(crate) fn drop_runtime(runtime: tokio::runtime::Runtime) {
+    if MIRROR_IO_ABANDONED.load(std::sync::atomic::Ordering::SeqCst) {
+        runtime.shutdown_background();
+    } else {
+        drop(runtime);
+    }
+}
+
 /// Shared writable connection settings, including retention on every connection.
 pub(crate) fn sqlite_options(path: &str) -> Result<SqliteConnectOptions> {
     Ok(SqliteConnectOptions::from_str(&format!("sqlite://{path}"))
@@ -121,10 +140,13 @@ async fn drain_publisher_trust_mirror(task: Option<JoinHandle<()>>) {
         Ok(Err(error)) => tracing::error!(%error, "publisher trust mirror task failed"),
         // The blocking task keeps running; a rename it already performed
         // is confirmed by the next start, not by this stop.
-        Err(_) => tracing::warn!(
-            "publisher trust mirror local I/O did not finish within its stop budget; \
-             outcome not confirmed"
-        ),
+        Err(_) => {
+            MIRROR_IO_ABANDONED.store(true, std::sync::atomic::Ordering::SeqCst);
+            tracing::warn!(
+                "publisher trust mirror local I/O did not finish within its stop budget; \
+                 outcome not confirmed"
+            );
+        }
     }
 }
 

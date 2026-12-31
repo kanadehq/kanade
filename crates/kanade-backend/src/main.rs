@@ -316,7 +316,10 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("build tokio runtime")?;
-    runtime.block_on(run_backend(shutdown::console_signal()))
+    let result = runtime.block_on(run_backend(shutdown::console_signal()));
+    #[cfg(windows)]
+    shutdown::drop_runtime(runtime);
+    result
 }
 
 /// `resolve-db-path` subcommand: load the config exactly as the running

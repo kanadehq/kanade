@@ -233,8 +233,11 @@ backoff は Unix と同一の実装（`publisher_trust_mirror`）で、broker gr
   （`CLOSE_TIMEOUT`）の内側で並行に待つため、SCM の待機ヒント（25 + 3 秒）と
   `scripts/deploy/backend.ps1` の 30 秒の待機に収まり、定数は変えない。3 秒を超えた
   flush はバックグラウンドで続き、その結果は次回起動時に再確認する（停止の成功として
-  扱わない）。Stopped の報告後、取り消せない `FlushFileBuffers` が戻るまでプロセスが
-  残り得る。
+  扱わない）。この場合に限り、Stopped の報告後に Tokio ランタイムを
+  `shutdown_background` で閉じ、その I/O を待たずにプロセスの終了へ進む（予算内に終わった
+  場合と opt-in なしの場合は、従来どおり通常のランタイムの破棄）。取り消せない
+  `FlushFileBuffers` の要求が OS 内で完了するまでプロセスの終了処理が残る可能性は
+  OS の挙動に依存し、試験していない。
 * **`publisher-trust-init`**: Unix と同じく、空のストリームに対する明示的な初期化だけを行う
   （既存値、削除・purge 済みの履歴は初期化条件にならない）。Windows では管理者グループが
   有効なトークン（昇格した管理者、または SYSTEM）が必要で、そうでなければ broker 接続や
