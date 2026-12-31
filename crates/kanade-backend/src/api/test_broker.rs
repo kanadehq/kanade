@@ -4,9 +4,18 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use tokio::sync::Mutex;
 
+/// Bounds the wait for the broker's first log output ("Starting
+/// nats-server" at the top of Server::Start). Before it lie process
+/// creation, image loading, Go runtime start-up, option parsing, server
+/// construction and the Windows service probe; that phase emits nothing to
+/// observe, and its duration follows host load. It exists only so a child
+/// that never gets that far cannot hang the test.
+const FIRST_OUTPUT_LIMIT: Duration = Duration::from_secs(60);
+/// Readiness budget counted from the broker's first output: JetStream
+/// setup, listening, the ports file and the client connection.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -54,23 +63,48 @@ impl TestBroker {
         let mut broker = Self { child, dir };
         let pid = broker.child.id();
         let port_suffix = format!("_{pid}.ports");
-        let ready = tokio::time::timeout(STARTUP_TIMEOUT, async {
-            tokio::select! {
-                result = async {
-                    let url = announced_url(broker.dir.path(), &port_suffix).await;
-                    let client = connect(&url).await.context("connect to the broker's announced port")?;
-                    Ok((client, url))
-                } => result,
-                result = wait_for_exit(&mut broker.child) => {
-                    bail!("broker exited before ready: {}", result.context("poll broker exit status")?)
+        let ready = async {
+            // Callers do not redirect the broker's log away from stderr, and
+            // NATS writes "Starting nats-server" at the top of Server::Start,
+            // before JetStream or any listener exists.
+            tokio::time::timeout(FIRST_OUTPUT_LIMIT, async {
+                tokio::select! {
+                    () = wait_for_output(&log_path) => Ok(()),
+                    result = wait_for_exit(&mut broker.child) => {
+                        bail!("broker exited before ready: {}", result.context("poll broker exit status")?)
+                    }
                 }
-            }
-        })
-        .await;
-        let failure = match ready {
-            Ok(Ok((client, url))) => return Ok((client, broker, url)),
-            Ok(Err(err)) => format!("{err:#}"),
-            Err(_) => "broker did not start in 5s".into(),
+            })
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "broker wrote no output in {}s",
+                    FIRST_OUTPUT_LIMIT.as_secs()
+                )
+            })??;
+            tokio::time::timeout(STARTUP_TIMEOUT, async {
+                tokio::select! {
+                    result = async {
+                        let url = announced_url(broker.dir.path(), &port_suffix).await;
+                        let client = connect(&url).await.context("connect to the broker's announced port")?;
+                        Ok((client, url))
+                    } => result,
+                    result = wait_for_exit(&mut broker.child) => {
+                        bail!("broker exited before ready: {}", result.context("poll broker exit status")?)
+                    }
+                }
+            })
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "broker did not become ready within {}s of its first output",
+                    STARTUP_TIMEOUT.as_secs()
+                )
+            })?
+        };
+        let failure = match ready.await {
+            Ok((client, url)) => return Ok((client, broker, url)),
+            Err(err) => format!("{err:#}"),
         };
         let exit = broker.stop();
         let log = fs::read_to_string(log_path)
@@ -99,6 +133,12 @@ async fn wait_for_exit(child: &mut Child) -> io::Result<ExitStatus> {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn wait_for_output(log: &Path) {
+    while !fs::metadata(log).is_ok_and(|meta| meta.len() > 0) {
         tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
