@@ -127,7 +127,12 @@ pub(crate) async fn run(
             local
                 .installer
                 .install_acquired(&trust, &inputs, signed.approval(), signed.exec(), guard)
-                .map_err(|e| e.code())
+                .map_err(|e| {
+                    // The reported reason is the code; the log keeps the
+                    // detail (which directory, and why) for the operator.
+                    tracing::warn!(code = e.code(), error = %e, "admin CLI install stopped");
+                    e.code()
+                })
         };
 
         // The daemon uses a multithreaded runtime. Hand its worker back while

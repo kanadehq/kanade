@@ -2,7 +2,9 @@
 //! recovers the admin CLI in the real production roots (`/usr/local/bin/kanade`
 //! and the platform's state and lock directories), through a disposable NATS
 //! 2.14.3 broker with the installer-rendered users configuration and test-only
-//! keys.
+//! keys. The packages carry two unmodified official CLI releases, pinned and
+//! verified by the harness (`KANADE_E2E_CLI_{OLD,NEW}_{ARCHIVE,VERSION}`); only
+//! the publisher signature over them is test-only.
 //!
 //! These tests change the host, so they refuse to run anywhere that is not a
 //! GitHub-hosted disposable runner. `scripts/ci/typed-deploy-production.py`
@@ -12,7 +14,7 @@
 //! production host, key or broker, and the Backend still publishes no typed
 //! command.
 
-use super::typed_deploy::{Package, Placement, Rig, signed_command_for};
+use super::typed_deploy::{Package, Placement, Rig, package_from, signed_command_for};
 use super::*;
 
 use kanade_shared::artifact::ArtifactSha256;
@@ -28,6 +30,8 @@ const RECEIPT: &str = "/var/lib/kanade-agent/deploy/cli/cli.receipt.json";
 #[cfg(target_os = "linux")]
 const JOURNAL: &str = "/var/lib/kanade-agent/deploy/cli/cli.journal.json";
 #[cfg(target_os = "linux")]
+const RUNTIME: &str = "/run/kanade";
+#[cfg(target_os = "linux")]
 const LOCK: &str = "/run/kanade/deploy.lock";
 #[cfg(target_os = "macos")]
 const STATE: &str = "/Library/Application Support/Kanade/deploy";
@@ -36,7 +40,45 @@ const RECEIPT: &str = "/Library/Application Support/Kanade/deploy/cli.receipt.js
 #[cfg(target_os = "macos")]
 const JOURNAL: &str = "/Library/Application Support/Kanade/deploy/cli.journal.json";
 #[cfg(target_os = "macos")]
+const RUNTIME: &str = "/var/run/kanade";
+#[cfg(target_os = "macos")]
 const LOCK: &str = "/var/run/kanade/deploy.lock";
+
+/// One pinned official CLI release, as the harness downloaded and verified it.
+struct Release {
+    pkg: Package,
+    version: String,
+}
+
+/// The older and the newer pinned release.
+fn releases() -> (Release, Release) {
+    let load = |which: &str| {
+        let var = |what: &str| {
+            let name = format!("KANADE_E2E_CLI_{which}_{what}");
+            std::env::var(&name).unwrap_or_else(|_| panic!("{name} is set by the harness"))
+        };
+        let (path, version) = (var("ARCHIVE"), var("VERSION"));
+        let archive = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        // The release shape: exactly one regular member, the bare `kanade`.
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(&archive[..]));
+        let mut binary = None;
+        for entry in tar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            assert_eq!(entry.path().unwrap().to_str(), Some("kanade"), "{path}");
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut out).unwrap();
+            assert!(binary.replace(out).is_none(), "{path}: one member only");
+        }
+        let binary = binary.unwrap_or_else(|| panic!("{path}: no kanade member"));
+        Release {
+            pkg: package_from(&version, archive, binary),
+            version,
+        }
+    };
+    let (old, new) = (load("OLD"), load("NEW"));
+    assert_ne!(old.pkg.binary, new.pkg.binary, "two different releases");
+    (old, new)
+}
 
 /// The host for one test: proven disposable, and cleaned again afterwards.
 struct Host {
@@ -102,10 +144,26 @@ impl Drop for Host {
     }
 }
 
-async fn rig() -> Rig {
-    Rig::start_in(Placement::Production)
+/// A production rig whose delivery store holds both releases; `rig.pkg` is
+/// the older one.
+async fn rig(old: Package, new: &Package) -> Rig {
+    let rig = Rig::start_with(Placement::Production, old)
         .await
-        .expect("the production rig needs nats-server")
+        .expect("the production rig needs nats-server");
+    rig.put(new).await;
+    rig
+}
+
+fn runs(version: &str) {
+    let out = std::process::Command::new(INSTALL)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "the live CLI does not run");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("kanade {version}")
+    );
 }
 
 /// Publish the command made from `tag` and wait for its terminal report.
@@ -191,13 +249,16 @@ fn terminal_phase(phase: &str) -> bool {
 #[ignore = "changes the host: run by scripts/ci/typed-deploy-production.py on a hosted runner"]
 async fn a_release_agent_installs_and_updates_the_real_cli() {
     let _host = Host::claim();
-    let rig = rig().await;
+    let (old, new) = releases();
+    let rig = rig(old.pkg, &new.pkg).await;
     let mut agent = rig.agent("[agent-production]").await;
 
     let (done, report) = deploy(&rig, &agent, &rig.pkg, "install").await;
     assert_eq!(report["status"], "installed_verified", "{report}");
     assert_eq!(done.exit_code, 0);
+    assert_eq!(report["version"], old.version.as_str());
     assert_eq!(live(), rig.pkg.binary);
+    runs(&old.version);
     let meta = std::fs::metadata(INSTALL).unwrap();
     assert_eq!((meta.uid(), meta.mode() & 0o7777), (0, 0o755));
     assert_eq!(receipt_binary(), sha(&rig.pkg.binary));
@@ -209,19 +270,14 @@ async fn a_release_agent_installs_and_updates_the_real_cli() {
 
     // A running old CLI keeps its inode; the update replaces the name only.
     let old_inode = meta.ino();
-    let next = rig.add_package("1.1.0").await;
-    let (done, report) = deploy(&rig, &agent, &next, "update").await;
+    let (done, report) = deploy(&rig, &agent, &new.pkg, "update").await;
     assert_eq!(report["status"], "installed_verified", "{report}");
     assert_eq!(done.exit_code, 0);
-    assert_eq!(report["version"], "1.1.0");
-    assert_eq!(live(), next.binary);
-    assert_eq!(receipt_binary(), sha(&next.binary));
+    assert_eq!(report["version"], new.version.as_str());
+    assert_eq!(live(), new.pkg.binary);
+    assert_eq!(receipt_binary(), sha(&new.pkg.binary));
     assert_ne!(std::fs::metadata(INSTALL).unwrap().ino(), old_inode);
-    let out = std::process::Command::new(INSTALL)
-        .arg("--version")
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "kanade 1.1.0");
+    runs(&new.version);
 
     agent.stop().await;
 }
@@ -233,7 +289,8 @@ async fn an_unmanaged_cli_is_refused_and_left_byte_for_byte() {
     let theirs = b"a CLI the native install script put here".to_vec();
     host.plant(&theirs);
     let before = std::fs::metadata(INSTALL).unwrap();
-    let rig = rig().await;
+    let (old, new) = releases();
+    let rig = rig(old.pkg, &new.pkg).await;
     let mut agent = rig.agent("[agent-production]").await;
 
     let (done, report) = deploy(&rig, &agent, &rig.pkg, "unmanaged").await;
@@ -264,19 +321,25 @@ async fn an_unmanaged_cli_is_refused_and_left_byte_for_byte() {
 #[ignore = "changes the host: run by scripts/ci/typed-deploy-production.py on a hosted runner"]
 async fn a_killed_agent_leaves_a_whole_pair_and_the_ledger_reports_the_real_outcome() {
     let _host = Host::claim();
-    let rig = rig().await;
+    let (old, new) = releases();
+    let rig = rig(old.pkg, &new.pkg).await;
     let mut agent = rig.agent("[agent-production]").await;
     let (_, report) = deploy(&rig, &agent, &rig.pkg, "first").await;
     assert_eq!(report["status"], "installed_verified", "{report}");
 
-    // SIGKILL the Agent the moment its journal shows a transaction, then start
-    // it again. A kill that arrives after the transaction ended proves nothing,
-    // so another update is tried (versions 1.1.0 to 1.9.0).
-    let mut previous = rig.pkg.binary.clone();
+    // SIGKILL the Agent the moment its journal shows a transaction, empty the
+    // runtime directory as a reboot would, then start it again. A kill that
+    // arrives after the transaction ended proves nothing, so another update is
+    // tried, always to the release that is not live.
+    let mut previous = (rig.pkg.binary.clone(), old.version.clone());
     for n in 1..=9 {
         let tag = format!("kill{n}");
         let exec_id = format!("typed-{tag}-exec");
-        let pkg = rig.add_package(&format!("1.{n}.0")).await;
+        let (pkg, version) = if previous.0 == rig.pkg.binary {
+            (&new.pkg, &new.version)
+        } else {
+            (&rig.pkg, &old.version)
+        };
         let (body, headers) = signed_command_for(&rig.signer, &pkg.spec, &tag);
         rig.publish(&body, &headers).await;
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -289,6 +352,8 @@ async fn a_killed_agent_leaves_a_whole_pair_and_the_ledger_reports_the_real_outc
         agent.stop().await;
 
         let caught = journal_phase(&exec_id).is_some_and(|phase| !terminal_phase(&phase));
+        // A reboot empties the runtime directory; the lock must come back.
+        let _ = std::fs::remove_dir_all(RUNTIME);
         agent = rig.spawn_agent("[agent-production-2]");
         rig.wait_enabled(&agent).await;
         let (done, report) = terminal(&rig, &agent, &tag).await;
@@ -297,24 +362,25 @@ async fn a_killed_agent_leaves_a_whole_pair_and_the_ledger_reports_the_real_outc
                 assert_eq!(live(), pkg.binary, "{report}");
                 assert_eq!(receipt_binary(), sha(&pkg.binary));
                 assert_eq!(done.exit_code, 0);
-                previous = pkg.binary.clone();
+                previous = (pkg.binary.clone(), version.clone());
             }
             // `rolled_back`: the swap had happened and was undone. `interrupted`:
             // the kill came before the install path was touched. Either way
             // the whole old pair is live.
             "rolled_back" | "interrupted" => {
-                assert_eq!(live(), previous, "{report}");
-                assert_eq!(receipt_binary(), sha(&previous));
+                assert_eq!(live(), previous.0, "{report}");
+                assert_eq!(receipt_binary(), sha(&previous.0));
                 assert_ne!(done.exit_code, 0);
             }
             other => panic!("expected a proven outcome, the ledger says {other}: {report}"),
         }
-        let out = std::process::Command::new(INSTALL)
-            .arg("--version")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "the live CLI does not run");
+        runs(&previous.1);
         if caught {
+            // Settling the interrupted transaction took the production lock
+            // again, in a runtime directory recreated with its fixed shape.
+            let run = std::fs::metadata(RUNTIME).unwrap();
+            assert!(run.is_dir() && run.uid() == 0 && run.mode() & 0o022 == 0);
+            assert_eq!(std::fs::metadata(LOCK).unwrap().mode() & 0o7777, 0o600);
             agent.stop().await;
             return;
         }

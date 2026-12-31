@@ -204,9 +204,10 @@ doctor はコマンドの発見・合成の検証であり、gate/e2e の成功�
   `native_install::fs::tests` の lock 試験、`typed_deploy_production::` の実 release Agent e2e と
   `scripts/ci/typed_deploy_production.py`）は Windows の magi gate では実行されない。
   e2e は `typed-deploy-production.yml` が GitHub-hosted の使い捨て runner
-  （Linux x86_64 / arm64、macOS arm64）で実行する。macOS 固有の分岐（`/var` link、
-  `fstatfs` の mount flag、Mach-O の e2e fixture）と実電源断・実 fleet ホストは
-  どのローカル検証でも未実施である。
+  （Linux x86_64 / arm64、macOS arm64）で、公式リリース 2 本のピンを使って実行する。
+  `native_install::txn::lock_tests`（二重 lock の順序・期限共有・timeout 時の解放）も
+  Unix 限定で、Windows の magi gate では実行されない。macOS 固有の分岐（`/var` link、
+  `fstatfs` の mount flag）と実電源断・実 fleet ホストはどのローカル検証でも未実施である。
 - editorconfig、coverage、ライセンス・notice・SBOM、docs の専用ジョブは
   引き続き CI 側の確認が必要。既存 workflow の必須検査は変更しない。
 

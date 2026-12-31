@@ -820,6 +820,7 @@ mod worker {
             return Outcome::code("revoked");
         }
         if let Err(e) = ctx.installer.check_roots() {
+            warn!(code = e.code(), error = %e, "typed deployment refused");
             return Outcome::code(e.code());
         }
         let signed =
@@ -890,7 +891,7 @@ mod worker {
             // error's own code is kept only where it already means that.
             Err(e) => {
                 let code = e.code();
-                warn!(code, "typed deployment journal not read back");
+                warn!(code, error = %e, "typed deployment journal not read back");
                 Outcome::code(if Status::of_code(code) == Status::RecoveryRequired {
                     code
                 } else {

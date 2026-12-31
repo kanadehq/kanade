@@ -43,29 +43,51 @@ pub(super) const MAX_LOCK_WAIT: Duration = Duration::from_secs(60);
 
 /// A fixed reason the installer refused a production root. Carried inside an
 /// [`io::Error`] and turned into the typed result's reason code by the
-/// transaction.
+/// transaction. `detail` names the path and what did not qualify; it goes to
+/// the Agent log, never into the reason code.
 #[derive(Debug)]
-pub(super) struct Refusal(pub &'static str);
+pub(super) struct Refusal {
+    pub code: &'static str,
+    pub detail: String,
+}
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        write!(f, "{}: {}", self.code, self.detail)
     }
 }
 
 impl std::error::Error for Refusal {}
 
-fn refuse(code: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, Refusal(code))
+fn refusal(code: &'static str, detail: impl Into<String>) -> Refusal {
+    Refusal {
+        code,
+        detail: detail.into(),
+    }
 }
 
-fn missing(code: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, Refusal(code))
+fn refuse(code: &'static str, detail: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, refusal(code, detail))
+}
+
+fn missing(code: &'static str, detail: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, refusal(code, detail))
+}
+
+/// The fixed refusal inside `e`, if it is one of ours.
+pub(super) fn refusal_of(e: &io::Error) -> Option<&Refusal> {
+    e.get_ref()?.downcast_ref::<Refusal>()
 }
 
 /// The fixed reason inside `e`, if it is one of ours.
+#[cfg(test)]
 pub(super) fn reason(e: &io::Error) -> Option<&'static str> {
-    e.get_ref()?.downcast_ref::<Refusal>().map(|r| r.0)
+    refusal_of(e).map(|r| r.code)
+}
+
+/// `name` appended to the display path `parent`.
+fn join(parent: &str, name: &str) -> String {
+    format!("{}/{name}", parent.trim_end_matches('/'))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,11 +237,18 @@ impl Layout {
     }
 
     /// The process must be the principal that owns everything it creates.
-    pub(super) fn require_privilege(&self) -> Result<(), &'static str> {
-        if Owner::current().uid == self.owner.uid {
+    pub(super) fn require_privilege(&self) -> Result<(), Refusal> {
+        let uid = Owner::current().uid;
+        if uid == self.owner.uid {
             Ok(())
         } else {
-            Err("root_required")
+            Err(refusal(
+                "root_required",
+                format!(
+                    "running as uid {uid}, the production roots need uid {}",
+                    self.owner.uid
+                ),
+            ))
         }
     }
 
@@ -236,17 +265,19 @@ impl Layout {
     /// anything that already exists.
     pub(super) fn open(&self, which: Which, create: bool) -> io::Result<Dir> {
         let unsafe_code = which.unsafe_code();
+        let mut path = String::from("/");
         let mut cur = match &self.base {
             None => {
-                let root = Dir::open_root().map_err(|_| refuse(unsafe_code))?;
-                self.require(&root, Role::Admin, unsafe_code)?;
+                let root =
+                    Dir::open_root().map_err(|e| refuse(unsafe_code, format!("open /: {e}")))?;
+                self.require(&root, Role::Admin, unsafe_code, &path)?;
                 root
             }
-            Some(base) => {
-                Dir::open_absolute(base, None, self.owner).map_err(|_| refuse(unsafe_code))?
-            }
+            Some(base) => Dir::open_absolute(base, None, self.owner)
+                .map_err(|e| refuse(unsafe_code, format!("open {}: {e}", base.display())))?,
         };
         for step in self.steps(which) {
+            path = join(&path, step.name);
             cur = match step.role {
                 Role::MacVar => self.mac_var(&cur, unsafe_code, which.missing_code())?,
                 role => self.enter(
@@ -259,15 +290,24 @@ impl Layout {
                         0o755
                     }),
                     which,
+                    &path,
                 )?,
             };
         }
-        let mount = cur.mount_flags().map_err(|_| refuse(unsafe_code))?;
+        let mount = cur
+            .mount_flags()
+            .map_err(|e| refuse(unsafe_code, format!("{path}: mount options: {e}")))?;
         if mount.read_only {
-            return Err(refuse("read_only_filesystem"));
+            return Err(refuse(
+                "read_only_filesystem",
+                format!("{path} is on a read-only mount"),
+            ));
         }
         if which == Which::Install && mount.no_exec {
-            return Err(refuse("noexec_filesystem"));
+            return Err(refuse(
+                "noexec_filesystem",
+                format!("{path} is on a noexec mount"),
+            ));
         }
         Ok(cur)
     }
@@ -275,15 +315,23 @@ impl Layout {
     /// `held` is still what the path names now: nothing was swapped, mounted
     /// over or relinked since it was opened.
     pub(super) fn confirm(&self, which: Which, held: &Dir) -> io::Result<()> {
+        let code = which.unsafe_code();
         let now = self.open(which, false)?;
         let (a, b) = (
-            held.stat_self().map_err(|_| refuse(which.unsafe_code()))?,
-            now.stat_self().map_err(|_| refuse(which.unsafe_code()))?,
+            held.stat_self()
+                .map_err(|e| refuse(code, format!("{which:?} directory in use: {e}")))?,
+            now.stat_self()
+                .map_err(|e| refuse(code, format!("{which:?} directory now: {e}")))?,
         );
         if a.same_file(&b) {
             Ok(())
         } else {
-            Err(refuse(which.unsafe_code()))
+            Err(refuse(
+                code,
+                format!(
+                    "the {which:?} directory was replaced, moved or mounted over since it was opened"
+                ),
+            ))
         }
     }
 
@@ -294,24 +342,33 @@ impl Layout {
         role: Role,
         create_mode: Option<u32>,
         which: Which,
+        path: &str,
     ) -> io::Result<Dir> {
         let next = cur
             .open_dir(name, create_mode, self.owner)
             .map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound => missing(which.missing_code()),
-                _ => refuse(which.unsafe_code()),
+                io::ErrorKind::NotFound => missing(which.missing_code(), format!("{path}: {e}")),
+                _ => refuse(which.unsafe_code(), format!("{path}: {e}")),
             })?;
-        self.require(&next, role, which.unsafe_code())?;
+        self.require(&next, role, which.unsafe_code(), path)?;
         Ok(next)
     }
 
-    fn require(&self, dir: &Dir, role: Role, code: &'static str) -> io::Result<()> {
+    fn require(&self, dir: &Dir, role: Role, code: &'static str, path: &str) -> io::Result<()> {
         // `stat_self` also refuses an extended ACL.
-        let st = dir.stat_self().map_err(|_| refuse(code))?;
+        let st = dir
+            .stat_self()
+            .map_err(|e| refuse(code, format!("{path}: {e}")))?;
         if self.qualifies(&st, role) {
             Ok(())
         } else {
-            Err(refuse(code))
+            Err(refuse(
+                code,
+                format!(
+                    "{path}: {:?} uid {} gid {} mode {:o} does not qualify as {role:?} (owner uid {})",
+                    st.kind, st.uid, st.gid, st.mode, self.owner.uid
+                ),
+            ))
         }
     }
 
@@ -331,31 +388,43 @@ impl Layout {
     /// anything else that is a link is refused. Returns `/private/var` (or
     /// `/var` itself when it is a real directory).
     fn mac_var(&self, cur: &Dir, code: &'static str, absent: &'static str) -> io::Result<Dir> {
-        let which_codes = |e: io::Error| match e.kind() {
-            io::ErrorKind::NotFound => missing(absent),
-            _ => refuse(code),
+        let which_codes = |path: &'static str| {
+            move |e: io::Error| match e.kind() {
+                io::ErrorKind::NotFound => missing(absent, format!("{path}: {e}")),
+                _ => refuse(code, format!("{path}: {e}")),
+            }
         };
-        match cur.stat("var").map_err(which_codes)? {
-            None => Err(missing(absent)),
+        match cur.stat("var").map_err(which_codes("/var"))? {
+            None => Err(missing(absent, "/var does not exist")),
             Some(st) if st.kind == Kind::Symlink => {
-                if st.uid != self.owner.uid
-                    || cur.read_link("var").map_err(|_| refuse(code))? != b"private/var"
-                {
-                    return Err(refuse(code));
+                let target = cur
+                    .read_link("var")
+                    .map_err(|e| refuse(code, format!("/var: {e}")))?;
+                if st.uid != self.owner.uid || target != b"private/var" {
+                    return Err(refuse(
+                        code,
+                        format!(
+                            "/var is a link owned by uid {} to {:?}, not the standard root-owned link to private/var",
+                            st.uid,
+                            String::from_utf8_lossy(&target)
+                        ),
+                    ));
                 }
                 let private = cur
                     .open_dir("private", None, self.owner)
-                    .map_err(which_codes)?;
-                self.require(&private, Role::Admin, code)?;
+                    .map_err(which_codes("/private"))?;
+                self.require(&private, Role::Admin, code, "/private")?;
                 let var = private
                     .open_dir("var", None, self.owner)
-                    .map_err(which_codes)?;
-                self.require(&var, Role::Admin, code)?;
+                    .map_err(which_codes("/private/var"))?;
+                self.require(&var, Role::Admin, code, "/private/var")?;
                 Ok(var)
             }
             Some(_) => {
-                let var = cur.open_dir("var", None, self.owner).map_err(which_codes)?;
-                self.require(&var, Role::Admin, code)?;
+                let var = cur
+                    .open_dir("var", None, self.owner)
+                    .map_err(which_codes("/var"))?;
+                self.require(&var, Role::Admin, code, "/var")?;
                 Ok(var)
             }
         }

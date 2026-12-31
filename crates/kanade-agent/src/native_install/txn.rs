@@ -523,7 +523,7 @@ impl Installer {
 
     fn validate_roots(&self) -> R<()> {
         if let Policy::Production(layout) = &self.policy {
-            return layout.require_privilege().map_err(InstallError::Refused);
+            return layout.require_privilege().map_err(InstallError::from);
         }
         if [&self.roots.install_dir, &self.roots.deploy_dir]
             .into_iter()
@@ -587,41 +587,22 @@ impl Installer {
             .map_err(|e| self.refine(e, "unsafe_state_dir"))?;
         let deadline = std::time::Instant::now() + self.lock_wait.min(production::MAX_LOCK_WAIT);
         let runtime = match &self.policy {
-            Policy::Production(layout) => {
-                let dir = layout
+            Policy::Production(layout) => Some(
+                layout
                     .open(Which::Lock, true)
-                    .map_err(|e| dir_error("lock directory", e))?;
-                Some(
-                    FileLock::acquire_until(&dir, production::LOCK_NAME, owner, deadline)
-                        .map_err(|e| {
-                            self.refine(
-                                InstallError::UnsafeRoot(format!("lock file: {e}")),
-                                "unsafe_lock_dir",
-                            )
-                        })?
-                        .ok_or(InstallError::LockTimeout)?,
-                )
-            }
+                    .map_err(|e| dir_error("lock directory", e))?,
+            ),
             Policy::Offline => None,
         };
-        let legacy = FileLock::acquire_until(deploy, LOCK_NAME, owner, deadline)
-            .map_err(|e| {
-                self.refine(
-                    InstallError::UnsafeRoot(format!("lock file: {e}")),
-                    "unsafe_state_dir",
-                )
-            })?
-            .ok_or(InstallError::LockTimeout)?;
-        Ok(Locks {
-            _legacy: legacy,
-            _runtime: runtime,
-        })
+        take_locks(runtime.as_ref(), deploy, owner, deadline)
     }
 
     /// In production an unsafe-root refusal carries its fixed reason.
     fn refine(&self, e: InstallError, code: &'static str) -> InstallError {
         match (&self.policy, e) {
-            (Policy::Production(_), InstallError::UnsafeRoot(_)) => InstallError::Refused(code),
+            (Policy::Production(_), InstallError::UnsafeRoot(detail)) => {
+                InstallError::Refused { code, detail }
+            }
             (_, e) => e,
         }
     }
@@ -655,6 +636,7 @@ impl Installer {
             .open_dir(STAGING_DIR, create.then_some(0o700), owner)
             .map_err(|e| InstallError::UnsafeRoot(format!("staging directory: {e}")))
             .and_then(|d| require_private_dir(&d, owner, "staging directory").map(|()| d))
+            .and_then(|d| require_same_filesystem(&install, &d).map(|()| d))
             .map_err(|e| self.refine(e, "unsafe_staging_dir"))?;
         let backup = deploy
             .open_dir(BACKUP_DIR, create.then_some(0o700), owner)
@@ -1833,10 +1815,74 @@ fn install_dir_error(e: std::io::Error) -> InstallError {
 /// A directory could not be opened: a fixed production reason when it has
 /// one, the generic unsafe-root refusal otherwise.
 fn dir_error(what: &str, e: std::io::Error) -> InstallError {
-    match production::reason(&e) {
-        Some(reason) => InstallError::Refused(reason),
+    match production::refusal_of(&e) {
+        Some(r) => InstallError::Refused {
+            code: r.code,
+            detail: format!("{what}: {}", r.detail),
+        },
         None => InstallError::UnsafeRoot(format!("{what}: {e}")),
     }
+}
+
+impl From<production::Refusal> for InstallError {
+    fn from(r: production::Refusal) -> Self {
+        InstallError::Refused {
+            code: r.code,
+            detail: r.detail,
+        }
+    }
+}
+
+/// The swap is a rename inside the install directory's filesystem: staging
+/// must be on that filesystem, not on a mount placed over it.
+fn require_same_filesystem(install: &Dir, staging: &Dir) -> R<()> {
+    let install = install
+        .stat_self()
+        .map_err(|e| io_err("stat install directory", e))?;
+    let staging = staging
+        .stat_self()
+        .map_err(|e| io_err("stat staging directory", e))?;
+    if install.dev == staging.dev {
+        Ok(())
+    } else {
+        Err(InstallError::UnsafeRoot(
+            "staging directory is on another filesystem than the install directory".into(),
+        ))
+    }
+}
+
+/// `deploy.lock` in `runtime` (the production lock directory, when given),
+/// then `cli.install.lock` in `deploy`, both before one `deadline`. A failure
+/// or timeout on the second releases the first: it drops with the error.
+fn take_locks(
+    runtime: Option<&Dir>,
+    deploy: &Dir,
+    owner: Owner,
+    deadline: std::time::Instant,
+) -> R<Locks> {
+    let in_production = runtime.is_some();
+    let lock_error = |e: std::io::Error, code: &'static str| {
+        let detail = format!("lock file: {e}");
+        if in_production {
+            InstallError::Refused { code, detail }
+        } else {
+            InstallError::UnsafeRoot(detail)
+        }
+    };
+    let runtime = runtime
+        .map(|dir| {
+            FileLock::acquire_until(dir, production::LOCK_NAME, owner, deadline)
+                .map_err(|e| lock_error(e, "unsafe_lock_dir"))?
+                .ok_or(InstallError::LockTimeout)
+        })
+        .transpose()?;
+    let legacy = FileLock::acquire_until(deploy, LOCK_NAME, owner, deadline)
+        .map_err(|e| lock_error(e, "unsafe_state_dir"))?
+        .ok_or(InstallError::LockTimeout)?;
+    Ok(Locks {
+        _legacy: legacy,
+        _runtime: runtime,
+    })
 }
 
 fn require_private_dir(d: &Dir, owner: Owner, what: &str) -> R<()> {
@@ -1867,5 +1913,131 @@ fn check_adoption_flag(pkg: &VerifiedPackage, approval: &Approval) -> R<()> {
                 .into(),
         )),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// A runtime lock directory and a state directory, both private.
+    fn dirs() -> (tempfile::TempDir, Dir, Dir) {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().canonicalize().unwrap();
+        let open = |name: &str| {
+            let path = base.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Dir::open_absolute(&path, None, Owner::current()).unwrap()
+        };
+        let (run, deploy) = (open("run"), open("deploy"));
+        (t, run, deploy)
+    }
+
+    fn free(dir: &Dir, name: &str) -> bool {
+        FileLock::acquire(dir, name, Owner::current(), Duration::ZERO)
+            .unwrap()
+            .is_some()
+    }
+
+    fn hold(dir: &Dir, name: &str) -> FileLock {
+        FileLock::acquire(dir, name, Owner::current(), Duration::ZERO)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn both_locks_are_held_together_and_released_together() {
+        let (_t, run, deploy) = dirs();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let held = take_locks(Some(&run), &deploy, Owner::current(), deadline).unwrap();
+        assert!(!free(&run, production::LOCK_NAME));
+        assert!(!free(&deploy, LOCK_NAME));
+        drop(held);
+        assert!(free(&run, production::LOCK_NAME));
+        assert!(free(&deploy, LOCK_NAME));
+    }
+
+    /// An older installer that only knows `cli.install.lock` holds it: the
+    /// wait for it shares the one deadline with the runtime lock, and the
+    /// runtime lock taken first is given back with the timeout.
+    #[test]
+    fn a_timeout_on_the_inner_lock_releases_the_outer_one_within_the_shared_bound() {
+        let (_t, run, deploy) = dirs();
+        let older = hold(&deploy, LOCK_NAME);
+        let started = Instant::now();
+        let err = take_locks(
+            Some(&run),
+            &deploy,
+            Owner::current(),
+            started + Duration::from_millis(300),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err, InstallError::LockTimeout);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "the two waits share one deadline"
+        );
+        assert!(
+            free(&run, production::LOCK_NAME),
+            "the outer lock is released with the timeout"
+        );
+        drop(older);
+    }
+
+    /// The runtime lock comes first: while another installer holds it, the
+    /// state lock is never taken, so the two locks can never be held in the
+    /// opposite order by two installers.
+    #[test]
+    fn the_outer_lock_is_taken_first() {
+        let (_t, run, deploy) = dirs();
+        let other = hold(&run, production::LOCK_NAME);
+        let err = take_locks(
+            Some(&run),
+            &deploy,
+            Owner::current(),
+            Instant::now() + Duration::from_millis(100),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err, InstallError::LockTimeout);
+        assert!(free(&deploy, LOCK_NAME), "the inner lock was never taken");
+        // Offline installers take only the state lock.
+        let offline = take_locks(
+            None,
+            &deploy,
+            Owner::current(),
+            Instant::now() + Duration::from_millis(100),
+        );
+        assert!(offline.is_ok());
+        drop(other);
+    }
+
+    #[test]
+    fn a_planted_runtime_lock_link_is_refused_with_its_fixed_reason() {
+        let (t, run, deploy) = dirs();
+        std::os::unix::fs::symlink(
+            "/etc/passwd",
+            t.path()
+                .canonicalize()
+                .unwrap()
+                .join("run")
+                .join(production::LOCK_NAME),
+        )
+        .unwrap();
+        let err = take_locks(
+            Some(&run),
+            &deploy,
+            Owner::current(),
+            Instant::now() + Duration::from_millis(100),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.code(), "unsafe_lock_dir", "{err:?}");
+        assert!(free(&deploy, LOCK_NAME));
     }
 }

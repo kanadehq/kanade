@@ -1906,10 +1906,10 @@ mod production_policy {
         )
         .unwrap();
         let pkg = build(&fx, TARGETS[0], "1.0.0").build();
-        assert_eq!(
-            run(&fx, &installer, &pkg).unwrap_err(),
-            InstallError::Refused("unsafe_install_dir")
-        );
+        let err = run(&fx, &installer, &pkg).unwrap_err();
+        assert_eq!(err.code(), "unsafe_install_dir", "{err}");
+        // The detail names the directory and why, for the Agent log.
+        assert!(err.to_string().contains("mode 775"), "{err}");
         assert_eq!(mode(&fx.roots.install_dir), 0o775);
         assert_eq!(fx.exe(), None);
         assert!(fx.probe.calls().is_empty());

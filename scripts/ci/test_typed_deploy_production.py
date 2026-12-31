@@ -1,6 +1,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -63,6 +64,55 @@ class Counts(unittest.TestCase):
 
     def test_a_required_test_that_did_not_pass_fails(self):
         self.assertIn("required tests", harness.verify_output(output((2, 2, 0), ok=harness.REQUIRED[:2])))
+
+
+class Releases(unittest.TestCase):
+    def test_two_distinct_pinned_releases_per_supported_host(self):
+        for key, machine in [("linux", "x86_64"), ("linux", "aarch64"), ("darwin", "arm64")]:
+            older, newer = harness.load_pins(key, machine)
+            self.assertNotEqual(older.version, newer.version)
+            self.assertTrue(older.asset_name.endswith(".tar.gz"))
+
+    def test_an_unpinned_linux_architecture_is_refused(self):
+        with self.assertRaises(ValueError):
+            harness.load_pins("linux", "riscv64")
+
+    def test_an_archive_that_differs_from_its_pin_is_refused(self):
+        import tempfile
+
+        pin = harness.load_pins("linux", "x86_64")[0]
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "archive.tar.gz"
+            fake.write_bytes(b"not the release")
+            with mock.patch.object(harness, "verify_release_api_metadata"):
+                with self.assertRaisesRegex(ValueError, "differs from its pin"):
+                    harness.fetch_releases([pin], d, fetch=lambda tag: {},
+                                           download=lambda *_: fake)
+
+
+class InstallDirs(unittest.TestCase):
+    @staticmethod
+    def stat(uid, mode):
+        return mock.Mock(st_uid=uid, st_gid=80, st_mode=0o040000 | mode)
+
+    def test_a_runner_owned_directory_is_made_root_owned_and_recorded(self):
+        stats = {"/usr/local": self.stat(0, 0o755), "/usr/local/bin": self.stat(501, 0o775)}
+        chown, chmod = mock.Mock(), mock.Mock()
+        notes = harness.prepare_install_dirs(None, lstat=stats.__getitem__, chown=chown, chmod=chmod)
+        chown.assert_called_once_with("/usr/local/bin", 0, -1)
+        chmod.assert_called_once_with("/usr/local/bin", 0o755)
+        self.assertIn("uid=501", notes[1])
+        self.assertIn("disposable runner preparation", notes[1])
+        self.assertNotIn("->", notes[0])
+
+    def test_an_absent_directory_is_recorded_and_not_created(self):
+        def lstat(path):
+            raise FileNotFoundError(path)
+
+        chown = mock.Mock()
+        notes = harness.prepare_install_dirs(None, lstat=lstat, chown=chown, chmod=chown)
+        self.assertEqual(notes, ["/usr/local: absent", "/usr/local/bin: absent"])
+        chown.assert_not_called()
 
 
 if __name__ == "__main__":

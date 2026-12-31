@@ -339,6 +339,11 @@ adopt は従来どおり明示的で plan に束縛される。Agent・Backend�
 
 - 結果は ledger を通して `installed_verified`（`installed` / `updated`）、`rolled_back`、
   `recovery_required`、`refused` などで報告される。理由 code は結果 JSON の `code`。
+  本番配置先を拒否した場合（`unsafe_install_dir`、`read_only_filesystem` など）は、
+  どのディレクトリが何の理由（所有者・mode・link・mount）で条件を満たさなかったかを
+  Agent のログ（`admin CLI install stopped` / `typed deployment refused`）に残す。
+- staging（`/usr/local/bin/.kanade-deploy-staging`）が `/usr/local/bin` と別の
+  filesystem にある場合（上に mount された場合など）は、swap の前に拒否する。
 - 確認: `<状態>/cli.receipt.json`（現在の対）、`<状態>/cli.journal.json`（`body.phase` と
   `body.exec_id`）、`<状態>/backup/`、`/usr/local/bin/.kanade-deploy-staging/`。
   CLI と receipt の `binary_sha256` が一致すれば完全な対である。
@@ -355,7 +360,14 @@ adopt は従来どおり明示的で plan に束縛される。Agent・Backend�
 実電源断、実 fleet ホスト、実 broker と実 key、macOS の実機（hosted runner 以外）、
 Windows の magi gate 上の Unix 限定試験は未検証。実 release Agent の e2e は
 GitHub-hosted の使い捨て runner（Linux x86_64 / arm64、macOS arm64）だけで走る
-（`.github/workflows/typed-deploy-production.yml`）。
+（`.github/workflows/typed-deploy-production.yml`）。配置する CLI は offline 受入と
+同じ公式リリース 2 本のピン（`linux_cli_acceptance_lifecycle_pins.json`、
+`macos_cli_acceptance_pins.json`）で、release API とピンの size・SHA-256 を照合してから
+使う（macOS 段でも C コンパイラは不要）。SIGKILL 後は runtime ディレクトリを消して
+再起動を模し、lock ディレクトリの再作成を確認する。runner の `/usr/local` と
+`/usr/local/bin` が root 所有でない、または group/other 書込み可能な場合は、管理された
+ホストと同じ形に揃えてから実行し、その前後を証跡（`install-dirs.txt`、upload artifact）
+に記録する。再起動は runtime ディレクトリの削除で模しただけで、実機の再起動は未検証。
 
 ## 検証
 
@@ -369,7 +381,7 @@ GitHub-hosted の使い捨て runner（Linux x86_64 / arm64、macOS arm64）だ�
 | typed コマンドの受信・ledger・crash 復旧（Linux / macOS） | `cargo test -p kanade-agent --bin kanade-agent -- typed_deploy` |
 | 実 Agent プロセスによる署名済みコマンドの受信からインストールまで、および broker 停止中に終端結果を保留したまま Agent を再起動しても、再接続後に Accepted と終端結果が RESULTS に 1 件ずつだけ届くこと（Linux、debug build と一時 root） | `cargo test -p kanade-agent --test nats_role_conformance -- typed_deploy:: --ignored` |
 | 実 release Agent（root）による本番 root への install・update・非管理ファイルの拒否・SIGKILL 後の復旧（使い捨て hosted runner のみ） | `.github/workflows/typed-deploy-production.yml`（`scripts/ci/typed_deploy_production.py`） |
-| 本番 root の検証・lock・fault 注入（一時 layout） | `cargo test -p kanade-agent --bin kanade-agent -- native_install::production native_install::tests::linux::production_policy native_install::fs::tests` |
+| 本番 root の検証・lock・fault 注入（一時 layout） | `cargo test -p kanade-agent --bin kanade-agent -- native_install::production native_install::tests::linux::production_policy native_install::fs::tests native_install::txn::lock_tests` |
 | broker 権限 | `cargo test -p kanade-agent --test nats_role_conformance deployment_artifact_acl_is_an_exact_one_grant_opt_in -- --ignored` |
 | 配備スクリプト（publisher trust との独立性を両方向で含む） | `bash deploy/test-nats-auth-mode.sh`、`pwsh scripts/deploy/nats-users.Tests.ps1` |
 

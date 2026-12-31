@@ -14,6 +14,18 @@ The test binary and the release Agent are built beforehand by the workflow
 root. A run where nothing matched, a test stayed ignored, or a required test
 did not pass fails.
 
+The CLI the Agent installs is real: the two official releases pinned for the
+offline acceptance (`linux_cli_acceptance_lifecycle_pins.json`,
+`macos_cli_acceptance_pins.json`), checked against the GitHub release API and
+their pinned size and SHA-256 before the tests see them. Nothing is compiled
+for the run, so the macOS leg needs no C toolchain.
+
+The production installer never repairs `/usr/local/bin` or its parent. A
+hosted runner image may leave them owned by the runner account (Homebrew does
+that on macOS), which a managed host would not; this throwaway runner is
+prepared like a managed host first, and what that changed is written to the
+evidence directory (`--evidence-dir`), with the test output.
+
 `--cleanup` removes what a run could have left (for the workflow's final
 `always()` step); it applies the same refusal rules.
 
@@ -22,6 +34,8 @@ Exit 0 = every required test passed, 1 = a check failed, 2 = refused to run.
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -31,7 +45,19 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from cli_acceptance_release import (  # noqa: E402
+    ensure_downloaded,
+    fetch_release_api,
+    sha256_file,
+    verify_release_api_metadata,
+)
+from release_archive import read_binary  # noqa: E402
+
 NATS_SERVER_VERSION = "2.14.3"
 FILTER = "typed_deploy_production::"
 REQUIRED = (
@@ -40,7 +66,9 @@ REQUIRED = (
     "typed_deploy_production::a_killed_agent_leaves_a_whole_pair_and_the_ledger_reports_the_real_outcome",
 )
 FIXTURE = "deployment-enabled.conf"
-MACOS_CLI_VERSIONS = [f"1.{n}.0" for n in range(10)]
+# The install directory and its parent, which a managed host keeps root-owned
+# and not writable by group or others.
+INSTALL_DIRS = ("/usr/local", "/usr/local/bin")
 
 # What a run may create, by platform. Each is removed afterwards only when it
 # did not exist before the run.
@@ -144,18 +172,72 @@ def broker_version(run=subprocess.run):
     return out.stdout.strip()
 
 
-def compile_macos_clis(directory):
-    """Thin arm64 executables that print `kanade <version>`, for macOS 14."""
-    for version in MACOS_CLI_VERSIONS:
-        source = Path(directory) / f"cli-{version}.c"
-        source.write_text(
-            f'#include <stdio.h>\nint main(void) {{ puts("kanade {version}"); return 0; }}\n'
-        )
-        subprocess.run(
-            ["clang", "-arch", "arm64", "-mmacosx-version-min=14.0", "-O1",
-             "-o", str(Path(directory) / f"kanade-{version}"), str(source)],
-            check=True,
-        )
+class Pin:
+    """One pinned official CLI release asset."""
+
+    def __init__(self, tag, asset_name, url, asset_id, size, sha256, **_):
+        self.tag, self.asset_name, self.url = tag, asset_name, url
+        self.asset_id, self.size, self.sha256 = asset_id, size, sha256
+
+    @property
+    def version(self):
+        return self.tag.removeprefix("v")
+
+
+def load_pins(key, machine):
+    """The older and the newer pinned official release for this host."""
+    if key == "linux":
+        arch = {"x86_64": "x86_64", "amd64": "x86_64",
+                "aarch64": "aarch64", "arm64": "aarch64"}.get(machine)
+        if arch is None:
+            raise ValueError(f"no pinned Linux CLI release for {machine!r}")
+        entries = json.loads((HERE / "linux_cli_acceptance_lifecycle_pins.json")
+                             .read_text(encoding="utf-8"))[arch]
+    else:
+        entries = json.loads((HERE / "macos_cli_acceptance_pins.json").read_text(encoding="utf-8"))
+    pins = [Pin(**entry) for entry in entries]
+    if len(pins) != 2 or pins[0].version == pins[1].version:
+        raise ValueError("expected an older and a newer pinned release")
+    return pins
+
+
+def fetch_releases(pins, directory, fetch=fetch_release_api, download=ensure_downloaded):
+    """Each pinned archive, verified against the release API and its pin."""
+    archives = []
+    for pin in pins:
+        verify_release_api_metadata(pin, fetch(pin.tag))
+        archive = download(pin, Path(directory), True)
+        if sha256_file(archive) != (pin.size, pin.sha256):
+            raise ValueError(f"{pin.tag}: the downloaded archive differs from its pin")
+        read_binary(archive, "kanade")
+        archives.append(archive)
+    return archives
+
+
+def prepare_install_dirs(evidence, lstat=os.lstat, chown=None, chmod=os.chmod):
+    """Make the runner's install directory and its parent what a managed host
+    has: root-owned and not group/other-writable. The installer refuses
+    anything else and never repairs it. Returns, and records, what changed."""
+    chown = chown or os.chown
+    notes = []
+    for path in INSTALL_DIRS:
+        try:
+            st = lstat(path)
+        except FileNotFoundError:
+            notes.append(f"{path}: absent")
+            continue
+        mode = st.st_mode & 0o7777
+        note = f"{path}: uid={st.st_uid} gid={st.st_gid} mode={mode:o}"
+        if st.st_uid != 0 or mode & 0o022:
+            chown(path, 0, -1)
+            chmod(path, mode & ~0o022)
+            note += f" -> uid=0 mode={mode & ~0o022:o} (disposable runner preparation)"
+        notes.append(note)
+    text = "\n".join(notes) + "\n"
+    print(text, end="", flush=True)
+    if evidence is not None:
+        (Path(evidence) / "install-dirs.txt").write_text(text, encoding="utf-8")
+    return notes
 
 
 def cleanup(key, existed):
@@ -169,23 +251,34 @@ def cleanup(key, existed):
             shutil.rmtree(target, ignore_errors=True)
 
 
+def parse_args(argv):
+    parser = argparse.ArgumentParser(prog="typed_deploy_production.py")
+    parser.add_argument("--cleanup", action="store_true")
+    parser.add_argument("--evidence-dir", type=Path)
+    try:
+        return parser.parse_args(list(argv))
+    except SystemExit:
+        return None
+
+
 def main(env=None, euid=None, platform=sys.platform, argv=()):
     env = dict(os.environ if env is None else env)
     euid = os.geteuid() if euid is None else euid
-    why = refusal(env, euid, platform, os.uname().machine if hasattr(os, "uname") else None)
+    machine = os.uname().machine if hasattr(os, "uname") else None
+    why = refusal(env, euid, platform, machine)
     if why:
         print(f"ERROR: refusing to run: {why}", file=sys.stderr)
         return 2
     key = platform_key(platform)
-    if list(argv) == ["--cleanup"]:
+    args = parse_args(argv)
+    if args is None:
+        return 2
+    if args.cleanup:
         # The workflow's last step, whatever happened before it: a disposable
         # runner has none of these paths to begin with (the run refused
         # otherwise), so everything a run could have left is removed.
         cleanup(key, set())
         return 0
-    if argv:
-        print("usage: typed_deploy_production.py [--cleanup]", file=sys.stderr)
-        return 2
     dirty = clean_host(key)
     if dirty:
         print("ERROR: not a clean disposable host: " + ", ".join(dirty), file=sys.stderr)
@@ -203,14 +296,20 @@ def main(env=None, euid=None, platform=sys.platform, argv=()):
               "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES", file=sys.stderr)
         return 1
 
+    evidence = args.evidence_dir
+    if evidence is not None:
+        evidence.mkdir(parents=True, exist_ok=True)
     existed = {path for path in OWNED_PATHS[key] if os.path.lexists(path)}
     env["KANADE_E2E_DISPOSABLE_HOST"] = "github-hosted"
     env["CI"] = "true"
     scratch = tempfile.mkdtemp(prefix="kanade-typed-production.")
     try:
-        if key == "darwin":
-            compile_macos_clis(scratch)
-            env["KANADE_E2E_MACOS_CLI_DIR"] = scratch
+        pins = load_pins(key, machine)
+        archives = fetch_releases(pins, scratch)
+        for which, pin, archive in zip(("OLD", "NEW"), pins, archives):
+            env[f"KANADE_E2E_CLI_{which}_ARCHIVE"] = str(archive.resolve())
+            env[f"KANADE_E2E_CLI_{which}_VERSION"] = pin.version
+        prepare_install_dirs(evidence)
         command = ["cargo", "test", "--locked", "--release", "-p", "kanade-agent",
                    "--test", "nats_role_conformance", "--", FILTER, "--ignored",
                    "--test-threads=1"]
@@ -219,6 +318,8 @@ def main(env=None, euid=None, platform=sys.platform, argv=()):
                                 errors="replace", stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT)
         print(result.stdout, end="", flush=True)
+        if evidence is not None:
+            (evidence / "production.log").write_text(result.stdout, encoding="utf-8")
         if result.returncode:
             return max(1, result.returncode)
         problem = verify_output(result.stdout)

@@ -7,11 +7,11 @@
 //! still publishes none.
 //!
 //! The package carries a native executable whose `--version` the real
-//! installer probe executes: a static ELF built here on Linux, a thin arm64
-//! Mach-O compiled by the harness on macOS (`KANADE_E2E_MACOS_CLI_DIR`). The
-//! Agent of the tests below is a debug build, the only kind that honours the
+//! installer probe executes: a static ELF built here (Linux only). The Agent
+//! of the tests below is a debug build, the only kind that honours the
 //! disposable root and keyring overrides; `typed_deploy_production` runs the
-//! same rig against a release Agent in the fixed production roots.
+//! same rig against a release Agent in the fixed production roots, with two
+//! unmodified official CLI releases instead ([`package_from`]).
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
@@ -70,14 +70,6 @@ fn users_conf() -> String {
     );
     assert_eq!(USERS_CONF.matches(MARKER).count(), 1);
     USERS_CONF.replace(MARKER, "")
-}
-
-/// The Mach-O the harness compiled for `version`: it prints `kanade <version>`.
-#[cfg(target_os = "macos")]
-fn native_cli(version: &str) -> Vec<u8> {
-    let dir = std::env::var_os("KANADE_E2E_MACOS_CLI_DIR")
-        .expect("KANADE_E2E_MACOS_CLI_DIR names the compiled test executables");
-    std::fs::read(PathBuf::from(dir).join(format!("kanade-{version}"))).unwrap()
 }
 
 /// A static ELF that prints `kanade <version>` for any argv and exits 0.
@@ -139,6 +131,7 @@ fn native_cli(version: &str) -> Vec<u8> {
 }
 
 /// The release archive shape: one regular executable member, `kanade`.
+#[cfg(target_os = "linux")]
 fn archive(binary: &[u8]) -> Vec<u8> {
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut tar = tar::Builder::new(gz);
@@ -159,11 +152,20 @@ pub(super) struct Package {
     publisher: PublisherSigningKey,
 }
 
+#[cfg(target_os = "linux")]
 fn package() -> Package {
     package_of(VERSION)
 }
 
-pub(super) fn package_of(version: &str) -> Package {
+#[cfg(target_os = "linux")]
+fn package_of(version: &str) -> Package {
+    let binary = native_cli(version);
+    package_from(version, archive(&binary), binary)
+}
+
+/// A package of `archive` (whose single `kanade` member is `binary`) at
+/// `version`, signed by the test publisher the rig trusts.
+pub(super) fn package_from(version: &str, archive: Vec<u8>, binary: Vec<u8>) -> Package {
     let identity = ArtifactIdentity::new(
         ArtifactRole::Cli,
         version.parse().unwrap(),
@@ -173,8 +175,6 @@ pub(super) fn package_of(version: &str) -> Package {
         PackageFormat::TarGz,
     )
     .unwrap();
-    let binary = native_cli(version);
-    let archive = archive(&binary);
     let integrity = ArtifactIntegrity::of(&archive);
     let publisher = PublisherSigningKey::from_seed([7; 32]);
     let claims = ManifestClaims::new(
@@ -366,21 +366,21 @@ async fn put_package(store: &object_store::ObjectStore, pkg: &Package) {
 
 impl Rig {
     /// `None`: skipped, outside CI, for want of a `nats-server`.
+    #[cfg(target_os = "linux")]
     async fn start() -> Option<Self> {
-        Self::start_in(Placement::Disposable).await
+        Self::start_with(Placement::Disposable, package()).await
     }
 
     /// Another package in the delivery store, signed by the trusted publisher.
-    pub(super) async fn add_package(&self, version: &str) -> Package {
+    pub(super) async fn put(&self, pkg: &Package) {
         use kanade_shared::deployment_artifacts::BUCKET;
-        let pkg = package_of(version);
         let store = self.backend.js.get_object_store(BUCKET).await.unwrap();
-        put_package(&store, &pkg).await;
-        pkg
+        put_package(&store, pkg).await;
     }
 
-    /// `None`: skipped, outside CI, for want of a `nats-server`.
-    pub(super) async fn start_in(placement: Placement) -> Option<Self> {
+    /// A rig whose delivery store holds `pkg`. `None`: skipped, outside CI,
+    /// for want of a `nats-server`.
+    pub(super) async fn start_with(placement: Placement, pkg: Package) -> Option<Self> {
         use kanade_shared::deployment_artifacts::BUCKET;
 
         if !common::nats_server_in_path() {
@@ -396,7 +396,6 @@ impl Rig {
             .unwrap();
 
         // The delivery store exactly as the opt-in Backend worker lays it out.
-        let pkg = package();
         let store = backend
             .js
             .create_object_store(async_nats::jetstream::object_store::Config {

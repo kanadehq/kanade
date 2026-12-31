@@ -3,7 +3,8 @@ name: Typed deploy in the production roots
 # #1726: a real release Agent, running as root, installs, updates, refuses an
 # unmanaged file and recovers the admin CLI in the real `/usr/local/bin` of a
 # throwaway runner, through a disposable NATS 2.14.3 broker with the
-# installer-rendered users configuration and test-only keys. Nothing here is a
+# installer-rendered users configuration and test-only keys. The CLI it installs
+# is two pinned, unmodified official releases. Nothing here is a
 # production host, key or broker, and the Backend still publishes no typed
 # command. The harness refuses to run anywhere but a GitHub-hosted runner.
 #
@@ -20,6 +21,10 @@ on:
       - crates/kanade-agent/tests/nats_role_conformance/typed_deploy_*.rs
       - scripts/ci/typed_deploy_production.py
       - scripts/ci/test_typed_deploy_production.py
+      - scripts/ci/cli_acceptance_release.py
+      - scripts/ci/release_archive.py
+      - scripts/ci/linux_cli_acceptance_lifecycle_pins.json
+      - scripts/ci/macos_cli_acceptance_pins.json
       - deploy/test-nats-auth-mode.sh
   workflow_dispatch:
 
@@ -92,10 +97,21 @@ jobs:
           cargo build --locked --release -p kanade-agent
           cargo test --locked --release -p kanade-agent --test nats_role_conformance --no-run
       - name: Install, update, refuse an unmanaged file and recover, as root
+        env:
+          # Read-only release API lookups for the two pinned CLI releases.
+          GH_TOKEN: ${{ github.token }}
         run: |
           sudo -E env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
             "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
-            python3 scripts/ci/typed_deploy_production.py
+            python3 scripts/ci/typed_deploy_production.py \
+            --evidence-dir "$RUNNER_TEMP/typed-deploy-evidence"
       - name: Remove what the run left
         if: always()
         run: sudo -E env "PATH=$PATH" python3 scripts/ci/typed_deploy_production.py --cleanup
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: typed-deploy-production-${{ matrix.nats }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/typed-deploy-evidence/
+          if-no-files-found: warn
