@@ -135,18 +135,41 @@ class Cleanup(unittest.TestCase):
             self.assertEqual(self.main("--cleanup"), 0)
         cleanup.assert_not_called()
 
-    def test_cleanup_without_runner_temp_removes_nothing(self):
+    def test_cleanup_without_runner_temp_removes_nothing_and_fails(self):
         del self.env["RUNNER_TEMP"]
         with mock.patch.object(harness, "cleanup") as cleanup:
-            self.assertEqual(self.main("--cleanup"), 0)
+            self.assertEqual(self.main("--cleanup"), 1)
         cleanup.assert_not_called()
 
-    def test_cleanup_spares_what_the_claim_says_predated_the_run(self):
+    def test_an_unreadable_claim_removes_nothing_and_fails(self):
         self.claim.write_text('{"existed": ["/etc/kanade"]}', encoding="utf-8")
         with mock.patch.object(harness, "cleanup") as cleanup:
+            self.assertEqual(self.main("--cleanup"), 1)
+        cleanup.assert_not_called()
+        self.assertTrue(self.claim.exists())
+
+    def test_cleanup_after_an_interrupted_run_spares_what_predated_it(self):
+        harness.write_claim(self.claim, {"/etc/kanade"})
+        with mock.patch.object(harness, "cleanup", return_value=["/run/kanade"]) as cleanup, \
+                mock.patch.object(harness, "leftovers", return_value=[]):
             self.assertEqual(self.main("--cleanup"), 0)
         cleanup.assert_called_once_with("linux", {"/etc/kanade"})
         self.assertFalse(self.claim.exists())
+
+    def test_cleanup_after_a_finished_run_checks_again_and_fails_on_leftovers(self):
+        harness.write_claim(self.claim, set(), cleaned=True)
+        with mock.patch.object(harness, "cleanup", return_value=[]), \
+                mock.patch.object(harness, "leftovers", return_value=["/run/kanade"]):
+            self.assertEqual(self.main("--cleanup"), 1)
+        # Kept, so the evidence of what the run claimed survives the failure.
+        self.assertTrue(self.claim.exists())
+
+    def test_leftovers_are_only_what_the_run_created(self):
+        present = {"/usr/local/bin/kanade", "/etc/kanade"}
+        self.assertEqual(
+            harness.leftovers("linux", {"/etc/kanade"}, exists=present.__contains__),
+            ["/usr/local/bin/kanade"],
+        )
 
 
 if __name__ == "__main__":

@@ -128,13 +128,14 @@ impl Host {
     }
 
     /// An unmanaged executable, as the native install script or a package
-    /// manager would have left it.
-    fn plant(&mut self, bytes: &[u8]) {
+    /// manager would have left it, owned by root and group `gid`.
+    fn plant(&mut self, bytes: &[u8], gid: u32) {
         if !Path::new("/usr/local/bin").exists() {
             std::fs::create_dir_all("/usr/local/bin").unwrap();
             self.created.push(PathBuf::from("/usr/local/bin"));
         }
         std::fs::write(INSTALL, bytes).unwrap();
+        std::os::unix::fs::chown(INSTALL, Some(0), Some(gid)).unwrap();
         std::fs::set_permissions(INSTALL, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
@@ -218,6 +219,28 @@ fn live() -> Vec<u8> {
     std::fs::read(INSTALL).unwrap()
 }
 
+/// Kanade's own files and directories are root's, group included (gid 0:
+/// `wheel` on macOS, `root` on Linux), even where the directory they are
+/// made in has another group: on macOS a new file takes its directory's
+/// group, and the runner's `/usr/local/bin` (like `/Library/Application
+/// Support`) is `admin`'s. A later update, no-op or recovery must never
+/// refuse Kanade's own installation as `foreign_path`.
+fn assert_kanade_owned() {
+    let mut paths = vec![
+        PathBuf::from(INSTALL),
+        PathBuf::from(RECEIPT),
+        PathBuf::from(STATE),
+    ];
+    if let Ok(staging) = std::fs::read_dir(STAGING) {
+        paths.push(PathBuf::from(STAGING));
+        paths.extend(staging.map(|e| e.unwrap().path()));
+    }
+    for path in paths {
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (0, 0), "{}", path.display());
+    }
+}
+
 fn receipt_binary() -> String {
     let receipt: serde_json::Value =
         serde_json::from_slice(&std::fs::read(RECEIPT).unwrap()).unwrap();
@@ -268,6 +291,7 @@ async fn a_release_agent_installs_and_updates_the_real_cli() {
     runs(&old.version);
     let meta = std::fs::metadata(INSTALL).unwrap();
     assert_eq!((meta.uid(), meta.mode() & 0o7777), (0, 0o755));
+    assert_kanade_owned();
     assert_eq!(receipt_binary(), sha(&rig.pkg.binary));
     assert_eq!(
         std::fs::metadata(LOCK).unwrap().mode() & 0o7777,
@@ -285,41 +309,69 @@ async fn a_release_agent_installs_and_updates_the_real_cli() {
     assert_eq!(receipt_binary(), sha(&new.pkg.binary));
     assert_ne!(std::fs::metadata(INSTALL).unwrap().ino(), old_inode);
     runs(&new.version);
+    assert_kanade_owned();
 
     agent.stop().await;
 }
+
+/// A group no installation of Kanade's own ever has: `admin` on macOS, which
+/// a file copied into the runner's `/usr/local/bin` by root takes from the
+/// directory, and `daemon` on Linux.
+#[cfg(target_os = "macos")]
+const FOREIGN_GID: u32 = 80;
+#[cfg(target_os = "linux")]
+const FOREIGN_GID: u32 = 1;
 
 #[tokio::test]
 #[ignore = "changes the host: run by scripts/ci/typed-deploy-production.py on a hosted runner"]
 async fn an_unmanaged_cli_is_refused_and_left_byte_for_byte() {
     let mut host = Host::claim();
     let theirs = b"a CLI the native install script put here".to_vec();
-    host.plant(&theirs);
-    let before = std::fs::metadata(INSTALL).unwrap();
     let (old, new) = releases();
     let rig = rig(old.pkg, &new.pkg).await;
     let mut agent = rig.agent("[agent-production]").await;
 
-    let (done, report) = deploy(&rig, &agent, &rig.pkg, "unmanaged").await;
-    assert_eq!(report["status"], "refused", "{report}");
-    assert_eq!(report["code"], "unmanaged_existing", "{report}");
-    assert_ne!(done.exit_code, 0);
-    assert_eq!(live(), theirs);
-    let after = std::fs::metadata(INSTALL).unwrap();
-    assert_eq!(
-        (
-            before.ino(),
-            before.mode(),
-            before.mtime(),
-            before.mtime_nsec()
-        ),
-        (after.ino(), after.mode(), after.mtime(), after.mtime_nsec()),
-        "the unmanaged file was touched"
-    );
-    assert!(
-        std::fs::symlink_metadata(RECEIPT).is_err(),
-        "no receipt may exist"
-    );
+    // Owned like Kanade's own (root, group 0) but without a receipt: an
+    // unmanaged CLI. Any other group: not the installer principal's file.
+    for (gid, code, tag) in [
+        (0, "unmanaged_existing", "unmanaged"),
+        (FOREIGN_GID, "foreign_path", "unmanaged-foreign-group"),
+    ] {
+        host.plant(&theirs, gid);
+        let before = std::fs::metadata(INSTALL).unwrap();
+        let (done, report) = deploy(&rig, &agent, &rig.pkg, tag).await;
+        assert_eq!(report["status"], "refused", "{report}");
+        assert_eq!(report["code"], code, "{report}");
+        assert_ne!(done.exit_code, 0);
+        assert_eq!(live(), theirs);
+        let after = std::fs::metadata(INSTALL).unwrap();
+        assert_eq!(
+            (
+                before.ino(),
+                before.mode(),
+                before.uid(),
+                before.gid(),
+                before.mtime(),
+                before.mtime_nsec()
+            ),
+            (
+                after.ino(),
+                after.mode(),
+                after.uid(),
+                after.gid(),
+                after.mtime(),
+                after.mtime_nsec()
+            ),
+            "the unmanaged file was touched"
+        );
+        assert_eq!(after.gid(), gid);
+        assert!(
+            std::fs::symlink_metadata(RECEIPT).is_err(),
+            "no receipt may exist"
+        );
+        // Planted by this test, so removed by it before the next case.
+        std::fs::remove_file(INSTALL).unwrap();
+    }
 
     agent.stop().await;
 }
@@ -382,6 +434,7 @@ async fn a_killed_agent_leaves_a_whole_pair_and_the_ledger_reports_the_real_outc
             other => panic!("expected a proven outcome, the ledger says {other}: {report}"),
         }
         runs(&previous.1);
+        assert_kanade_owned();
         if caught {
             // Settling the interrupted transaction took the production lock
             // again, in a runtime directory recreated with its fixed shape.

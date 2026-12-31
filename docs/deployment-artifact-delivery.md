@@ -319,7 +319,7 @@ host を直す。
 | `unsafe_lock_dir` | `/run/kanade`（macOS は `/var/run/kanade`）が root 所有でない・他者書込み可・symlink |
 | `unsafe_staging_dir` / `unsafe_backup_dir` | `/usr/local/bin/.kanade-deploy-staging` または `backup` が 0700 root でない。中身を確認してから整える |
 | `read_only_filesystem` / `noexec_filesystem` | 配置先・状態・lock が read-only、または `/usr/local/bin` が noexec の mount |
-| `unmanaged_existing` / `foreign_path` | receipt のない `/usr/local/bin/kanade`、または symlink・他者所有・多重リンク |
+| `unmanaged_existing` / `foreign_path` | receipt のない `/usr/local/bin/kanade`、または symlink・他者所有（group を含む）・多重リンク |
 | `lock_timeout` | 他の installer が lock を持っている（最大 60 秒待って延期）。何も変えず journal を保持する。既知の制限として、Agent が SIGKILL された瞬間に exec 前だった子 process は、exec か終了まで lock の複製を持つ。特権者がその子を停止させない限りすぐ解け、systemd / launchd の既定設定は再起動前に片付ける |
 
 systemd unit（`deploy/linux/systemd/kanade-agent.service`）は `ProtectSystem` /
@@ -334,6 +334,29 @@ receipt のない `/usr/local/bin/kanade`（native install script・package mana
 operator が既存の CLI を撤去（または package manager で削除）してから配置する。macOS の
 adopt は従来どおり明示的で plan に束縛される。Agent・Backend・Client の binary、service、
 ユーザー設定、認証情報、PATH には触れない。実行中の旧 CLI process は旧 inode で動き続ける。
+
+**macOS の group に注意。** macOS では新しいファイルが親 directory の group を受け継ぐ。
+`/usr/local/bin` の group が `admin` の Mac で root が CLI をコピーすると、その CLI は通常
+`root:admin` になり、installer の主体（`root:wheel`）の所有物ではないため `foreign_path`
+で拒否される（group が `wheel` で receipt がなければ `unmanaged_existing`）。どちらも
+ファイルには触れない。adopt の対象にできるのは、operator が中身を確認して group を
+直した後だけである。確認には次を使う:
+
+```sh
+stat -f '%Su:%Sg %Lp %i %N' /usr/local/bin/kanade   # 所有者:group、mode、inode
+ls -le /usr/local/bin/kanade                        # ACL の有無
+shasum -a 256 /usr/local/bin/kanade                 # 期待する公式版の digest と照合
+```
+
+確認できたら `sudo chgrp wheel /usr/local/bin/kanade` で group を直す（Linux では
+`stat -c '%U:%G %a %i %n' /usr/local/bin/kanade` で確認し、Linux の adopt は未対応のため
+上記の移行要件に従う）。Kanade 自身が作るファイルと directory（配置した CLI、staging と
+その中身、巻き戻し用のコピー、状態領域、receipt）は、親の group に関わらず作成時に
+`root:wheel`（Linux は `root:root`）へ揃えるため、後の update・No-op・復旧が自分の配置を
+`foreign_path` として拒否することはない。hosted の e2e は `admin` group の
+`/usr/local/bin` でこれを install・update・SIGKILL 後の復旧ごとに確認し、`root:wheel` と
+`root:admin` の非管理 CLI がそれぞれ `unmanaged_existing` と `foreign_path` で拒否され、
+内容・inode・mode・所有者が変わらないことも確認する。
 
 ### 状態の確認と復旧
 

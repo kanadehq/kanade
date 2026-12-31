@@ -29,7 +29,9 @@ evidence directory (`--evidence-dir`), with the test output.
 `--cleanup` removes what a run could have left (for the workflow's final
 `always()` step); it applies the same refusal rules, and acts only on the
 claim a run records in `RUNNER_TEMP` after finding the host clean, so a
-refused run never leads to removing what predates it.
+refused run never leads to removing what predates it. It says whether the run
+had finished its own cleanup, what it removed itself, and fails if anything
+the run created is still there.
 
 Exit 0 = every required test passed, 1 = a check failed, 2 = refused to run.
 """
@@ -247,9 +249,10 @@ def prepare_install_dirs(evidence, lstat=os.lstat, chown=None, chmod=os.chmod):
 
 
 # Written once the host has been found clean and before anything is changed,
-# removed after the run's own cleanup. Its presence is what lets the
-# workflow's always-run cleanup step act at all: without it no run claimed
-# this host, and whatever is there predates the job and is left alone.
+# and marked `cleaned` after the run's own cleanup. Its presence is what lets
+# the workflow's always-run cleanup step act at all: without it no run claimed
+# this host, and whatever is there predates the job and is left alone. The
+# step removes it once it has checked that nothing the run created is left.
 CLAIM_NAME = "kanade-typed-deploy-production.claim.json"
 
 
@@ -258,33 +261,48 @@ def claim_path(env):
     return Path(temp) / CLAIM_NAME if temp else None
 
 
-def write_claim(path, existed):
-    path.write_text(json.dumps({"existed": sorted(existed)}), encoding="utf-8")
+def write_claim(path, existed, cleaned=False):
+    path.write_text(json.dumps({"existed": sorted(existed), "cleaned": cleaned}),
+                    encoding="utf-8")
 
 
 def read_claim(path):
-    """The paths that existed before the claiming run, or None if no run
-    claimed this host (or the record is unreadable: then nothing is safe)."""
+    """`(existed, cleaned)`: the paths that existed before the claiming run,
+    and whether the run finished its own cleanup. None if there is no claim
+    or it is unreadable (then nothing is safe to remove)."""
     if path is None:
         return None
     try:
-        existed = json.loads(path.read_text(encoding="utf-8"))["existed"]
+        record = json.loads(path.read_text(encoding="utf-8"))
+        existed, cleaned = record["existed"], record["cleaned"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    if not isinstance(existed, list) or not all(isinstance(p, str) for p in existed):
+    if (not isinstance(existed, list) or not all(isinstance(p, str) for p in existed)
+            or not isinstance(cleaned, bool)):
         return None
-    return set(existed)
+    return set(existed), cleaned
 
 
 def cleanup(key, existed):
+    """Remove what a run could have created, sparing what predates it.
+    Returns the paths it removed."""
+    removed = []
     for path in OWNED_PATHS[key]:
         if path in existed:
             continue
         target = Path(path)
         if target.is_symlink() or target.is_file():
             target.unlink()
+            removed.append(path)
         elif target.is_dir():
             shutil.rmtree(target, ignore_errors=True)
+            removed.append(path)
+    return removed
+
+
+def leftovers(key, existed, exists=os.path.lexists):
+    """What the run created and is still there."""
+    return [path for path in OWNED_PATHS[key] if path not in existed and exists(path)]
 
 
 def parse_args(argv):
@@ -314,11 +332,27 @@ def main(env=None, euid=None, platform=sys.platform, argv=()):
         # The workflow's last step, whatever happened before it. Only a run
         # that found the host clean leaves a claim; a refused run (or none at
         # all) leaves none, and then nothing here is ours to remove.
-        existed = read_claim(claim)
-        if existed is None:
-            print("no run claimed this host; nothing removed", flush=True)
+        if claim is None:
+            print("ERROR: RUNNER_TEMP is not set; the run's claim cannot be found",
+                  file=sys.stderr)
+            return 1
+        record = read_claim(claim)
+        if record is None:
+            if claim.exists():
+                print(f"ERROR: {claim} is unreadable; nothing removed", file=sys.stderr)
+                return 1
+            print("no run claimed this host (it refused or never started); nothing removed",
+                  flush=True)
             return 0
-        cleanup(key, existed)
+        existed, cleaned = record
+        removed = cleanup(key, existed)
+        state = "had finished" if cleaned else "was interrupted before finishing"
+        print(f"the run {state} its own cleanup; removed now: "
+              + (", ".join(removed) or "nothing"), flush=True)
+        left = leftovers(key, existed)
+        if left:
+            print("ERROR: still present after cleanup: " + ", ".join(left), file=sys.stderr)
+            return 1
         claim.unlink(missing_ok=True)
         return 0
     if claim is None:
@@ -377,7 +411,7 @@ def main(env=None, euid=None, platform=sys.platform, argv=()):
         return 0
     finally:
         cleanup(key, existed)
-        claim.unlink(missing_ok=True)
+        write_claim(claim, existed, cleaned=True)
         shutil.rmtree(scratch, ignore_errors=True)
 
 
