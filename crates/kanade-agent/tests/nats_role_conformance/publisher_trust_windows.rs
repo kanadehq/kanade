@@ -19,6 +19,8 @@ const SYNC: &str = "publisher trust sync";
 const MIRROR: &str = "publisher trust";
 const VERIFIED: &str = "publisher trust broker current verified";
 const DRAINED: &str = "publisher trust mirror stopped";
+/// Logged only when the stop hook ends the mirror's local I/O in flight.
+const STOPPED_COMMIT: &str = "publisher trust mirror local I/O stopped";
 /// The delivery budget from a committed source change to the Agent's
 /// durable commit.
 const DELIVERY: Duration = Duration::from_secs(120);
@@ -1243,6 +1245,15 @@ async fn publisher_trust_init(dir: &Path, config: &Path, watch: Vec<Sentinel>) -
         .to_owned()
 }
 
+/// Backend snapshots that failed on local storage, such as a replacement
+/// whose sharing budget ran out (the mirror logs only this fixed category).
+fn storage_failures(dir: &Path) -> usize {
+    log_lines(dir, "publisher trust source unavailable")
+        .iter()
+        .filter(|line| line.contains("local storage verification or sync failed"))
+        .count()
+}
+
 /// Waits for a Backend `current verified` line at or after `from` (counted
 /// among those lines) carrying every `key=value` in `fields`.
 async fn next_verified(
@@ -1561,32 +1572,62 @@ async fn backend_scm_stop_during_a_checkpoint_keeps_one_complete_record() {
 
     // A reader that does not share delete keeps the record open. Once the
     // state expires the mirror stages its checkpoint and retries the
-    // replacement; the stop is sent while the staging file exists.
+    // replacement for its 2 s sharing budget; the stop is sent while the
+    // staging file exists. The stop must reach that very commit: the mirror
+    // then logs `result="stopped" stage="commit"`, which only the stop hook
+    // inside a commit produces. A stop that arrives after the budget ran out
+    // is not this case; restart and try again with the next attempt.
     let blocker = std::fs::File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .open(store.0.join("state.json"))
         .unwrap();
-    wait_until(
-        Waiter::new(&CATCH_UP, "expiry checkpoint staged", watch()),
-        || {
-            let names = store.names();
-            std::future::ready(if names.iter().any(|name| staging(name)) {
-                Ok(())
-            } else {
-                Err(format!("{names:?}"))
-            })
-        },
-    )
-    .await;
-    let pid = service.pid();
-    let stopped = service.stop();
-    eprintln!("SCM reported Stopped {stopped:?} after the stop request, during a checkpoint");
-    assert!(stopped < BACKEND_STOP, "{stopped:?}");
-    wait_exited(pid).await;
-    assert_eq!(service.exit_code(), 0, "a deliberate stop must exit 0");
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let interrupted = log_lines(logs, STOPPED_COMMIT).len();
+        let exhausted = storage_failures(logs);
+        wait_until(
+            Waiter::new(&CATCH_UP, "expiry checkpoint staged", watch()),
+            || {
+                let names = store.names();
+                std::future::ready(if names.iter().any(|name| staging(name)) {
+                    Ok(())
+                } else {
+                    Err(format!("{names:?}"))
+                })
+            },
+        )
+        .await;
+        let pid = service.pid();
+        let stopped = service.stop();
+        eprintln!("SCM reported Stopped {stopped:?} after the stop request, during a checkpoint");
+        assert!(stopped < BACKEND_STOP, "{stopped:?}");
+        wait_exited(pid).await;
+        assert_eq!(service.exit_code(), 0, "a deliberate stop must exit 0");
+        assert_eq!(store.names(), ["root.json", "state.json", "write.lock"]);
+        assert_eq!(store.record(), record, "the committed record changed");
+        let lines = log_lines(logs, STOPPED_COMMIT);
+        if lines.len() > interrupted {
+            assert!(
+                lines[interrupted..]
+                    .iter()
+                    .any(|line| has(line, "result=stopped") && has(line, "stage=commit")),
+                "{lines:?}"
+            );
+            break;
+        }
+        // Only a budget that ran out before the stop explains a miss.
+        assert!(
+            storage_failures(logs) > exhausted,
+            "the stop neither interrupted the commit nor followed an exhausted budget: {:?}",
+            log_lines(logs, MIRROR)
+        );
+        assert!(attempt < 3, "the stop missed the commit {attempt} times");
+        service.start();
+    }
     let drained = log_lines(logs, DRAINED);
-    assert_eq!(drained.len(), 1, "{:?}", log_lines(logs, MIRROR));
+    assert_eq!(drained.len(), attempt, "{:?}", log_lines(logs, MIRROR));
     assert_eq!(store.names(), ["root.json", "state.json", "write.lock"]);
     assert_eq!(store.record(), record, "the committed record changed");
     assert_eq!(store.verified().0.sequence, 1);

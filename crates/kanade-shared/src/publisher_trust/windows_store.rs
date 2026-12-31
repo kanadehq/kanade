@@ -70,6 +70,21 @@ const INTERVAL: Duration = Duration::from_millis(25);
 const TRUSTED_INSTALLER: PCWSTR =
     w!("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
 const LOCK_FILE: &str = "write.lock";
+/// The errors a stop hook produces: before a rename or a new volume flush,
+/// and while waiting for the writer lock.
+const STOPPED_COMMIT: (&str, &str) = ("delivery commit", "stopped before rename");
+const STOPPED_LOCK: (&str, &str) = ("acquire delivery write.lock", "stopped");
+
+/// The stage a stop hook interrupted, when `error` is that stop.
+pub(super) fn stop_stage(error: &TrustError) -> Option<&'static str> {
+    let TrustError::Storage(message) = error else {
+        return None;
+    };
+    [(STOPPED_COMMIT, "commit"), (STOPPED_LOCK, "lock_wait")]
+        .into_iter()
+        .find(|((what, why), _)| *message == format!("{what}: {why}"))
+        .map(|(_, stage)| stage)
+}
 
 pub(super) type Stop = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -154,7 +169,7 @@ impl Store {
 
     fn check_stop(&self) -> Result<(), TrustError> {
         if self.stop.as_ref().is_some_and(|stop| stop()) {
-            return Err(storage("delivery commit", "stopped before rename"));
+            return Err(storage(STOPPED_COMMIT.0, STOPPED_COMMIT.1));
         }
         Ok(())
     }
@@ -599,7 +614,7 @@ fn lock_writer_until(
 ) -> Result<(), TrustError> {
     loop {
         if stop() {
-            return Err(storage("acquire delivery write.lock", "stopped"));
+            return Err(storage(STOPPED_LOCK.0, STOPPED_LOCK.1));
         }
         // SAFETY: as in lock_writer; this call returns without waiting.
         match unsafe {

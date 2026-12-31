@@ -485,15 +485,18 @@ Windows Agent 同期の受入記録は、この表の後続コミットの Windo
 | `publisher_trust::windows_store::tests::publication_source_proves_separation_by_handle_identity` | 同一パス・大文字小文字違い・祖先・存在しない artifact・symlink・8.3 名（ボリュームが短い名前を持つ場合）の拒否と、分離した保護ストアでの成功 |
 | `publisher_trust_agent::windows::backend_mirror_reaches_the_agent_durably_within_120_seconds` | 実 `publisher-trust-init`、実 Backend、実 Agent、実 CLI。CLI 適用の完了から 120 秒以内に Agent が `durable_advanced` を記録し、Agent の保護ストアを開き直して sequence と digest が Backend ストアと一致すること。Agent を止めて次の sequence を適用し、Backend の確認後に Backend を止めて Agent を再起動すると、再起動から 120 秒以内に同様に耐久確定すること |
 | `publisher_trust_agent::windows::backend_scm_stop_when_idle_is_prompt_with_and_without_the_opt_in` | LocalSystem の一時サービスとして Backend を起動し、ミラーの有効・無効それぞれで実 SCM 停止が 30 秒未満、終了コード 0、ストア不変。無効時はミラーのログが一行も出ないこと |
-| `publisher_trust_agent::windows::backend_scm_stop_during_a_checkpoint_keeps_one_complete_record` | 期限到達のチェックポイントの置換を削除共有なしの読み手で妨げ、staging を確認してから実 SCM 停止。30 秒未満で停止し、staging を残さず旧レコードが検証でき、`current` が変わらないこと。再起動後は期限到達を記録し、期限切れの state を公開しないこと |
+| `publisher_trust_agent::windows::backend_scm_stop_during_a_checkpoint_keeps_one_complete_record` | 期限到達のチェックポイントの置換を削除共有なしの読み手で妨げ、staging を確認してから実 SCM 停止し、その置換が停止で中断されたこと（`stage="commit"` の行）を確認する。30 秒未満で停止し、staging を残さず旧レコードが検証でき、`current` が変わらないこと。再起動後は期限到達を記録し、期限切れの state を公開しないこと |
 
 **観測**: これらの昇格試験は、この変更の作成環境（非昇格、PATH の `nats-server` が 2.15.0）では
 実行していない。作成環境で実行したのは昇格不要の 2 ケース（`disabled_mirror_starts_nothing_and_touches_no_store`、
 非昇格の分岐を通る `init_refuses_without_elevation_before_any_io`）と、昇格試験のコンパイルだけである。
 Windows Integration での合格は、この節を更新して記録するまで主張しない。
-`backend_scm_stop_during_a_checkpoint_keeps_one_complete_record` は staging の観測から停止要求までに
-サービスの停止検知（最大 0.5 秒）が挟まるため、rename 前の再試行中に止まったことは
-staging が残らないことと旧レコードの検証からの推定であり、停止した周期をログで特定はしない。
+`backend_scm_stop_during_a_checkpoint_keeps_one_complete_record` は、停止がその置換を中断したことを
+ログで確認する。停止フックが処理中のコミットを止めた場合に限り、ミラーは
+`publisher trust mirror local I/O stopped`（`result="stopped" stage="commit"`、ロック待ちの放棄は
+`stage="lock_wait"`、Windows のみ）を記録する。staging の観測からサービスの停止検知（最大 0.5 秒）
+までに 2 秒の共有違反予算が尽きた場合は、その予算切れがログにあることを確かめたうえで
+サービスを再起動して次の試行で停止し直す（最大 3 回）。
 
 **未試験**: 電源断、実配備ホスト、固定ローカル NTFS 以外のボリューム、SCM の Shutdown 制御、
 flush の途中での停止（外から保持できない）、3 秒の終了待ちを超える flush、Windows の配送カナリア

@@ -1829,6 +1829,14 @@ pub fn windows_process_is_elevated() -> Result<bool, TrustError> {
     windows_store::elevated()
 }
 
+/// Windows: `Some("commit")` when a stop hook refused to start or continue a
+/// commit or a new volume flush, `Some("lock_wait")` when it abandoned a
+/// writer-lock wait, otherwise `None`.
+#[cfg(windows)]
+pub fn windows_stop_stage(error: &TrustError) -> Option<&'static str> {
+    windows_store::stop_stage(error)
+}
+
 /// Hold the writer lock of an existing Windows delivery store until drop.
 #[cfg(all(windows, feature = "test-util"))]
 pub fn hold_trust_store_lock_for_test(dir: &Path) -> Result<std::fs::File, TrustError> {

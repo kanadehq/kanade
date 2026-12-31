@@ -244,6 +244,11 @@ impl Source {
                 .expect("opened store")
                 .publication_snapshot_with_pin()
                 .map_err(|error| {
+                    #[cfg(windows)]
+                    if let Some(stage) = kanade_shared::publisher_trust::windows_stop_stage(&error)
+                    {
+                        return anyhow::Error::new(StoppedLocalIo(stage));
+                    }
                     anyhow::anyhow!(
                         "publisher trust snapshot: {}",
                         match error {
@@ -264,13 +269,42 @@ impl Source {
     }
 
     async fn finish_local_io(&self) {
-        if let Some(task) = self.in_flight.lock().await.take()
-            && let Err(error) = task.await
-        {
-            tracing::error!(%error, "publisher trust snapshot task failed");
+        let Some(task) = self.in_flight.lock().await.take() else {
+            return;
+        };
+        match task.await {
+            Err(error) => tracing::error!(%error, "publisher trust snapshot task failed"),
+            // Windows: the stop hook interrupted this snapshot's lock wait,
+            // or refused to start or continue its commit or volume flush.
+            #[cfg(windows)]
+            Ok(Err(error)) => {
+                if let Some(StoppedLocalIo(stage)) = error.downcast_ref() {
+                    tracing::info!(
+                        result = "stopped",
+                        stage = *stage,
+                        "publisher trust mirror local I/O stopped"
+                    );
+                }
+            }
+            Ok(_) => {}
         }
     }
 }
+
+/// A snapshot ended by the Windows stop hook, with the interrupted stage.
+#[cfg(windows)]
+#[derive(Debug)]
+struct StoppedLocalIo(&'static str);
+
+#[cfg(windows)]
+impl std::fmt::Display for StoppedLocalIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "publisher trust snapshot stopped during {}", self.0)
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for StoppedLocalIo {}
 
 fn disconnect_callback(notice: CancellationToken) -> impl Fn(Event) -> std::future::Ready<()> {
     move |event| {
