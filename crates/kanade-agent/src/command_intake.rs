@@ -296,6 +296,10 @@ async fn typed_intake(
         payload: d.payload.to_vec(),
         headers: d.headers.clone(),
     };
+    // Listen for a kill before admission queues the Accepted report, so a
+    // kill sent the moment an operator sees it (or while the job waits behind
+    // another deployment) is latched. Dropped if nothing is admitted.
+    let kill = gate.arm(&exec_id).await;
     let l = ledger.clone();
     let admitted = tokio::task::spawn_blocking(move || l.admit_typed(new))
         .await
@@ -303,9 +307,6 @@ async fn typed_intake(
     match admitted {
         Ok(AdmitOutcome::Admitted(ticket)) => {
             ledger.report_healthy();
-            // Listen for a kill before the delivery is acknowledged, so one
-            // sent while this waits behind another deployment is latched.
-            let kill = Some(gate.arm(&exec_id).await);
             acker.ack().await;
             info!(request_id = %request_id, "typed deployment accepted");
             gate.submit(Job {
@@ -316,7 +317,7 @@ async fn typed_intake(
                 exec_id,
                 plan_digest,
                 launched: false,
-                kill,
+                kill: Some(kill),
             });
             Intake::Settled(Settled::Typed)
         }

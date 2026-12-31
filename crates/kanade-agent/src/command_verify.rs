@@ -821,6 +821,17 @@ impl Verifier {
             "public_key": kanade_shared::signing::encode_public(key),
         })])
         .expect("serialising a ring is infallible");
+        Self::from_raw_ring_for_test(pc_id, obs_dir, raw, enforce)
+    }
+
+    /// A verifier loading exactly this keyring JSON.
+    #[cfg(test)]
+    pub(crate) fn from_raw_ring_for_test(
+        pc_id: &str,
+        obs_dir: std::path::PathBuf,
+        raw: String,
+        enforce: bool,
+    ) -> Self {
         Self::with_loader_and_policy(
             pc_id.to_string(),
             obs_dir,
@@ -1280,7 +1291,25 @@ impl Verifier {
         });
         let (outcome, verified) = match result {
             Err(missing) => (missing, None),
-            Ok(Ok(v)) => (Outcome::Verified, Some(v)),
+            Ok(Ok(v)) => {
+                // A break-glass key is for an operator's own emergency
+                // commands; it never stands in for the Backend's approval of
+                // a deployment. Every such attempt is recorded.
+                if lock(&self.ring)
+                    .get(&v.kid)
+                    .is_none_or(|(_, _, p)| p.audit_every_use)
+                {
+                    warn!(
+                        kid = %v.kid,
+                        request_id = %v.command.request_id,
+                        subject,
+                        "REFUSED: typed deployment signed by an audited key; only the Backend command key approves deployments"
+                    );
+                    (Outcome::Verified, None)
+                } else {
+                    (Outcome::Verified, Some(v))
+                }
+            }
             Ok(Err(e)) => {
                 warn!(subject, error = %e, "REFUSED: typed command envelope did not verify");
                 (envelope_outcome(&e), None)

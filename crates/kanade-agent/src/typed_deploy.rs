@@ -347,21 +347,40 @@ pub(crate) fn render(
     }
 }
 
-/// Record the outcome through the ledger and the result outbox.
+/// Longest pause between attempts to make an outcome durable.
+const DURABLE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Record the outcome durably in the ledger, then report it through the
+/// result outbox. Does not return until the ledger holds it: the worker takes
+/// no other deployment meanwhile, so the single installer journal is never
+/// overwritten before the outcome it proves is durable, and no outcome is
+/// reported while the record could still be run again after a restart.
 async fn finish(job: &Job, outcome: &Outcome, started_at: chrono::DateTime<chrono::Utc>) {
     let result = render(job, outcome, started_at, chrono::Utc::now());
-    let ticket = job.ticket.clone();
     let request_id = job.ticket.request_id().to_owned();
-    match tokio::task::spawn_blocking(move || ticket.finish(result)).await {
-        Ok(Ok(())) => info!(
-            request_id,
-            status = outcome.status.as_str(),
-            code = outcome.code,
-            "typed deployment finished"
-        ),
-        // `finish` keeps the outcome for maintenance to retry.
-        Ok(Err(e)) => warn!(request_id, error = %e, "typed deployment outcome not recorded yet"),
-        Err(e) => warn!(request_id, error = %e, "typed deployment finish task failed"),
+    let mut pause = std::time::Duration::from_secs(1);
+    loop {
+        let ticket = job.ticket.clone();
+        let attempt = result.clone();
+        match tokio::task::spawn_blocking(move || ticket.finish_durable(attempt)).await {
+            Ok(Ok(())) => {
+                info!(
+                    request_id,
+                    status = outcome.status.as_str(),
+                    code = outcome.code,
+                    "typed deployment finished"
+                );
+                return;
+            }
+            Ok(Err(e)) => {
+                warn!(request_id, error = %e, "typed deployment outcome not durable yet; retrying")
+            }
+            Err(e) => {
+                warn!(request_id, error = %e, "typed deployment finish task failed; retrying")
+            }
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(DURABLE_RETRY_MAX);
     }
 }
 
@@ -377,7 +396,7 @@ pub(crate) fn settle_disabled(recovered: Vec<RecoveredTyped>) {
             Outcome::with_status(Status::Refused, "typed_deploy_disabled")
         };
         let now = chrono::Utc::now();
-        if let Err(e) = job.ticket.finish(render(&job, &outcome, now, now)) {
+        if let Err(e) = job.ticket.finish_durable(render(&job, &outcome, now, now)) {
             warn!(error = %e, "typed deployment record not settled; retried at the next start");
         }
     }

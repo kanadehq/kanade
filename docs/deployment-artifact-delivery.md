@@ -238,16 +238,21 @@ enabled = true
   executable を照合して結果を出す（committed で一致すれば `installed_verified`、
   復元済みなら `rolled_back`、この実行の journal がなければ `interrupted`、
   それ以外は `recovery_required`）。ledger だけを根拠に成功を出さない。
-- 既存の kill（`kill.<exec_id>`）は受付（ack の前）の時点で購読してラッチするので、
+- 既存の kill（`kill.<exec_id>`）は ledger への記録と Accepted の送出より前に購読してラッチするので、
   前のデプロイの後ろで待っている間に送られた kill も取りこぼさない。kill と
   `script_status` の失効は、開始時、取得中、installer の handoff の各時点で効く。
   installer の journal に入った後の transaction は、完了するか rollback する。
 - 署名された job の `timeout` は、取得と handoff の検査全体を上限づける
   （取得そのものの上限 300 秒より短い場合はそちらが優先）。超過は `timeout` /
   `package_timeout`。
-- 再起動時は、ledger の書込みに失敗して outbox へ直接入った終端結果
-  （取消など）を先に採用し、そのデプロイを再実行しない。中断したインストールは、
-  未開始のものを実行して journal が上書きされる前に、必ず先に読み戻す。
+- 終端結果は、ledger に永続化できてから初めて outbox に入れる（ledger の書込みが
+  失敗している間は報告しない）。worker はそれまで次のデプロイに進まないので、
+  単一の installer journal が、それが証明する結果の永続化より先に上書きされる
+  ことはない。再起動時は、中断したインストールを、未開始のものを実行する前に
+  必ず先に読み戻す。
+- 承認の根拠になるのは Backend の通常のコマンド鍵だけで、監査対象
+  （break-glass）鍵で署名された typed コマンドは記録して拒否する
+  （`audited_key_refused`）。
 
 **既定で無効なもの、制約**
 

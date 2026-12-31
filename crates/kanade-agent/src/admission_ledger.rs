@@ -906,33 +906,6 @@ impl Ledger {
         let Some(typed) = rec.typed.clone() else {
             return;
         };
-        if !matches!(rec.state, State::Finished { .. }) {
-            // An outcome queued directly while the ledger write failed (a
-            // cancellation, say) is the outcome: adopt it, never run again.
-            match self.queued_outcome(&rec) {
-                Ok(Some(result)) => {
-                    let mut rec = rec;
-                    let finished_at = result.finished_at;
-                    rec.state = State::Finished {
-                        result: Box::new(result),
-                        outbox_enqueued: true,
-                        finished_at,
-                    };
-                    match self.write(stats, path, &rec) {
-                        Ok(()) => out.requeued += 1,
-                        Err(e) => {
-                            warn!(error = %e, "admission ledger: could not adopt a queued typed outcome; held until the next start")
-                        }
-                    }
-                    return;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    warn!(request_id = %rec.request_id, error = %e, "admission ledger: an outbox result exists but cannot be read; holding the typed record until the next start");
-                    return;
-                }
-            }
-        }
         let launched = match &rec.state {
             State::Finished {
                 outbox_enqueued: false,
@@ -1455,6 +1428,30 @@ impl Ticket {
     /// The result is published under the ticket's fixed `result_id`.
     pub fn finish(&self, result: ExecResult) -> Result<(), LedgerError> {
         self.finish_inner(result, true)
+    }
+
+    /// Record the outcome of a typed deployment: durable in the ledger first,
+    /// and reported only then. Unlike [`Self::finish`] nothing is queued when
+    /// the ledger write fails — a result the Backend could see while the
+    /// record still says it may run would let a restart run it again — and
+    /// nothing is kept in memory for later: the caller retries until this
+    /// returns `Ok`. `Ok` means durable; a failed queue is left to
+    /// maintenance, which re-queues `Finished` records. Finishing a record
+    /// that already has an outcome is `Ok`.
+    pub fn finish_durable(&self, mut result: ExecResult) -> Result<(), LedgerError> {
+        result.result_id = self.result_id.clone();
+        match self.persist_outcome(&result) {
+            Ok(()) => {}
+            Err(LedgerError::State(_)) => return Ok(()),
+            Err(e) => {
+                self.ledger.report_failure(&self.request_id, &e);
+                return Err(e);
+            }
+        }
+        if let Err(e) = self.queue_outcome() {
+            warn!(request_id = %self.request_id, error = %e, "typed deploy: outcome recorded but not queued yet; maintenance will retry");
+        }
+        Ok(())
     }
 
     /// As [`Self::finish`], keeping the result's own `result_id` — for the

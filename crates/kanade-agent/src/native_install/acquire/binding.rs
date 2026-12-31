@@ -59,6 +59,9 @@ pub(crate) enum BindingError {
     NotTargeted,
     Authorization,
     Unsupported,
+    /// Signed by an audited (break-glass) key, which never approves a
+    /// deployment: only the Backend's ordinary command key does.
+    AuditedKey,
 }
 
 impl BindingError {
@@ -72,6 +75,7 @@ impl BindingError {
             Self::NotTargeted => "not_a_plan_target",
             Self::Authorization => "authorization_mismatch",
             Self::Unsupported => "unsupported_platform",
+            Self::AuditedKey => "audited_key_refused",
         }
     }
 }
@@ -134,13 +138,19 @@ pub(crate) fn verify_command(
     now: DateTime<Utc>,
 ) -> Result<(TypedCommand, DateTime<Utc>), BindingError> {
     use BindingError as E;
-    let verified = verify_typed_envelope(&keys.current(), body, headers, target, now).map_err(
-        |e| match e {
+    let ring = keys.current();
+    let verified =
+        verify_typed_envelope(&ring, body, headers, target, now).map_err(|e| match e {
             EnvelopeError::Expired { .. } | EnvelopeError::KeyAgeExceeded { .. } => E::Expired,
             EnvelopeError::ClockAhead { .. } => E::Clock,
             _ => E::Envelope,
-        },
-    )?;
+        })?;
+    if ring
+        .get(&verified.kid)
+        .is_none_or(|(_, _, policy)| policy.audit_every_use)
+    {
+        return Err(E::AuditedKey);
+    }
     check_command(&verified.command, target, now)?;
     Ok((verified.command, verified.start_deadline))
 }
@@ -588,6 +598,22 @@ mod tests {
         assert_eq!(
             SignedDeployment::open(&ring, PC, &body, &headers, now()).unwrap_err(),
             BindingError::NotTargeted
+        );
+    }
+
+    #[test]
+    fn an_audited_break_glass_key_never_approves_a_deployment() {
+        let evidence = Evidence::new(cli_operation(), now());
+        let mut ring = KeyRing::new();
+        ring.insert(
+            evidence.signer.kid(),
+            evidence.signer.verifying_key(),
+            KeyPolicy::break_glass("break-glass", Duration::from_secs(3600)),
+        );
+        assert_eq!(
+            SignedDeployment::open(&ring, PC, &evidence.body, &evidence.headers, now())
+                .unwrap_err(),
+            BindingError::AuditedKey
         );
     }
 

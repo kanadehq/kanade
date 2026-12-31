@@ -149,6 +149,23 @@ async fn with_the_opt_in_off_every_typed_envelope_is_refused_and_nothing_is_reco
 }
 
 #[tokio::test]
+async fn a_break_glass_key_never_approves_a_deployment() {
+    let mut w = world(false);
+    let raw = serde_json::to_string(&[kanade_shared::signing::break_glass_keyring_entry(
+        w.signer.kid(),
+        &w.signer.verifying_key(),
+        "break-glass",
+        std::time::Duration::from_secs(3600),
+    )])
+    .unwrap();
+    w.verifier = Verifier::from_raw_ring_for_test(PC, w.fx.obs_dir(), raw, false);
+    let (body, headers) = envelope(&w, "req-1", "plan-1");
+    let s = settled(deliver(&w, &body, &headers, Some(&w.gate)).await);
+    assert_eq!(s, Settled::Refused);
+    nothing_recorded(&mut w, "break-glass");
+}
+
+#[tokio::test]
 async fn every_unacceptable_typed_input_is_refused_before_anything_is_recorded() {
     for enforce in [false, true] {
         let mut w = world(enforce);
@@ -451,7 +468,7 @@ fn recovery_never_turns_a_typed_record_into_outcome_unknown() {
 }
 
 #[test]
-fn an_outcome_queued_while_the_ledger_was_unwritable_is_never_run_again() {
+fn an_outcome_is_reported_only_once_it_is_durable_in_the_ledger() {
     let fx = Fixture::new();
     let ledger = fx.open();
     let ticket = admit(&ledger, "req-1", "plan-1");
@@ -465,24 +482,54 @@ fn an_outcome_queued_while_the_ledger_was_unwritable_is_never_run_again() {
         launched: false,
         kill: None,
     };
-    // Cancelled while still `Pending`; the ledger write fails, so the
-    // outcome goes straight to the outbox.
-    ledger.set_fault(true);
     let now = Utc::now();
-    assert!(
-        ticket
-            .finish(render(&job, &Outcome::code("cancelled"), now, now))
-            .is_err()
-    );
-    drop((job, ticket, ledger));
-    let recovery = fx.open().recover();
-    assert!(recovery.typed.is_empty(), "a reported cancellation re-ran");
-    assert_eq!(recovery.requeued, 1);
-    assert!(
+    let cancelled = render(&job, &Outcome::code("cancelled"), now, now);
+    let terminal = |fx: &Fixture| {
         fx.outbox_files()
-            .iter()
-            .any(|r| stdout(r)["status"] == "cancelled")
-    );
+            .into_iter()
+            .filter(|r| r.exit_code != EXIT_TYPED_ACCEPTED)
+            .count()
+    };
+    // The ledger cannot take it: nothing is reported, so a restart that
+    // re-runs the still-pending record never contradicts a delivered result.
+    ledger.set_fault(true);
+    assert!(ticket.finish_durable(cancelled.clone()).is_err());
+    assert_eq!(terminal(&fx), 0);
+    assert!(!fx.open().recover().typed[0].launched);
+    // Once durable it is reported, and the record never runs again even
+    // after the queued file has been published and removed.
+    ledger.set_fault(false);
+    ticket.finish_durable(cancelled.clone()).unwrap();
+    assert_eq!(terminal(&fx), 1);
+    std::fs::remove_dir_all(fx.outbox_dir()).unwrap();
+    assert!(fx.open().recover().typed.is_empty());
+    // A second finish of the same record is a no-op, not an error.
+    ticket.finish_durable(cancelled).unwrap();
+}
+
+#[test]
+fn a_finish_that_could_not_be_queued_is_still_durable_and_requeued() {
+    let fx = Fixture::new();
+    let ledger = fx.open();
+    let ticket = admit(&ledger, "req-1", "plan-1");
+    let job = Job {
+        ticket: ticket.clone(),
+        payload: vec![],
+        headers: SigHeaders::default(),
+        job_id: "job-1".into(),
+        exec_id: "exec-1".into(),
+        plan_digest: "0".repeat(64),
+        launched: false,
+        kill: None,
+    };
+    std::fs::remove_dir_all(fx.outbox_dir()).unwrap();
+    std::fs::write(fx.outbox_dir(), b"down").unwrap();
+    let now = Utc::now();
+    ticket
+        .finish_durable(render(&job, &Outcome::code("trust_revoked"), now, now))
+        .unwrap();
+    std::fs::remove_file(fx.outbox_dir()).unwrap();
+    assert_eq!(ledger.requeue_unsent(), 1);
     assert!(fx.open().recover().typed.is_empty());
 }
 
