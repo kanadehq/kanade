@@ -1,3 +1,12 @@
+//! A disposable JetStream broker for tests.
+//!
+//! Startup readiness is decided by events, not by a wall-clock deadline:
+//! the broker is ready once its own PID's ports file announces a port and a
+//! client connects, and it has failed once the child exits. A loaded host
+//! can stall a healthy broker for seconds before it binds, so any fixed
+//! startup budget turns scheduler latency into a test failure; a broker that
+//! truly hangs is left to the outer test-run time limit.
+
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
@@ -7,7 +16,6 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use tokio::sync::Mutex;
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) struct TestBroker {
@@ -54,23 +62,20 @@ impl TestBroker {
         let mut broker = Self { child, dir };
         let pid = broker.child.id();
         let port_suffix = format!("_{pid}.ports");
-        let ready = tokio::time::timeout(STARTUP_TIMEOUT, async {
-            tokio::select! {
-                result = async {
-                    let url = announced_url(broker.dir.path(), &port_suffix).await;
-                    let client = connect(&url).await.context("connect to the broker's announced port")?;
-                    Ok((client, url))
-                } => result,
-                result = wait_for_exit(&mut broker.child) => {
-                    bail!("broker exited before ready: {}", result.context("poll broker exit status")?)
-                }
-            }
-        })
-        .await;
+        let ready: anyhow::Result<_> = tokio::select! {
+            result = async {
+                let url = announced_url(broker.dir.path(), &port_suffix).await;
+                let client = connect(&url).await.context("connect to the broker's announced port")?;
+                Ok((client, url))
+            } => result,
+            result = wait_for_exit(&mut broker.child) => match result {
+                Ok(status) => Err(anyhow::anyhow!("broker exited before ready: {status}")),
+                Err(err) => Err(anyhow::Error::new(err).context("poll broker exit status")),
+            },
+        };
         let failure = match ready {
-            Ok(Ok((client, url))) => return Ok((client, broker, url)),
-            Ok(Err(err)) => format!("{err:#}"),
-            Err(_) => "broker did not start in 5s".into(),
+            Ok((client, url)) => return Ok((client, broker, url)),
+            Err(err) => format!("{err:#}"),
         };
         let exit = broker.stop();
         let log = fs::read_to_string(log_path)
