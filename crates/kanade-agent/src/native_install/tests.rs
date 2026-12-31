@@ -1582,6 +1582,65 @@ pub(super) fn journal_loss(
     (hook, loss)
 }
 
+/// A rollback whose own journal write was lost to a full disk, stopped right
+/// after it exchanged the original back: the journal still says `Swapped`,
+/// which proves the exchange happened. The restart reports the rollback it
+/// finishes, not an install that never touched anything.
+#[test]
+fn a_rollback_stopped_after_its_lost_journal_write_is_reported_rolled_back() {
+    let fx = Fx::new();
+    let v1 = Pkg::new(&fx, "1.0.0");
+    let v2 = Pkg::new(&fx, "1.1.0");
+    fx.ok(&v1);
+    let receipt = fx.receipt_raw().unwrap();
+    let inst = fx.installer_with(|q| match q {
+        Point::ReceiptWrite | Point::BeforePhase(Phase::RollingBack) => Fault::Errno(ENOSPC),
+        Point::AfterRestoreSwap => Fault::Crash,
+        _ => Fault::Pass,
+    });
+    assert!(matches!(fx.run(&inst, &v2), Err(InstallError::Interrupted)));
+    assert_eq!(fx.journal().unwrap().phase, Phase::Swapped);
+    assert_eq!(fx.exe().unwrap(), v1.binary);
+
+    let resolved = fx
+        .installer()
+        .resolve(&v2.exec(), v2.approval().plan_digest())
+        .unwrap();
+    assert!(matches!(resolved, Resolved::RolledBack), "{resolved:?}");
+    assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
+    assert_eq!(fx.exe().unwrap(), v1.binary);
+    assert_eq!(fx.receipt_raw().unwrap(), receipt);
+    assert!(fx.staging_entries().is_empty());
+}
+
+/// With no journal visible at all, a read-back proves "not started" only
+/// while the install path is empty: an executable there may be this run's,
+/// installed before its state became invisible (an unmounted state volume).
+#[test]
+fn a_read_back_with_no_visible_journal_proves_nothing_over_an_executable() {
+    let fx = Fx::new();
+    let v1 = Pkg::new(&fx, "1.0.0");
+    let v2 = Pkg::new(&fx, "1.1.0");
+    let approval = v2.approval();
+    let digest = approval.plan_digest();
+    assert!(matches!(
+        fx.installer().resolve(&v2.exec(), digest),
+        Ok(Resolved::NotStarted)
+    ));
+    fx.ok(&v1);
+    // The state directory disappears from view; the CLI does not.
+    let hidden = fx.base.join("state-volume-not-mounted");
+    std::fs::rename(&fx.roots.deploy_dir, &hidden).unwrap();
+    let err = fx.installer().resolve(&v2.exec(), digest).unwrap_err();
+    assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err:?}");
+    // An empty state directory where the volume would be: the same.
+    std::fs::create_dir(&fx.roots.deploy_dir).unwrap();
+    std::fs::set_permissions(&fx.roots.deploy_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = fx.installer().resolve(&v2.exec(), digest).unwrap_err();
+    assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err:?}");
+    assert_eq!(fx.exe().unwrap(), v1.binary);
+}
+
 /// A lost journal write, then a stop after each later step and a restart:
 /// the restart always ends with a whole pair, never `recovery_required`,
 /// because every file stays provable.

@@ -449,6 +449,33 @@ impl Installer {
         }
     }
 
+    /// No journal is visible at all. A journal is written before the install
+    /// path is touched and never removed, so an empty install path proves
+    /// this run changed nothing. An executable there cannot be told apart
+    /// from one this run installed before its state became invisible (a
+    /// state volume not mounted after a restart, say): that is not provable,
+    /// so it is not reported as never started.
+    fn no_journal_at_all(&self) -> R<Resolved> {
+        let install = match self.open_install_dir(None) {
+            Ok(install) => install,
+            // No install directory: nothing can have been installed in it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Resolved::NotStarted),
+            Err(e) => return Err(install_dir_error(e)),
+        };
+        self.check_install_dir(&install)?;
+        match install
+            .stat(INSTALL_NAME)
+            .map_err(|e| io_err("stat cli", e))?
+        {
+            None => Ok(Resolved::NotStarted),
+            Some(_) => Err(InstallError::RecoveryRequired(
+                "no installer journal is visible while the install path holds an executable; \
+                 whether this run changed it cannot be proven"
+                    .into(),
+            )),
+        }
+    }
+
     /// Refuse roots this installer will not touch, before anything is fetched.
     pub(crate) fn check_roots(&self) -> R<()> {
         self.validate_roots()
@@ -466,7 +493,7 @@ impl Installer {
         self.validate_roots()?;
         let deploy = match self.open_deploy(None) {
             Ok(deploy) => deploy,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Resolved::NotStarted),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.no_journal_at_all(),
             Err(e) => return Err(dir_error("deploy directory", e)),
         };
         let _lock = self.lock(&deploy)?;
@@ -476,11 +503,15 @@ impl Installer {
                 && j.new_receipt.plan_digest == *plan_digest
         };
         let journal = self.read_journal(&deploy)?;
-        // Another (earlier) transaction's journal, or none: this run never
-        // wrote one, so nothing it did reached the install path.
-        if !journal.as_ref().is_some_and(ours) {
+        // Another (earlier) transaction's journal: this run never wrote one,
+        // so nothing it did reached the install path.
+        let Some(journal) = journal else {
+            return self.no_journal_at_all();
+        };
+        if !ours(&journal) {
             return Ok(Resolved::NotStarted);
         }
+        let journal = Some(journal);
         if self.target.is_linux() {
             // Staging cleanup is reported by the next install, not here.
             let _ = self.recover_linux_locked(&deploy, journal)?;
@@ -1788,11 +1819,16 @@ impl Installer {
         let is_new = matches!(&cur, Some((_, s)) if *s == new_sha);
         let rcpt = self.read_receipt(ctx.deploy)?;
         if is_prev && !is_new {
-            if matches!(&rcpt, RcptState::Valid { receipt, .. } if receipt.body == j.new_receipt) {
-                // Only a rollback stopped between putting the executable back
-                // and restoring the receipt leaves this, possibly with its own
-                // journal write lost to a full disk. The retained receipt
-                // backup proves the old half; finish that rollback.
+            // A new receipt over the old executable, or a journal that proves
+            // the exchange happened (`Swapped` or later): only a rollback
+            // stopped after putting the executable back leaves either,
+            // possibly with its own journal write lost to a full disk. The
+            // retained backups prove the old pair; finish that rollback, so
+            // the outcome is reported as rolled back, not as an install that
+            // never touched anything.
+            let new_receipt =
+                matches!(&rcpt, RcptState::Valid { receipt, .. } if receipt.body == j.new_receipt);
+            if new_receipt || j.phase != Phase::Swapping {
                 return match self.rollback(ctx, &mut j) {
                     Ok(()) => Ok(Some("an interrupted rollback was completed".into())),
                     Err(RollbackStop::Crash) => Err(InstallError::Interrupted),

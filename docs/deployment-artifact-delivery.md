@@ -373,6 +373,10 @@ shasum -a 256 /usr/local/bin/kanade                 # 期待する公式版の d
 - Agent の crash・SIGKILL・再起動後は、同じ二重 lock 下で journal から実結果を読み戻し
   （再実行はしない）、旧対か新対のどちらかに揃える。判定できない状態は
   `recovery_required` のまま、journal と backup を保持して止まる。
+- 再起動後の読み戻しで journal が一つも見えない場合（状態のボリュームが未マウント
+  など）、`/usr/local/bin/kanade` が無ければ「未着手」（`interrupted`）だが、CLI が
+  あればこの実行が入れ替えたかを証明できないため `recovery_required` とする。
+  状態ボリュームを戻してから journal と receipt を確認する。
 - 巻き戻しは、交換で staging に退避された元の CLI（journal の device・inode・size・
   digest・mode・所有者と一致するもの）をそのまま交換し戻すため、空き容量を必要としない。
   一致しない場合だけ backup からコピーする。ディスクが一杯で journal の書込みが失われ
