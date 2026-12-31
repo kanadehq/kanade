@@ -204,13 +204,22 @@ fn log_lines(dir: &Path, needle: &str) -> Vec<String> {
         .collect()
 }
 
+/// The value of `key` in a formatted line; the formatter quotes string fields.
+fn value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split_whitespace().find_map(|token| {
+        let (name, value) = token.split_once('=')?;
+        (name == key).then(|| value.trim_matches('"'))
+    })
+}
+
+/// `field` is `key=value`, compared after removing the formatter's quotes.
 fn has(line: &str, field: &str) -> bool {
-    line.split_whitespace().any(|token| token == field)
+    let (key, expected) = field.split_once('=').expect("key=value field");
+    value(line, key) == Some(expected)
 }
 
 fn volume_flushes(line: &str) -> u64 {
-    line.split_whitespace()
-        .find_map(|token| token.strip_prefix("volume_flushes="))
+    value(line, "volume_flushes")
         .unwrap_or_else(|| panic!("no volume_flushes in {line}"))
         .parse()
         .unwrap()
@@ -808,6 +817,24 @@ async fn scm_stop_during_a_commit_keeps_one_complete_record() {
     service.start();
     let (mark, _) = next_with(watch(), logs, 0, &["result=durable_advanced", "sequence=2"]).await;
     let record = store.record();
+    // Baseline: the same service stopped with no trust I/O pending. Without
+    // the worker's own abandonment, a blocked lock wait would hold the
+    // runtime teardown for its whole 5 s budget instead.
+    let baseline = service.stop();
+    eprintln!("idle SCM stop took {baseline:?}");
+    assert!(
+        baseline < Duration::from_secs(3),
+        "an idle stop already uses the teardown budget ({baseline:?}); \
+         this run cannot tell the worker's abandonment from forced teardown"
+    );
+    service.start();
+    let (mark, _) = next_with(
+        watch(),
+        logs,
+        mark,
+        &["result=durable_unchanged", "sequence=2"],
+    )
+    .await;
 
     // Hold the writer lock as a concurrent CLI would, so the service's next
     // commit is in flight when the SCM stops it.
@@ -823,9 +850,13 @@ async fn scm_stop_during_a_commit_keeps_one_complete_record() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     let pid = service.pid();
     let stopped = service.stop();
-    eprintln!("SCM reported Stopped after {stopped:?}");
-    // poll_shutdown (500 ms) plus the runtime's 5 s teardown budget.
-    assert!(stopped < Duration::from_secs(10), "stop took {stopped:?}");
+    eprintln!("SCM reported Stopped after {stopped:?} with the lock held");
+    // The worker left its lock wait itself: the teardown did not wait out
+    // the 5 s runtime budget for a blocked thread.
+    assert!(
+        stopped < Duration::from_secs(4) && stopped <= baseline + Duration::from_secs(2),
+        "stop with a pending lock wait took {stopped:?} (idle {baseline:?})"
+    );
     let exit = Instant::now();
     while !process_exited(pid) {
         assert!(

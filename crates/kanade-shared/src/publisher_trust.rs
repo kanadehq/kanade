@@ -1448,6 +1448,18 @@ impl PublisherTrustStore {
                     dir.persist_successor(&new, &loaded.state, high_water, || {
                         self.checked_now(high_water)
                     })?;
+                    // Windows reports a successor only after reopening and
+                    // reverifying the installed record under the same lock.
+                    #[cfg(windows)]
+                    if let DeliveryDirectory::Windows(_) = &dir {
+                        let (_, installed, _) = Self::read_delivery_record(&dir)?;
+                        if installed.state.bytes != new.bytes {
+                            return Err(TrustError::Storage(
+                                "installed delivery record does not read back as the successor"
+                                    .into(),
+                            ));
+                        }
+                    }
                 }
                 ApplyOutcome::Unchanged => {
                     self.sync_visible_delivery_record(
