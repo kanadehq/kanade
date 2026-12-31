@@ -232,7 +232,13 @@ async fn run_cycles(
                 ceiling = 4;
                 Duration::from_secs(rand::random_range(25..=35))
             }
-            Err("stopped") => break,
+            Err("stopped") => {
+                // An SCM stop joins this worker: the line records a cycle,
+                // possibly mid-commit, that the worker ended by itself.
+                #[cfg(windows)]
+                tracing::info!(result = "stopped", "publisher trust sync");
+                break;
+            }
             Err(reason) => {
                 tracing::warn!(result = reason, "publisher trust sync");
                 let delay = Duration::from_secs(rand::random_range(ceiling / 2..=ceiling));

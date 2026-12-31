@@ -256,9 +256,9 @@ store_dir = '/var/lib/kanade/publisher-trust-delivery'
 * ローカル設定の opt-in とストア指定を起点に、専用ワーカーを一つ立てる。書込可能なプラットフォーム・pin・基準 state の確認を取得より先に行い、未設定なら保存先も作成しない。この基準の有無は保護ストアのロック内でも確認し、確認後の消失を `apply` の初回投入に変えない。基準は期限を過ぎても署名が有効なら更新比較に使うため、オフライン中に期限切れとなったホストも有効な後継で復帰できる。正常時は起動・再接続時と周期（初期値 30 秒 ± 5 秒）に取得する。NATS 接続 callback からは起床通知だけを送り、取得は全体 5 秒で打ち切る。失敗時はジッター付きで再試行間隔を伸ばす（上限 60 秒、再接続で解除）。取得・ローカル確定は一度に一件、同期 I/O は通信タスクを塞がず、キャンセル後に重複した書込みを始めない。Backend ミラーも起動・再接続時と同じ有界周期で再照合する。
 * broker の応答は `current` の PUT だけを候補とし、サイズ上限を検証前に確認する。署名、trust set、sequence、発行時刻、累積失効、時計と `not_after` は既存の `apply` 規則で扱う。既存 `Unchanged` は時刻検査前の同一判定なので、別にローカル健全性を確認する。再受信・再接続・broker timestamp で有効期限や high-water を延ばさない。欠落・削除・通信失敗・不正候補でローカル確定値を消さない。
 * **Linux / macOS**: 管理 CLI と同じ `PublisherTrustStore` と `write.lock` (`flock`) を使い、競合時はロック内で現在値を再検証する。既存の所有者・祖先・mode・通常ファイル・リンク数・no-follow 検査（macOS の extended ACL 検査を含む）を緩めない。署名済み state（sequence を含む）と high-water を単一 `state.json` にし、同一ディレクトリの private temp を fsync → 原子的 rename → ディレクトリ fsync。rename 後の同期失敗は未確定として報告し、見えている新値を旧版で上書きしない。次回同値やプロセス再起動時も、耐久性が確認できるまでは read-back だけで成功にせず、ロック内で検証・必要なディレクトリ同期を行う。確認済み同値の再取得では state を再書込しない。
-* **Windows Agent**: Linux/macOS と同じワーカー（`publisher_trust_sync`）、同じ `[publisher_trust_sync]` 設定、同じ Agent ロール資格情報と完全一致の `current` direct GET、周期、5 秒の通信予算、backoff、期限規則を使う。共有 token への fallback も、broker の新しい権限もない。ストアは [Windows のローカル管理ストア](#windows-のローカル管理ストア) を `--dir` と同じ検査で開く。Agent は root pin とストアを作成・修復・置換せず、管理者が用意した pin と基準 state を要求する。欠落は `no_pin` / `no_baseline`、所有者・DACL・reparse point・リンク・祖先の不適合、固定ローカル NTFS 以外、installer ストアや `KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR` との重なりは `invalid_store` で、同期だけを止め、補助接続も書込も行わない。分離はストアを開く前とロック取得後の両方で確認する。確定は `apply_synchronized` で行い、ボリューム flush の後、同じロック内で記録を開き直して再検証できた場合にだけ `durable_advanced` / `durable_unchanged` を記録する（読み戻せなければ `storage_unconfirmed`）。broker 不達、Agent 再起動、候補の拒否では最後に確定した state を保持する。
-  * **ボリューム flush の頻度**: flush はボリューム全体に及ぶため、同じストアのインスタンスが同じ NTFS ファイル ID・同じ検証済みレコードを flush 済みなら、同値の再取得では flush しない。flush が起きるのは、プロセス起動後に初めて確認するとき、後継の rename 後、期限・high-water のチェックポイント保存後、CLI など別の書き手が記録を置き換えたとき（ファイル ID が変わる）だけ。flush の失敗・結果不明では確認済みの記録を破棄し、次回に再確認する。確定行の `volume_flushes` はそのストアの累計で、Unix の行には出ない。昇格した Windows Integration の Agent 試験はこの回数を固定する。初回確定で 1、後続の同値ポーリングでは増えず、後継と失効で各 1、CLI の置換後の初回確認で 1、再起動後の初回確認で 1。通常運用の 30 秒周期のポーリングでは flush しない。ファイル ID を保ったままの上書きは管理者の権限で可能だが、この確認の対象外。
-  * **停止**: SCM の停止で Windows サービスは Agent の main future を破棄する。ワーカーの停止通知が閉じるため、新しい周期・新しいローカル処理を始めない。ロック待ちは 25 ms 間隔で停止を確認して放棄し、rename 前のコミットと、未確認の同値記録に対する新たなボリューム flush は開始・継続しない（いずれも記録を書かない）。rename 済みのコミットは既存の 5 秒のランタイム停止予算の中で flush まで進める。予算を超えて打ち切られた場合も、見えるのは旧または新の完全な一レコードで、次回起動時に未確認として再確認する。コンソール実行で NATS 接続が失われた終了経路では、Unix と同じくワーカーの終了を待つ。
+* **Windows Agent**: Linux/macOS と同じワーカー（`publisher_trust_sync`）、同じ `[publisher_trust_sync]` 設定、同じ Agent ロール資格情報と完全一致の `current` direct GET、周期、5 秒の通信予算、backoff、期限規則を使う。共有 token への fallback も、broker の新しい権限もない。ストアは [Windows のローカル管理ストア](#windows-のローカル管理ストア) を `--dir` と同じ検査で開く。Agent は root pin とストアを作成・修復・置換せず、管理者が用意した pin と基準 state を要求する。欠落は `no_pin` / `no_baseline`、所有者・DACL・reparse point・リンク・祖先の不適合、`write.lock` の欠落・不適合、固定ローカル NTFS 以外、installer ストアや `KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR` との重なりは `invalid_store` で、同期だけを止め、補助接続も書込も行わない。分離はストアを開く前とロック取得後の両方で確認する。確定は `apply_synchronized` で行い、ボリューム flush の後、同じロック内で記録を開き直して再検証できた場合にだけ `durable_advanced` / `durable_unchanged` を記録する（読み戻せなければ `storage_unconfirmed`）。broker 不達、Agent 再起動、候補の拒否では最後に確定した state を保持する。
+  * **ボリューム flush の頻度**: flush はボリューム全体に及ぶため、同じストアのインスタンスが同じ NTFS ファイル ID・同じ検証済みレコードを flush 済みなら、同値の再取得では flush しない。flush が起きるのは、プロセス起動後に初めて確認するとき、後継の rename 後、期限・high-water のチェックポイント保存後、CLI など別の書き手が記録を置き換えたとき（ファイル ID が変わる）だけ。flush の失敗・rename 後の結果不明では確認済みの記録を破棄し、次回に再確認する。rename 前に失敗した置換（共有違反の予算切れ、停止）は、同じファイルが残っていることを確認できた場合に限り確認済みの記録を保つ。確定行の `volume_flushes` はそのストアの累計で、Unix の行には出ない。昇格した Windows Integration の Agent 試験はこの回数を固定する。初回確定で 1、後続の同値ポーリングでは増えず、後継と失効で各 1、CLI の置換後の初回確認で 1、再起動後の初回確認で 1。通常運用の 30 秒周期のポーリングでは flush しない。ファイル ID を保ったままの上書きは管理者の権限で可能だが、この確認の対象外。
+  * **停止**: SCM の停止要求は Agent 自身が受け取り、ワーカーに停止を通知して終了を待ってから戻る（Unix の SIGTERM と同じ）。ワーカーは新しい周期・新しいローカル処理を始めない。ロック待ちは 25 ms 間隔で停止を確認して放棄し、rename 前のコミット（共有違反による置換の再試行中を含む）と、未確認の同値記録に対する新たなボリューム flush は開始・継続しない（いずれも記録を書かず、staging ファイルを消す）。周期を停止で終えたワーカーは `result="stopped"` を記録する（Windows のみ。Unix のログは変えない）。rename 済みのコミットは flush まで進める。待機は停止要求から 5 秒の既存予算に収め、残りをランタイムの停止に充てる。予算を超えて打ち切られた場合も、見えるのは旧または新の完全な一レコードで、次回起動時に未確認として再確認する。コンソール実行で NATS 接続が失われた終了経路では、Unix と同じくワーカーの終了を待つ。
   * **運用上の制約**: 同期は SYSTEM で動くサービスを前提とする。非昇格のコンソール実行ではロックとボリュームを開けず、取得後に毎回 `storage_unconfirmed` となる。Agent はストアと祖先のハンドルを削除共有なしで保持するため、稼働中はそれらのディレクトリを移動・削除できない。
   * **未実装・未試験**: Windows Backend ミラー、Windows の `publisher-trust-init`、Windows の配送カナリア（Gate 3/4 相当）、Agent の admission と package 取得、typed dispatch、capability 広告、`deploy apply`、fleet スクリプト、本番ホスト・鍵・broker。電源断、実配備ホスト、固定ローカル NTFS 以外のボリュームは試験していない。
 * 切断中やオフライン再起動後も前回確定値を保持し、利用時は既存ストアから再検証する。欠落・期限切れ・時計不確実・破損では既存の**新規 package 認可**のみ fail closed。既存 Agent の起動・接続・通常ジョブは継続し、このスライスでは常駐の認可呼び出しを増やさない。既存 high-water の更新は既存ストア操作の責務のまま。管理者によるローカルストア全体の巻戻しは対象外。
@@ -307,15 +307,25 @@ users モードと Agent の完全一致 grant）:
 
 | 試験 | 範囲 |
 | --- | --- |
-| `publisher_trust_agent::windows::agent_synchronizes_the_protected_ntfs_store` | ストア・pin の欠落と基準 state の欠落（補助接続なし・作成なし）、初回同期、切断と再接続、同値、後継、失効、改ざん・別 root・下位 sequence・失効の欠落・過大値の拒否、稼働中の基準 state と pin の欠落、DACL と所有者の不適合、ロック待ち中の ping 応答と CLI の同時適用、切断中の再起動、各段階の `volume_flushes` |
-| `publisher_trust_agent::windows::scm_stop_during_a_commit_keeps_one_complete_record` | 一時サービス（LocalSystem）として起動した Agent の同期、保留 I/O のない停止時間を基準に、別プロセスが `write.lock` を保持する間に後継を取得させての実 SCM 停止（ロック待ちを自力で抜け、5 秒のランタイム停止予算を使い切らないこと）、Stopped までの時間とプロセス終了、ロック解放後も旧レコードのまま一時ファイルが残らないこと、再起動後の後継の確定 |
-| `publisher_trust::windows_store::tests::confirmed_unchanged_records_are_not_flushed_again` | 同値の再確認で flush しないこと、新しいインスタンスと別の書き手の置換で一度だけ flush すること |
-| `publisher_trust::windows_store::tests::stopped_writer_abandons_the_lock_wait_and_does_not_start_a_commit` | 停止によるロック待ちの放棄と、ロック取得後に停止した場合にコミットを始めないこと |
+| `publisher_trust_agent::windows::agent_synchronizes_the_protected_ntfs_store` | ストア・pin の欠落と基準 state の欠落（補助接続なし・作成なし）、初回同期、切断と再接続、同値、後継、失効、改ざん・別 root・下位 sequence・失効の欠落・過大値の拒否、稼働中の基準 state と pin の欠落、DACL と所有者の不適合、`write.lock` の欠落と DACL 不適合（補助接続なし・再作成も修復もなし）、ロック待ち中の ping 応答と CLI の同時適用、切断中の再起動、各段階の `volume_flushes` |
+| `publisher_trust_agent::windows::scm_stop_during_a_commit_keeps_one_complete_record` | 一時サービス（LocalSystem）として起動した Agent の同期。削除共有なしで `state.json` を開いた読み手が置換を妨げる間に後継を取得させ、staging ファイルの存在を外から確認してから実 SCM 停止。5 秒以内に Stopped となりプロセスが終わること、後継を取得した周期が `result="stopped"` で終わること（ワーカーが結合されず打ち切られた場合はこの行が残らない）、それ以前に置換の予算切れがないこと、旧レコードが検証でき staging ファイルが残らないこと、読み手を閉じて再起動した後に後継が確定すること |
+| `publisher_trust::windows_store::tests::confirmed_unchanged_records_are_not_flushed_again` | 同値の再確認で flush しないこと、rename 前に失敗した置換の後も flush しないこと、新しいインスタンスと別の書き手の置換で一度だけ flush すること |
+| `publisher_trust::windows_store::tests::stopped_writer_abandons_the_lock_wait_and_does_not_start_a_commit` | 停止によるロック待ちの放棄と、ロック取得後・staging 後 rename 前・未確認の同値 flush 前に停止した場合にコミットも flush も始めないこと |
+| `publisher_trust::windows_store::tests::synchronization_refuses_a_missing_or_unsafe_lock_without_repair` | `write.lock` の欠落と DACL 不適合を取得前の確認で拒否し、再作成も修復もしないこと |
 
-実 SCM 停止の試験はロック待ち中のコミットを止める。staging・rename・flush の途中で
-プロセスが終了した場合の読み戻しは、#1824 の `process_termination_before_and_after_rename_leaves_complete_records`
-が扱う。これらの Windows 試験は昇格が必要なため、この変更の作成環境（非昇格）では
-実行していない。合格件数は Windows Integration の結果で確認する。
+実 SCM 停止の試験は、staging 後・rename 前の置換再試行中に止める。rename 後のボリューム
+flush の途中は外から保持できないため実 SCM 停止では試験しておらず、rename の前後で
+プロセスを強制終了した場合の読み戻しを #1824 の `process_termination_before_and_after_rename_leaves_complete_records`
+が扱うだけである。これらの Windows 試験は昇格が必要なため、この変更の作成環境（非昇格）では
+実行していない。
+
+観測記録: [Windows Integration](https://github.com/kanadehq/kanade/actions/runs/52871888732/job/163686313404)
+（コミット `469e2f0e`）では Agent の二試験とも失敗した。試験設定の `keep_days = 1` により、
+Agent の起動ごとにその日のログファイルが削除され、ログ位置がずれたためである（修正済み）。
+同じ実行で観測できた範囲では、初回の後継確定で `volume_flushes=1`、その後約 2.5 分間の
+同値ポーリング 6 回でも 1 のままだった。後継・失効・CLI 置換・再起動の各段階、write.lock の
+拒否、実 SCM 停止の試験は、この実行では到達しておらず未確認である。修正後のコミットの
+結果はまだ得ていない。
 
 既存の CI 適合試験にも実 Agent プロセスでの検証を追加した。使い捨ての NATS
 2.14.3 を使い、`cargo test --locked -p kanade-agent --test nats_role_conformance publisher_trust -- --ignored`

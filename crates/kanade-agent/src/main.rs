@@ -1197,10 +1197,10 @@ pub(crate) async fn run_agent() -> Result<()> {
     );
 
     let sync_dir = publisher_trust_sync_dir(&cfg);
-    // On Windows an SCM stop drops this future, and with it the worker's stop
-    // sender: the worker then starts no new cycle or commit, abandons a
-    // writer-lock wait, and the runtime's bounded teardown lets a rename that
-    // already happened finish its volume flush.
+    // On Windows an SCM stop is observed below, before the service cancels
+    // this future: the worker is told to stop and joined, so it starts no new
+    // cycle or commit, abandons a writer-lock wait or an unrenamed commit, and
+    // lets a rename that already happened finish its volume flush.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let trust_sync = sync_dir.map(|dir| {
         publisher_trust_sync::spawn(cfg.agent.nats_url.clone(), dir, staleness_tracker.clone())
@@ -1251,12 +1251,17 @@ pub(crate) async fn run_agent() -> Result<()> {
             return Ok(());
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        loops.await;
-        #[cfg(windows)]
+        let stopping = tokio::select! {
+            _ = loops => false,
+            _ = service::stop_requested() => true,
+        };
         if let Some(worker) = trust_sync {
             worker.shutdown().await;
+        }
+        if stopping {
+            return Ok(());
         }
     }
 
@@ -1266,9 +1271,8 @@ pub(crate) async fn run_agent() -> Result<()> {
     // can never receive another command, so this is a failure, not a clean
     // stop: it must exit NON-zero for launchd (`KeepAlive.SuccessfulExit =
     // false`), systemd (`Restart=on-failure`) and the SCM recovery actions to
-    // bring it back. A deliberate stop never reaches here — the Windows
-    // service path cancels this future on SCM stop, and on Unix a
-    // SIGTERM/SIGINT returns cleanly above.
+    // bring it back. A deliberate stop never reaches here — an SCM stop and a
+    // Unix SIGTERM/SIGINT both return cleanly above.
     anyhow::bail!(
         "command subscriptions ended — NATS client closed; exiting for a supervised restart"
     )

@@ -1403,6 +1403,12 @@ impl PublisherTrustStore {
     pub fn synchronization_ready(&self) -> Result<(), TrustError> {
         let dir = self.delivery_dir(false)?;
         let (_, loaded, _) = Self::read_delivery_record(&dir)?;
+        // A Windows writer lock is provisioned with the pin and never
+        // recreated, so a missing or unsafe one refuses the fetch as well.
+        #[cfg(windows)]
+        if let DeliveryDirectory::Windows(store) = &dir {
+            store.check_lock()?;
+        }
         let now = self.checked_now(loaded.high_water)?;
         match check_state_time(&loaded.state, now, loaded.high_water) {
             Ok(()) | Err(TrustError::Expired) => Ok(()),

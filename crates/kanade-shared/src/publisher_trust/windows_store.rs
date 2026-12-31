@@ -258,6 +258,17 @@ impl Store {
         Ok(file)
     }
 
+    /// The provisioned writer lock exists and is safe. Nothing is created or
+    /// repaired, and the lock is not taken.
+    pub(super) fn check_lock(&self) -> Result<(), TrustError> {
+        let dir = self.directory(false)?.ok_or(TrustError::NoRoot)?;
+        retry_open(Instant::now() + WAIT, || {
+            dir.open_file(LOCK_FILE, CHECK, ALL_SHARE)
+        })?
+        .map(drop)
+        .ok_or_else(|| broken("provisioned store is missing write.lock"))
+    }
+
     pub(super) fn flush(&self) -> Result<(), TrustError> {
         let dir = self.directory(false)?.ok_or(TrustError::NoRoot)?;
         self.flush_volume(&dir.volume.open_for_flush()?)
@@ -291,10 +302,8 @@ impl Store {
         mut before_rename: impl FnMut() -> Result<(), TrustError>,
     ) -> Result<(), TrustError> {
         let state = name == STATE_FILE;
-        if state {
-            // Until the replacement is flushed, the visible record is unconfirmed.
-            self.confirm(None);
-        }
+        // Restored when a failed attempt verifiably left the same file installed.
+        let kept = *self.confirmed.lock().unwrap_or_else(|p| p.into_inner());
         self.check_stop()?;
         let dir = self.directory(false)?.ok_or(TrustError::NoRoot)?;
         // Acquire this before staging. A denied volume open must not publish.
@@ -337,6 +346,10 @@ impl Store {
             // Do not unlink the staged handle if the rename outcome is unknown:
             // the handle could already identify the installed record.
             staged.remove = false;
+            if state {
+                // Until the replacement is flushed, the visible record is unconfirmed.
+                self.confirm(None);
+            }
             match destination.and_then(|_guard| rename(&staged.file, &dir.file, name, replace)) {
                 Ok(()) => break,
                 Err(e) => {
@@ -349,6 +362,9 @@ impl Store {
                                 .is_err_and(|e| is_error(&e, ERROR_SHARING_VIOLATION.0)));
                     if !matches!(dir.record_id(name), Ok(current) if current == old) {
                         return Err(storage("delivery replacement outcome uncertain", e));
+                    }
+                    if state {
+                        self.confirm(kept);
                     }
                     staged.remove = true;
                     if !sharing || !wait(end) {

@@ -557,6 +557,18 @@ fn confirmed_unchanged_records_are_not_flushed_again() {
         sync(&restarted, &next, ApplyOutcome::Unchanged);
     }
     assert_eq!(restarted.delivery_volume_flushes(), 1);
+    // A replacement refused before rename leaves the same file installed and
+    // keeps its confirmation.
+    let blocked = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(f.0.join(STATE_FILE))
+        .unwrap();
+    let err = s.apply_synchronized(&signed(3, false)).unwrap_err();
+    assert!(err.to_string().contains("previous value retained"), "{err}");
+    drop(blocked);
+    sync(&s, &next, ApplyOutcome::Unchanged);
+    assert_eq!(s.delivery_volume_flushes(), 1);
     // Another writer's replacement is a different file and is confirmed again.
     let third = signed(3, false);
     assert_eq!(
@@ -643,6 +655,39 @@ fn stopped_writer_abandons_the_lock_wait_and_does_not_start_a_commit() {
         names.sort();
         assert_eq!(names, [ROOT_FILE, STATE_FILE, LOCK_FILE]);
     }
+}
+
+#[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn synchronization_refuses_a_missing_or_unsafe_lock_without_repair() {
+    let f = Fixture::new();
+    let s = store(&f.0, BASE);
+    s.synchronization_ready().unwrap();
+    let lock = f.0.join(LOCK_FILE);
+    let saved = f.0.join("saved-lock");
+    std::fs::rename(&lock, &saved).unwrap();
+    assert!(matches!(
+        s.synchronization_ready(),
+        Err(TrustError::Broken(_))
+    ));
+    assert!(!lock.exists(), "the probe recreated write.lock");
+    std::fs::rename(&saved, &lock).unwrap();
+    s.synchronization_ready().unwrap();
+    let icacls = |args: &[&str]| {
+        let o = Command::new("icacls.exe")
+            .arg(&lock)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    };
+    icacls(&["/grant", "*S-1-5-32-545:(R)"]);
+    assert!(matches!(
+        s.synchronization_ready(),
+        Err(TrustError::Broken(_))
+    ));
+    icacls(&["/remove:g", "*S-1-5-32-545"]);
+    s.synchronization_ready().unwrap();
 }
 
 #[test]

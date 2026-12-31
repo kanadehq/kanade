@@ -154,13 +154,16 @@ impl Signer {
     }
 }
 
+/// The service has no stdout, so every case reads the Agent's file log.
+/// `keep_days` must exceed 1: the appender prunes down to `keep_days - 1`
+/// existing files when it opens, so 1 deletes the day's file on each start.
 fn write_config(dir: &Path, url: &str, store: &Path) -> PathBuf {
     let config = dir.join("agent.toml");
     std::fs::write(
         &config,
         format!(
             "[agent]\nid = 'trust-host'\nnats_url = '{url}'\n\
-             [log]\npath = {:?}\nlevel = 'info'\nkeep_days = 1\n\
+             [log]\npath = {:?}\nlevel = 'info'\nkeep_days = 7\n\
              [publisher_trust_sync]\nenabled = true\nstore_dir = {:?}\n",
             dir.join("logs").join("agent.log"),
             store,
@@ -225,6 +228,45 @@ fn volume_flushes(line: &str) -> u64 {
         .unwrap()
 }
 
+/// The worker reported a durable commit, advanced or unchanged.
+fn reported_durable(line: &str) -> bool {
+    matches!(
+        value(line, "result"),
+        Some("durable_advanced" | "durable_unchanged")
+    )
+}
+
+/// A delivery staging file (`persist`'s `.state.json.<hex>.tmp`).
+fn staging(name: &str) -> bool {
+    name.starts_with(".state.json.") && name.ends_with(".tmp")
+}
+
+#[test]
+fn log_fields_are_read_through_the_formatter_quotes() {
+    let durable = "2026-12-31T00:56:33.473327Z  INFO kanade_agent::publisher_trust_sync: \
+                   publisher trust sync revision=1 result=\"durable_advanced\" \
+                   root=\"ed25519:5684\" trust_set=fleet sequence=2 digest=b04b \
+                   not_after=1798682191 volume_flushes=1";
+    assert!(reported_durable(durable));
+    assert!(reported_durable(
+        &durable.replace("durable_advanced", "durable_unchanged")
+    ));
+    assert!(has(durable, "result=durable_advanced") && has(durable, "sequence=2"));
+    assert!(!has(durable, "sequence=20") && !has(durable, "result=durable"));
+    assert_eq!(volume_flushes(durable), 1);
+    // The formatter never writes the unquoted form a substring check expects.
+    assert!(!durable.contains("result=durable"));
+    for other in [
+        "publisher trust sync revision=1 result=\"fetched\"",
+        "publisher trust sync result=\"role_connection_failed\"",
+        "publisher trust sync result=\"stopped\"",
+    ] {
+        assert!(!reported_durable(other), "{other}");
+    }
+    assert!(staging(".state.json.0123456789abcdef.tmp"));
+    assert!(!staging("state.json") && !staging(".root.json.0123456789abcdef.tmp"));
+}
+
 /// Waits for a worker line at or after `from` satisfying `matches`; returns
 /// the position after it and the line.
 async fn next_sync(
@@ -279,16 +321,28 @@ async fn result_for(
     next_sync(watch, dir, fetched, "result after fetch", |_| true).await
 }
 
+/// Publishes and returns the stream revision. The writer may still be
+/// reconnecting after a broker restart, so an unacknowledged attempt is
+/// retried; a value the stream did take is superseded by the later revision.
 async fn publish(writer: &RoleClient, state: &[u8]) -> u64 {
-    let ack = writer
-        .js
-        .publish(TRUST_KEY, Bytes::copy_from_slice(state))
-        .await
-        .unwrap()
-        .await
-        .unwrap();
-    assert_eq!(ack.stream, kanade_shared::publisher_trust_broker::STREAM);
-    ack.sequence
+    let revision = std::cell::Cell::new(None);
+    wait_until(
+        Waiter::new(&OPERATION, "trust value published", vec![]),
+        || async {
+            let ack = writer
+                .js
+                .publish(TRUST_KEY, Bytes::copy_from_slice(state))
+                .await
+                .map_err(|e| e.to_string())?
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(ack.stream, kanade_shared::publisher_trust_broker::STREAM);
+            revision.set(Some(ack.sequence));
+            Ok(())
+        },
+    )
+    .await;
+    revision.get().unwrap()
 }
 
 async fn auxiliary(broker: &Broker) -> Vec<u64> {
@@ -564,6 +618,54 @@ async fn agent_synchronizes_the_protected_ntfs_store() {
         assert_eq!(volume_flushes(&line), flushes);
     }
 
+    // A missing, then an unsafe, write.lock is refused before any connection
+    // and is neither recreated nor repaired.
+    let lock_file = store.0.join("write.lock");
+    let saved_lock = store.0.join("saved-write.lock");
+    let known = auxiliary(&broker).await;
+    std::fs::rename(&lock_file, &saved_lock).unwrap();
+    (mark, _) = next_with(
+        watch(&broker, &agent),
+        logs,
+        mark,
+        &["result=invalid_store"],
+    )
+    .await;
+    only_primary(&broker, &agent, &known).await;
+    assert_eq!(
+        store.names(),
+        ["root.json", "saved-write.lock", "state.json"]
+    );
+    std::fs::rename(&saved_lock, &lock_file).unwrap();
+    (mark, _) = next_with(
+        watch(&broker, &agent),
+        logs,
+        mark,
+        &["result=durable_unchanged", "sequence=4"],
+    )
+    .await;
+    let known = auxiliary(&broker).await;
+    store.icacls("write.lock", &["/grant", "*S-1-5-32-545:(R)"]);
+    (mark, _) = next_with(
+        watch(&broker, &agent),
+        logs,
+        mark,
+        &["result=invalid_store"],
+    )
+    .await;
+    only_primary(&broker, &agent, &known).await;
+    assert_eq!(store.record(), record);
+    store.icacls("write.lock", &["/remove:g", "*S-1-5-32-545"]);
+    let line;
+    (mark, line) = next_with(
+        watch(&broker, &agent),
+        logs,
+        mark,
+        &["result=durable_unchanged", "sequence=4"],
+    )
+    .await;
+    assert_eq!(volume_flushes(&line), flushes);
+
     // Concurrent CLI apply while the Agent waits on the writer lock. Ping
     // and command handling stay responsive meanwhile.
     let lock = hold_trust_store_lock_for_test(&store.0).unwrap();
@@ -660,7 +762,7 @@ async fn agent_synchronizes_the_protected_ntfs_store() {
     assert!(
         !sync_lines(logs)[mark..]
             .iter()
-            .any(|line| line.contains("result=durable")),
+            .any(|line| reported_durable(line)),
         "a commit was reported without the broker"
     );
     store.assert_retained(6, &record);
@@ -800,6 +902,9 @@ fn process_exited(pid: u32) -> bool {
 #[tokio::test]
 #[ignore = "requires elevated Windows on real local NTFS and pinned nats-server 2.14.3 in PATH"]
 async fn scm_stop_during_a_commit_keeps_one_complete_record() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+
     let broker = Broker::start_with_users_conf(Auth::Users, &trust_sync_users_conf()).await;
     let writer = trust_stream_writer(&broker).await;
     let dir = TempDir::new().unwrap();
@@ -817,45 +922,32 @@ async fn scm_stop_during_a_commit_keeps_one_complete_record() {
     service.start();
     let (mark, _) = next_with(watch(), logs, 0, &["result=durable_advanced", "sequence=2"]).await;
     let record = store.record();
-    // Baseline: the same service stopped with no trust I/O pending. Without
-    // the worker's own abandonment, a blocked lock wait would hold the
-    // runtime teardown for its whole 5 s budget instead.
-    let baseline = service.stop();
-    eprintln!("idle SCM stop took {baseline:?}");
-    assert!(
-        baseline < Duration::from_secs(3),
-        "an idle stop already uses the teardown budget ({baseline:?}); \
-         this run cannot tell the worker's abandonment from forced teardown"
-    );
-    service.start();
-    let (mark, _) = next_with(
-        watch(),
-        logs,
-        mark,
-        &["result=durable_unchanged", "sequence=2"],
-    )
-    .await;
 
-    // Hold the writer lock as a concurrent CLI would, so the service's next
-    // commit is in flight when the SCM stops it.
-    let lock = hold_trust_store_lock_for_test(&store.0).unwrap();
+    // A reader that does not share delete keeps the installed record open,
+    // as another process might. The service stages the successor and then
+    // retries the replacement for its bounded sharing budget, outside the
+    // writer-lock wait. The stop is sent while the staging file exists.
+    let blocker = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(store.0.join("state.json"))
+        .unwrap();
     let revision = publish(&writer, &signer.active(3)).await;
-    next_with(
-        watch(),
-        logs,
-        mark,
-        &[&format!("revision={revision}"), "result=fetched"],
-    )
+    wait_until(Waiter::new(&CATCH_UP, "successor staged", watch()), || {
+        let names = store.names();
+        std::future::ready(if names.iter().any(|name| staging(name)) {
+            Ok(())
+        } else {
+            Err(format!("{names:?}"))
+        })
+    })
     .await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
     let pid = service.pid();
     let stopped = service.stop();
-    eprintln!("SCM reported Stopped after {stopped:?} with the lock held");
-    // The worker left its lock wait itself: the teardown did not wait out
-    // the 5 s runtime budget for a blocked thread.
+    eprintln!("SCM reported Stopped {stopped:?} after the stop request, during a commit");
     assert!(
-        stopped < Duration::from_secs(4) && stopped <= baseline + Duration::from_secs(2),
-        "stop with a pending lock wait took {stopped:?} (idle {baseline:?})"
+        stopped < Duration::from_secs(5),
+        "the stop overran its 5 s budget: {stopped:?}"
     );
     let exit = Instant::now();
     while !process_exited(pid) {
@@ -865,23 +957,45 @@ async fn scm_stop_during_a_commit_keeps_one_complete_record() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    drop(lock);
-    // Nothing resumes the abandoned commit once the lock is free.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // The worker ended by itself: the cycle that fetched the successor
+    // reported `stopped`, which only a joined worker can log. A teardown
+    // that cancelled it instead would leave no such line.
+    let lines = sync_lines(logs);
+    let at = lines[mark..]
+        .iter()
+        .position(|line| has(line, "result=stopped"))
+        .map(|i| mark + i)
+        .unwrap_or_else(|| {
+            panic!(
+                "no stopped line: the worker was not joined\n{}",
+                lines[mark..].join("\n")
+            )
+        });
+    let fetched = &lines[at - 1];
+    assert!(
+        has(fetched, &format!("revision={revision}")) && has(fetched, "result=fetched"),
+        "the stopped cycle is not the successor's: {fetched}"
+    );
+    // No earlier attempt ran out of its sharing budget first: the stop hit
+    // the attempt whose staging file was observed.
+    assert!(
+        !lines[mark..at]
+            .iter()
+            .any(|line| has(line, "result=storage_unconfirmed")),
+        "{}",
+        lines[mark..at].join("\n")
+    );
     store.assert_retained(2, &record);
     assert_eq!(store.names(), ["root.json", "state.json", "write.lock"]);
-    assert!(
-        !sync_lines(logs)
-            .iter()
-            .any(|line| has(line, "result=durable_advanced") && has(line, "sequence=3"))
-    );
+    drop(blocker);
 
-    // The restarted service commits the same successor.
+    // The restarted service commits the same successor durably.
     service.start();
     next_with(
         watch(),
         logs,
-        mark,
+        at,
         &["result=durable_advanced", "sequence=3"],
     )
     .await;

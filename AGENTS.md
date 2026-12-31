@@ -811,13 +811,17 @@ Widening either allow list is a licensing decision, not a build fix.
 - The Windows Agent reuses `publisher_trust_sync` against the protected NTFS
   store (`PublisherTrustStore::open_windows_delivery_with_stop`). Never let it
   create or repair the store or pin, and never add a broker grant for it.
-- An SCM stop drops `run_agent`; the worker's stop closure then abandons the
-  writer-lock wait (25 ms poll, `windows_store::INTERVAL`) and any commit
-  before rename. Both must stay well inside the 5-second
-  `runtime.shutdown_timeout` in `crates/kanade-agent/src/service.rs`.
+- An SCM stop reaches `run_agent` through `service::stop_requested`, which
+  joins the worker before returning; the worker abandons the writer-lock wait
+  (25 ms poll, `windows_store::INTERVAL`) and any commit before rename. The
+  join and the runtime teardown share `STOP_BUDGET` (5 seconds) in
+  `crates/kanade-agent/src/service.rs`; both waits must stay well inside it.
 - Unchanged polls skip the volume flush only for a record this store instance
   already flushed (same volume serial, NTFS file ID and record digest). Clear
-  that confirmation before any state rename and after any flush failure.
+  that confirmation before any state rename attempt and after any flush
+  failure; restore it only when a failed attempt left the same file installed.
+- The Agent's test config needs `keep_days` above 1: tracing-appender prunes
+  to `keep_days - 1` files at startup, so 1 deletes the current log.
 - The elevated cases (`publisher_trust_agent::windows::`) run only through
   `magi-e2e.py --windows-publisher-trust`; the generic conformance step skips them.
 
