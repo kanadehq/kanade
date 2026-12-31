@@ -186,7 +186,57 @@ impl Dir {
         Ok(cur)
     }
 
-    fn open_root() -> io::Result<Dir> {
+    /// The target of the symlink `name`, never following it.
+    pub(super) fn read_link(&self, name: &str) -> io::Result<Vec<u8>> {
+        let c = component(name)?;
+        let mut buf = [0u8; 256];
+        // SAFETY: valid fd and name; buf is writable for its full length.
+        let n = check(unsafe {
+            libc::readlinkat(
+                self.raw(),
+                c.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            ) as libc::c_int
+        })?;
+        Ok(buf[..n as usize].to_vec())
+    }
+
+    /// Whether this directory's filesystem is mounted read-only or without
+    /// execute permission.
+    pub(super) fn mount_flags(&self) -> io::Result<MountFlags> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut vfs = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+            // SAFETY: valid fd and out-pointer.
+            check(unsafe { libc::fstatvfs(self.raw(), vfs.as_mut_ptr()) })?;
+            // SAFETY: initialised on success.
+            // The kernel's `ST_RDONLY` and `ST_NOEXEC` (= `MS_RDONLY`, `MS_NOEXEC`),
+            // spelled out because not every libc target exports them.
+            const ST_RDONLY: u64 = 1;
+            const ST_NOEXEC: u64 = 8;
+            #[allow(clippy::useless_conversion)] // `c_ulong` is 32-bit on some targets
+            let flag = u64::from(unsafe { vfs.assume_init() }.f_flag);
+            Ok(MountFlags {
+                read_only: flag & ST_RDONLY != 0,
+                no_exec: flag & ST_NOEXEC != 0,
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut fs = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+            // SAFETY: valid fd and out-pointer.
+            check(unsafe { libc::fstatfs(self.raw(), fs.as_mut_ptr()) })?;
+            // SAFETY: initialised on success.
+            let flags = unsafe { fs.assume_init() }.f_flags;
+            Ok(MountFlags {
+                read_only: flags & libc::MNT_RDONLY as u32 != 0,
+                no_exec: flags & libc::MNT_NOEXEC as u32 != 0,
+            })
+        }
+    }
+
+    pub(super) fn open_root() -> io::Result<Dir> {
         let root = CString::new("/").expect("static");
         // SAFETY: valid NUL-terminated path; result checked.
         let fd = check(unsafe {

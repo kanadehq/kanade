@@ -232,6 +232,40 @@ impl Installer {
         ))
     }
 
+    /// The fixed installer for this host, working in the fixed production
+    /// roots. Only the typed deployment worker holds the grant it takes.
+    pub(crate) fn for_production(_: &crate::typed_deploy::ProductionGrant) -> Option<Self> {
+        let target = super::acquire::host_target()?;
+        let layout = Layout::host();
+        let roots = Roots {
+            install_dir: PRODUCTION_INSTALL_DIR.into(),
+            deploy_dir: if target.is_linux() {
+                LINUX_DEPLOY_DIR
+            } else {
+                PRODUCTION_DEPLOY_DIR
+            }
+            .into(),
+            owner: layout.owner(),
+        };
+        let mut installer =
+            Self::for_target(roots, Box::new(super::probe::RealProbe::default()), target);
+        installer.policy = Policy::Production(layout);
+        Some(installer)
+    }
+
+    /// The production policy over a temporary layout, for tests.
+    #[cfg(test)]
+    pub(super) fn for_layout(
+        layout: Layout,
+        roots: Roots,
+        probe: Box<dyn VersionProbe>,
+        target: CliTarget,
+    ) -> Self {
+        let mut installer = Self::for_target(roots, probe, target);
+        installer.policy = Policy::Production(layout);
+        installer
+    }
+
     pub fn with_clock(mut self, clock: Box<dyn WallClock>) -> Self {
         self.clock = clock;
         self
@@ -488,18 +522,46 @@ impl Installer {
     }
 
     fn validate_roots(&self) -> R<()> {
-        if self.target.is_linux()
-            && [&self.roots.install_dir, &self.roots.deploy_dir]
-                .into_iter()
-                .any(|path| {
-                    path.starts_with(PRODUCTION_INSTALL_DIR) || path.starts_with(LINUX_DEPLOY_DIR)
-                })
+        if let Policy::Production(layout) = &self.policy {
+            return layout.require_privilege().map_err(InstallError::Refused);
+        }
+        if [&self.roots.install_dir, &self.roots.deploy_dir]
+            .into_iter()
+            .any(|path| {
+                [
+                    PRODUCTION_INSTALL_DIR,
+                    PRODUCTION_DEPLOY_DIR,
+                    LINUX_DEPLOY_DIR,
+                ]
+                .iter()
+                .any(|production| path.starts_with(production))
+            })
         {
             return Err(InstallError::UnsafeRoot(
                 "the offline installer does not accept production CLI roots".into(),
             ));
         }
         self.roots.validate_offline()
+    }
+
+    /// For production roots: `held` is still what its path names.
+    fn confirm_roots(&self, ctx: &Ctx) -> R<()> {
+        let Policy::Production(layout) = &self.policy else {
+            return Ok(());
+        };
+        layout
+            .confirm(Which::Install, &ctx.install)
+            .and_then(|()| layout.confirm(Which::State, ctx.deploy))
+            .map_err(|e| dir_error("production roots", e))
+    }
+
+    fn open_install_dir(&self, create: Option<u32>) -> std::io::Result<Dir> {
+        match &self.policy {
+            Policy::Production(layout) => layout.open(Which::Install, create.is_some()),
+            Policy::Offline => {
+                Dir::open_absolute(&self.roots.install_dir, create, self.roots.owner)
+            }
+        }
     }
 
     fn open_deploy(&self, create: Option<u32>) -> std::io::Result<Dir> {

@@ -1257,7 +1257,6 @@ fn abandon_persist_retries_do_not_consume_recovery_attempts() {
 
 #[test]
 fn terminal_conflicts_block_updates_but_not_verified_noop() {
-
     for terminal in Terminal::ALL {
         let fx = Fx::new();
         let a = build(&fx, TARGETS[0], "1.0.0").build();

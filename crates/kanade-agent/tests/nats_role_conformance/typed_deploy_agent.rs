@@ -482,11 +482,12 @@ impl Rig {
         cmd.arg("--config")
             .arg(&self.config)
             .env("KANADE_AGENT_DATA_DIR", self.dir.path().join("data"))
-            .env("KANADE_KLP_SOCKET_PATH", self.dir.path().join("agent.sock"))
-            .env("KANADE_TEST_TYPED_DEPLOY_ROOT", &self.root)
-            .env("KANADE_TEST_COMMAND_KEYRING", &self.keyring)
-            .env("RUST_LOG", "info")
-            .env("NO_COLOR", "1");
+            .env("KANADE_KLP_SOCKET_PATH", self.dir.path().join("agent.sock"));
+        if self.placement == Placement::Disposable {
+            cmd.env("KANADE_TEST_TYPED_DEPLOY_ROOT", &self.root)
+                .env("KANADE_TEST_COMMAND_KEYRING", &self.keyring);
+        }
+        cmd.env("RUST_LOG", "info").env("NO_COLOR", "1");
         creds_env(&mut cmd, Role::Agent, false);
         Proc::spawn(cmd, prefix)
     }
