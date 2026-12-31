@@ -814,8 +814,11 @@ Widening either allow list is a licensing decision, not a build fix.
 - An SCM stop reaches `run_agent` through `service::stop_requested`, which
   joins the worker before returning; the worker abandons the writer-lock wait
   (25 ms poll, `windows_store::INTERVAL`) and any commit before rename. The
-  join and the runtime teardown share `STOP_BUDGET` (5 seconds) in
-  `crates/kanade-agent/src/service.rs`; both waits must stay well inside it.
+  service waits for that join only after `service::draining()` announced it,
+  for at most `DRAIN_BUDGET` (3 seconds) of `STOP_BUDGET` (5 seconds) in
+  `crates/kanade-agent/src/service.rs`; without it (sync disabled, a stop
+  during startup) `run_agent` is cancelled at once and the runtime teardown
+  keeps the whole budget.
 - Unchanged polls skip the volume flush only for a record this store instance
   already flushed (same volume serial, NTFS file ID and record digest). Clear
   that confirmation before any state rename attempt and after any flush

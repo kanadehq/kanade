@@ -36,13 +36,23 @@ use windows_service::service_dispatcher;
 
 const SERVICE_NAME: &str = "KanadeAgent";
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
-/// #500: the whole stop, from the SCM request to Stopped. `run_agent` drains
-/// its own work (the publisher trust worker) first; the runtime teardown gets
-/// what is left, so a stop never takes longer than before.
+/// #500: the whole stop, from the SCM request to Stopped, so a stop never
+/// takes longer than before.
 const STOP_BUDGET: Duration = Duration::from_secs(5);
+/// The share of `STOP_BUDGET` that `run_agent` may spend draining the
+/// publisher trust worker; the runtime teardown keeps the rest.
+const DRAIN_BUDGET: Duration = Duration::from_secs(3);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static STOP_NOTIFY: Notify = Notify::const_new();
+static DRAINING: AtomicBool = AtomicBool::new(false);
+
+/// Called by `run_agent` right before it joins the publisher trust worker.
+/// Without it — sync disabled, or a stop that arrives before `run_agent`
+/// reaches its final wait — the SCM stop cancels `run_agent` at once.
+pub(crate) fn draining() {
+    DRAINING.store(true, Ordering::SeqCst);
+}
 
 /// Resolves once the SCM has asked this service to stop; never in console
 /// mode. The control handler runs on the SCM dispatcher thread, which only
@@ -143,9 +153,9 @@ fn run_service() -> windows_service::Result<()> {
     })?;
 
     // Build a multi-thread tokio runtime and drive run_agent against the
-    // stop request. run_agent observes the same request and returns after
-    // draining its own work; it is cancelled only if that overruns the
-    // budget.
+    // stop request. `agent` is polled first, so when a stop wakes both,
+    // run_agent has already announced a drain if it has one. Then it is
+    // awaited for at most DRAIN_BUDGET; otherwise it is cancelled at once.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -162,11 +172,15 @@ fn run_service() -> windows_service::Result<()> {
             result = &mut agent => (result, Instant::now() + STOP_BUDGET),
             () = stop_requested() => {
                 tracing::info!("SCM stop received; agent shutting down");
-                let deadline = Instant::now() + STOP_BUDGET;
-                let result = tokio::time::timeout_at(deadline, &mut agent)
-                    .await
-                    .unwrap_or(Ok(()));
-                (result, deadline)
+                let stopped = Instant::now();
+                let result = if DRAINING.load(Ordering::SeqCst) {
+                    tokio::time::timeout(DRAIN_BUDGET, &mut agent)
+                        .await
+                        .unwrap_or(Ok(()))
+                } else {
+                    Ok(())
+                };
+                (result, stopped + STOP_BUDGET)
             }
         };
         let failed = match result {

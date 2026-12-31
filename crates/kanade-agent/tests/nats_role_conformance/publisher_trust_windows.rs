@@ -882,6 +882,19 @@ impl Service {
         }
         started.elapsed()
     }
+
+    /// `WIN32_EXIT_CODE` of the last run: 0 is a deliberate stop, anything
+    /// else is what the SCM recovery actions treat as a failure.
+    fn exit_code(&self) -> u32 {
+        self.query()
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("WIN32_EXIT_CODE"))
+            .and_then(|rest| {
+                let rest = rest.trim().trim_start_matches(':').trim();
+                rest.split_whitespace().next()?.parse().ok()
+            })
+            .expect("service exit code")
+    }
 }
 
 impl Drop for Service {
@@ -1002,4 +1015,93 @@ async fn scm_stop_during_a_commit_keeps_one_complete_record() {
     service.stop();
     assert_eq!(store.committed().sequence, 3);
     assert_eq!(store.names(), ["root.json", "state.json", "write.lock"]);
+}
+
+/// A stop that reaches the Agent before its final wait — here with no
+/// broker to connect to — has no worker drain announced, so the service
+/// cancels `run_agent` at once and the runtime teardown keeps its budget.
+#[tokio::test]
+#[ignore = "requires elevated Windows on real local NTFS and pinned nats-server 2.14.3 in PATH"]
+async fn scm_stop_with_an_unreachable_broker_is_prompt_and_clean() {
+    let dir = TempDir::new().unwrap();
+    let logs = dir.path();
+    let store = NtfsStore::new();
+    let signer = Signer::new();
+    store.provision(&signer, &signer.active(1));
+    let record = store.record();
+    // Nothing listens on the discard port: every connect is refused.
+    let service = Service::install(
+        dir.path(),
+        &write_config(dir.path(), "nats://127.0.0.1:9", &store.0),
+    );
+    service.start();
+    wait_until(Waiter::new(&CATCH_UP, "agent started", Vec::new()), || {
+        std::future::ready(if log_lines(logs, "starting kanade-agent").is_empty() {
+            Err("no start line".to_owned())
+        } else {
+            Ok(())
+        })
+    })
+    .await;
+    let stopped = service.stop();
+    eprintln!("SCM reported Stopped {stopped:?} after the stop request, broker unreachable");
+    assert!(
+        stopped < Duration::from_secs(3),
+        "the stop waited on the drain budget: {stopped:?}"
+    );
+    assert_eq!(service.exit_code(), 0, "a deliberate stop must exit 0");
+    store.assert_retained(1, &record);
+    assert_eq!(store.names(), ["root.json", "state.json", "write.lock"]);
+}
+
+/// With the opt-in absent the stop path has nothing to drain: the SCM stop
+/// cancels `run_agent`, repeated Stop controls are harmless, and the exit
+/// stays a deliberate one.
+#[tokio::test]
+#[ignore = "requires elevated Windows on real local NTFS and pinned nats-server 2.14.3 in PATH"]
+async fn scm_stop_with_sync_disabled_is_prompt_and_clean() {
+    let broker = Broker::start_with_users_conf(Auth::Users, &trust_sync_users_conf()).await;
+    let dir = TempDir::new().unwrap();
+    let logs = dir.path();
+    let store = NtfsStore::new();
+    let config = write_config(dir.path(), &broker.url(), &store.0);
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("enabled = true", "enabled = false")).unwrap();
+    let service = Service::install(dir.path(), &config);
+    service.start();
+    wait_until(
+        Waiter::new(&CATCH_UP, "agent subscribed", vec![broker.sentinel.clone()]),
+        || {
+            std::future::ready(if log_lines(logs, "subscribed").is_empty() {
+                Err("no subscribed line".to_owned())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await;
+    let started = Instant::now();
+    let out = sc(&["stop", &service.0]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // A second Stop while the first is in progress must not change the
+    // outcome; the SCM may refuse it, which is fine.
+    let _ = sc(&["stop", &service.0]);
+    while !service.query().contains("STOPPED") {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "service did not stop: {}",
+            service.query()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stopped = started.elapsed();
+    eprintln!("SCM reported Stopped {stopped:?} after the stop request, sync disabled");
+    assert!(stopped < Duration::from_secs(3), "{stopped:?}");
+    assert_eq!(service.exit_code(), 0, "a deliberate stop must exit 0");
+    assert!(sync_lines(logs).is_empty(), "{:?}", sync_lines(logs));
+    assert!(!store.0.exists(), "the disabled Agent created the store");
 }

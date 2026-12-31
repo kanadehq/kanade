@@ -1258,6 +1258,7 @@ pub(crate) async fn run_agent() -> Result<()> {
             _ = service::stop_requested() => true,
         };
         if let Some(worker) = trust_sync {
+            service::draining();
             worker.shutdown().await;
         }
         if stopping {
