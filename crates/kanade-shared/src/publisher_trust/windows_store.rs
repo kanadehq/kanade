@@ -275,6 +275,8 @@ impl Store {
             return Ok(());
         }
         self.confirm(None);
+        // Confirming an unflushed record is new work, not a finishing rename.
+        self.check_stop()?;
         self.flush_volume(&dir.volume.open_for_flush()?)
             .map_err(|e| storage("sync visible delivery record", e))?;
         self.confirm(Some(observed));

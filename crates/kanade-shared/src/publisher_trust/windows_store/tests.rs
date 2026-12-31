@@ -575,11 +575,12 @@ fn confirmed_unchanged_records_are_not_flushed_again() {
 fn stopped_writer_abandons_the_lock_wait_and_does_not_start_a_commit() {
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-    // Raises the stop flag on the clock read taken under the writer lock.
-    struct StopClock(Arc<AtomicBool>, AtomicU8);
+    // Clock reads: 0 at open, 1 under the writer lock, 2 just before rename
+    // (after staging). Raises the stop flag on the chosen read.
+    struct StopClock(Arc<AtomicBool>, AtomicU8, u8);
     impl WallClock for StopClock {
         fn unix_now(&self) -> u64 {
-            if self.1.fetch_add(1, Ordering::SeqCst) == 1 {
+            if self.1.fetch_add(1, Ordering::SeqCst) == self.2 {
                 self.0.store(true, Ordering::SeqCst);
             }
             BASE
@@ -613,24 +614,35 @@ fn stopped_writer_abandons_the_lock_wait_and_does_not_start_a_commit() {
     drop(held);
     assert_eq!(f.read(1, BASE), old);
 
-    let flag = Arc::new(AtomicBool::new(false));
-    let stop = flag.clone();
-    let s = PublisherTrustStore::open_windows_delivery_with_stop(
-        f.0.clone(),
-        Arc::new(StopClock(flag, AtomicU8::new(0))),
-        Arc::new(move || stop.load(Ordering::SeqCst)),
-    )
-    .unwrap();
-    let result = s.apply_synchronized(&signed(2, false));
-    assert!(matches!(result, Err(TrustError::Storage(_))), "{result:?}");
-    assert_eq!(s.delivery_volume_flushes(), 0);
-    assert_eq!(f.read(1, BASE), old);
-    let mut names: Vec<_> = std::fs::read_dir(&f.0)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    names.sort();
-    assert_eq!(names, [ROOT_FILE, STATE_FILE, LOCK_FILE]);
+    // Stop under the lock (no staging), after staging (before rename), and
+    // before an unconfirmed unchanged record would be volume-flushed.
+    for (state, trigger) in [
+        (signed(2, false), 1),
+        (signed(2, false), 2),
+        (signed(1, false), 1),
+    ] {
+        let flag = Arc::new(AtomicBool::new(false));
+        let stop = flag.clone();
+        let s = PublisherTrustStore::open_windows_delivery_with_stop(
+            f.0.clone(),
+            Arc::new(StopClock(flag, AtomicU8::new(0), trigger)),
+            Arc::new(move || stop.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        let result = s.apply_synchronized(&state);
+        assert!(
+            matches!(result, Err(TrustError::Storage(_))),
+            "{trigger}: {result:?}"
+        );
+        assert_eq!(s.delivery_volume_flushes(), 0);
+        assert_eq!(f.read(1, BASE), old);
+        let mut names: Vec<_> = std::fs::read_dir(&f.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, [ROOT_FILE, STATE_FILE, LOCK_FILE]);
+    }
 }
 
 #[test]
