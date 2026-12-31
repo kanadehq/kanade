@@ -342,6 +342,17 @@ pub(super) enum Placement {
 /// The fixed command keyring path a release Agent reads.
 const PRODUCTION_KEYRING: &str = "/etc/kanade/command-keys.json";
 
+/// Where a production rig keeps its own state (trust store, config, log).
+/// The publisher trust store refuses an ancestor that is neither root's nor
+/// sticky, and a root process started through `sudo -E` on macOS inherits the
+/// runner account's `TMPDIR` under `/var/folders`, which is the runner's own.
+/// The system scratch directory is root's and sticky on both platforms;
+/// macOS names it without the `/tmp` link, which the store also refuses.
+#[cfg(target_os = "macos")]
+const PRODUCTION_SCRATCH: &str = "/private/tmp";
+#[cfg(not(target_os = "macos"))]
+const PRODUCTION_SCRATCH: &str = "/tmp";
+
 /// Store `pkg` in the delivery store exactly as the opt-in Backend worker lays
 /// it out.
 async fn put_package(store: &object_store::ObjectStore, pkg: &Package) {
@@ -408,7 +419,11 @@ impl Rig {
         put_package(&store, &pkg).await;
 
         // The Agent's local state: publisher trust, command keyring, install root.
-        let dir = TempDir::new().unwrap();
+        let dir = match placement {
+            Placement::Disposable => TempDir::new(),
+            Placement::Production => TempDir::new_in(PRODUCTION_SCRATCH),
+        }
+        .unwrap();
         let trust_dir = dir.path().join("trust");
         provision_trust(&trust_dir, &pkg.publisher);
         let signer = Signer::new(generate_keypair().unwrap(), "backend-e2e");

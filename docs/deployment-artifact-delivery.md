@@ -375,6 +375,11 @@ GitHub-hosted の使い捨て runner（Linux x86_64 / arm64、macOS arm64）だ�
 に記録する。揃えるのは所有者を root にし group/other の書込みを外すことだけだが、
 そのため **runner の未加工の layout そのものは試験していない**。何を変えたかは各 run の
 `install-dirs.txt` に残る（変更しなかった directory は `->` のない行になる）。
+観測した値: Linux x86_64 / arm64 の `ubuntu-24.04` 系 runner では `/usr/local/bin` が
+root:root 0777 で、0755 にした（`/usr/local` は root:root 0755 のまま）。macOS arm64 の
+`macos-15` runner では `/usr/local/bin` が uid 501（runner）:gid 80（admin）0775 で、root 所有の
+0755 にした（`/usr/local` は root:wheel 0755 のまま）。どちらも未加工のままなら
+`unsafe_install_dir` で拒否される layout である。
 再起動は runtime ディレクトリの削除で模しただけで、実機の再起動は未検証。
 
 **macOS の `/usr/local/bin` が root 所有でない Mac は拒否される。** 例えば Intel 版
