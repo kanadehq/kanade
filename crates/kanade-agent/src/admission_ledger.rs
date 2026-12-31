@@ -117,6 +117,9 @@ pub enum LedgerError {
     Corrupt(String),
     /// A transition that the record's current state does not allow.
     State(String),
+    /// A kill for this record arrived and is not durable yet: it may not be
+    /// launched meanwhile.
+    KillPending,
 }
 
 impl std::fmt::Display for LedgerError {
@@ -129,6 +132,7 @@ impl std::fmt::Display for LedgerError {
             Self::Io(e) => write!(f, "admission ledger I/O failed: {e}"),
             Self::Corrupt(e) => write!(f, "admission ledger record is unreadable: {e}"),
             Self::State(e) => write!(f, "admission ledger state error: {e}"),
+            Self::KillPending => write!(f, "a kill for this command is being recorded"),
         }
     }
 }
@@ -347,6 +351,9 @@ pub struct Ledger {
     /// reads a record or a claim repeats the sync first.
     records_unsynced: AtomicBool,
     claims_unsynced: AtomicBool,
+    /// Request ids with a kill received and not yet recorded. Such a record
+    /// is refused `Launching` until the kill is durable or found moot.
+    kills_pending: Mutex<std::collections::HashSet<String>>,
     #[cfg(test)]
     fault: AtomicBool,
     /// Fail the directory sync of this directory, after the rename.
@@ -419,8 +426,11 @@ impl Ledger {
             clock,
             unavailable: AtomicBool::new(false),
             unsaved: Mutex::new(Vec::new()),
-            records_unsynced: AtomicBool::new(false),
-            claims_unsynced: AtomicBool::new(false),
+            // A previous process may have died between a rename and its
+            // directory sync: nothing on disk counts until a first sync here.
+            records_unsynced: AtomicBool::new(true),
+            claims_unsynced: AtomicBool::new(true),
+            kills_pending: Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
             fault: AtomicBool::new(false),
             #[cfg(test)]
@@ -465,6 +475,11 @@ impl Ledger {
     /// Sync `dir` after a rename into it. A failure leaves `unsynced` set, so
     /// the next read of that directory repeats the sync before trusting it.
     fn sync(&self, dir: &Path, unsynced: &AtomicBool) -> Result<(), LedgerError> {
+        // Nothing was ever renamed into a directory that does not exist.
+        if matches!(dir.try_exists(), Ok(false)) {
+            unsynced.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
         #[cfg(test)]
         if lock(&self.sync_fault).as_deref() == Some(dir) {
             unsynced.store(true, Ordering::SeqCst);
@@ -509,7 +524,11 @@ impl Ledger {
             return Err(LedgerError::Io("injected write fault".into()));
         }
         let dir = path.parent().expect("claims live in a directory");
-        std::fs::create_dir_all(dir).map_err(|e| io_err("create plan claims", e))?;
+        if !dir.is_dir() {
+            std::fs::create_dir_all(dir).map_err(|e| io_err("create plan claims", e))?;
+            // The new directory's own entry, so the claim cannot vanish with it.
+            self.sync(&self.dir, &self.records_unsynced)?;
+        }
         let bytes = serde_json::to_vec(claim).map_err(|e| io_err("serialise claim", e))?;
         let tmp = path.with_extension("json.tmp");
         let write_tmp = || -> std::io::Result<()> {
@@ -1467,8 +1486,14 @@ impl Ticket {
     /// anything is launched: if it fails the command does not run.
     pub fn mark_launching(&self) -> Result<(), LedgerError> {
         let at = self.ledger.now();
+        let kills = &self.ledger.kills_pending;
         self.ledger
             .transition(&self.request_id, |rec| match rec.state {
+                // Checked under the ledger lock, which `cancel_pending` also
+                // takes: a kill noted before this never loses to the launch.
+                State::Pending if lock(kills).contains(&rec.request_id) => {
+                    Err(LedgerError::KillPending)
+                }
                 State::Pending => {
                     rec.state = State::Launching { at };
                     Ok(())
@@ -1479,7 +1504,22 @@ impl Ticket {
                 ))),
             })
             .map(|_| ())
-            .inspect_err(|e| self.ledger.report_failure(&self.request_id, e))
+            .inspect_err(|e| {
+                if !matches!(e, LedgerError::KillPending) {
+                    self.ledger.report_failure(&self.request_id, e)
+                }
+            })
+    }
+
+    /// A kill for this record arrived: refuse `Launching` until
+    /// [`Self::cancel_pending`] settles it.
+    pub fn note_kill(&self) {
+        lock(&self.ledger.kills_pending).insert(self.request_id.clone());
+    }
+
+    /// Withdraw [`Self::note_kill`] once the kill is durable or moot.
+    pub fn forget_kill(&self) {
+        lock(&self.ledger.kills_pending).remove(&self.request_id);
     }
 
     /// Record the outcome and queue it for upload: ledger first, then outbox,
@@ -1550,6 +1590,7 @@ impl Ticket {
                 return Err(e);
             }
         };
+        self.forget_kill();
         if let Err(e) = self.queue_outcome() {
             warn!(request_id = %self.request_id, error = %e, "typed deploy: cancellation recorded but not queued yet; maintenance will retry");
         }

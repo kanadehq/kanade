@@ -524,6 +524,11 @@ async fn a_kill_for_a_queued_deployment_is_durable_before_it_is_taken() {
     assert!(!cancel.is_taken());
     assert!(terminal_reports(&fx).is_empty());
     assert!(!fx.open().recover().typed[0].launched);
+    // Received but not durable: the worker may not enter the installer.
+    assert!(matches!(
+        job.ticket.mark_launching(),
+        Err(crate::admission_ledger::LedgerError::KillPending)
+    ));
     // Once it is recorded the kill is taken and reported...
     ledger.set_fault(false);
     taken(&cancel).await;
@@ -609,6 +614,18 @@ fn a_transition_whose_directory_sync_failed_is_not_taken_as_done_on_retry() {
         terminal_reports(&fx),
         [("failed".to_owned(), "ledger_unavailable".to_owned())]
     );
+}
+
+#[test]
+fn a_restart_trusts_nothing_on_disk_before_a_first_directory_sync() {
+    let fx = Fixture::new();
+    admit(&fx.open(), "req-1", "plan-1");
+    // A previous process may have died between a rename and its sync.
+    let restarted = fx.open();
+    restarted.fail_sync_of(Some(fx.ledger_dir()));
+    assert!(restarted.recover().typed.is_empty());
+    restarted.fail_sync_of(None);
+    assert_eq!(restarted.recover().typed.len(), 1);
 }
 
 #[test]

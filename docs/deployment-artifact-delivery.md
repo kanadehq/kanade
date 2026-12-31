@@ -243,8 +243,8 @@ enabled = true
   前のデプロイの後ろで待っている間に送られた kill も取りこぼさない。記録がまだ
   `Pending`（installer に入る前）の間に届いた kill は、まず `cancelled` の結果として
   ledger に永続化し、それができてから初めて kill として扱い報告する。書込みが
-  失敗している間は再試行し、その間は `Launching` への遷移も書けないので
-  installer にも入らない。永続化した後で落ちても、再起動時にその記録は再実行
+  失敗している間は再試行し、その間は途中で ledger が回復しても `Launching` に
+  進ませない（`cancelled` で終わる）ので installer にも入らない。永続化した後で落ちても、再起動時にその記録は再実行
   されない。`Launching` になった後の kill は従来どおり installer の handoff で効き、
   結果は journal から読む。kill と `script_status` の失効は、開始時、取得中、
   installer の handoff の各時点で効く（`script_status` の失効は永続化しない）。
@@ -252,7 +252,8 @@ enabled = true
 - ledger の書込みは、rename の後のディレクトリ同期が成功して初めて確定とみなす。
   同期に失敗したら、そのディレクトリを読む次の操作（admission、plan claim、
   kill の記録、`Launching`、終端結果）がまず同期をやり直し、成功するまで何も
-  報告も開始もしない。
+  報告も開始もしない。起動時の復旧と定期メンテナンスも同じで、起動直後は
+  前のプロセスが同期前に落ちた可能性があるため、最初の読取りの前に同期する。
 - 署名された job の `timeout` は、取得と handoff の検査全体を上限づける
   （取得そのものの上限 300 秒より短い場合はそちらが優先）。超過は `timeout` /
   `package_timeout`。

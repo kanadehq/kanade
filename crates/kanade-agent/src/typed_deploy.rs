@@ -194,11 +194,13 @@ pub(crate) struct Job {
 pub(crate) struct Cancel {
     taken: tokio::sync::watch::Receiver<bool>,
     task: tokio::task::JoinHandle<()>,
+    ticket: Ticket,
 }
 
 impl Drop for Cancel {
     fn drop(&mut self) {
         self.task.abort();
+        self.ticket.forget_kill();
     }
 }
 
@@ -208,8 +210,13 @@ impl Cancel {
         let ticket = job.ticket.clone();
         let now = chrono::Utc::now();
         let cancelled = render(job, &Outcome::code("cancelled"), now, now);
+        let held = ticket.clone();
         let task = tokio::spawn(async move {
             kill.killed().await;
+            // Until the kill is durable, the record may not be launched: a
+            // ledger that heals between two attempts here cannot let the
+            // worker enter the installer first.
+            ticket.note_kill();
             let request_id = ticket.request_id().to_owned();
             let mut pause = std::time::Duration::from_secs(1);
             loop {
@@ -233,7 +240,11 @@ impl Cancel {
             }
             tx.send_replace(true);
         });
-        Self { taken, task }
+        Self {
+            taken,
+            task,
+            ticket: held,
+        }
     }
 
     /// Whether a kill has been taken.
@@ -482,6 +493,7 @@ mod worker {
     use tracing::{info, warn};
 
     use super::*;
+    use crate::admission_ledger::LedgerError;
     use crate::command_verify::Verifier;
     use crate::native_install::acquire::binding::{CommandKeys, SignedDeployment};
     use crate::native_install::acquire::source::PackageSource;
@@ -747,9 +759,10 @@ mod worker {
                 Err(e) => return Outcome::code(e.code()),
             };
         let launch = || {
-            job.ticket
-                .mark_launching()
-                .map_err(|_| "ledger_unavailable")
+            job.ticket.mark_launching().map_err(|e| match e {
+                LedgerError::KillPending => "cancelled",
+                _ => "ledger_unavailable",
+            })
         };
         let result = acquire::run(
             &signed,
