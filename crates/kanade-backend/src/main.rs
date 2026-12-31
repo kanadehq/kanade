@@ -13,7 +13,6 @@ mod mail;
 mod mfa;
 mod passkey;
 mod projector;
-#[cfg(unix)]
 mod publisher_trust_mirror;
 mod scheduler;
 mod shutdown;
@@ -171,7 +170,7 @@ enum Command {
     /// misses a templated / non-default (e.g. `E:\…`) location.
     ResolveDbPath,
     /// Initialize the publisher trust current value in a pristine, admin-created stream.
-    #[cfg(unix)]
+    /// On Windows, run it from an elevated administrator prompt.
     PublisherTrustInit,
     /// #582 Phase 4: exit non-zero if `version` is quarantined by the
     /// boot sentinel (it crash-looped on a prior boot and was rolled
@@ -249,7 +248,6 @@ fn main() -> Result<()> {
     if let Some(cmd) = &cli.command {
         return match cmd {
             Command::ResolveDbPath => print_resolved_db_path(cli.config.as_deref()),
-            #[cfg(unix)]
             Command::PublisherTrustInit => {
                 publisher_trust_mirror::initialize(cli.config.as_deref())
             }
@@ -1274,11 +1272,8 @@ async fn run_backend_inner(
     );
 
     let artifact_trust_dir = api::app_artifacts::publisher_trust_dir();
-    #[cfg(unix)]
-    {
-        resources.publisher_trust_mirror =
-            publisher_trust_mirror::start(cfg, artifact_trust_dir.as_deref());
-    }
+    resources.publisher_trust_mirror =
+        publisher_trust_mirror::start(cfg, artifact_trust_dir.as_deref());
 
     // SQLite open + migrate. Ensure the parent directory exists so
     // `create_if_missing(true)` actually has a folder to drop the file

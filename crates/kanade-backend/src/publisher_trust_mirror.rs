@@ -1,7 +1,10 @@
 //! Opt-in publisher trust delivery. The local clock checkpoint is independent
 //! of broker availability; only reconciliation needs a connected client.
+//! Unix and Windows share this worker; only the publication store differs.
 
 mod broker;
+#[cfg(all(test, windows))]
+mod windows;
 
 use std::{
     future::{pending, ready},
@@ -115,14 +118,14 @@ pub(crate) fn start_offline_for_test(
     (Worker { stop, task }, checkpoints)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn create_stream_for_test(
     client: &Client,
 ) -> async_nats::jetstream::stream::Stream {
     broker::tests::stream(client).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn reconcile_for_test(
     client: &Client,
     dir: PathBuf,
@@ -149,6 +152,13 @@ pub(crate) fn initialize(config: Option<&Path>) -> Result<()> {
     let dir = settings
         .store_dir
         .context("missing publisher_trust_mirror.store_dir")?;
+    // Before any broker connection or store I/O: protected Windows storage
+    // needs an elevated token to lock the store and flush its volume.
+    #[cfg(windows)]
+    anyhow::ensure!(
+        kanade_shared::publisher_trust::windows_process_is_elevated()?,
+        "publisher-trust-init must run from an elevated administrator prompt on Windows"
+    );
     let source = Source::new(
         dir,
         crate::api::app_artifacts::publisher_trust_dir(),
@@ -215,11 +225,18 @@ impl Source {
             anyhow::ensure!(!stop.is_cancelled(), "publisher trust mirror stopped");
             let mut store = store.lock().expect("publisher trust store mutex");
             if store.is_none() {
-                *store = Some(PublisherTrustStore::open_for_publication(
+                #[cfg(unix)]
+                let opened = PublisherTrustStore::open_for_publication(dir, artifact_dir, clock);
+                // A stop abandons a writer-lock wait and any checkpoint
+                // that has not reached rename.
+                #[cfg(windows)]
+                let opened = PublisherTrustStore::open_windows_publication(
                     dir,
                     artifact_dir,
                     clock,
-                )?);
+                    Arc::new(move || stop.is_cancelled()),
+                );
+                *store = Some(opened?);
             }
             // Parse errors can contain raw input. Only expose fixed categories.
             store
@@ -376,7 +393,7 @@ where
     source.finish_local_io().await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use kanade_shared::{

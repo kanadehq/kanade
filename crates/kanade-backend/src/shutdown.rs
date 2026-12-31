@@ -19,6 +19,13 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 // Keep below deploy-backend.ps1's 30-second service-stop wait.
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(25);
 
+/// Windows: how long a stop waits for the publisher trust mirror's local I/O
+/// in flight (a writer-lock wait, a checkpoint or a volume flush). It runs
+/// concurrently with, and well inside, [`CLOSE_TIMEOUT`]; an idle mirror
+/// returns at once.
+#[cfg(windows)]
+pub(crate) const MIRROR_DRAIN_BUDGET: Duration = Duration::from_secs(3);
+
 /// Shared writable connection settings, including retention on every connection.
 pub(crate) fn sqlite_options(path: &str) -> Result<SqliteConnectOptions> {
     Ok(SqliteConnectOptions::from_str(&format!("sqlite://{path}"))
@@ -35,7 +42,6 @@ pub(crate) fn sqlite_options(path: &str) -> Result<SqliteConnectOptions> {
 pub(crate) struct BackendResources {
     pub writer: Option<SqlitePool>,
     pub reader: Option<SqlitePool>,
-    #[cfg(unix)]
     pub publisher_trust_mirror: Option<crate::publisher_trust_mirror::Worker>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -61,6 +67,14 @@ impl BackendResources {
             .publisher_trust_mirror
             .take()
             .map(|worker| worker.stop());
+        // Signal the stop before closing SQLite so a lock wait or a commit
+        // not yet at rename is abandoned while the pools drain.
+        #[cfg(windows)]
+        let drain = drain_publisher_trust_mirror(
+            self.publisher_trust_mirror
+                .take()
+                .map(|worker| worker.stop()),
+        );
         let close = async {
             for task in self.tasks.drain(..) {
                 let _ = task.await;
@@ -76,6 +90,10 @@ impl BackendResources {
                 writer.close().await;
             }
         };
+        #[cfg(windows)]
+        let close = async {
+            tokio::join!(close, drain);
+        };
         if tokio::time::timeout(CLOSE_TIMEOUT, close).await.is_err() {
             tracing::warn!("SQLite shutdown timed out; WAL recovery will run on next open");
         } else {
@@ -87,6 +105,26 @@ impl BackendResources {
         {
             tracing::error!(%error, "publisher trust mirror task failed");
         }
+    }
+}
+
+/// Stop the Windows publisher trust mirror and wait for its local I/O in
+/// flight, for at most [`MIRROR_DRAIN_BUDGET`]. Without the opt-in there is
+/// no worker and nothing to wait for.
+#[cfg(windows)]
+async fn drain_publisher_trust_mirror(task: Option<JoinHandle<()>>) {
+    let Some(task) = task else {
+        return;
+    };
+    match tokio::time::timeout(MIRROR_DRAIN_BUDGET, task).await {
+        Ok(Ok(())) => tracing::info!("publisher trust mirror stopped"),
+        Ok(Err(error)) => tracing::error!(%error, "publisher trust mirror task failed"),
+        // The blocking task keeps running; a rename it already performed
+        // is confirmed by the next start, not by this stop.
+        Err(_) => tracing::warn!(
+            "publisher trust mirror local I/O did not finish within its stop budget; \
+             outcome not confirmed"
+        ),
     }
 }
 

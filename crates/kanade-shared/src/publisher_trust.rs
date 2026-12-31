@@ -866,7 +866,7 @@ pub trait WindowsCliTrustStorage: Send + Sync {
 }
 
 impl StoreStorage {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn publication_only() -> TrustError {
         TrustError::Broken("publication source only supports publication snapshots".into())
     }
@@ -878,6 +878,8 @@ impl StoreStorage {
             Self::Publication(_) => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsCli(store) => store.read(name, MAX_FILE_BYTES),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) if store.publication() => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsDelivery(store) => store
                 .open_record(name)?
@@ -893,6 +895,8 @@ impl StoreStorage {
             Self::Publication(_) => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsCli(_) => Ok(self.read(name)?.is_some()),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) if store.publication() => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsDelivery(store) => Ok(store.open_record(name)?.is_some()),
         }
@@ -911,6 +915,8 @@ impl StoreStorage {
             #[cfg(windows)]
             Self::WindowsCli(_) => Ok(None),
             #[cfg(windows)]
+            Self::WindowsDelivery(store) if store.publication() => Err(Self::publication_only()),
+            #[cfg(windows)]
             Self::WindowsDelivery(store) => store.lock(provision).map(Some),
         }
     }
@@ -923,6 +929,8 @@ impl StoreStorage {
             Self::Publication(_) => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsCli(store) => store.persist(name, bytes, replace),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) if store.publication() => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsDelivery(store) => store.persist(name, bytes, replace, || Ok(())),
         }
@@ -1108,6 +1116,33 @@ impl PublisherTrustStore {
         ))
     }
 
+    /// Open an existing Windows delivery store as the Backend publication
+    /// source. Nothing is created or repaired, and the store refuses every
+    /// operation except [`Self::publication_snapshot_with_pin`]. The optional
+    /// artifact authorization directory must exist; before the first
+    /// snapshot, after each writer-lock acquisition and whenever the store is
+    /// opened again, the delivery directory is proven separate from it and
+    /// from the installer area by handle identity as well as by name. `stop`
+    /// behaves as in [`Self::open_windows_delivery_with_stop`], including the
+    /// rule that an unchanged record already flushed by this instance is not
+    /// volume-flushed again.
+    #[cfg(windows)]
+    pub fn open_windows_publication(
+        dir: PathBuf,
+        artifact_dir: Option<PathBuf>,
+        clock: Arc<dyn WallClock>,
+        stop: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Self, TrustError> {
+        Ok(Self::with_storage(
+            StoreStorage::WindowsDelivery(Box::new(
+                windows_store::Store::new(Some(dir))?
+                    .with_stop(stop)
+                    .for_publication(artifact_dir),
+            )),
+            clock,
+        ))
+    }
+
     /// Successful NTFS volume flushes performed by this Windows delivery
     /// store instance; zero for every other storage.
     #[cfg(windows)]
@@ -1264,10 +1299,10 @@ impl PublisherTrustStore {
     fn delivery_dir(&self, publication: bool) -> Result<DeliveryDirectory<'_>, TrustError> {
         #[cfg(windows)]
         if let StoreStorage::WindowsDelivery(store) = &self.storage {
-            return if publication {
-                Err(unsupported_storage())
-            } else {
-                Ok(DeliveryDirectory::Windows(store))
+            return match (publication, store.publication()) {
+                (true, true) | (false, false) => Ok(DeliveryDirectory::Windows(store)),
+                (true, false) => Err(unsupported_storage()),
+                (false, true) => Err(StoreStorage::publication_only()),
             };
         }
         require_supported_storage()?;
@@ -1350,10 +1385,12 @@ impl PublisherTrustStore {
         self.check_delivery_time_after_sync(dir, state, high_water)
     }
 
-    /// Take a fresh snapshot for publication using a long-lived Unix store.
-    /// The mirror must use a separate store from artifact publication: the
-    /// mirror records expiry even when no artifact is being authorized.
-    /// The writer lock is released before the caller can send the snapshot.
+    /// Take a fresh snapshot for publication using a long-lived publication
+    /// store (`open_for_publication` on Unix, `open_windows_publication` on
+    /// Windows). The mirror must use a
+    /// separate store from artifact publication: the mirror records expiry
+    /// even when no artifact is being authorized. The writer lock is
+    /// released before the caller can send the snapshot.
     pub fn publication_snapshot(&self) -> Result<TrustPublicationSnapshot, TrustError> {
         self.publication_snapshot_with_pin()
             .map(|(snapshot, _)| snapshot)
@@ -1782,6 +1819,14 @@ fn lock_directory(dir: &Path) -> Result<std::fs::File, TrustError> {
 #[cfg(all(unix, feature = "test-util"))]
 pub fn hold_trust_store_lock_for_test(dir: &Path) -> Result<std::fs::File, TrustError> {
     lock_directory(dir)
+}
+
+/// Whether the effective token of this process is in the enabled built-in
+/// Administrators group (an elevated administrator, or SYSTEM). Protected
+/// delivery storage needs it to open the volume for flushing.
+#[cfg(windows)]
+pub fn windows_process_is_elevated() -> Result<bool, TrustError> {
+    windows_store::elevated()
 }
 
 /// Hold the writer lock of an existing Windows delivery store until drop.

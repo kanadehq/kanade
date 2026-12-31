@@ -82,6 +82,9 @@ struct Confirmed {
     record: [u8; 32],
 }
 
+/// Volume serial number and NTFS file ID of an open directory.
+type Identity = (u64, [u8; 16]);
+
 pub(super) struct Store {
     path: PathBuf,
     program_data: PathBuf,
@@ -90,6 +93,10 @@ pub(super) struct Store {
     confirmed: Mutex<Option<Confirmed>>,
     flushes: AtomicU64,
     stop: Option<Stop>,
+    /// The Backend publication source: the caller's artifact directory
+    /// replaces the environment lookup, and separation is also proven by
+    /// comparing handle identities.
+    publication: Option<Option<PathBuf>>,
 }
 
 impl Store {
@@ -112,7 +119,19 @@ impl Store {
             confirmed: Mutex::new(None),
             flushes: AtomicU64::new(0),
             stop: None,
+            publication: None,
         })
+    }
+
+    /// Select the Backend publication source. `artifact` is the artifact
+    /// authorization directory that must stay separate, when configured.
+    pub(super) fn for_publication(mut self, artifact: Option<PathBuf>) -> Self {
+        self.publication = Some(artifact);
+        self
+    }
+
+    pub(super) fn publication(&self) -> bool {
+        self.publication.is_some()
     }
 
     /// Successful volume flushes performed by this store instance.
@@ -144,8 +163,16 @@ impl Store {
         *self.confirmed.lock().unwrap_or_else(|p| p.into_inner()) = confirmed;
     }
 
+    fn artifact_dir(&self) -> Option<PathBuf> {
+        match &self.publication {
+            Some(artifact) => artifact.clone(),
+            None => artifact_publisher_trust_dir(),
+        }
+    }
+
     fn exclusions(&self) -> Result<impl Fn(&Path) -> Result<(), TrustError>, TrustError> {
-        let artifact = artifact_publisher_trust_dir()
+        let artifact = self
+            .artifact_dir()
             .map(|p| resolve_name(&p).map_err(|e| storage(ARTIFACT_TRUST_DIR_ENV, e)))
             .transpose()?;
         // Compare the normalized delivery handle name to the reserved namespace.
@@ -171,12 +198,81 @@ impl Store {
         })
     }
 
+    /// For the publication source, prove by handle identity (volume serial
+    /// and NTFS file ID, not names) that the delivery directory is neither
+    /// the artifact directory nor the installer area, nor an ancestor or a
+    /// descendant of either. The artifact directory must exist; the
+    /// installer area may not exist yet, in which case the delivery directory
+    /// must not be one of its existing ancestors.
+    fn check_identity(&self, delivery: &Directory) -> Result<(), TrustError> {
+        let Some(artifact) = &self.publication else {
+            return Ok(());
+        };
+        let ours = identities(delivery)?;
+        let me = ours[0];
+        if let Some(artifact) = artifact {
+            let (dir, missing) = walk_existing(artifact)?;
+            if missing {
+                return Err(broken(&format!(
+                    "{ARTIFACT_TRUST_DIR_ENV} must exist to prove separation from delivery storage"
+                )));
+            }
+            let theirs = identities(&dir)?;
+            if ours.contains(&theirs[0]) || theirs.contains(&me) {
+                return Err(broken(&format!(
+                    "delivery storage must be separate from {ARTIFACT_TRUST_DIR_ENV}"
+                )));
+            }
+        }
+        // `Kanade` and the private `deploy` directory below the pinned
+        // ProgramData are only identified, with read-attribute access and
+        // without following reparse points; they are not validated.
+        let (program_data, missing) = walk_existing(&self.program_data)?;
+        if missing {
+            return Err(broken("ProgramData is missing"));
+        }
+        let mut theirs = identities(&program_data)?;
+        let ancestors = theirs.len();
+        let mut parent = program_data
+            .file
+            .try_clone()
+            .map_err(|e| storage("identify ProgramData", e))?;
+        for name in ["Kanade", "deploy"] {
+            let child = match open_relative(
+                &parent,
+                OsStr::new(name),
+                FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+                ALL_SHARE,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+                None,
+            ) {
+                Ok(child) => child,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(storage("identify installer storage", e)),
+            };
+            theirs.insert(0, identity(&child)?);
+            parent = child;
+        }
+        // `theirs` now starts at the deepest existing directory of the
+        // installer area. Delivery must not be inside the existing installer
+        // directory, and must not contain any part of the installer area.
+        let installer_exists = theirs.len() == ancestors + 2;
+        if (installer_exists && ours.contains(&theirs[0])) || theirs.contains(&me) {
+            return Err(broken(
+                "delivery storage must be separate from installer storage",
+            ));
+        }
+        Ok(())
+    }
+
     fn directory(&self, provision: bool) -> Result<Option<Arc<Directory>>, TrustError> {
         let mut cached = self.directory.lock().unwrap_or_else(|p| p.into_inner());
         let check_separate = self.exclusions()?;
         if let Some(dir) = cached.as_ref() {
             dir.recheck()?;
             check_separate(&final_path(&dir.file)?)?;
+            self.check_identity(dir)?;
             return Ok(Some(dir.clone()));
         }
         let (mut dir, parts) = Volume::walk_start(&self.path)?;
@@ -200,6 +296,7 @@ impl Store {
         let Some(dir) = dir.child(last, provision, true, &check_separate)? else {
             return Ok(None);
         };
+        self.check_identity(&dir)?;
         *cached = Some(dir.clone());
         Ok(Some(dir))
     }
@@ -255,6 +352,7 @@ impl Store {
         checkpoint(4)?;
         dir.recheck()?;
         self.exclusions()?(&final_path(&dir.file)?)?;
+        self.check_identity(&dir)?;
         Ok(file)
     }
 
@@ -409,6 +507,22 @@ fn file_id(file: &File) -> io::Result<FILE_ID_INFO> {
     }
     .map_err(win_io)?;
     Ok(id)
+}
+
+fn identity(file: &File) -> Result<Identity, TrustError> {
+    let id = file_id(file).map_err(|e| storage("identify delivery directory", e))?;
+    Ok((id.VolumeSerialNumber, id.FileId.Identifier))
+}
+
+/// The directory itself first, then each ancestor up to the volume root.
+fn identities(dir: &Directory) -> Result<Vec<Identity>, TrustError> {
+    let mut out = Vec::new();
+    let mut current = Some(dir);
+    while let Some(dir) = current {
+        out.push(identity(&dir.file)?);
+        current = dir.parent.as_deref();
+    }
+    Ok(out)
 }
 
 fn confirmed(file: &File, record: &[u8]) -> io::Result<Confirmed> {
@@ -571,6 +685,15 @@ fn creation_descriptor(area: Area) -> Result<LocalMem, TrustError> {
     }
     .map_err(|e| storage("build protected delivery DACL", e))?;
     Ok(LocalMem(sd.0))
+}
+
+pub(super) fn elevated() -> Result<bool, TrustError> {
+    let admins = sid(w!("S-1-5-32-544"))?;
+    let mut member = BOOL::default();
+    // SAFETY: SID and output are live; None checks the effective token.
+    unsafe { CheckTokenMembership(None, PSID(admins.0), &mut member) }
+        .map_err(|e| storage("check Administrators membership", e))?;
+    Ok(member.as_bool())
 }
 
 #[derive(Clone, Copy)]
@@ -978,6 +1101,19 @@ fn final_path(file: &File) -> Result<PathBuf, TrustError> {
         }
         buf.resize(len + 1, 0);
     }
+}
+
+/// The deepest existing directory of `path`, opened through the same checked
+/// no-reparse walk as the delivery store, and whether components are missing.
+fn walk_existing(path: &Path) -> Result<(Arc<Directory>, bool), TrustError> {
+    let (mut dir, parts) = Volume::walk_start(path)?;
+    for name in parts {
+        let Some(next) = dir.child(name, false, false, &|_| Ok(()))? else {
+            return Ok((dir, true));
+        };
+        dir = next;
+    }
+    Ok((dir, false))
 }
 
 fn resolve_name(path: &Path) -> Result<PathBuf, TrustError> {
