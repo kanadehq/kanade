@@ -319,13 +319,26 @@ flush の途中は外から保持できないため実 SCM 停止では試験し
 が扱うだけである。これらの Windows 試験は昇格が必要なため、この変更の作成環境（非昇格）では
 実行していない。
 
-観測記録: [Windows Integration](https://github.com/kanadehq/kanade/actions/runs/52871888732/job/163686313404)
-（コミット `469e2f0e`）では Agent の二試験とも失敗した。試験設定の `keep_days = 1` により、
-Agent の起動ごとにその日のログファイルが削除され、ログ位置がずれたためである（修正済み）。
-同じ実行で観測できた範囲では、初回の後継確定で `volume_flushes=1`、その後約 2.5 分間の
-同値ポーリング 6 回でも 1 のままだった。後継・失効・CLI 置換・再起動の各段階、write.lock の
-拒否、実 SCM 停止の試験は、この実行では到達しておらず未確認である。修正後のコミットの
-結果はまだ得ていない。
+観測記録: [Windows Integration](https://github.com/kanadehq/kanade/actions/runs/52887335461/job/163740667185)
+（コミット `07f7daad`）で `magi-e2e.py --windows-publisher-trust` の三 harness が
+いずれも 0 ignored で合格した。ストア試験 10 件、`kanade` CLI の準備を挟んで Agent 試験 2 件
+（上表の二件、計 421 秒）である。この実行で観測した `volume_flushes` は、試験の断言が
+固定する値と一致した。初回確定で 1、切断・再接続後を含む同値ポーリングでは増えず、後継と
+失効でそれぞれ 1 増え（計 3）、拒否された候補・基準 state と pin の一時欠落・DACL と所有者の
+不適合・`write.lock` の拒否では増えなかった。CLI との同時適用では、Agent が先に後継を
+確定した場合だけ 1 増え、CLI が置き換えたファイルの初回確認で 1 増える（計 4 または 5。
+どちらの経路だったかは合格時に出力されないため記録していない）。切断中の再起動後は、
+新プロセスの初回確認で 1、その後の同値確認でも 1 のままだった。つまり flush は
+耐久置換と、プロセス起動後または別の書き手による置換後の初回確認でだけ起き、同値の
+ポーリングでは起きない。
+
+それ以前の実行（[コミット `469e2f0e`](https://github.com/kanadehq/kanade/actions/runs/52871888732/job/163686313404)）では
+Agent の二試験とも失敗した。試験設定の `keep_days = 1` により Agent の起動ごとにその日の
+ログファイルが削除され、ログ位置がずれたためである（`07f7daad` で修正）。
+
+サービスがワーカーの終了を待たない実装でこの SCM 試験が失敗することは、`result="stopped"`
+の行が結合されたワーカーからしか出ないという構造で担保しており、その実装に戻した
+変更を CI で実行して確かめてはいない。
 
 既存の CI 適合試験にも実 Agent プロセスでの検証を追加した。使い捨ての NATS
 2.14.3 を使い、`cargo test --locked -p kanade-agent --test nats_role_conformance publisher_trust -- --ignored`
