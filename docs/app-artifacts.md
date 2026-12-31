@@ -7,6 +7,10 @@ a currently authorized publisher to sign the exact identity, size, and digest
 The API does not infer host platform, inspect embedded package identity, or
 promote legacy records.
 
+Agents never read this store. Approved artifacts reach them through the
+dedicated, opt-in `deployment_artifacts` store; see
+[deployment artifact delivery](deployment-artifact-delivery.md).
+
 ## Authorization and enabling publication
 
 All routes require normal backend HTTP authentication and the Apps feature.

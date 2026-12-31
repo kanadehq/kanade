@@ -2582,6 +2582,18 @@ fn active_users_conf(conf: &str) -> Vec<&str> {
 }
 
 fn assert_trust_acl_delta(name: &str, enabled: bool, conf: &str, default: &[&str]) {
+    assert_agent_grant_delta(name, enabled, conf, default, &[TRUST_INFO, TRUST_GET]);
+}
+
+/// The active config equals the shipped default except for exactly `grants`
+/// in the Agent publish allow list, each present once when `enabled`.
+fn assert_agent_grant_delta(
+    name: &str,
+    enabled: bool,
+    conf: &str,
+    default: &[&str],
+    grants: &[&str],
+) {
     let mut active = active_users_conf(conf);
     let agent_publish = active
         .windows(5)
@@ -2602,7 +2614,7 @@ fn assert_trust_acl_delta(name: &str, enabled: bool, conf: &str, default: &[&str
             .iter()
             .position(|line| *line == "]")
             .expect("end of Agent publish allow list");
-    let mut grants = [0, 0];
+    let mut found = vec![0; grants.len()];
     let mut index = 0;
     active.retain(|line| {
         let in_agent_publish = (agent_publish..end).contains(&index);
@@ -2610,19 +2622,18 @@ fn assert_trust_acl_delta(name: &str, enabled: bool, conf: &str, default: &[&str
         if !in_agent_publish {
             return true;
         }
-        match line
+        let quoted = line
             .strip_prefix('"')
-            .and_then(|line| line.strip_suffix('"'))
-        {
-            Some(TRUST_INFO) => grants[0] += 1,
-            Some(TRUST_GET) => grants[1] += 1,
-            _ => return true,
+            .and_then(|line| line.strip_suffix('"'));
+        match grants.iter().position(|grant| Some(*grant) == quoted) {
+            Some(i) => found[i] += 1,
+            None => return true,
         }
         false
     });
     assert_eq!(
-        grants,
-        [usize::from(enabled); 2],
+        found,
+        vec![usize::from(enabled); grants.len()],
         "{name}: exact Agent read grants"
     );
     assert_eq!(active, default, "{name}: other config must stay unchanged");
@@ -2758,6 +2769,223 @@ async fn publisher_trust_acl_is_an_exact_two_grant_opt_in() {
                 trust_denial(&b, c, Op::Publish(TRUST_KEY), b"", operation).await;
             }
         }
+    }
+}
+
+const DELIVERY_GET: &str = "$JS.API.DIRECT.GET.OBJ_deployment_artifacts";
+const DELIVERY_KEY: &str = "cli/1.0.0/linux-x86_64-musl.tar_gz";
+
+/// #1725: Agents read the dedicated deployment artifact store with exactly
+/// one direct GET grant, behind its own opt-in. Every other access to that
+/// store, and any read of the committed store, stays denied.
+#[tokio::test]
+#[ignore = "requires pinned nats-server 2.14.3 in PATH"]
+async fn deployment_artifact_acl_is_an_exact_one_grant_opt_in() {
+    use kanade_shared::deployment_artifacts::{read_chunk, read_info};
+
+    const FIXTURES_ENV: &str = "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES";
+    const MARKER: &str = "# DEPLOYMENT_ARTIFACTS: ";
+    let fixtures = if let Some(path) = std::env::var_os(FIXTURES_ENV) {
+        let dir = PathBuf::from(path);
+        assert!(dir.is_absolute(), "{FIXTURES_ENV} must be an absolute path");
+        [
+            ("default", false),
+            ("enabled", true),
+            ("redeployed", true),
+            ("disabled", false),
+        ]
+        .into_iter()
+        .map(|(name, enabled)| {
+            let path = dir.join(format!("deployment-{name}.conf"));
+            let conf = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!("cannot read installer fixture {}: {e}", path.display())
+            });
+            (name, enabled, conf)
+        })
+        .collect()
+    } else {
+        assert!(!in_ci(), "{FIXTURES_ENV} is required in CI");
+        eprintln!("no installer fixtures supplied; testing the template only");
+        let grants: Vec<_> = USERS_CONF
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(MARKER))
+            .collect();
+        assert_eq!(grants, [format!("\"{DELIVERY_GET}\"")]);
+        vec![
+            ("template default", false, USERS_CONF.to_owned()),
+            ("template opt-in", true, USERS_CONF.replace(MARKER, "")),
+        ]
+    };
+    let default = active_users_conf(USERS_CONF);
+    let archive: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
+    for (name, enabled, conf) in fixtures {
+        eprintln!("checking deployment artifact ACL: {name}");
+        assert_agent_grant_delta(name, enabled, &conf, &default, &[DELIVERY_GET]);
+        let b = Broker::start_with_users_conf(Auth::Users, &conf).await;
+        assert_eq!(b.monitor("/varz").await["version"], "2.14.3");
+        let backend = RoleClient::open_fast(&b.url(), Role::Backend).await;
+        for bucket in ["deployment_artifacts", "app_packages"] {
+            backend
+                .js
+                .create_object_store(object_store::Config {
+                    bucket: bucket.into(),
+                    storage: jetstream::stream::StorageType::File,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .put(DELIVERY_KEY, &mut &archive[..])
+                .await
+                .unwrap();
+        }
+        let agent = RoleClient::open_fast(&b.url(), Role::Agent).await;
+        let glass = RoleClient::open_fast(&b.url(), Role::Breakglass).await;
+        backend
+            .js
+            .create_key_value(kv::Config {
+                bucket: "jobs".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        guarded(
+            &OPERATION,
+            "existing Agent jobs stream-info grant",
+            vec![b.sentinel.clone()],
+            agent.js.get_key_value("jobs"),
+        )
+        .await
+        .expect("Agent must retain its normal jobs read grant");
+        for (c, can_read) in [(&agent, enabled), (&glass, false)] {
+            if can_read {
+                let mark = c.errors.lock().unwrap().len();
+                // The production reader: ObjectInfo by last subject, then
+                // every chunk by sequence.
+                let info = read_info(&c.client, DELIVERY_KEY)
+                    .await
+                    .unwrap()
+                    .expect("delivered ObjectInfo");
+                let mut bytes = Vec::new();
+                let mut next = 1;
+                for _ in 0..info.chunks {
+                    let (seq, message) = read_chunk(&c.client, &info.nuid, next)
+                        .await
+                        .unwrap()
+                        .expect("chunk");
+                    bytes.extend_from_slice(&message.payload);
+                    next = seq + 1;
+                }
+                assert!(info.chunks > 1);
+                assert_eq!(bytes, archive);
+                assert!(c.violations_since(mark).is_empty());
+            } else {
+                trust_denial(
+                    &b,
+                    c,
+                    Op::Request(DELIVERY_GET),
+                    br#"{"last_by_subj":"$O.deployment_artifacts.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg=="}"#,
+                    None,
+                )
+                .await;
+            }
+            for (s, body) in [
+                // The subject form, stream state, consumers and management.
+                (
+                    "$JS.API.DIRECT.GET.OBJ_deployment_artifacts.$O.deployment_artifacts.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg==",
+                    &b""[..],
+                ),
+                ("$JS.API.STREAM.INFO.OBJ_deployment_artifacts", &b""[..]),
+                (
+                    "$JS.API.STREAM.MSG.GET.OBJ_deployment_artifacts",
+                    &br#"{"seq":1}"#[..],
+                ),
+                (
+                    "$JS.API.CONSUMER.CREATE.OBJ_deployment_artifacts",
+                    &b"{}"[..],
+                ),
+                (
+                    "$JS.API.CONSUMER.CREATE.OBJ_deployment_artifacts.reader",
+                    &b"{}"[..],
+                ),
+                (
+                    "$JS.API.CONSUMER.DURABLE.CREATE.OBJ_deployment_artifacts.reader",
+                    &b"{}"[..],
+                ),
+                (
+                    "$JS.API.CONSUMER.INFO.OBJ_deployment_artifacts.reader",
+                    &b""[..],
+                ),
+                ("$JS.API.CONSUMER.LIST.OBJ_deployment_artifacts", &b"{}"[..]),
+                (
+                    "$JS.API.CONSUMER.DELETE.OBJ_deployment_artifacts.reader",
+                    &b""[..],
+                ),
+                ("$JS.API.STREAM.CREATE.OBJ_deployment_artifacts", &b"{}"[..]),
+                ("$JS.API.STREAM.UPDATE.OBJ_deployment_artifacts", &b"{}"[..]),
+                ("$JS.API.STREAM.DELETE.OBJ_deployment_artifacts", &b""[..]),
+                ("$JS.API.STREAM.PURGE.OBJ_deployment_artifacts", &b"{}"[..]),
+                (
+                    "$JS.API.STREAM.MSG.DELETE.OBJ_deployment_artifacts",
+                    &br#"{"seq":1}"#[..],
+                ),
+                // The committed store, by every read route.
+                ("$JS.API.DIRECT.GET.OBJ_app_packages", &br#"{"seq":1}"#[..]),
+                ("$JS.API.STREAM.INFO.OBJ_app_packages", &b""[..]),
+                (
+                    "$JS.API.STREAM.MSG.GET.OBJ_app_packages",
+                    &br#"{"seq":1}"#[..],
+                ),
+                ("$JS.API.CONSUMER.CREATE.OBJ_app_packages", &b"{}"[..]),
+                (
+                    "$JS.API.DIRECT.GET.OBJ_app_packages.$O.app_packages.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg==",
+                    &b""[..],
+                ),
+                // ...and by every write and management route.
+                ("$JS.API.STREAM.UPDATE.OBJ_app_packages", &b"{}"[..]),
+                ("$JS.API.STREAM.DELETE.OBJ_app_packages", &b""[..]),
+                ("$JS.API.STREAM.PURGE.OBJ_app_packages", &b"{}"[..]),
+                (
+                    "$JS.API.STREAM.MSG.DELETE.OBJ_app_packages",
+                    &br#"{"seq":1}"#[..],
+                ),
+            ] {
+                trust_denial(&b, c, Op::Request(s), body, None).await;
+            }
+            // Writes and deletes of objects (a delete is a purge-marked
+            // ObjectInfo publish), and reads by subscription.
+            for s in [
+                "$O.deployment_artifacts.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg==",
+                "$O.deployment_artifacts.C.forged",
+                "$O.app_packages.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg==",
+                "$O.app_packages.C.forged",
+            ] {
+                for operation in [None, Some("PURGE")] {
+                    trust_denial(&b, c, Op::Publish(s), b"{}", operation).await;
+                }
+            }
+            for s in ["$O.deployment_artifacts.>", "$O.app_packages.>"] {
+                trust_denial(&b, c, Op::Subscribe(s), b"", None).await;
+            }
+        }
+        // Neither store changed: every chunk plus one ObjectInfo each.
+        for name in ["OBJ_deployment_artifacts", "OBJ_app_packages"] {
+            let mut stream = backend.js.get_stream(name).await.unwrap();
+            let state = stream.info().await.unwrap().state.clone();
+            assert_eq!(
+                state.messages,
+                (archive.len() as u64).div_ceil(128 * 1024) + 1,
+                "{name}"
+            );
+        }
+        let delivered = read_info(&backend.client, DELIVERY_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, first) = read_chunk(&backend.client, &delivered.nuid, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.payload.len(), 128 * 1024);
     }
 }
 

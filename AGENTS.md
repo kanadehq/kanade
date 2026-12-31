@@ -890,6 +890,28 @@ mise を使わない環境では、子プロセスまで Python 3.11 以上が�
 - The QEMU gate proves startup/version on the minimum Linux CPU, not every runtime
   feature or Windows/ARM compatibility. Keep native CI coverage for those targets.
 
+## Deployment artifact delivery store (#1725)
+
+- `OBJ_deployment_artifacts` is created only by the opt-in Backend worker
+  (`crates/kanade-backend/src/deployment_artifacts.rs`,
+  `KANADE_DEPLOYMENT_ARTIFACT_DELIVERY=enabled` plus
+  `KANADE_DEPLOYMENT_ARTIFACT_MAX_BYTES`), never by `bootstrap`. It carries
+  only copies of committed artifacts that approved, unexpired plans of the
+  roles in `kanade_shared::deployment_artifacts::ROLES` reference. The copy is
+  transport, not authority; the Agent re-verifies everything through #1820.
+  The SQLite ledger (`deployment_artifacts` table) assumes one Backend writer.
+- The single Agent grant `"$JS.API.DIRECT.GET.OBJ_deployment_artifacts"` exists
+  in `configs/nats-server.users.conf` (marker `# DEPLOYMENT_ARTIFACTS: `),
+  `DIRECT_GET` in `kanade_shared::deployment_artifacts`, `delivery_get` in
+  `deploy/linux/setup.sh`, `$DeliveryGet` in `scripts/deploy/nats.ps1`, and
+  `DELIVERY_GET` in `crates/kanade-agent/tests/nats_role_conformance.rs`.
+  Change them together. Never widen it to consumers, stream info or the
+  committed store: every Agent shares the role and could then read them all.
+- The opt-in records are `/etc/kanade/nats-deployment-artifacts` and
+  `HKLM\SOFTWARE\Kanade\Nats\DeploymentArtifacts`, separate from the
+  publisher trust records. Installer-rendered fixtures are
+  `deployment-*.conf` in `KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES`.
+
 ## Concurrent NATS test brokers
 
 - The disposable TCP/monitor fixtures in

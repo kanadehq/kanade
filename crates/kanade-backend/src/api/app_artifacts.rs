@@ -32,7 +32,7 @@ use super::AppState;
 use crate::audit::{self, Caller};
 
 type Error = (StatusCode, String);
-const RECORD: &str = "kanade.artifact.v1";
+const RECORD: &str = kanade_shared::deployment_artifacts::RECORD;
 const COMMIT_ATTEMPT: &str = "kanade.artifact.commit-attempt";
 const ATTEMPTS: [&str; 2] = ["1", "2"];
 const ENABLE: &str = "KANADE_APP_ARTIFACT_PUBLICATION";

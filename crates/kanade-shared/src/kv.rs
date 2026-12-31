@@ -251,6 +251,14 @@ pub const OBJECT_AGENT_RELEASES: &str = "agent_releases";
 ///   freely; agent releases follow the release.yml pipeline).
 pub const OBJECT_APP_PACKAGES: &str = "app_packages";
 
+/// Object Store carrying only the committed artifacts that an approved,
+/// unexpired deployment plan references (SPEC §2.13). The Backend creates it
+/// and copies into it only when deployment artifact delivery is explicitly
+/// enabled, so it is deliberately absent from [`ALL_OBJECT_STORES`]. Agents
+/// read it with one exact direct GET grant; see
+/// [`crate::deployment_artifacts`].
+pub const OBJECT_DEPLOYMENT_ARTIFACTS: &str = "deployment_artifacts";
+
 /// Object Store holding **manifest script bodies** referenced by
 /// `Execute::script_object` (SPEC §2.4.1's alternative to inline
 /// `script:` / repo-local `script_file:`). Per kanadehq/kanade
@@ -504,6 +512,7 @@ mod tests {
             OBJECT_SCRIPTS,
             OBJECT_RESULT_OUTPUT,
             OBJECT_COLLECTIONS,
+            OBJECT_DEPLOYMENT_ARTIFACTS,
         ] {
             assert!(
                 !name.contains('.'),

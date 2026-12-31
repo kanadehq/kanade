@@ -12,6 +12,10 @@ use tokio::task::JoinHandle;
 // Retained WAL size after reuse, NOT a hard cap: active readers or a large
 // transaction can still grow the WAL beyond this until checkpointing succeeds.
 const WAL_RETAIN_BYTES: u64 = 16 * 1024 * 1024;
+/// How long a writer waits for SQLite's write lock before failing. Work done
+/// while holding that lock must finish well inside it.
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 // Keep below deploy-backend.ps1's 30-second service-stop wait.
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -22,7 +26,7 @@ pub(crate) fn sqlite_options(path: &str) -> Result<SqliteConnectOptions> {
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
-        .busy_timeout(Duration::from_secs(30))
+        .busy_timeout(BUSY_TIMEOUT)
         .pragma("journal_size_limit", WAL_RETAIN_BYTES.to_string()))
 }
 

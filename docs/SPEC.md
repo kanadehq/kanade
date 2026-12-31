@@ -3176,6 +3176,8 @@ pub struct DeployCliSpec {
 
 **取得権限の境界 (#1725 / #1723)**: 既存の app-artifact HTTP GET は確定 metadata・manifest 原文・本体を提供するが、認証済みの `Feature::Apps` を要求する。対象 Agent が承認済みの一件だけを読める資格情報はなく、operator 資格の流用はしない。NATS の Agent role にも `OBJ_app_packages` 読取 grant はない。#1802 の publisher-trust KV 読取は package 読取権限ではない。従って内部の取得インターフェースまでとし、本番の endpoint・ACL・購読は増やさない。Windows は trust の配送と取得経路が未接続のため、取得・書込み前に `unsupported_platform` とする。
 
+**専用配送ストア（#1725、既定無効）**: 明示 opt-in の Backend だけが、承認済み・期限前の Admin CLI plan が参照する確定成果物（署名付きレコード・manifest 原文・本体）を専用 Object Store `deployment_artifacts` に写し、参照がなくなれば削除する。公開直前に書き込みトランザクション内で plan を再確認し、ObjectInfo を一度だけ確定する。Agent role には別の明示 opt-in で、この stream に限った完全一致の direct GET 一件だけを与える。全 Agent が一つの role を共有するため、写しは全 Agent から読めるが、インストールするかどうかは plan の対象指定と #1820 の検証で決まる。写しは権限ではない。`PackageSource` の NATS 実装は本番 dispatch に未接続。詳細は [配送の設計](deployment-artifact-delivery.md)。
+
 取得の一時ファイルはランダムな名前で排他作成し、書き込む前に名前を外す。作成直後の異常終了で残った空ファイルは次回の取得を妨げず、次回の取得が削除することもない。署名済み開始期限は最初の検証時点から単調時計でも追跡する。インストーラのロック取得後、journal 復旧に入る前に、取消と取得全体の期限も再確認する。
 
 | OS | 管理対象成果物 | 配置先ディレクトリ | 実行ツール / API | 所有権・権限モデル |

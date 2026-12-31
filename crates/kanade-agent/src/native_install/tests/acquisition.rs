@@ -116,7 +116,7 @@ impl PackageSource for Publication {
 async fn drive(
     fx: &Fx,
     pkg: &Pkg,
-    source: &Publication,
+    source: &impl PackageSource,
     store: &PublisherTrustStore,
     cancel: impl Future<Output = ()>,
 ) -> Result<InstallReport, &'static str> {
@@ -143,6 +143,70 @@ async fn drive(
         now,
     )
     .await
+}
+
+/// The whole path an Agent takes: a real broker started from the
+/// installer-rendered users configuration, the store laid out as the
+/// Backend delivers it, the Agent role's exact grant, and an install into
+/// temporary roots.
+#[tokio::test]
+#[ignore = "requires pinned nats-server in PATH; cargo test -- --ignored"]
+async fn the_agent_installs_from_the_deployment_artifact_store() {
+    use crate::native_install::acquire::source::nats::{
+        NatsSource,
+        test_support::{Broker, deliver, record},
+    };
+
+    let fx = Fx::new();
+    let pkg = package(&fx, acquire::host_target().unwrap(), "1.0.0");
+    let TypedOperation::DeployCli(spec) = &pkg.op else {
+        unreachable!()
+    };
+    let broker = Broker::start().await;
+    let store = broker.store().await;
+    let publisher = String::from_utf8(fx.publisher.trusted_key().to_trust_json()).unwrap();
+    deliver(
+        &store,
+        &spec.package_object_key,
+        record(spec, &pkg.manifest, &publisher),
+        &pkg.archive,
+    )
+    .await;
+    let agent = broker.connect("agent").await;
+    let report = drive(
+        &fx,
+        &pkg,
+        &NatsSource::new(agent.clone()),
+        &fx.store,
+        pending(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.outcome, InstallOutcome::Installed);
+    assert_eq!(fx.exe().unwrap(), pkg.binary);
+    assert_eq!(fx.receipt().unwrap(), report.receipt);
+
+    // The copy carries no authority: a revoked publisher still refuses.
+    let next = package(&fx, acquire::host_target().unwrap(), "2.0.0");
+    let TypedOperation::DeployCli(spec) = &next.op else {
+        unreachable!()
+    };
+    deliver(
+        &store,
+        &spec.package_object_key,
+        record(spec, &next.manifest, &publisher),
+        &next.archive,
+    )
+    .await;
+    fx.trust(&[], &[&fx.publisher], 2);
+    let live = (fx.exe().unwrap(), fx.receipt_raw().unwrap());
+    assert_eq!(
+        drive(&fx, &next, &NatsSource::new(agent), &fx.store, pending())
+            .await
+            .unwrap_err(),
+        "trust_revoked"
+    );
+    assert_eq!((fx.exe().unwrap(), fx.receipt_raw().unwrap()), live);
 }
 
 #[derive(Default)]
