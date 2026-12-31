@@ -100,15 +100,39 @@ pub fn apply_field(scope: &mut ConfigScope, field: &str, value: Option<&str>) ->
                 })?),
             };
         }
+        "app_usage_mode" => {
+            scope.app_usage_mode = value
+                .map(|v| crate::app_usage::Mode::parse(v).context("invalid app_usage_mode"))
+                .transpose()?;
+        }
+        "app_usage_accounts" => {
+            scope.app_usage_accounts = value.map(parse_app_usage_accounts).transpose()?;
+        }
         // Free-form product name (e.g. "端末管理支援ツール") — no
         // format validation; any non-empty string is a valid brand.
         // The agent/client trim + treat blank as "unset" downstream.
         "client_display_name" => scope.client_display_name = value.map(String::from),
         other => bail!(
-            "unknown field '{other}' — supported: max_local_concurrent, target_version, target_version_jitter, heartbeat_interval, host_perf_interval, process_perf_enabled, process_perf_expires_at, process_perf_top_n, client_display_name"
+            "unknown field '{other}' — supported: max_local_concurrent, target_version, target_version_jitter, heartbeat_interval, host_perf_interval, process_perf_enabled, process_perf_expires_at, process_perf_top_n, client_display_name, app_usage_mode, app_usage_accounts"
         ),
     }
     Ok(())
+}
+
+fn parse_app_usage_accounts(
+    value: &str,
+) -> Result<std::collections::BTreeMap<String, crate::app_usage::Mode>> {
+    use crate::app_usage::{Mode, is_account_sid};
+    let entries: std::collections::BTreeMap<String, String> = serde_json::from_str(value)
+        .map_err(|_| anyhow::anyhow!("app_usage_accounts must be a JSON object of SID to mode"))?;
+    entries
+        .into_iter()
+        .map(|(sid, mode)| {
+            anyhow::ensure!(is_account_sid(&sid), "invalid app_usage_accounts SID");
+            let mode = Mode::parse(&mode).context("invalid app_usage_accounts mode")?;
+            Ok((sid, mode))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -150,6 +174,63 @@ mod tests {
         assert_eq!(s.client_display_name.as_deref(), Some("端末管理支援ツール"));
         apply_field(&mut s, "client_display_name", None).unwrap();
         assert!(s.client_display_name.is_none());
+    }
+
+    #[test]
+    fn foreground_field_updates_require_both_pc_and_account_opt_in() {
+        use crate::app_usage::Mode;
+        use crate::wire::resolve;
+
+        let sid = "S-1-5-21-1-2-3-1001";
+        let other_sid = "S-1-5-21-1-2-3-1002";
+        let mut scope = ConfigScope::default();
+        let effective =
+            |scope: &ConfigScope| resolve(None, &Default::default(), Some(scope), &[]).0;
+        let accounts = serde_json::json!({ (sid): "app+duration+title" }).to_string();
+
+        apply_field(&mut scope, "app_usage_accounts", Some(&accounts)).unwrap();
+        assert_eq!(effective(&scope).app_usage_mode_for(sid), Mode::Off);
+
+        apply_field(&mut scope, "app_usage_mode", Some("app+duration")).unwrap();
+        assert_eq!(effective(&scope).app_usage_mode_for(sid), Mode::App);
+        assert_eq!(effective(&scope).app_usage_mode_for(other_sid), Mode::Off);
+
+        apply_field(&mut scope, "app_usage_mode", Some("app+duration+title")).unwrap();
+        assert_eq!(effective(&scope).app_usage_mode_for(sid), Mode::Title);
+
+        apply_field(&mut scope, "app_usage_mode", None).unwrap();
+        assert_eq!(effective(&scope).app_usage_mode_for(sid), Mode::Off);
+        apply_field(&mut scope, "app_usage_mode", Some("app+duration+title")).unwrap();
+        apply_field(&mut scope, "app_usage_accounts", None).unwrap();
+        assert_eq!(effective(&scope).app_usage_mode_for(sid), Mode::Off);
+    }
+
+    #[test]
+    fn invalid_foreground_field_updates_leave_existing_policy_intact() {
+        let mut scope = ConfigScope::default();
+        apply_field(&mut scope, "app_usage_mode", Some("app+duration")).unwrap();
+        apply_field(
+            &mut scope,
+            "app_usage_accounts",
+            Some(r#"{"S-1-5-21-1-2-3-1001":"app+duration"}"#),
+        )
+        .unwrap();
+        let original = scope.clone();
+        for (field, value) in [
+            ("app_usage_mode", "app+title"),
+            ("app_usage_accounts", "[]"),
+            (
+                "app_usage_accounts",
+                r#"{"synthetic-account":"app+duration"}"#,
+            ),
+            (
+                "app_usage_accounts",
+                r#"{"S-1-5-21-1-2-3-1002":"app+title"}"#,
+            ),
+        ] {
+            assert!(apply_field(&mut scope, field, Some(value)).is_err());
+            assert_eq!(scope, original, "{field} changed after rejecting an update");
+        }
     }
 
     #[test]

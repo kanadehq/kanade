@@ -1663,6 +1663,15 @@ async fn run_backend_inner(
             projector::obs_events::run(js.clone(), pool.clone())
         });
     }
+    let foreground_titles = projector::app_usage::TitleDb::open().await?;
+    resources.spawn(foreground_titles.clone().cleanup());
+    {
+        let db = foreground_titles.clone();
+        let js = jetstream.clone();
+        spawn_retrying_projector(resources, "foreground_titles", move || {
+            projector::app_usage::run_titles(js.clone(), db.clone())
+        });
+    }
     // Phase E (KLP notifications): project
     // `events.notifications.acked.>` (off the shared EVENTS stream)
     // into `notification_acks` so the SPA can show who confirmed each
@@ -1800,6 +1809,7 @@ async fn run_backend_inner(
     }
 
     let app = api::router(app_state)
+        .layer(axum::Extension(foreground_titles))
         // RBAC middleware needs the SQLite pool to re-read the caller's
         // authoritative role / disabled flag on every request.
         .layer(axum::middleware::from_fn_with_state(

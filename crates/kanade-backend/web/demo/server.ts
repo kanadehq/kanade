@@ -3372,6 +3372,50 @@ get(/^\/api\/collect\/bundles$/, () => {
   );
 });
 
+// ---- foreground usage (synthetic) ----
+
+const DEMO_FOREGROUND_ID = 'f7ac0000-0000-4000-8000-000000000001';
+const demoForegroundEnd = Date.now() - 60_000;
+
+get(/^\/api\/app_usage$/, (_req, url) => {
+  const pc = FLEET[0].pc_id;
+  const selected = url.searchParams.get('pc_id');
+  const from = Number(url.searchParams.get('from_ms'));
+  const to = Number(url.searchParams.get('to_ms'));
+  const start = demoForegroundEnd - 45_000;
+  const meta = url.searchParams.get('meta_any')?.trim();
+  return json({
+    spans: (!selected || selected === pc) && !meta && demoForegroundEnd > from && start < to
+      ? [{ id: DEMO_FOREGROUND_ID, pc_id: pc, app: 'synthetic.exe', start_ms: start, end_ms: demoForegroundEnd }]
+      : [],
+    truncated: false,
+  });
+});
+
+get(/^\/api\/app_usage\/titles\/([^/]+)\/([^/]+)$/, (_req, _url, match) => {
+  if (decodeURIComponent(match[1]) !== FLEET[0].pc_id || match[2] !== DEMO_FOREGROUND_ID) {
+    return json({}, { status: 404 });
+  }
+  const middle = demoForegroundEnd - 20_000;
+  const expires = demoForegroundEnd + 86_400_000;
+  return json({
+    titles: Date.now() < expires ? [
+      { title: 'Synthetic Draft A', start_ms: demoForegroundEnd - 45_000, end_ms: middle, expires_ms: middle + 86_400_000 },
+      { title: 'Synthetic Draft B', start_ms: middle, end_ms: demoForegroundEnd, expires_ms: expires },
+    ] : [],
+  }, { headers: { 'Cache-Control': 'no-store' } });
+});
+
+get(/^\/api\/app_usage\/daily$/, (_req, url) => {
+  const day = new Date(demoForegroundEnd).toISOString().slice(0, 10);
+  const from = url.searchParams.get('from') ?? '';
+  const to = url.searchParams.get('to') ?? '';
+  const pc = url.searchParams.get('pc_id');
+  return json({ totals: (!pc || pc === FLEET[0].pc_id) && from <= day && day < to
+    ? [{ day, app: 'synthetic.exe', duration_ms: 45_000 }]
+    : [], truncated: false });
+});
+
 // ---- jetstream ----
 
 /**
@@ -3395,6 +3439,7 @@ const JS_STREAMS = [
   'EVENTS',
   'AUDIT',
   'OBS_EVENTS',
+  'OBS_APP_TITLES',
   'NOTIFICATIONS',
 ] as const;
 
@@ -3443,6 +3488,7 @@ get(/^\/api\/jetstream\/status$/, () => {
     RESULTS: 268 * 1024 ** 2,
     INVENTORY: 196 * 1024 ** 2,
     OBS_EVENTS: 96 * 1024 ** 2,
+    OBS_APP_TITLES: 128 * 1024,
     EXEC: 18 * 1024 ** 2,
     AUDIT: 7 * 1024 ** 2,
     NOTIFICATIONS: 1.4 * 1024 ** 2,

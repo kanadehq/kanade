@@ -15,6 +15,7 @@ import {
 } from 'recharts';
 
 import { ErrorCard } from '@/components/ErrorCard';
+import type { AppSpan } from '@/components/ForegroundLane';
 import {
   OperationalTimeline,
   OP_TIMELINE_KINDS,
@@ -31,7 +32,10 @@ import { localInputToMs, msToLocalInput } from '@/lib/timeRange';
 import { groupKinds, groupSources, shortLabel, type VocabGroup } from '@/lib/vocabGroups';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { apiFetch, apiFetchPaged } from '@/lib/api';
+import { useAuth } from '@/lib/auth';
 import { escapeRegExp, fmtIsoLocal } from '@/lib/utils';
+
+import { loadForegroundTitles } from './foregroundTitleDetails';
 
 type EventRow = {
   id: number;
@@ -46,6 +50,11 @@ type EventRow = {
 type ListResponse = { events: EventRow[] };
 type KindsResponse = { kinds: string[] };
 type SourcesResponse = { sources: string[] };
+type AppUsageResponse = { spans: AppSpan[]; truncated: boolean };
+
+// The server retains app spans for 90 days; an unbounded Events preset
+// still only needs one request for that retained window.
+const APP_HISTORY_MS = 90 * 86_400_000;
 
 // Time-range presets come in four flavours:
 //   rolling  — a fixed-length window ending now (now - ms → now).
@@ -597,9 +606,15 @@ const OP_TIMELINE_KIND_SET = new Set(OP_TIMELINE_KINDS);
 function topPcsByEventCount(
   events: EventRow[],
   max: number,
+  appSpans?: readonly AppSpan[],
 ): { pcs: string[]; totalPcs: number } {
   const counts = new Map<string, number>();
   for (const e of events) counts.set(e.pc_id, (counts.get(e.pc_id) ?? 0) + 1);
+  if (appSpans) {
+    for (const s of appSpans) {
+      if (!counts.has(s.pc_id)) counts.set(s.pc_id, 0);
+    }
+  }
   const ranked = Array.from(counts.entries()).sort(
     (a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1),
   );
@@ -1197,16 +1212,6 @@ export function Events() {
         </div>
       ) : error ? (
         <ErrorCard title={t('errorTitle')} error={error} />
-      ) : visible.length === 0 ? (
-        <Card>
-          <CardHeader><CardTitle>{t('empty.title')}</CardTitle></CardHeader>
-          <CardContent className="text-muted">
-            {t('empty.body')}
-            {/* #1343: a metadata search can come back empty for a reason
-                that has nothing to do with the fleet's events. */}
-            {dMetaAnyTrimmed && <MetaSearchEmptyHint metaAny={dMetaAnyTrimmed} />}
-          </CardContent>
-        </Card>
       ) : (
         <>
           {/* The four analysis views share one filtered set (`visible`);
@@ -1254,7 +1259,9 @@ export function Events() {
             ))}
           </div>
 
-          {tab === 'operational' && (
+          {visible.length === 0 && tab !== 'operational' ? (
+            <EventsEmpty metaAny={dMetaAnyTrimmed} />
+          ) : tab === 'operational' ? (
             <EventsOperational
               events={visible}
               windowFrom={windowFrom}
@@ -1264,11 +1271,14 @@ export function Events() {
               // Debounced, so the pinned strip appears in step with the query
               // rather than one keystroke ahead of the data.
               pinnedPc={dPcIdTrimmed}
+              anchor={dataUpdatedAt}
+              metaAny={dMetaAnyTrimmed}
             />
-          )}
-          {tab === 'chart' && <EventsTimeline events={visible} />}
-          {tab === 'heatmap' && <EventsHeatmap events={visible} />}
-          {tab === 'table' && (
+          ) : tab === 'chart' ? (
+            <EventsTimeline events={visible} />
+          ) : tab === 'heatmap' ? (
+            <EventsHeatmap events={visible} />
+          ) : (
           <Table resizeKey="events" picker metaColumns sortFilter>
           <TableHeader>
             <TableRow>
@@ -1322,6 +1332,19 @@ export function Events() {
   );
 }
 
+function EventsEmpty({ metaAny }: { metaAny: string }) {
+  const { t } = useTranslation('events');
+  return (
+    <Card>
+      <CardHeader><CardTitle>{t('empty.title')}</CardTitle></CardHeader>
+      <CardContent className="text-muted">
+        {t('empty.body')}
+        {metaAny && <MetaSearchEmptyHint metaAny={metaAny} />}
+      </CardContent>
+    </Card>
+  );
+}
+
 /**
  * Per-PC operational swimlane section. Reconstructs power / session /
  * sleep intervals from the visible events and stacks one strip per PC
@@ -1337,8 +1360,12 @@ function EventsOperational({
   coverageFrom,
   limit,
   pinnedPc,
+  anchor,
+  metaAny,
 }: {
   events: EventRow[];
+  anchor: number;
+  metaAny: string;
   // Set when `limit` truncated the fetch: the oldest instant the data reaches.
   coverageFrom?: string;
   limit: number;
@@ -1352,6 +1379,30 @@ function EventsOperational({
   pinnedPc?: string;
 }) {
   const { t } = useTranslation('events');
+  const { hasRole, username, role } = useAuth();
+  const pin = pinnedPc?.trim() || undefined;
+  const usageFrom = Math.max(anchor - APP_HISTORY_MS, windowFrom ? Date.parse(windowFrom) : -Infinity);
+  const usageTo = Math.min(anchor, windowTo ? Date.parse(windowTo) : Infinity);
+  const usageQ = useQuery({
+    queryKey: ['app-usage', username, role, pin, usageFrom, usageTo, metaAny],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({ from_ms: String(usageFrom), to_ms: String(usageTo) });
+      if (pin) params.set('pc_id', pin);
+      if (metaAny) params.set('meta_any', metaAny);
+      return apiFetch<AppUsageResponse>(`/api/app_usage?${params}`, { signal });
+    },
+    enabled: anchor > 0 && usageFrom < usageTo,
+  });
+
+  const usageByPc = useMemo(() => {
+    const byPc = new Map<string, AppSpan[]>();
+    for (const span of usageQ.data?.spans ?? []) {
+      const rows = byPc.get(span.pc_id);
+      if (rows) rows.push(span);
+      else byPc.set(span.pc_id, [span]);
+    }
+    return byPc;
+  }, [usageQ.data]);
 
   // Only the operational kinds feed the swimlane; everything else (the
   // table's full event set) is ignored here.
@@ -1378,8 +1429,10 @@ function EventsOperational({
   // way to mislead. The filter is an exact, case-sensitive match server-side
   // (`pc_id = ?1` in obs_events.rs), so there is no partial-match case to
   // reconcile — a name either identifies a host or identifies nothing.
-  const found = useMemo(() => topPcsByEventCount(opEvents, CHART_MAX_PCS), [opEvents]);
-  const pin = pinnedPc?.trim() || undefined;
+  const found = useMemo(
+    () => topPcsByEventCount(opEvents, CHART_MAX_PCS, usageQ.data?.spans),
+    [opEvents, usageQ.data],
+  );
   // What the heartbeat query asks about: the hosts with events, plus the
   // pinned name. Deliberately NOT derived from the pin decision below — that
   // decision consumes this query's result, so keying the query on it would
@@ -1438,21 +1491,30 @@ function EventsOperational({
     // `totalPcs` only grows when the pin isn't in the data at all. A pin that
     // has events but fell below the cap is already counted, and adding one
     // would make the "showing N of M" note claim a host that doesn't exist.
-    const inData = opEvents.some((e) => e.pc_id === pin);
+    const inData = usageByPc.has(pin) || opEvents.some((e) => e.pc_id === pin);
     return {
       pcs: [pin, ...found.pcs].slice(0, CHART_MAX_PCS),
       totalPcs: found.totalPcs + (inData ? 0 : 1),
     };
-  }, [opEvents, found, pin, pinExists]);
+  }, [opEvents, usageByPc, found, pin, pinExists]);
 
-  // One shared window across all strips so every PC's lanes read on the same
-  // axis. Pure and tested in OperationalTimeline.test.ts — this used to live
-  // inline here, which is how the `all`-preset case (a pinned host with no
-  // operational events losing its strip entirely) went unnoticed.
-  const [from, to] = useMemo(
-    () => swimlaneWindow(windowFrom, windowTo, pcs, opEvents, events),
-    [events, opEvents, pcs, windowFrom, windowTo],
-  );
+  // On an unbounded preset the recorded app intervals also contribute to
+  // the shared extent, even when that PC had no other operational events.
+  const [from, to] = useMemo(() => {
+    const [eventFrom, eventTo] = swimlaneWindow(windowFrom, windowTo, pcs, opEvents, events);
+    if (windowFrom || usageByPc.size === 0) return [eventFrom, eventTo];
+    let lo = eventFrom ? Date.parse(eventFrom) : Infinity;
+    let hi = eventTo ? Date.parse(eventTo) : -Infinity;
+    for (const pc of pcs) {
+      for (const span of usageByPc.get(pc) ?? []) {
+        lo = Math.min(lo, span.start_ms - 60_000);
+        hi = Math.max(hi, span.end_ms + 60_000);
+      }
+    }
+    return Number.isFinite(lo) && Number.isFinite(hi)
+      ? [new Date(lo).toISOString(), new Date(hi).toISOString()]
+      : [eventFrom, eventTo];
+  }, [events, opEvents, pcs, usageByPc, windowFrom, windowTo]);
 
   // Lane seeds: the newest event before the window, per PC and per lane.
   //
@@ -1520,7 +1582,9 @@ function EventsOperational({
     return out;
   }, [opEvents, pcs, seedData]);
 
-  if (pcs.length === 0) return null;
+  if (pcs.length === 0 && !usageQ.isLoading && !usageQ.isError) {
+    return events.length === 0 ? <EventsEmpty metaAny={metaAny} /> : null;
+  }
 
   return (
     <Card>
@@ -1534,6 +1598,14 @@ function EventsOperational({
           )}
         </CardTitle>
         <p className="mt-1 text-muted text-xs">{t('opTimeline.subtitle')}</p>
+        {!!usageQ.data?.spans.length && (
+          <p className="mt-1 text-muted text-xs">{t('foreground.description')}</p>
+        )}
+        {usageQ.data?.truncated && (
+          <p className="mt-1 text-amber text-xs">{t('foreground.truncated')}</p>
+        )}
+        {usageQ.isLoading && <p role="status" className="text-muted text-xs">{t('foreground.loading')}</p>}
+        {usageQ.isError && <p className="text-amber text-xs">{t('foreground.error')}</p>}
         {/* Truncation is silent otherwise: the axis shows the full period, and
             without this the only clue is hatching an operator has to notice
             and interpret. Say plainly what's missing and how to get it. */}
@@ -1547,21 +1619,29 @@ function EventsOperational({
         )}
       </CardHeader>
       <CardContent className="space-y-4 pt-0">
-        {pcs.map((pc) => (
-          <div key={pc} className="space-y-1">
-            <code className="text-[11px] text-muted">{pc}</code>
-            <OperationalTimeline
-              events={byPc.get(pc) ?? []}
-              from={from}
-              to={to}
-              coverageFrom={coverageFrom}
-              // `undefined` while the heartbeat query is still in flight, so
-              // the strip stays ungated rather than briefly hatching a
-              // healthy agent's tail on every page load.
-              lastHeartbeat={heartbeats.get(pc)}
-            />
-          </div>
-        ))}
+        {pcs.map((pc) => {
+          const spans = usageByPc.get(pc);
+          return (
+            <div key={pc} className="space-y-1">
+              <code className="text-[11px] text-muted">{pc}</code>
+              <OperationalTimeline
+                events={byPc.get(pc) ?? []}
+                from={from}
+                to={to}
+                coverageFrom={coverageFrom}
+                // `undefined` while the heartbeat query is still in flight, so
+                // the strip stays ungated rather than briefly hatching a
+                // healthy agent's tail on every page load.
+                lastHeartbeat={heartbeats.get(pc)}
+                foreground={spans ? {
+                  spans,
+                  loadTitles: hasRole('admin') ? loadForegroundTitles : undefined,
+                  scope: `${username}:${role}`,
+                } : undefined}
+              />
+            </div>
+          );
+        })}
       </CardContent>
     </Card>
   );

@@ -449,6 +449,27 @@ mod tests {
     }
     #[test]
     fn closure_precedes_exclusion_and_crash_never_releases_intent() {
+        // As in the bootstrap test, an unrelated fork can briefly keep the
+        // reader's CLOEXEC descriptor (and flock) alive after we drop it.
+        const CHILD: &str = "KANADE_GATE_CLOSURE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "client_lifecycle::gate::tests::closure_precedes_exclusion_and_crash_never_releases_intent",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{}{}",
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap().join("gate");
         let reader = open(&root).reader().unwrap();

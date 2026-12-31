@@ -30,6 +30,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use kanade_shared::app_usage::{APP_MAX_AGE_MS, KIND, SOURCE};
+#[cfg(any(target_os = "windows", test))]
+use kanade_shared::app_usage::{TITLE_TTL_MS, TitleSpan};
 use kanade_shared::subject;
 use kanade_shared::wire::ObsEvent;
 use tracing::{debug, warn};
@@ -72,8 +75,13 @@ pub fn ensure_outbox_dir(obs_outbox_dir: &Path) -> Result<()> {
 /// this side-effect-free.
 pub fn enqueue(obs_outbox_dir: &Path, event: &ObsEvent) -> Result<PathBuf> {
     let file_id = Uuid::new_v4().simple().to_string();
-    let final_path = obs_outbox_dir.join(format!("{file_id}.json"));
-    let tmp_path = obs_outbox_dir.join(format!("{file_id}.json.tmp"));
+    let suffix = if is_foreground(event) {
+        ".foreground.json"
+    } else {
+        ".json"
+    };
+    let final_path = obs_outbox_dir.join(format!("{file_id}{suffix}"));
+    let tmp_path = obs_outbox_dir.join(format!("{file_id}{suffix}.tmp"));
     let bytes = serde_json::to_vec(event).context("serialise ObsEvent")?;
     std::fs::write(&tmp_path, &bytes)
         .with_context(|| format!("write tmp obs outbox file {tmp_path:?}"))?;
@@ -108,16 +116,24 @@ pub fn spawn_drain(
                 tokio::time::sleep(DRAIN_INTERVAL).await;
                 continue;
             }
-            drain_once(&js, &obs_outbox_dir, &mut ledger).await;
+            drain_once(&obs_outbox_dir, &mut ledger, |subj, bytes| {
+                let js = &js;
+                async move {
+                    let ack = js.publish(subj, bytes.into()).await?;
+                    tokio::time::timeout(ACK_TIMEOUT, ack).await??;
+                    Ok(())
+                }
+            })
+            .await;
             tokio::time::sleep(DRAIN_INTERVAL).await;
         }
     })
 }
 
-async fn drain_once(
-    js: &async_nats::jetstream::Context,
+async fn drain_once<F: Future<Output = Result<()>>>(
     obs_outbox_dir: &Path,
     ledger: &mut crate::outbox_retry::RetryLedger,
+    publish: impl Fn(String, Vec<u8>) -> F,
 ) {
     let entries = match std::fs::read_dir(obs_outbox_dir) {
         Ok(e) => e,
@@ -156,7 +172,11 @@ async fn drain_once(
         if !ledger.is_due(&path, now) {
             continue;
         }
-        match publish_one(js, &path).await {
+        let mut foreground = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.ends_with(".foreground"));
+        match publish_one(&path, &publish, &mut foreground).await {
             Ok(()) => ledger.record_success(&path),
             Err(e) => {
                 let outcome = ledger.record_failure(&path, now);
@@ -174,7 +194,8 @@ async fn drain_once(
                         "obs_outbox: publish failed; backing off, continuing with others",
                     );
                 }
-                if outcome == crate::outbox_retry::AfterFailure::Quarantine
+                if !foreground
+                    && outcome == crate::outbox_retry::AfterFailure::Quarantine
                     && crate::outbox_retry::quarantine(&path, "obs_outbox")
                 {
                     // Only once the file has actually left the directory.
@@ -188,7 +209,15 @@ async fn drain_once(
     }
 }
 
-async fn publish_one(js: &async_nats::jetstream::Context, path: &Path) -> Result<()> {
+fn is_foreground(event: &ObsEvent) -> bool {
+    event.kind == KIND && event.source == SOURCE
+}
+
+async fn publish_one<F: Future<Output = Result<()>>>(
+    path: &Path,
+    publish: &impl Fn(String, Vec<u8>) -> F,
+    foreground: &mut bool,
+) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("read {path:?}"))?;
     let event: ObsEvent = match serde_json::from_slice(&bytes) {
         Ok(e) => e,
@@ -202,20 +231,21 @@ async fn publish_one(js: &async_nats::jetstream::Context, path: &Path) -> Result
             return Ok(());
         }
     };
+    if is_foreground(&event) {
+        *foreground = true;
+        let cutoff = chrono::Utc::now().timestamp_millis() - APP_MAX_AGE_MS;
+        if event.payload["end_ms"]
+            .as_i64()
+            .is_none_or(|end| end <= cutoff)
+        {
+            std::fs::remove_file(path).with_context(|| format!("remove expired {path:?}"))?;
+            return Ok(());
+        }
+    }
     let subj = subject::obs(&event.pc_id);
-    // Gemini #249 medium: pass `bytes` by move (`bytes.into()`)
-    // instead of `bytes.clone().into()`. `bytes` is unused after
-    // this call, so the clone was an unnecessary heap allocation
-    // per published event — significant at the ~50/day/PC × N PCs
-    // scale.
-    let ack_future = js
-        .publish(subj.clone(), bytes.into())
+    publish(subj.clone(), bytes)
         .await
         .with_context(|| format!("publish {subj}"))?;
-    let _ack = tokio::time::timeout(ACK_TIMEOUT, ack_future)
-        .await
-        .with_context(|| format!("ack timeout {subj} after {}s", ACK_TIMEOUT.as_secs()))?
-        .with_context(|| format!("ack {subj}"))?;
     std::fs::remove_file(path).with_context(|| format!("remove {path:?}"))?;
     debug!(
         pc_id = %event.pc_id,
@@ -224,6 +254,93 @@ async fn publish_one(js: &async_nats::jetstream::Context, path: &Path) -> Result
         subject = %subj,
         "obs_outbox: event delivered + file removed",
     );
+    Ok(())
+}
+
+// Titles can be retried while the process lives, but never go on disk.
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_title_drain(url: String) -> tokio::sync::mpsc::Sender<TitleSpan> {
+    use async_nats::connection::State;
+    use kanade_shared::nats_client::{NatsRole, connect_role_user_once};
+
+    let (tx, mut rx) = title_queue();
+    tokio::spawn(async move {
+        let mut private_client: Option<async_nats::Client> = None;
+        while let Some(title) = rx.recv().await {
+            let mut delay = DRAIN_INTERVAL;
+            while let Some(seconds) =
+                remaining_title_seconds(title.end_ms, chrono::Utc::now().timestamp_millis())
+            {
+                if !title_transport_allowed() {
+                    private_client = None;
+                } else {
+                    if private_client
+                        .as_ref()
+                        .is_none_or(|c| c.connection_state() != State::Connected)
+                    {
+                        private_client =
+                            connect_role_user_once(NatsRole::Agent, &url, |_| async {})
+                                .await
+                                .ok();
+                    }
+                    if let Some(client) = &private_client
+                        && title_transport_allowed()
+                        && let Some(seconds) = remaining_title_seconds(
+                            title.end_ms,
+                            chrono::Utc::now().timestamp_millis(),
+                        )
+                        && publish_title(client, &title, seconds).await.is_ok()
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(delay.min(Duration::from_secs(seconds as u64))).await;
+                delay = (delay * 2).min(ACK_TIMEOUT);
+            }
+        }
+    });
+    tx
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn title_queue() -> (
+    tokio::sync::mpsc::Sender<TitleSpan>,
+    tokio::sync::mpsc::Receiver<TitleSpan>,
+) {
+    tokio::sync::mpsc::channel(256)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn remaining_title_seconds(end_ms: i64, now_ms: i64) -> Option<i64> {
+    let seconds = end_ms.saturating_add(TITLE_TTL_MS).saturating_sub(now_ms) / 1000;
+    (seconds > 0 && seconds <= TITLE_TTL_MS / 1000).then_some(seconds)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn title_transport_allowed() -> bool {
+    use kanade_shared::nats_client::{CredentialKind, CredentialProbe, NatsRole};
+    static PROBE: std::sync::LazyLock<CredentialProbe> =
+        std::sync::LazyLock::new(|| CredentialProbe::for_role(NatsRole::Agent));
+    PROBE.kind() == CredentialKind::User
+}
+
+#[cfg(target_os = "windows")]
+async fn publish_title(client: &async_nats::Client, title: &TitleSpan, seconds: i64) -> Result<()> {
+    let js = async_nats::jetstream::new(client.clone());
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert(async_nats::header::NATS_MESSAGE_TTL, format!("{seconds}s"));
+    headers.insert(async_nats::header::NATS_MESSAGE_ID, title.id.to_string());
+    let bytes = serde_json::to_vec(title)?;
+    tokio::time::timeout(
+        ACK_TIMEOUT.min(Duration::from_secs(seconds as u64)),
+        async {
+            js.publish_with_headers(subject::obs_title(&title.pc_id), headers, bytes.into())
+                .await?
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        },
+    )
+    .await??;
     Ok(())
 }
 
@@ -260,6 +377,103 @@ mod tests {
         let back: ObsEvent = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(back.pc_id, "pc-01");
         assert_eq!(back.event_record_id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn title_ttl_uses_whole_seconds_remaining_since_observation() {
+        let end = 1_000_000;
+        assert_eq!(
+            remaining_title_seconds(end, end + TITLE_TTL_MS - 1650),
+            Some(1)
+        );
+        assert_eq!(remaining_title_seconds(end, end + TITLE_TTL_MS - 999), None);
+        assert_eq!(remaining_title_seconds(end, end + TITLE_TTL_MS), None);
+    }
+
+    #[test]
+    fn stopping_title_drain_discards_pending_titles() {
+        let (tx, rx) = title_queue();
+        let title = || TitleSpan {
+            pc_id: "synthetic-endpoint".into(),
+            id: Uuid::new_v4(),
+            app_span_id: Uuid::new_v4(),
+            title: "Synthetic caption".into(),
+            start_ms: 1,
+            end_ms: 2,
+        };
+        for _ in 0..tx.max_capacity() {
+            tx.try_send(title())
+                .unwrap_or_else(|_| panic!("queue filled early"));
+        }
+        assert!(matches!(
+            tx.try_send(title()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        ));
+        drop(rx);
+        assert!(matches!(
+            tx.try_send(title()),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+        ));
+        let (_restarted, mut rx) = title_queue();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn foreground_backlog_survives_quarantine_threshold_and_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreground = |end_ms| ObsEvent {
+            pc_id: "synthetic-endpoint".into(),
+            event_record_id: Some("synthetic-span".into()),
+            at: Utc::now(),
+            kind: KIND.into(),
+            source: SOURCE.into(),
+            payload: json!({"app": "synthetic.exe", "start_ms": end_ms - 500, "end_ms": end_ms}),
+        };
+        let now = Utc::now().timestamp_millis();
+        let current = enqueue(dir.path(), &foreground(now)).unwrap();
+        let expired = enqueue(dir.path(), &foreground(now - APP_MAX_AGE_MS)).unwrap();
+        let ordinary = enqueue(dir.path(), &sample("synthetic-endpoint", "ordinary")).unwrap();
+        let mut ledger = crate::outbox_retry::RetryLedger::new();
+        // Prime both files past the threshold without real backoff sleeps.
+        for _ in 0..12 {
+            for path in [&current, &ordinary] {
+                ledger.record_failure(path, std::time::Instant::now() - Duration::from_secs(301));
+            }
+        }
+        drain_once(dir.path(), &mut ledger, |_, _| async {
+            anyhow::bail!("offline")
+        })
+        .await;
+        assert!(current.exists());
+        assert!(!expired.exists());
+        assert!(
+            dir.path()
+                .join(crate::outbox_retry::STUCK_DIR)
+                .join(ordinary.file_name().unwrap())
+                .exists()
+        );
+
+        // A restarted drainer recovers the persisted app interval with its original identity.
+        let delivered = std::cell::Cell::new(0);
+        drain_once(
+            dir.path(),
+            &mut crate::outbox_retry::RetryLedger::new(),
+            |_, bytes| {
+                let delivered = &delivered;
+                async move {
+                    let event: ObsEvent = serde_json::from_slice(&bytes)?;
+                    assert_eq!(event.event_record_id.as_deref(), Some("synthetic-span"));
+                    delivered.set(delivered.get() + 1);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert_eq!(delivered.get(), 1);
+        assert!(!current.exists());
     }
 
     #[test]

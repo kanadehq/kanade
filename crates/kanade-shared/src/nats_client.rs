@@ -1351,7 +1351,6 @@ where
 /// reconnects with a fresh client, so queued requests cannot carry over a
 /// disconnect. This does not participate in the migration probe, role audit
 /// decision, or exit watchdog.
-#[cfg(unix)]
 pub async fn connect_role_user_once<F, Fut>(
     role: NatsRole,
     url: &str,
@@ -1382,7 +1381,6 @@ where
     connect_user_once(role, url, user, cb).await
 }
 
-#[cfg(unix)]
 async fn connect_user_once<F, Fut>(
     role: NatsRole,
     url: &str,
@@ -1398,7 +1396,7 @@ where
     let addr: async_nats::ServerAddr = url.parse().context("invalid NATS server address")?;
     anyhow::ensure!(
         addr.username().is_none() && addr.password().is_none(),
-        "publisher trust delivery does not accept NATS URL credentials"
+        "dedicated NATS user connection does not accept URL credentials"
     );
     anyhow::ensure!(
         user.name == role.as_str(),
@@ -1439,7 +1437,7 @@ where
         client
             .try_server_info()
             .is_some_and(|info| info.auth_required),
-        "publisher trust delivery requires an authenticated NATS broker"
+        "dedicated NATS user connection requires an authenticated broker"
     );
     Ok(client)
 }

@@ -225,6 +225,23 @@ pub async fn ensure_jetstream_resources(js: &jetstream::Context) -> Result<()> {
     .with_context(|| format!("create_or_update_stream {STREAM_OBS_EVENTS}"))?;
     info!(stream = STREAM_OBS_EVENTS, "ready");
 
+    // Sensitive details never enter the durable observation journal or
+    // broker snapshots. Age caps the stream even if a publisher omits TTL.
+    use crate::app_usage::{TITLE_FILTER, TITLE_STREAM, TITLE_TTL_MS};
+    js.create_or_update_stream(StreamConfig {
+        name: TITLE_STREAM.into(),
+        subjects: vec![TITLE_FILTER.into()],
+        max_age: Duration::from_millis(TITLE_TTL_MS as u64),
+        max_bytes: 16 * MIB,
+        max_message_size: 2048,
+        allow_message_ttl: true,
+        discard: DiscardPolicy::Old,
+        storage: jetstream::stream::StorageType::Memory,
+        ..Default::default()
+    })
+    .await
+    .context("create or update foreground title stream")?;
+
     // NOTIFICATIONS — end-user notification history (SPEC §2.3.1 /
     // Phase E). 90-day window matches INVENTORY: a Client App that
     // connects after a notification was sent fetches the missed ones

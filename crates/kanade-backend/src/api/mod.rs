@@ -9,6 +9,7 @@ pub mod agents;
 pub mod analytics;
 pub mod app_artifacts;
 pub mod app_packages;
+pub mod app_usage;
 pub mod audit;
 pub mod checks;
 pub mod collect;
@@ -267,6 +268,8 @@ pub fn router(state: AppState) -> Router {
         // Issue #391: distinct sources for the include/exclude chips.
         .route("/api/obs_events/sources", get(obs_events::sources))
         .route("/api/obs_events/recent", get(obs_events::recent))
+        .route("/api/app_usage", get(app_usage::list))
+        .route("/api/app_usage/daily", get(app_usage::daily))
         // #720: generic obs_events rollups driven by the `aggregate:`
         // manifest hint, for the Analytics page (this superseded the
         // hardcoded `/api/utilization` rollup). Viewer-readable like the
@@ -662,6 +665,7 @@ pub fn router(state: AppState) -> Router {
     // Account management — admin only.
     let admin = Router::new()
         .merge(health::nats_auth_routes())
+        .route("/api/app_usage/titles/{pc_id}/{id}", get(app_usage::titles))
         .route("/api/accounts", get(accounts::list).post(accounts::create))
         .route(
             "/api/accounts/{username}",
@@ -757,7 +761,7 @@ pub fn feature_for_path(path: &str) -> Option<Feature> {
         "/api/checks" | "/api/checks/{check_name}" => Feature::Compliance,
 
         // --- Analytics ---
-        "/api/analytics" => Feature::Analytics,
+        "/api/analytics" | "/api/app_usage/daily" => Feature::Analytics,
 
         // --- Activity (executions + results) ---
         "/api/results"
@@ -770,7 +774,9 @@ pub fn feature_for_path(path: &str) -> Option<Feature> {
         "/api/obs_events"
         | "/api/obs_events/kinds"
         | "/api/obs_events/lane_seeds"
-        | "/api/obs_events/sources" => Feature::Events,
+        | "/api/obs_events/sources"
+        | "/api/app_usage"
+        | "/api/app_usage/titles/{pc_id}/{id}" => Feature::Events,
 
         // --- Audit ---
         "/api/audit" => Feature::Audit,

@@ -306,6 +306,9 @@ pub fn spawn(
                 Ok(_) => {}
                 Err(e) => warn!(error = %e, "obs_events cleanup failed"),
             }
+            if let Err(e) = crate::projector::app_usage::prune_apps(&pool, now).await {
+                warn!(error = %e, "foreground app usage cleanup failed");
+            }
             // #486: prune execution_results / executions / audit_log —
             // the three previously-unbounded tables. Batched DELETEs
             // (see RETENTION_DELETE_BATCH) so the first post-upgrade

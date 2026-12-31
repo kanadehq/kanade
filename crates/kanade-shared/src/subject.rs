@@ -156,6 +156,11 @@ pub fn obs(pc_id: &str) -> String {
     format!("obs.{pc_id}")
 }
 
+/// Short-lived foreground titles. Must never be carried by `obs.>`.
+pub fn obs_title(pc_id: &str) -> String {
+    format!("obs_title.{pc_id}")
+}
+
 /// `obs.>` — filter the backend projector subscribes to so a new
 /// PC starts flowing into the timeline without any per-PC SUB
 /// registration. Pairs with [`obs`] for publish.

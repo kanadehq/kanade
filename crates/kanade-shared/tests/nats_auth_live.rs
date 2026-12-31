@@ -389,7 +389,7 @@ async fn publisher_trust_session_is_users_only_across_broker_restarts() {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "publisher trust delivery does not accept NATS URL credentials"
+            "dedicated NATS user connection does not accept URL credentials"
         );
     }
 

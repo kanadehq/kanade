@@ -179,12 +179,12 @@ enum WaitOutcome {
 /// RAII HANDLE that CloseHandle's on drop. Use only for Win32
 /// process / token handles — pipe handles go through `OwnedHandle`
 /// (std-compat) so we can write to them as files.
-struct SafeHandle(HANDLE);
+pub(crate) struct SafeHandle(HANDLE);
 impl SafeHandle {
-    fn new(h: HANDLE) -> Self {
+    pub(crate) fn new(h: HANDLE) -> Self {
         Self(h)
     }
-    fn raw(&self) -> HANDLE {
+    pub(crate) fn raw(&self) -> HANDLE {
         self.0
     }
 }
@@ -909,11 +909,27 @@ pub(crate) fn active_console_session() -> Option<u32> {
     if s == u32::MAX { None } else { Some(s) }
 }
 
-/// Spawn `"<exe>" --session-agent` as the logged-in user — the #855 idle
-/// sensor. Thin wrapper over [`spawn_session_child`], kept so the sensor's
-/// call site reads as what it is.
-pub(crate) fn spawn_session_agent_child(exe: &std::path::Path) -> Result<SessionAgentChild> {
-    spawn_session_child(exe, &["--session-agent"])
+/// Spawn the idle sensor, enabling foreground sampling only for the
+/// explicitly approved token and session.
+pub(crate) fn spawn_session_agent_child(
+    exe: &std::path::Path,
+    session: u32,
+    usage_sid: Option<&str>,
+    allow_title: bool,
+) -> Result<SessionAgentChild> {
+    if let Some(sid) = usage_sid {
+        anyhow::ensure!(
+            kanade_shared::app_usage::is_account_sid(sid),
+            "invalid usage account SID"
+        );
+        let mut args = vec!["--session-agent", "--session-usage-sid", sid];
+        if allow_title {
+            args.push("--session-usage-title");
+        }
+        spawn_session_child_inner(exe, &args, session, Some(sid))
+    } else {
+        spawn_session_child_inner(exe, &["--session-agent"], session, None)
+    }
 }
 
 /// Spawn `"<exe>" <args...>` as the logged-in user, capturing its stdout.
@@ -923,21 +939,38 @@ pub(crate) fn spawn_session_agent_child(exe: &std::path::Path) -> Result<Session
 /// timeout/script — it's a long-lived child read by [`read_lines`] (NDJSON)
 /// or by a binary frame reader.
 ///
-/// `args` are appended verbatim after the quoted exe path. They are the
-/// agent's own literal flags, never operator input, so they are not quoted:
-/// quoting them would only matter for a value with a space in it, and
-/// introducing that would be a bug in the caller rather than something to
-/// paper over here.
+/// `args` are appended verbatim after the quoted exe path: only internal
+/// flags and validated single-token values are accepted from callers.
 pub(crate) fn spawn_session_child(
     exe: &std::path::Path,
     args: &[&str],
 ) -> Result<SessionAgentChild> {
+    let session = active_console_session().ok_or_else(|| {
+        anyhow!("no active console session — an in-session child needs a logged-in user")
+    })?;
+    spawn_session_child_inner(exe, args, session, None)
+}
+
+fn spawn_session_child_inner(
+    exe: &std::path::Path,
+    args: &[&str],
+    session: u32,
+    usage_sid: Option<&str>,
+) -> Result<SessionAgentChild> {
     unsafe {
-        let session = WTSGetActiveConsoleSessionId();
-        if session == u32::MAX {
-            bail!("no active console session — an in-session child needs a logged-in user");
-        }
+        anyhow::ensure!(
+            active_console_session() == Some(session),
+            "console session changed before spawn"
+        );
         let token = acquire_token(RunAs::User, session)?;
+        if let Some(sid) = usage_sid {
+            anyhow::ensure!(
+                crate::session_sensor::token_sid(token.raw())? == sid
+                    && crate::session_sensor::console_access(session)
+                        == crate::session_sensor::Access::Ready,
+                "foreground usage requires the approved physical console account"
+            );
+        }
 
         let (stdout_read, stdout_write) = make_inheritable_pipe()?;
 
@@ -955,9 +988,7 @@ pub(crate) fn spawn_session_child(
             std::ptr::null_mut()
         });
 
-        // Command line: the current exe + the caller's flags.
-        // push_quoted_arg handles the exe path quoting; the flags are plain
-        // literals owned by the agent.
+        // The flags and any validated SID are safe single-token arguments.
         let mut cmd = String::new();
         push_quoted_arg(&mut cmd, &exe.to_string_lossy());
         for a in args {
@@ -973,6 +1004,11 @@ pub(crate) fn spawn_session_child(
         si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         si.StartupInfo.hStdOutput = handles[0];
+        let mut desktop: Vec<u16> = Vec::new();
+        if usage_sid.is_some() {
+            desktop.extend("winsta0\\default\0".encode_utf16());
+            si.StartupInfo.lpDesktop = PWSTR(desktop.as_mut_ptr());
+        }
         si.lpAttributeList = attributes.raw();
 
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
@@ -1049,6 +1085,7 @@ pub(crate) fn read_lines(handle: OwnedHandle, mut on_line: impl FnMut(&str)) {
     let raw = handle.as_raw_handle_value();
     let mut chunk = [0u8; 4096];
     let mut line = Vec::<u8>::new();
+    let mut discard_line = false;
     loop {
         let mut read: u32 = 0;
         let ok = unsafe { ReadFile(HANDLE(raw), Some(&mut chunk), Some(&mut read), None) };
@@ -1061,22 +1098,22 @@ pub(crate) fn read_lines(handle: OwnedHandle, mut on_line: impl FnMut(&str)) {
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
-                on_line(String::from_utf8_lossy(&line).as_ref());
+                if !discard_line {
+                    on_line(std::str::from_utf8(&line).unwrap_or_default());
+                }
                 line.clear();
-            } else {
-                line.push(b);
-                if line.len() > MAX_LINE {
-                    line.clear(); // drop the runaway partial; resync at next \n
+                discard_line = false;
+            } else if !discard_line {
+                if line.len() < MAX_LINE {
+                    line.push(b);
+                } else {
+                    // Never accept the suffix of an oversized frame.
+                    discard_line = true;
+                    on_line("");
+                    line.clear();
                 }
             }
         }
-    }
-    // Best-effort flush of a trailing newline-less line.
-    if !line.is_empty() {
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        on_line(String::from_utf8_lossy(&line).as_ref());
     }
 }
 

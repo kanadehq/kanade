@@ -43,6 +43,16 @@ def publisher_trust_mirror_commands():
            "--", "--exact"]
 
 
+def foreground_usage_commands():
+    for test in (
+        "api::agent_config::tests::foreground_titles_require_events_admin_and_the_specific_pc_policy",
+        "projector::app_usage::tests::foreground_title_replay_is_separate_and_respects_broker_ttl",
+        "projector::app_usage::tests::foreground_app_observation_catches_up_without_counting_a_retry",
+    ):
+        yield ["cargo", "test", "--locked", "-p", "kanade-backend",
+               "--bin", "kanade-backend", test, "--", "--ignored", "--exact"]
+
+
 def commands():
     if os.name == "posix":
         yield ["python3", "tools/nats-identity/verify.py"]
@@ -50,6 +60,7 @@ def commands():
     yield ["cargo", "test", "-p", "kanade-backend", "--",
            "api::agent_releases", "api::app_artifacts",
            "api::exec::typed_gate_e2e", "--ignored", "--skip", OFFLINE_MIRROR_TEST]
+    yield from foreground_usage_commands()
     for module in ("package_manifest", "publisher_trust", "package_admission",
                    "typed_operation", "wire::typed_command", "wire::envelope",
                    "wire::command"):

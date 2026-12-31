@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use windows_service::define_windows_service;
 use windows_service::service::{
-    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
-    ServiceType, SessionChangeReason,
+    PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
+    ServiceStatus, ServiceType, SessionChangeReason,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_dispatcher;
@@ -81,11 +81,32 @@ fn run_service() -> windows_service::Result<()> {
             // `SessionLogon` is an interactive-session user logon (console
             // / RDP / auto-logon; NOT service / network / batch — those
             // create no WTS session); `SessionLock` / `SessionUnlock` are
-            // the workstation lock / unlock. Other reasons
-            // (Connect/Disconnect/...) are intentionally ignored here but
-            // acknowledged (NoError) so the SCM stays happy.
+            // the workstation lock / unlock. Connection changes additionally
+            // invalidate the session sensor's foreground observations.
             ServiceControl::SessionChange(param) => {
                 use kanade_shared::manifest::OnTrigger;
+                match param.reason {
+                    SessionChangeReason::ConsoleDisconnect
+                    | SessionChangeReason::RemoteConnect
+                    | SessionChangeReason::SessionLock
+                    | SessionChangeReason::SessionLogoff
+                    | SessionChangeReason::SessionTerminate => {
+                        crate::session_supervisor::session_changed(
+                            param.notification.session_id,
+                            true,
+                        );
+                    }
+                    SessionChangeReason::ConsoleConnect
+                    | SessionChangeReason::RemoteDisconnect
+                    | SessionChangeReason::SessionLogon
+                    | SessionChangeReason::SessionUnlock => {
+                        crate::session_supervisor::session_changed(
+                            param.notification.session_id,
+                            false,
+                        );
+                    }
+                    _ => (),
+                }
                 let trigger = match param.reason {
                     SessionChangeReason::SessionLogon => Some(OnTrigger::Logon),
                     SessionChangeReason::SessionLock => Some(OnTrigger::Lock),
@@ -102,6 +123,18 @@ fn run_service() -> windows_service::Result<()> {
                 }
                 ServiceControlHandlerResult::NoError
             }
+            ServiceControl::PowerEvent(event) => {
+                match event {
+                    PowerEventParam::Suspend => crate::session_supervisor::power_changed(true),
+                    PowerEventParam::ResumeAutomatic
+                    | PowerEventParam::ResumeSuspend
+                    | PowerEventParam::ResumeCritical => {
+                        crate::session_supervisor::power_changed(false)
+                    }
+                    _ => (),
+                }
+                ServiceControlHandlerResult::NoError
+            }
             _ => ServiceControlHandlerResult::NotImplemented,
         }
     };
@@ -113,7 +146,8 @@ fn run_service() -> windows_service::Result<()> {
         current_state: ServiceState::Running,
         controls_accepted: ServiceControlAccept::STOP
             | ServiceControlAccept::SHUTDOWN
-            | ServiceControlAccept::SESSION_CHANGE,
+            | ServiceControlAccept::SESSION_CHANGE
+            | ServiceControlAccept::POWER_EVENT,
         exit_code: ServiceExitCode::Win32(0),
         checkpoint: 0,
         wait_hint: Duration::default(),
