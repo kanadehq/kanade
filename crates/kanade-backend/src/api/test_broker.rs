@@ -1,16 +1,20 @@
 //! A disposable JetStream broker for tests.
 //!
 //! Startup readiness is decided by events, not by a wall-clock deadline:
-//! the broker is ready once its own PID's ports file announces a port and a
-//! client connects, and it has failed once the child exits or logs an
-//! error (NATS reports every path that leaves the ports file unwritten with
-//! an `[ERR]` line and keeps running). A loaded host
+//! the broker is ready once its own log announces the bound client port and
+//! a client connects, and it has failed once the child exits. A loaded host
 //! can stall a healthy broker for seconds before it binds, so any fixed
 //! startup budget turns scheduler latency into a test failure; a broker that
 //! truly hangs is left to the outer test-run time limit.
+//!
+//! The port comes from the `Listening for client connections on` line,
+//! which NATS logs synchronously right after binding. The ports file is not
+//! used: NATS writes it from a goroutine started before the accept loop that
+//! gives up after its own five seconds, which reintroduces the deadline.
 
 use std::fs::{self, File};
 use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
@@ -22,7 +26,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) struct TestBroker {
     child: Child,
-    dir: tempfile::TempDir,
+    // Holds the broker's log and JetStream store until the broker is reaped.
+    _dir: tempfile::TempDir,
 }
 
 impl TestBroker {
@@ -55,24 +60,17 @@ impl TestBroker {
         let child = command
             .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
             .arg(dir.path().join("jetstream"))
-            .arg("--ports_file_dir")
-            .arg(dir.path())
             .stdout(log.try_clone().expect("clone broker log handle"))
             .stderr(log)
             .spawn()
             .expect("spawn nats-server (is it in PATH?)");
-        let mut broker = Self { child, dir };
-        let pid = broker.child.id();
-        let port_suffix = format!("_{pid}.ports");
+        let mut broker = Self { child, _dir: dir };
         let ready: anyhow::Result<_> = tokio::select! {
             result = async {
-                let url = announced_url(broker.dir.path(), &port_suffix).await;
+                let url = announced_url(&log_path).await;
                 let client = connect(&url).await.context("connect to the broker's announced port")?;
                 Ok((client, url))
             } => result,
-            line = logged_error(&log_path) => {
-                Err(anyhow::anyhow!("broker logged an error before ready: {line}"))
-            }
             result = wait_for_exit(&mut broker.child) => match result {
                 Ok(status) => Err(anyhow::anyhow!("broker exited before ready: {status}")),
                 Err(err) => Err(anyhow::Error::new(err).context("poll broker exit status")),
@@ -113,87 +111,44 @@ async fn wait_for_exit(child: &mut Child) -> io::Result<ExitStatus> {
     }
 }
 
-async fn logged_error(log_path: &Path) -> String {
+async fn announced_url(log_path: &Path) -> String {
     loop {
-        if let Some(line) = fs::read(log_path)
+        if let Some(addr) = fs::read(log_path)
             .ok()
-            .and_then(|log| first_error_line(&String::from_utf8_lossy(&log)))
+            .and_then(|log| announced_addr(&String::from_utf8_lossy(&log)))
         {
-            return line;
+            return format!("nats://{addr}");
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
-fn first_error_line(log: &str) -> Option<String> {
-    log.lines()
-        // `[pid] date time [LEVEL] message`: match the level field only.
-        .find(|line| line.split_whitespace().nth(3) == Some("[ERR]"))
-        .map(str::to_owned)
-}
-
-async fn announced_url(dir: &Path, suffix: &str) -> String {
-    loop {
-        if let Some(port) = announced_port(dir, suffix) {
-            return format!("nats://127.0.0.1:{port}");
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-}
-
-fn announced_port(dir: &Path, suffix: &str) -> Option<u16> {
-    #[derive(serde::Deserialize)]
-    struct Ports {
-        nats: Vec<String>,
-    }
-
-    fs::read_dir(dir).ok()?.find_map(|entry| {
-        let entry = entry.ok()?;
-        // The executable basename can include .exe. Only this child's
-        // announcement counts, and it may be visible before the write ends.
-        if !entry.file_name().to_str()?.ends_with(suffix) {
-            return None;
-        }
-        let ports: Ports = serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
-        ports
-            .nats
-            .first()?
-            .parse::<hyper::Uri>()
-            .ok()?
-            .port_u16()
-            .filter(|port| *port != 0)
-    })
+fn announced_addr(log: &str) -> Option<SocketAddr> {
+    const LISTENING: &str = "[INF] Listening for client connections on ";
+    log.split_inclusive('\n')
+        // The last line may still be mid-write, port digits included.
+        .filter(|line| line.ends_with('\n'))
+        .find_map(|line| line.split_once(LISTENING))
+        .and_then(|(_, addr)| addr.trim_end().parse::<SocketAddr>().ok())
+        .filter(|addr| addr.port() != 0)
 }
 
 #[test]
-fn announced_port_requires_the_child_pid_and_a_complete_nonzero_port() {
-    let dir = tempfile::tempdir().unwrap();
-    let ports = br#"{"nats":["nats://127.0.0.1:41351"]}"#;
-    let suffix = "_42.ports";
-    fs::write(dir.path().join("nats-server_142.ports"), ports).unwrap();
-    assert_eq!(announced_port(dir.path(), suffix), None);
-
-    let path = dir.path().join("nats-server.exe_42.ports");
-    fs::write(&path, br#"{"nats":["nats://127.0.0.1:41351"]"#).unwrap();
-    assert_eq!(announced_port(dir.path(), suffix), None);
-    fs::write(&path, br#"{"nats":["nats://127.0.0.1:0"]}"#).unwrap();
-    assert_eq!(announced_port(dir.path(), suffix), None);
-    fs::write(path, ports).unwrap();
-    assert_eq!(announced_port(dir.path(), suffix), Some(41351));
-}
-
-#[test]
-fn first_error_line_finds_only_error_level_lines() {
-    let healthy = "[6128] 2026/12/31 08:49:02.908254 [INF] Starting nats-server\n\
-                   [6128] 2026/12/31 08:49:06.103225 [INF] ] [ERR] in a message\n";
-    assert_eq!(first_error_line(healthy), None);
-
-    let failed = format!(
-        "{healthy}[6128] 2026/12/31 08:49:07.000000 [ERR] Error writing ports file (x): denied\n"
+fn announced_addr_requires_a_complete_nonzero_listening_line() {
+    let start = "[6128] 2026/12/31 08:49:02.908254 [INF] Starting nats-server\n";
+    let listening = "[6128] 2026/12/31 08:49:06.103225 [INF] Listening for client connections on";
+    assert_eq!(announced_addr(start), None);
+    assert_eq!(
+        announced_addr(&format!("{start}{listening} 127.0.0.1:413")),
+        None
     );
     assert_eq!(
-        first_error_line(&failed).as_deref(),
-        Some("[6128] 2026/12/31 08:49:07.000000 [ERR] Error writing ports file (x): denied")
+        announced_addr(&format!("{start}{listening} 127.0.0.1:0\n")),
+        None
+    );
+    assert_eq!(
+        announced_addr(&format!("{start}{listening} 127.0.0.1:41351\r\n")),
+        Some("127.0.0.1:41351".parse().unwrap())
     );
 }
 
