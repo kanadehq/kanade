@@ -170,6 +170,25 @@ pub const EXIT_SKIP_UNSUPPORTED: i32 = 122;
 /// every tally, never a skip and never a success.
 pub const EXIT_RESTARTED_OUTCOME_UNKNOWN: i32 = 121;
 
+/// Synthetic exit code of a typed deployment's **Accepted** report: the Agent
+/// verified the signed command and recorded it in its admission ledger. Not
+/// an outcome. It is published under its own derived `result_id`
+/// ([`typed_accepted_result_id`]) beside the terminal result, and with
+/// [`ExecResult::skipped`] `Some(true)` so no tally counts it as a success or
+/// a failure. Only the terminal result says what happened; of those, only a
+/// verified installation exits 0.
+pub const EXIT_TYPED_ACCEPTED: i32 = 120;
+
+/// The deterministic `result_id` of the Accepted report for
+/// `(request_id, pc_id)`, so every re-queue of it lands on one row.
+pub fn typed_accepted_result_id(request_id: &str, pc_id: &str) -> String {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_OID,
+        format!("{request_id}|{pc_id}|typed-accepted").as_bytes(),
+    )
+    .to_string()
+}
+
 /// The deterministic `result_id` of the signature refusal for
 /// `(request_id, pc_id)` (#1165). Deterministic because a refusal is the one
 /// result that repeats — the replay re-delivers the same unverifiable command

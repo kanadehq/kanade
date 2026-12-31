@@ -180,7 +180,88 @@ Admin CLI。各 part は同じ ObjectInfo から取り出し、最初に読ん�
 レコードと一致することを満たさなければ拒否する。各チャンクも 128 KiB を
 超えてはならない。size、idle、全体時間、取消の各上限は既存の `fetch` が
 課す。Windows は取得や書込みの前に `unsupported_platform` で拒否する。
-本番の dispatch には接続していない。
+
+## Agent での受信（#1724、既定無効）
+
+稼働中の Agent は、`agent.toml` に次を明示したときだけ、署名済みの
+`deploy_cli` コマンドを受け付ける。
+
+```toml
+[publisher_trust_sync]
+store_dir = "/var/lib/kanade-agent/publisher-trust"   # 絶対パス。同期の有効化は別
+
+[typed_deploy]
+enabled = true
+```
+
+**配線済みの範囲**
+
+- コマンドは自己完結している。`kanade.command.v2` の署名済み bytes が、
+  承認済み plan の内容、plan が承認した job manifest、承認者と revision を
+  `deploy_evidence` として運ぶ。Agent は plan と job の digest を再計算し、
+  `deploy_authorization` と照合する。broker 権限、HTTP、新しい trust root は
+  追加していない。
+- Agent が自分で確かめること: 署名（通常コマンドの署名強制設定に関係なく必須）、
+  宛先がこのホストの pc_id と完全一致すること、envelope の期限と鍵の年齢、
+  plan の構造・digest・job との束縛、plan の有効期間、plan の対象にこのホストの
+  pc_id が含まれること、このホストの platform（Linux x86_64 / aarch64、
+  macOS arm64）向けの `deploy_cli` であること。これ以外（Windows、他 role、
+  他 platform、未知の操作、bare / legacy / 未署名 / 期限切れ / 改ざん /
+  256 KiB 超）は ledger に記録せず、何も取得・書込み・報告しない。
+- Agent が確かめられず、Backend の署名が保証する事実: plan が承認済みで未失効で
+  あること、配送した operator の現在の権限、対象ごとの preflight、Backend の
+  単回適用台帳。Agent は他ホストの inventory などを自分で検証したものとして
+  扱わない。
+- 既存の admission ledger に記録し、同じ排他区間で plan を占有する
+  （`admission/typed-plans/`）。同じ plan は別の request id で届いても
+  二度目は `Conflict` で、このホストに一回しか入らない。同じ plan を再度適用
+  するには新しい plan が必要になる。記録が確定してから Accepted を結果 outbox
+  に入れ、配信を ack する。
+- 実行は専用の 1 worker で直列化し、heartbeat と他のコマンド処理を止めない。
+  #1830 の `NatsSource` で取得し、ローカルの publisher trust store
+  （`[publisher_trust_sync] store_dir`）と固定 platform installer に渡す。
+  installer に入る直前に ledger を `Launching` にする。各 handoff で、その時点の
+  command keyring による envelope、plan 期限、現在の trust、取消を再確認する。
+- 結果は既存の result outbox を通るので、切断中も失われない。Accepted は
+  `<request_id>.accepted.json`（終了コード 120、`skipped: true`、決定的な
+  result id）で、終端結果とは別の行になる。終端結果の stdout は
+  `kanade.typed_deploy.v1` の JSON で、`status` は `installed_verified`、
+  `no_op`、`refused`、`deferred`、`failed`、`timeout`、`cancelled`、
+  `rolled_back`、`interrupted`、`recovery_required` のいずれか。`code` は固定の
+  理由コードで、例外の文言、パス、署名済みの証拠、秘密は含めない。
+  終了コード 0 は `installed_verified` だけ。`no_op` は版を実行して確かめて
+  いないので成功に数えない。
+- 再起動時は、ledger の `Pending` を現在の鍵・trust・plan 期限で再検証して
+  再実行する。`Launching` は再取得も再インストールもしない。installer の lock
+  を取り、installer 自身の journal 復旧を通してから、journal と実際の receipt・
+  executable を照合して結果を出す（committed で一致すれば `installed_verified`、
+  復元済みなら `rolled_back`、この実行の journal がなければ `interrupted`、
+  それ以外は `recovery_required`）。ledger だけを根拠に成功を出さない。
+- 既存の kill（`kill.<exec_id>`）と `script_status` の失効は、installer に入る前の
+  取得中と開始時に効く。
+
+**既定で無効なもの、制約**
+
+- `[typed_deploy]` が無い・不正・`false`、Windows、非対応 platform、
+  `store_dir` 未設定または相対パスのいずれかなら無効で、typed envelope は
+  これまでどおり全て拒否する。無効のまま再起動すると、残った typed 記録は
+  `typed_deploy_disabled`（未開始は `refused`、開始済みは `recovery_required`）
+  で閉じる。
+- installer は本番の配置先（`/usr/local/bin` など）をまだ受け付けない。
+  install root を与える手段は debug build だけが読む
+  `KANADE_TEST_TYPED_DEPLOY_ROOT`（一時ディレクトリに限る）しかないため、
+  release build では有効化しても `production_roots_unsupported` で無効のまま
+  になる。
+- **plan 失効の限界**: 署名後に Backend で失効された plan は、Agent が kill または
+  `script_status` の失効を受け取らない限り、envelope か plan の期限まで実行
+  できる。配送ストアから写しが消えることも失効の保証ではない。
+- downgrade した旧 Agent は typed の ledger 記録を読めず、壊れた記録として保持
+  する（fail closed）。旧 Agent は新しいコマンドも拒否する。
+
+**未実装**: Backend からの typed コマンドの発行（dispatch 障壁、plan 消費、
+`deploy apply` は変更なし）、heartbeat での deploy capability の広告
+（`END_TO_END_DEPLOY_READY` は false のまま）、本番の install root、Windows、
+Client、Backend、Agent role。
 
 ## 検証
 
@@ -191,6 +272,8 @@ Admin CLI。各 part は同じ ObjectInfo から取り出し、最初に読ん�
 | Agent が受け入れる ObjectInfo（拒否する形の列挙） | `cargo test -p kanade-shared --lib deployment_artifacts` |
 | Agent の読取（installer 出力の ACL を使う実 broker） | `cargo test -p kanade-agent --bins -- native_install::acquire::source::nats:: --ignored` |
 | Agent の取得とインストール（Linux / macOS、一時 root） | `cargo test -p kanade-agent --bins -- native_install::tests::acquisition::the_agent_installs_from_the_deployment_artifact_store --ignored` |
+| typed コマンドの受信・ledger・crash 復旧（Linux / macOS） | `cargo test -p kanade-agent --bin kanade-agent -- typed_deploy` |
+| 実 Agent プロセスによる署名済みコマンドの受信からインストールまで（Linux） | `cargo test -p kanade-agent --test nats_role_conformance -- typed_deploy:: --ignored` |
 | broker 権限 | `cargo test -p kanade-agent --test nats_role_conformance deployment_artifact_acl_is_an_exact_one_grant_opt_in -- --ignored` |
 | 配備スクリプト（publisher trust との独立性を両方向で含む） | `bash deploy/test-nats-auth-mode.sh`、`pwsh scripts/deploy/nats-users.Tests.ps1` |
 

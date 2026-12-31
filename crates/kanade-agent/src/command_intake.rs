@@ -22,10 +22,11 @@ use kanade_shared::wire::Command;
 use tracing::{debug, error, info, warn};
 
 use crate::admission_ledger::{
-    AdmitOutcome, Ledger, LedgerError, NewAdmission, RecoveredPending, Standing, Ticket,
-    fingerprint_of,
+    AdmitOutcome, Ledger, LedgerError, NewAdmission, NewTypedAdmission, RecoveredPending, Standing,
+    Ticket, fingerprint_of,
 };
-use crate::command_verify::{Admission, Verifier};
+use crate::command_verify::{Admission, Verifier, names_typed_envelope};
+use crate::typed_deploy::{Gate, Job};
 
 /// Acknowledges one delivery. A core subscription has nothing to acknowledge;
 /// a JetStream message does, and *when* is what this module exists to control.
@@ -83,6 +84,8 @@ pub enum Settled {
     Duplicate,
     /// An id that was admitted before, now with different bytes.
     Conflict,
+    /// A typed deployment, admitted and handed to the typed deploy worker.
+    Typed,
 }
 
 pub enum Intake {
@@ -101,6 +104,19 @@ pub async fn process_delivery(
     ledger: &Arc<Ledger>,
     acker: &dyn Acker,
 ) -> Intake {
+    process_delivery_with(d, verifier, ledger, acker, crate::typed_deploy::gate()).await
+}
+
+/// [`process_delivery`] with the typed deployment gate passed in. `None`
+/// (typed deployment off) leaves every typed envelope to the existing path,
+/// which refuses it exactly as before.
+pub(crate) async fn process_delivery_with(
+    d: &Delivery<'_>,
+    verifier: &Verifier,
+    ledger: &Arc<Ledger>,
+    acker: &dyn Acker,
+    typed: Option<&Gate>,
+) -> Intake {
     // Addressed-to-me runs before provenance: a refusal now produces a result
     // under this host's pc_id, and a command that was never this host's must
     // not make it report one.
@@ -111,6 +127,11 @@ pub async fn process_delivery(
         );
         acker.ack().await;
         return Intake::Settled(Settled::NotForMe);
+    }
+    if let Some(gate) = typed
+        && names_typed_envelope(d.payload)
+    {
+        return typed_intake(d, verifier, ledger, acker, gate).await;
     }
 
     let (cmd, envelope_deadline) = match verifier.admit(d.payload, &d.headers, d.subject) {
@@ -218,6 +239,117 @@ pub async fn process_delivery(
                     "request_id": request_id,
                     "subject": d.subject,
                     "fingerprint": fingerprint,
+                }),
+            );
+            acker.ack().await;
+            Intake::Settled(Settled::Conflict)
+        }
+        Err(e) => {
+            ledger.report_failure(&request_id, &e);
+            Intake::Held
+        }
+    }
+}
+
+/// The typed deployment intake: verify (always signed), check the carried
+/// evidence and platform, admit and claim the plan, acknowledge, then hand
+/// the ticket to the worker. A refusal records nothing and publishes
+/// nothing, as for any refused envelope: the sender may not be genuine.
+async fn typed_intake(
+    d: &Delivery<'_>,
+    verifier: &Verifier,
+    ledger: &Arc<Ledger>,
+    acker: &dyn Acker,
+    gate: &Gate,
+) -> Intake {
+    let now = chrono::Utc::now();
+    let Some(verified) = verifier.admit_typed(d.payload, &d.headers, d.subject, now) else {
+        acker.ack().await;
+        return Intake::Settled(Settled::Refused);
+    };
+    let cmd = verified.command;
+    if let Err(code) = crate::typed_deploy::precheck(&cmd, ledger.pc_id(), now) {
+        warn!(
+            request_id = %cmd.request_id,
+            subject = d.subject,
+            code,
+            "REFUSED: typed deployment",
+        );
+        acker.ack().await;
+        return Intake::Settled(Settled::Refused);
+    }
+    let Some(exec_id) = cmd.exec_id.clone() else {
+        // `precheck` requires it; kept total rather than unwrapped.
+        acker.ack().await;
+        return Intake::Settled(Settled::Refused);
+    };
+    let request_id = cmd.request_id.clone();
+    let plan_digest = String::from(cmd.deploy_authorization.plan_digest);
+    let new = NewTypedAdmission {
+        request_id: request_id.clone(),
+        job_id: cmd.id.clone(),
+        exec_id: exec_id.clone(),
+        plan_id: cmd.deploy_authorization.plan_id.clone(),
+        plan_digest: plan_digest.clone(),
+        envelope_deadline: Some(verified.start_deadline),
+        subject: d.subject.to_string(),
+        payload: d.payload.to_vec(),
+        headers: d.headers.clone(),
+    };
+    let l = ledger.clone();
+    let admitted = tokio::task::spawn_blocking(move || l.admit_typed(new))
+        .await
+        .unwrap_or_else(|e| Err(LedgerError::Io(format!("admission task failed: {e}"))));
+    match admitted {
+        Ok(AdmitOutcome::Admitted(ticket)) => {
+            ledger.report_healthy();
+            acker.ack().await;
+            info!(request_id = %request_id, "typed deployment accepted");
+            gate.submit(Job {
+                ticket,
+                payload: d.payload.to_vec(),
+                headers: d.headers.clone(),
+                job_id: cmd.id.clone(),
+                exec_id,
+                plan_digest,
+                launched: false,
+            });
+            Intake::Settled(Settled::Typed)
+        }
+        Ok(AdmitOutcome::Duplicate(standing)) => {
+            ledger.report_healthy();
+            debug!(request_id = %request_id, ?standing, "duplicate typed deployment; not run again");
+            if let Standing::Finished {
+                outbox_enqueued: false,
+                ..
+            } = standing
+            {
+                let l = ledger.clone();
+                let rid = request_id.clone();
+                if let Ok(Err(e)) = tokio::task::spawn_blocking(move || l.republish(&rid)).await {
+                    warn!(request_id = %request_id, error = %e, "could not re-queue the stored outcome; the maintenance task will retry");
+                }
+            }
+            acker.ack().await;
+            Intake::Settled(Settled::Duplicate)
+        }
+        Ok(AdmitOutcome::Conflict) => {
+            ledger.report_healthy();
+            let fingerprint = fingerprint_of(d.payload);
+            error!(
+                request_id = %request_id,
+                plan_id = %cmd.deploy_authorization.plan_id,
+                fingerprint = %fingerprint,
+                "SECURITY: a typed deployment reused an admitted request id or an already claimed plan; not executed",
+            );
+            ledger.emit_obs(
+                "command_admission_conflict",
+                format!("conflict:{request_id}:{}", &fingerprint[..16]),
+                serde_json::json!({
+                    "request_id": request_id,
+                    "subject": d.subject,
+                    "fingerprint": fingerprint,
+                    "typed": true,
                 }),
             );
             acker.ack().await;

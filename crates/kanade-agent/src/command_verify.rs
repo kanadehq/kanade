@@ -316,12 +316,28 @@ fn read_keyring_raw() -> Result<Option<String>, String> {
     // Read once at startup that hardly matters. Read on a schedule it matters a
     // lot — "absent" means *adopt an empty ring*, so a transient failure would
     // silently drop every key this machine trusts, and keep doing it.
+    let file = test_keyring_file().or_else(|| platform_file(KEYRING_FILE).map(|p| (p, ROOT_UID)));
     read_keyring_raw_from(
         kanade_shared::secrets::try_read_hklm_value(REG_SUBKEY, REG_VALUE),
-        platform_file(KEYRING_FILE)
-            .as_deref()
-            .map(|p| (p, ROOT_UID)),
+        file.as_ref().map(|(p, uid)| (p.as_path(), *uid)),
     )
+}
+
+/// Debug builds only, Unix only: a keyring file owned by the invoking user,
+/// so a disposable end-to-end test can trust a throwaway backend key without
+/// root. Release builds compile this to `None`; there is no switch.
+#[cfg(all(unix, debug_assertions))]
+pub(crate) const TEST_KEYRING_ENV: &str = "KANADE_TEST_COMMAND_KEYRING";
+
+fn test_keyring_file() -> Option<(std::path::PathBuf, u32)> {
+    #[cfg(all(unix, debug_assertions))]
+    {
+        let path = std::env::var_os(TEST_KEYRING_ENV)?;
+        // SAFETY: geteuid has no arguments and cannot fail.
+        return Some((path.into(), unsafe { libc::geteuid() }));
+    }
+    #[allow(unreachable_code)]
+    None
 }
 
 /// The only owner the keyring file is trusted to have. Injected into the reader
@@ -788,6 +804,18 @@ impl Verifier {
         kid: &str,
         key: &ed25519_dalek::VerifyingKey,
     ) -> Self {
+        Self::trusting_for_test(pc_id, obs_dir, kid, key, true)
+    }
+
+    /// A verifier trusting one key, enforcing ordinary commands or not.
+    #[cfg(test)]
+    pub(crate) fn trusting_for_test(
+        pc_id: &str,
+        obs_dir: std::path::PathBuf,
+        kid: &str,
+        key: &ed25519_dalek::VerifyingKey,
+        enforce: bool,
+    ) -> Self {
         let raw = serde_json::to_string(&[serde_json::json!({
             "kid": kid,
             "public_key": kanade_shared::signing::encode_public(key),
@@ -797,7 +825,7 @@ impl Verifier {
             pc_id.to_string(),
             obs_dir,
             Box::new(move || Ok(Some(raw.clone()))),
-            true,
+            enforce,
         )
     }
 
@@ -1220,6 +1248,48 @@ impl Verifier {
         }
     }
 
+    /// Verify a typed deployment envelope for this host. Always signature
+    /// checked, whatever this host's enforcement setting for ordinary
+    /// commands: a typed command is only ever valid inside a signed v2
+    /// envelope. Reloads the ring once for an unknown key and reports the
+    /// signing-state transition, exactly like the shell envelope path.
+    /// Nothing is recorded for a refusal.
+    pub fn admit_typed(
+        &self,
+        payload: &[u8],
+        headers: &SigHeaders,
+        subject: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<kanade_shared::wire::VerifiedTypedEnvelope> {
+        if kind_of(payload).as_deref() != Some(ENVELOPE_KIND_V2) {
+            warn!(subject, "REFUSED: typed command outside a v2 envelope");
+            return None;
+        }
+        let result = self.with_reload("", Instant::now(), || {
+            let ring = lock(&self.ring);
+            match kanade_shared::wire::verify_typed_envelope(
+                &ring,
+                payload,
+                headers,
+                &self.pc_id,
+                now,
+            ) {
+                Err(EnvelopeError::Signature(VerifyError::UnknownKid { kid })) => Err(kid),
+                other => Ok(other),
+            }
+        });
+        let (outcome, verified) = match result {
+            Err(missing) => (missing, None),
+            Ok(Ok(v)) => (Outcome::Verified, Some(v)),
+            Ok(Err(e)) => {
+                warn!(subject, error = %e, "REFUSED: typed command envelope did not verify");
+                (envelope_outcome(&e), None)
+            }
+        };
+        self.report_transition(outcome);
+        verified
+    }
+
     /// Classify and log a key we still do not hold after doing what we can.
     fn report_missing(&self, kid: &str, request_id: &str, reload: &str) -> Outcome {
         let ring = lock(&self.ring);
@@ -1402,6 +1472,30 @@ impl Verifier {
     }
 }
 
+/// The ring as it stands now, for re-verifying a typed deployment's bytes at
+/// each handoff: a key removed from the store stops it there.
+impl crate::native_install::acquire::binding::CommandKeys for Verifier {
+    fn current(&self) -> KeyRing {
+        lock(&self.ring).clone()
+    }
+}
+
+/// Whether `payload` is a v2 envelope whose command names a typed operation.
+/// Only then does an Agent with typed deployment enabled take the typed path;
+/// everything else, including a malformed or bare typed command, keeps the
+/// existing path, which refuses it.
+pub fn names_typed_envelope(payload: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice::<serde_json::Value>(payload),
+        Ok(serde_json::Value::Object(o))
+            if o.get("kind").and_then(|k| k.as_str()) == Some(ENVELOPE_KIND_V2)
+                && o.get("command")
+                    .and_then(|c| c.get("command_kind"))
+                    .and_then(|k| k.as_str())
+                    == Some(kanade_shared::typed_operation::KIND_TYPED_OPERATION)
+    )
+}
+
 /// What the receive path should do with a payload.
 #[derive(Debug)]
 pub enum Admission {
@@ -1456,7 +1550,8 @@ fn envelope_outcome(e: &EnvelopeError) -> Outcome {
         | EnvelopeError::MissingExpiry
         | EnvelopeError::MalformedExpiry(_)
         | EnvelopeError::Reversed
-        | EnvelopeError::OverCeiling { .. } => Outcome::EnvelopeRejected,
+        | EnvelopeError::OverCeiling { .. }
+        | EnvelopeError::TooLarge { .. } => Outcome::EnvelopeRejected,
     }
 }
 

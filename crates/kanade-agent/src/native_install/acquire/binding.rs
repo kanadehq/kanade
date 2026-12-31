@@ -1,26 +1,52 @@
-//! Bind the local approval and backend decision to the actual signed v2 bytes.
+//! Bind a deployment to the actual signed v2 bytes. Everything the installer
+//! needs comes out of those bytes: the plan, the job and the approval facts
+//! travel inside the signed command (`DeployEvidence`), and the digests are
+//! recomputed here against this host's exact pc_id and clock.
 //! `VerifiedTypedEnvelope` alone is not an input: its fields are public and it
-//! does not retain the verified recipient. Verify here against the local PC.
+//! does not retain the verified recipient. [`SignedDeployment::verify`]
+//! re-verifies the bytes, under the command keys trusted at that moment, at
+//! every handoff.
 
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use kanade_shared::deploy_plan::{AuthorizedDeployment, DeployRefusal, evaluate};
-use kanade_shared::signing::{KeyRing, SigHeaders, fingerprint};
-use kanade_shared::typed_operation::{DeployCliSpec, TypedOperation, parse_typed_timeout};
-use kanade_shared::wire::{EnvelopeError, verify_typed_envelope};
+use kanade_shared::deploy_evidence::{EvidenceError, verify_signed_evidence};
+use kanade_shared::signing::{KeyRing, SigHeaders};
+use kanade_shared::typed_operation::{DeployCliSpec, TypedOperation};
+use kanade_shared::wire::{EnvelopeError, TypedCommand, verify_typed_envelope};
 
-use crate::native_install::model::{Approval, CliTarget, ExecContext, ExistingObservation};
+use crate::native_install::model::{Approval, CliTarget, ExecContext};
+
+/// The command-signing keys trusted **now**. Read at every verification, so a
+/// key removed from the local keyring stops a deployment that has not reached
+/// the installer yet.
+pub(crate) trait CommandKeys: Sync {
+    fn current(&self) -> KeyRing;
+}
+
+impl CommandKeys for KeyRing {
+    fn current(&self) -> KeyRing {
+        self.clone()
+    }
+}
 
 pub(crate) struct SignedDeployment<'a> {
-    pub(crate) authorized: &'a AuthorizedDeployment,
-    pub(crate) approval: &'a Approval,
-    pub(crate) exec: &'a ExecContext,
+    keys: &'a dyn CommandKeys,
     /// The local agent's exact registered PC id, not a value parsed from `body`.
-    pub(crate) target: &'a str,
-    pub(crate) ring: &'a KeyRing,
-    pub(crate) body: &'a [u8],
-    pub(crate) headers: &'a SigHeaders,
+    target: &'a str,
+    body: &'a [u8],
+    headers: &'a SigHeaders,
+    approval: Approval,
+    exec: ExecContext,
+}
+
+impl std::fmt::Debug for SignedDeployment<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedDeployment")
+            .field("target", &self.target)
+            .field("exec", &self.exec)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +54,9 @@ pub(crate) enum BindingError {
     Envelope,
     Clock,
     Expired,
+    NotYetValid,
+    EvidenceMissing,
+    NotTargeted,
     Authorization,
     Unsupported,
 }
@@ -38,6 +67,9 @@ impl BindingError {
             Self::Envelope => "invalid_envelope",
             Self::Clock => "clock_uncertain",
             Self::Expired => "authorization_expired",
+            Self::NotYetValid => "plan_not_yet_valid",
+            Self::EvidenceMissing => "evidence_missing",
+            Self::NotTargeted => "not_a_plan_target",
             Self::Authorization => "authorization_mismatch",
             Self::Unsupported => "unsupported_platform",
         }
@@ -76,70 +108,125 @@ impl BoundCli {
     }
 }
 
-impl SignedDeployment<'_> {
-    /// Re-run with the current clock at handoff, including after waiting for
-    /// the installer lock. Envelope expiry is inclusive; plan expiry is not.
-    pub(crate) fn verify(&self, now: DateTime<Utc>) -> Result<BoundCli, BindingError> {
-        use BindingError as E;
-        let verified = verify_typed_envelope(self.ring, self.body, self.headers, self.target, now)
-            .map_err(|e| match e {
-                EnvelopeError::Expired { .. } | EnvelopeError::KeyAgeExceeded { .. } => E::Expired,
-                EnvelopeError::ClockAhead { .. } => E::Clock,
-                _ => E::Envelope,
-            })?;
-        let command = verified.command;
-        self.exec.validate().map_err(|_| E::Authorization)?;
-        let gate = self.approval.gate_at(now.timestamp());
-        let authorized = evaluate(&gate).map_err(|e| match e {
-            DeployRefusal::Expired => E::Expired,
-            _ => E::Authorization,
-        })?;
-        let plan = &gate.plan.ok_or(E::Authorization)?.content;
-        let job = gate.manifest.execute.typed().ok_or(E::Authorization)?;
-        let auth = &command.deploy_authorization;
-        let (kid, key, _) = self.ring.get(&verified.kid).ok_or(E::Envelope)?;
-        let signer = gate.signer.and_then(|s| s.rsplit_once(':'));
-        if !signer.is_some_and(|(id, fp)| id == kid && fp == fingerprint(key))
-            || &authorized != self.authorized
-            || self.approval.target() != self.target
-            || !authorized.targets.iter().any(|t| t == self.target)
-            || auth.plan_id != authorized.plan_id
-            || auth.plan_digest != authorized.plan_digest
-            || auth.manifest_digest != plan.job_manifest_digest
-            || command.id != self.exec.job_id
-            || command.id != plan.job_id
-            || command.version != gate.manifest.version
-            || command.exec_id.as_deref() != Some(self.exec.exec_id.as_str())
-            || command.timeout_secs
-                != parse_typed_timeout(&job.timeout)
-                    .map_err(|_| E::Authorization)?
-                    .as_secs()
-            || command.operation != plan.operation
-        {
-            return Err(E::Authorization);
-        }
-        let TypedOperation::DeployCli(spec) = &command.operation else {
-            return Err(E::Unsupported);
-        };
-        if ![
-            CliTarget::MacosArm64,
-            CliTarget::LinuxX64,
-            CliTarget::LinuxArm64,
-        ]
+/// The CLI platforms this build installs. Windows and every other role are
+/// refused before any fetch or write.
+const CLI_TARGETS: [CliTarget; 3] = [
+    CliTarget::MacosArm64,
+    CliTarget::LinuxX64,
+    CliTarget::LinuxArm64,
+];
+
+/// Verify a received typed envelope and its carried evidence for `target`.
+/// Pure: no state is read but `keys` and nothing is written.
+pub(crate) fn verify_command(
+    keys: &dyn CommandKeys,
+    target: &str,
+    body: &[u8],
+    headers: &SigHeaders,
+    now: DateTime<Utc>,
+) -> Result<(TypedCommand, DateTime<Utc>), BindingError> {
+    use BindingError as E;
+    let verified = verify_typed_envelope(&keys.current(), body, headers, target, now).map_err(
+        |e| match e {
+            EnvelopeError::Expired { .. } | EnvelopeError::KeyAgeExceeded { .. } => E::Expired,
+            EnvelopeError::ClockAhead { .. } => E::Clock,
+            _ => E::Envelope,
+        },
+    )?;
+    check_command(&verified.command, target, now)?;
+    Ok((verified.command, verified.start_deadline))
+}
+
+/// The checks on an already signature-verified typed command: a CLI
+/// operation for a supported platform, and evidence that binds it and names
+/// this host inside the plan's window.
+pub(crate) fn check_command(
+    command: &TypedCommand,
+    target: &str,
+    now: DateTime<Utc>,
+) -> Result<(), BindingError> {
+    use BindingError as E;
+    let TypedOperation::DeployCli(spec) = &command.operation else {
+        return Err(E::Unsupported);
+    };
+    if !CLI_TARGETS
         .into_iter()
         .any(|t| t.matches(&spec.artifact_identity))
+    {
+        return Err(E::Unsupported);
+    }
+    verify_signed_evidence(command, target, now.timestamp()).map_err(|e| match e {
+        EvidenceError::Missing => E::EvidenceMissing,
+        EvidenceError::Expired => E::Expired,
+        EvidenceError::NotYetValid => E::NotYetValid,
+        EvidenceError::NotTargeted => E::NotTargeted,
+        EvidenceError::Binding(_) | EvidenceError::NoExecId => E::Authorization,
+    })?;
+    Ok(())
+}
+
+impl<'a> SignedDeployment<'a> {
+    /// Verify the bytes once and keep the approval and exec ids they carry.
+    pub(crate) fn open(
+        keys: &'a dyn CommandKeys,
+        target: &'a str,
+        body: &'a [u8],
+        headers: &'a SigHeaders,
+        now: DateTime<Utc>,
+    ) -> Result<Self, BindingError> {
+        let (command, _) = verify_command(keys, target, body, headers, now)?;
+        let exec = ExecContext {
+            job_id: command.id.clone(),
+            exec_id: command.exec_id.clone().ok_or(BindingError::Authorization)?,
+        };
+        exec.validate().map_err(|_| BindingError::Authorization)?;
+        let evidence = command
+            .deploy_evidence
+            .as_ref()
+            .ok_or(BindingError::EvidenceMissing)?;
+        let approval = Approval::from_signed(evidence, target, now.timestamp())
+            .map_err(|_| BindingError::Authorization)?;
+        Ok(Self {
+            keys,
+            target,
+            body,
+            headers,
+            approval,
+            exec,
+        })
+    }
+
+    pub(crate) fn approval(&self) -> &Approval {
+        &self.approval
+    }
+
+    pub(crate) fn exec(&self) -> &ExecContext {
+        &self.exec
+    }
+
+    /// Re-run with the current clock and keys at handoff, including after
+    /// waiting for the installer lock. Envelope expiry is inclusive; plan
+    /// expiry is not.
+    pub(crate) fn verify(&self, now: DateTime<Utc>) -> Result<BoundCli, BindingError> {
+        let (command, start_deadline) =
+            verify_command(self.keys, self.target, self.body, self.headers, now)?;
+        // The bytes are the ones `open` read; the ids cannot differ, but the
+        // check costs nothing and keeps the receipt honest.
+        if command.id != self.exec.job_id
+            || command.exec_id.as_deref() != Some(self.exec.exec_id.as_str())
+            || self.approval.target() != self.target
         {
-            return Err(E::Unsupported);
+            return Err(BindingError::Authorization);
         }
-        if spec.adoption_observation_sha256
-            != self.approval.adoption().map(ExistingObservation::digest)
-        {
-            return Err(E::Authorization);
-        }
+        let plan_expires_at = command
+            .deploy_evidence
+            .as_ref()
+            .map(|e| e.plan.expires_at)
+            .ok_or(BindingError::EvidenceMissing)?;
         Ok(BoundCli {
             operation: command.operation,
-            start_deadline: verified.start_deadline,
-            plan_expires_at: plan.expires_at,
+            start_deadline,
+            plan_expires_at,
             checked_at: now,
         })
     }
@@ -152,19 +239,15 @@ pub(crate) mod test_support {
         ArtifactIdentity, ArtifactIntegrity, ArtifactRole, ArtifactSha256, DistroAbi,
         PackageFormat, TargetArch, TargetOs,
     };
+    use kanade_shared::deploy_evidence::{ApprovalFacts, DeployEvidence};
     use kanade_shared::deploy_plan::{
-        CapabilityEvidence, DispatchActor, ExecutionPolicy, GateInput, PLAN_RECORD_VERSION,
-        PlanArtifact, PlanContent, PlanRecord, PlanState, Principal, RequestedScope, TargetFacts,
-        job_manifest_digest,
+        ExecutionPolicy, PLAN_RECORD_VERSION, PlanArtifact, PlanContent, job_manifest_digest,
     };
     use kanade_shared::manifest::Manifest;
     use kanade_shared::signing::{KeyPolicy, Signer, generate_keypair};
-    use kanade_shared::wire::{
-        DeployCapabilities, DeployHandler, OPERATION_DEPLOY_CLI, PROTOCOL_V2,
-        TYPED_DEPLOY_CONTRACT_V1, TypedCommand, TypedCommandRequest, sign_typed_envelope,
-    };
+    use kanade_shared::wire::{TypedCommandRequest, sign_typed_envelope};
 
-    pub(super) const PC: &str = "PC-a";
+    pub(crate) const PC: &str = "PC-a";
 
     pub(crate) fn cli_operation() -> TypedOperation {
         let id = ArtifactIdentity::new(
@@ -188,15 +271,133 @@ pub(crate) mod test_support {
         })
     }
 
-    /// A disposable approval and real wire signature for an offline CLI package.
+    /// A CLI operation for `target` (Linux x86_64 when `None`), version
+    /// `version`, for archive bytes the caller does not need to supply.
+    pub(crate) fn operation_for(target: Option<CliTarget>, version: &str) -> TypedOperation {
+        let (os, arch, abi) = target.unwrap_or(CliTarget::LinuxX64).platform();
+        let id = ArtifactIdentity::new(
+            ArtifactRole::Cli,
+            version.parse().unwrap(),
+            os,
+            arch,
+            abi,
+            PackageFormat::TarGz,
+        )
+        .unwrap();
+        let TypedOperation::DeployCli(spec) = cli_operation() else {
+            unreachable!()
+        };
+        TypedOperation::DeployCli(DeployCliSpec {
+            package_object_key: id.app_package_key().unwrap(),
+            artifact_identity: id,
+            ..spec
+        })
+    }
+
+    /// Sign `c` for `pc_id` with `signer`.
+    pub(crate) fn sign(
+        signer: &Signer,
+        pc_id: &str,
+        c: Command,
+        now: DateTime<Utc>,
+    ) -> (Vec<u8>, SigHeaders) {
+        sign_typed_envelope(signer, pc_id, c.envelope_expires_at, c.command, now).unwrap()
+    }
+
+    /// The parts of one signed typed command, built as the Backend would:
+    /// the shared Manifest → Command conversion plus carried evidence.
+    pub(crate) struct Command {
+        pub(crate) command: TypedCommand,
+        pub(crate) envelope_expires_at: DateTime<Utc>,
+    }
+
+    /// A consistent job, plan and evidence-bearing command for `targets`.
+    pub(crate) fn command(
+        operation: TypedOperation,
+        now: DateTime<Utc>,
+        plan_expires_at: i64,
+        request_id: &str,
+        exec_id: &str,
+        plan_id: &str,
+        targets: &[&str],
+    ) -> Command {
+        let mut manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "id": "job-1", "version": "1.0.0", "require_approval": true,
+            "execute": {"kind":"typed_operation", "payload_version":1, "timeout":"1m",
+                        "run_as":"system", "operation": operation},
+            "deploy_authorization": {"plan_id": plan_id, "plan_digest": ArtifactSha256::of(b"")}
+        }))
+        .unwrap();
+        let mut targets: Vec<String> = targets.iter().map(|t| (*t).to_owned()).collect();
+        targets.sort();
+        let content = PlanContent {
+            record_version: PLAN_RECORD_VERSION,
+            plan_id: plan_id.into(),
+            job_id: manifest.id.clone(),
+            job_manifest_digest: job_manifest_digest(&manifest).unwrap(),
+            role: operation.expected_role(),
+            artifact: PlanArtifact {
+                identity: operation.artifact_identity().clone(),
+                integrity: ArtifactIntegrity {
+                    sha256: *operation.artifact_sha256(),
+                    size_bytes: operation.artifact_size_bytes(),
+                },
+                manifest_sha256: *operation.manifest_sha256(),
+            },
+            operation,
+            targets,
+            not_before: now.timestamp() - 1,
+            expires_at: plan_expires_at,
+            execution_policy: ExecutionPolicy::SingleUsePerTarget,
+        };
+        manifest.deploy_authorization.as_mut().unwrap().plan_digest = content.digest();
+        let evidence = DeployEvidence {
+            job: serde_json::to_value(&manifest).unwrap(),
+            approval: ApprovalFacts {
+                approved_by: "operator".into(),
+                revision: 2,
+            },
+            adoption: None,
+            plan: content,
+        };
+        let command = TypedCommand::from_manifest(
+            &manifest,
+            TypedCommandRequest {
+                request_id: request_id.into(),
+                exec_id: Some(exec_id.into()),
+                deadline_at: Some(now + TimeDelta::minutes(2)),
+                job_manifest_digest: evidence.plan.job_manifest_digest,
+                expected: evidence.plan.artifact.expected(),
+            },
+        )
+        .unwrap()
+        .with_evidence(evidence)
+        .unwrap();
+        Command {
+            command,
+            envelope_expires_at: now + TimeDelta::minutes(5),
+        }
+    }
+
+    pub(crate) fn backend_signer() -> (Signer, KeyRing) {
+        let signer = Signer::new(generate_keypair().unwrap(), "backend");
+        let mut ring = KeyRing::new();
+        ring.insert(
+            signer.kid(),
+            signer.verifying_key(),
+            KeyPolicy::backend("test"),
+        );
+        (signer, ring)
+    }
+
+    /// A disposable signer and a real wire signature over a self-contained
+    /// typed command for an offline CLI package.
     pub(crate) struct Evidence {
-        pub(super) authorized: AuthorizedDeployment,
-        approval: Approval,
-        exec: ExecContext,
-        pub(super) ring: KeyRing,
-        pub(super) signer: Signer,
-        pub(super) body: Vec<u8>,
-        pub(super) headers: SigHeaders,
+        pub(crate) ring: KeyRing,
+        pub(crate) signer: Signer,
+        pub(crate) body: Vec<u8>,
+        pub(crate) headers: SigHeaders,
+        pub(crate) now: DateTime<Utc>,
     }
 
     impl Evidence {
@@ -209,142 +410,40 @@ pub(crate) mod test_support {
             now: DateTime<Utc>,
             expires_at: i64,
         ) -> Self {
-            let signer = Signer::new(generate_keypair().unwrap(), "backend");
-            let mut ring = KeyRing::new();
-            ring.insert(
-                signer.kid(),
-                signer.verifying_key(),
-                KeyPolicy::backend("test"),
-            );
-            let key_id = ring.kid_fingerprints().next().unwrap();
-            let mut manifest: Manifest = serde_json::from_value(serde_json::json!({
-                "id": "job-1", "version": "1.0.0", "require_approval": true,
-                "execute": {"kind":"typed_operation", "payload_version":1, "timeout":"1m",
-                            "run_as":"system", "operation": operation},
-                "deploy_authorization": {"plan_id":"plan-1", "plan_digest": ArtifactSha256::of(b"")}
-            }))
-            .unwrap();
-            let os = operation.artifact_identity().os();
-            let arch = operation.artifact_identity().arch();
-            let content = PlanContent {
-                record_version: PLAN_RECORD_VERSION,
-                plan_id: "plan-1".into(),
-                job_id: manifest.id.clone(),
-                job_manifest_digest: job_manifest_digest(&manifest).unwrap(),
-                role: operation.expected_role(),
-                artifact: PlanArtifact {
-                    identity: operation.artifact_identity().clone(),
-                    integrity: ArtifactIntegrity {
-                        sha256: *operation.artifact_sha256(),
-                        size_bytes: operation.artifact_size_bytes(),
-                    },
-                    manifest_sha256: *operation.manifest_sha256(),
-                },
+            let (signer, ring) = backend_signer();
+            let c = command(
                 operation,
-                targets: vec![PC.into()],
-                not_before: now.timestamp() - 1,
+                now,
                 expires_at,
-                execution_policy: ExecutionPolicy::SingleUsePerTarget,
-            };
-            let digest = content.digest();
-            manifest.deploy_authorization.as_mut().unwrap().plan_digest = digest;
-            let command = TypedCommand::from_manifest(
-                &manifest,
-                TypedCommandRequest {
-                    request_id: "req-1".into(),
-                    exec_id: Some("exec-1".into()),
-                    deadline_at: Some(now + TimeDelta::minutes(2)),
-                    job_manifest_digest: content.job_manifest_digest,
-                    expected: content.artifact.expected(),
-                },
-            )
-            .unwrap();
-            let exec = ExecContext {
-                job_id: command.id.clone(),
-                exec_id: command.exec_id.clone().unwrap(),
-            };
+                "req-1",
+                "exec-1",
+                "plan-1",
+                &[PC],
+            );
             let (body, headers) =
-                sign_typed_envelope(&signer, PC, now + TimeDelta::minutes(5), command, now)
-                    .unwrap();
-            let plan = PlanRecord {
-                stored_digest: digest,
-                content,
-                state: PlanState::Approved,
-                approved_by: Some("operator".into()),
-                revoked_by: None,
-                applied_targets: vec![],
-            };
-            let facts = TargetFacts {
-                pc_id: PC.into(),
-                registered: true,
-                current_agent_version: Some("1.0.0".into()),
-                current_os_family: Some(os.as_str().into()),
-                current_agent_arch: Some(arch.as_str().into()),
-                evidence: CapabilityEvidence {
-                    capabilities: Some(DeployCapabilities::from_handlers(&[DeployHandler::new(
-                        TYPED_DEPLOY_CONTRACT_V1,
-                        OPERATION_DEPLOY_CLI,
-                        os,
-                        arch,
-                    )])),
-                    protocols: Some(vec![PROTOCOL_V2.into()]),
-                    keys: Some(vec![key_id.clone()]),
-                    agent_version: Some("1.0.0".into()),
-                    os_family: Some(os.as_str().into()),
-                    agent_arch: Some(arch.as_str().into()),
-                    reported_at_ms: Some(now.timestamp_millis()),
-                    received_at: Some(now.timestamp()),
-                },
-            };
-            let gate = GateInput {
-                manifest: &manifest,
-                plan: Some(&plan),
-                actor: &DispatchActor::Operator(Principal {
-                    subject: "operator".into(),
-                    operator: true,
-                    exec_feature: true,
-                }),
-                scope: &RequestedScope {
-                    pcs: vec![PC.into()],
-                    ..Default::default()
-                },
-                targets: &[facts],
-                signer: Some(&key_id),
-                now: now.timestamp(),
-            };
-            let authorized = evaluate(&gate).unwrap();
-            let approval = Approval::new(&gate, PC, None).unwrap();
+                sign_typed_envelope(&signer, PC, c.envelope_expires_at, c.command, now).unwrap();
             Self {
-                authorized,
-                approval,
-                exec,
                 ring,
                 signer,
                 body,
                 headers,
+                now,
             }
         }
 
         pub(crate) fn signed(&self) -> SignedDeployment<'_> {
-            SignedDeployment {
-                authorized: &self.authorized,
-                approval: &self.approval,
-                exec: &self.exec,
-                target: PC,
-                ring: &self.ring,
-                body: &self.body,
-                headers: &self.headers,
-            }
+            SignedDeployment::open(&self.ring, PC, &self.body, &self.headers, self.now).unwrap()
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{Evidence, PC, cli_operation};
+    use super::test_support::{Evidence, PC, backend_signer, cli_operation, command};
     use super::*;
     use kanade_shared::artifact::ArtifactSha256;
     use kanade_shared::signing::{KeyPolicy, Signer, generate_keypair};
+    use kanade_shared::wire::sign_typed_envelope;
     use serde_json::{Value, json};
 
     fn now() -> DateTime<Utc> {
@@ -361,6 +460,9 @@ mod tests {
         assert_eq!(bound.operation(), &op);
         assert_eq!(bound.spec().manifest_sha256, *op.manifest_sha256());
         assert_eq!(bound.start_deadline(), deadline);
+        assert_eq!(signed.exec().job_id, "job-1");
+        assert_eq!(signed.exec().exec_id, "exec-1");
+        assert_eq!(signed.approval().plan_id(), "plan-1");
         assert_eq!(
             signed
                 .verify(deadline + TimeDelta::milliseconds(1))
@@ -370,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn even_a_genuine_signature_cannot_substitute_another_job_plan_exec_or_package() {
+    fn even_a_genuine_signature_cannot_substitute_another_job_plan_or_package() {
         let op = cli_operation();
         let evidence = Evidence::new(op.clone(), now());
         let template: Value = serde_json::from_slice(&evidence.body).unwrap();
@@ -378,7 +480,6 @@ mod tests {
             ("/command/id", json!("other")),
             ("/command/version", json!("9.9.9")),
             ("/command/exec_id", Value::Null),
-            ("/command/exec_id", json!("exec-2")),
             ("/command/timeout_secs", json!(5)),
             ("/command/deploy_authorization/plan_id", json!("plan-2")),
             (
@@ -393,69 +494,142 @@ mod tests {
                 "/command/operation/spec/package_id",
                 json!("com.kanade.other"),
             ),
+            ("/command/deploy_evidence/plan/expires_at", json!(1)),
+            ("/command/deploy_evidence/job/version", json!("2.0.0")),
+            ("/command/deploy_evidence/approval/approved_by", json!("")),
         ] {
             let mut envelope = template.clone();
             *envelope.pointer_mut(field).unwrap() = replacement;
             let body = serde_json::to_vec(&envelope).unwrap();
             let headers = evidence.signer.headers(&body, now().timestamp_millis());
-            let signed = SignedDeployment {
-                body: &body,
-                headers: &headers,
-                ..evidence.signed()
-            };
-            assert_eq!(
-                signed.verify(now()).unwrap_err(),
-                BindingError::Authorization,
-                "{field}"
+            let err =
+                SignedDeployment::open(&evidence.ring, PC, &body, &headers, now()).unwrap_err();
+            assert!(
+                matches!(err, BindingError::Envelope | BindingError::Authorization),
+                "{field}: {err:?}"
             );
         }
+        // Evidence removed entirely: a genuine command without it never runs.
+        let mut envelope = template;
+        envelope["command"]
+            .as_object_mut()
+            .unwrap()
+            .remove("deploy_evidence");
+        let body = serde_json::to_vec(&envelope).unwrap();
+        let headers = evidence.signer.headers(&body, now().timestamp_millis());
+        assert_eq!(
+            SignedDeployment::open(&evidence.ring, PC, &body, &headers, now()).unwrap_err(),
+            BindingError::EvidenceMissing
+        );
     }
 
     #[test]
-    fn verified_recipient_must_equal_the_local_approval_and_exact_backend_decision() {
-        let mut evidence = Evidence::new(cli_operation(), now());
+    fn verified_recipient_must_be_this_host_and_a_plan_target() {
+        let evidence = Evidence::new(cli_operation(), now());
         let mut envelope: Value = serde_json::from_slice(&evidence.body).unwrap();
         envelope["target_pc_id"] = json!(PC.to_ascii_lowercase());
         let body = serde_json::to_vec(&envelope).unwrap();
         let headers = evidence.signer.headers(&body, now().timestamp_millis());
-        let mut signed = SignedDeployment {
-            body: &body,
-            headers: &headers,
-            ..evidence.signed()
-        };
-        assert_eq!(signed.verify(now()).unwrap_err(), BindingError::Envelope);
-        signed.target = "pc-a";
         assert_eq!(
-            signed.verify(now()).unwrap_err(),
-            BindingError::Authorization
+            SignedDeployment::open(&evidence.ring, PC, &body, &headers, now()).unwrap_err(),
+            BindingError::Envelope
+        );
+        assert_eq!(
+            SignedDeployment::open(&evidence.ring, "pc-a", &body, &headers, now()).unwrap_err(),
+            BindingError::NotTargeted
         );
 
-        evidence.authorized.targets.push("other-PC".into());
+        // Addressed to this host, signed, but for a plan naming someone else.
+        let (signer, ring) = backend_signer();
+        let c = command(
+            cli_operation(),
+            now(),
+            now().timestamp() + 240,
+            "r",
+            "e",
+            "plan-1",
+            &["other-PC"],
+        );
+        let (body, headers) =
+            sign_typed_envelope(&signer, PC, c.envelope_expires_at, c.command, now()).unwrap();
         assert_eq!(
-            evidence.signed().verify(now()).unwrap_err(),
-            BindingError::Authorization
+            SignedDeployment::open(&ring, PC, &body, &headers, now()).unwrap_err(),
+            BindingError::NotTargeted
         );
     }
 
     #[test]
-    fn requires_the_preflighted_key_and_a_valid_signature_over_the_received_bytes() {
+    fn requires_a_trusted_key_and_a_valid_signature_over_the_received_bytes() {
         let mut evidence = Evidence::new(cli_operation(), now());
+        let signed_once = evidence.body.clone();
         evidence.body.push(b' ');
         assert_eq!(
-            evidence.signed().verify(now()).unwrap_err(),
+            SignedDeployment::open(&evidence.ring, PC, &evidence.body, &evidence.headers, now())
+                .unwrap_err(),
             BindingError::Envelope
         );
-        // Even the same kid in a trusted ring does not make a different key the preflighted signer.
+        // Same kid, different key: not the trusted signer.
         let other = Signer::new(generate_keypair().unwrap(), evidence.signer.kid());
-        evidence.ring.insert(
+        let headers = other.headers(&signed_once, now().timestamp_millis());
+        assert_eq!(
+            SignedDeployment::open(&evidence.ring, PC, &signed_once, &headers, now()).unwrap_err(),
+            BindingError::Envelope
+        );
+        // A key removed from the ring after `open` stops the next handoff.
+        struct Swappable(std::sync::Mutex<KeyRing>);
+        impl CommandKeys for Swappable {
+            fn current(&self) -> KeyRing {
+                self.0.lock().unwrap().clone()
+            }
+        }
+        let keys = Swappable(std::sync::Mutex::new(evidence.ring.clone()));
+        let signed =
+            SignedDeployment::open(&keys, PC, &signed_once, &evidence.headers, now()).unwrap();
+        signed.verify(now()).unwrap();
+        let mut rotated = KeyRing::new();
+        rotated.insert(
             other.kid(),
             other.verifying_key(),
             KeyPolicy::backend("other"),
         );
-        evidence.headers = other.headers(&evidence.body, now().timestamp_millis());
+        *keys.0.lock().unwrap() = rotated;
+        assert_eq!(signed.verify(now()).unwrap_err(), BindingError::Envelope);
+    }
+
+    #[test]
+    fn other_roles_and_platforms_are_unsupported() {
+        use kanade_shared::artifact::{
+            ArtifactIdentity, ArtifactRole, DistroAbi, PackageFormat, TargetArch, TargetOs,
+        };
+        let windows = ArtifactIdentity::new(
+            ArtifactRole::Cli,
+            "1.2.3".parse().unwrap(),
+            TargetOs::Windows,
+            TargetArch::X86_64,
+            DistroAbi::Msvc,
+            PackageFormat::Zip,
+        )
+        .unwrap();
+        let TypedOperation::DeployCli(mut spec) = cli_operation() else {
+            unreachable!()
+        };
+        spec.package_object_key = windows.app_package_key().unwrap();
+        spec.artifact_identity = windows;
+        let (signer, ring) = backend_signer();
+        let c = command(
+            TypedOperation::DeployCli(spec),
+            now(),
+            now().timestamp() + 240,
+            "r",
+            "e",
+            "plan-1",
+            &[PC],
+        );
+        let (body, headers) =
+            sign_typed_envelope(&signer, PC, c.envelope_expires_at, c.command, now()).unwrap();
         assert_eq!(
-            evidence.signed().verify(now()).unwrap_err(),
-            BindingError::Authorization
+            SignedDeployment::open(&ring, PC, &body, &headers, now()).unwrap_err(),
+            BindingError::Unsupported
         );
     }
 

@@ -44,6 +44,14 @@ pub(super) mod linux;
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 mod acquisition;
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod typed_deploy;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) mod macos_cli;

@@ -74,6 +74,12 @@ mod common;
 mod gate3;
 #[path = "nats_role_conformance/publisher_trust_agent.rs"]
 mod publisher_trust_agent;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "nats_role_conformance/typed_deploy_agent.rs"]
+mod typed_deploy;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;

@@ -46,6 +46,14 @@ const DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 /// drain task can re-publish in arrival order (`request_id`s are
 /// UUIDs so collisions are practically impossible).
 pub fn enqueue(outbox_dir: &Path, result: &ExecResult) -> Result<PathBuf> {
+    enqueue_as(outbox_dir, &result.request_id, result)
+}
+
+/// [`enqueue`] under `<stem>.json`, for a second result of the same request
+/// that must not replace the first (a typed deployment's `Accepted` report
+/// beside its terminal result). The drain publishes every `*.json` file on
+/// `results.<request_id>` alike.
+pub fn enqueue_as(outbox_dir: &Path, stem: &str, result: &ExecResult) -> Result<PathBuf> {
     // Every result this agent publishes leaves through here, and each one
     // must say whether the script ran: an absent flag is how the backend
     // recognises an agent that predates it (`ExecResult::skipped`).
@@ -56,8 +64,8 @@ pub fn enqueue(outbox_dir: &Path, result: &ExecResult) -> Result<PathBuf> {
     );
     std::fs::create_dir_all(outbox_dir)
         .with_context(|| format!("create outbox dir {outbox_dir:?}"))?;
-    let final_path = outbox_dir.join(format!("{}.json", result.request_id));
-    let tmp_path = outbox_dir.join(format!("{}.json.tmp", result.request_id));
+    let final_path = outbox_dir.join(format!("{stem}.json"));
+    let tmp_path = outbox_dir.join(format!("{stem}.json.tmp"));
     let bytes = serde_json::to_vec(result).context("serialise ExecResult")?;
     // Synced before the rename: the admission ledger marks an outcome as
     // queued once this returns, so the file must not exist only in the page

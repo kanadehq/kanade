@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
-fn now() -> DateTime<Utc> {
+pub(super) fn now() -> DateTime<Utc> {
     DateTime::from_timestamp(T0 as i64, 0).unwrap()
 }
 
-fn package(fx: &Fx, target: CliTarget, version: &str) -> Pkg {
+pub(super) fn package(fx: &Fx, target: CliTarget, version: &str) -> Pkg {
     let mut builder = B::new(fx, version);
     builder.target = target;
     if target.is_linux() {
@@ -48,7 +48,7 @@ fn package(fx: &Fx, target: CliTarget, version: &str) -> Pkg {
     builder.build()
 }
 
-type Hook = Box<dyn FnOnce() + Send>;
+pub(super) type Hook = Box<dyn FnOnce() + Send>;
 
 struct Tail {
     hook: Option<Hook>,
@@ -73,16 +73,16 @@ impl AsyncRead for Tail {
     }
 }
 
-struct Publication {
+pub(super) struct Publication {
     metadata: Vec<u8>,
     manifest: Vec<u8>,
     archive: Vec<u8>,
-    hook: Mutex<Option<Hook>>,
-    stall: bool,
+    pub(super) hook: Mutex<Option<Hook>>,
+    pub(super) stall: bool,
 }
 
 impl Publication {
-    fn new(pkg: &Pkg) -> Self {
+    pub(super) fn new(pkg: &Pkg) -> Self {
         let TypedOperation::DeployCli(spec) = &pkg.op else {
             unreachable!()
         };
@@ -138,6 +138,7 @@ async fn drive(
             store,
             installer: &inst,
             host: &fx.host,
+            launch: &|| Ok(()),
         },
         cancel,
         now,
@@ -432,6 +433,7 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
                 store: &store,
                 installer: &inst,
                 host: &fx.host,
+                launch: &|| Ok(()),
             },
             async {
                 if cancelled.await.is_err() {
@@ -495,6 +497,7 @@ async fn handoff_leaves_the_runtime_worker_available() {
                 store: &fx.store,
                 installer: &inst,
                 host: &fx.host,
+                launch: &|| Ok(()),
             },
             pending(),
             move || {

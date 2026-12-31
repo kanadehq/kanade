@@ -48,6 +48,7 @@ mod outbox_retry;
 mod script_cache;
 mod staleness;
 mod startup_event;
+mod typed_deploy;
 mod winlog;
 
 #[cfg(target_os = "windows")]
@@ -1067,8 +1068,12 @@ pub(crate) async fn run_agent() -> Result<()> {
             pending = recovery.pending.len(),
             unknown_outcome = recovery.unknown_reported,
             requeued = recovery.requeued,
+            typed = recovery.typed.len(),
             "admission ledger recovered",
         );
+        // Before any intake path starts, so a typed command is never seen
+        // with the gate half-installed.
+        start_typed_deploy(&cfg, &client, &pc_id, &verifier, recovery.typed);
         tokio::spawn(command_intake::run_recovered(
             recovery.pending,
             client.clone(),
@@ -1277,6 +1282,32 @@ pub(crate) async fn run_agent() -> Result<()> {
     anyhow::bail!(
         "command subscriptions ended — NATS client closed; exiting for a supervised restart"
     )
+}
+
+/// `[typed_deploy]` (#1725): off unless explicitly enabled on a supported
+/// host with a trust store and an installer root; see `typed_deploy`.
+fn start_typed_deploy(
+    cfg: &kanade_shared::config::AgentConfig,
+    client: &async_nats::Client,
+    pc_id: &str,
+    verifier: &std::sync::Arc<command_verify::Verifier>,
+    recovered: Vec<admission_ledger::RecoveredTyped>,
+) {
+    let settings = typed_deploy::settings(cfg);
+    #[cfg(unix)]
+    if let Some(settings) = settings {
+        typed_deploy::start(
+            settings,
+            client.clone(),
+            pc_id.to_owned(),
+            verifier.clone(),
+            &default_paths::data_dir(),
+            recovered,
+        );
+        return;
+    }
+    let _ = (settings, client, pc_id, verifier);
+    typed_deploy::settle_disabled(recovered);
 }
 
 const PUBLISHER_TRUST_SYNC_SUPPORTED: bool = cfg!(any(

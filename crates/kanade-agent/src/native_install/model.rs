@@ -9,8 +9,10 @@ use std::path::PathBuf;
 use kanade_shared::artifact::{
     ArtifactIdentity, ArtifactRole, ArtifactSha256, DistroAbi, PackageFormat, TargetArch, TargetOs,
 };
+pub use kanade_shared::deploy_evidence::ExistingObservation;
+use kanade_shared::deploy_evidence::{DeployEvidence, EvidenceError};
 use kanade_shared::deploy_plan::{
-    DispatchActor, GateInput, PlanRecord, RequestedScope, TargetFacts, evaluate,
+    DispatchActor, GateInput, PlanContent, PlanRecord, RequestedScope, TargetFacts, evaluate,
 };
 use kanade_shared::manifest::Manifest;
 use kanade_shared::typed_operation::TypedOperation;
@@ -30,14 +32,14 @@ pub const LINUX_DEPLOY_DIR: &str = "/var/lib/kanade-agent/deploy/cli";
 pub const LINUX_PRODUCTION_LOCK: &str = "/run/kanade/deploy.lock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CliTarget {
+pub(crate) enum CliTarget {
     MacosArm64,
     LinuxX64,
     LinuxArm64,
 }
 
 impl CliTarget {
-    pub(super) fn platform(self) -> (TargetOs, TargetArch, DistroAbi) {
+    pub(crate) fn platform(self) -> (TargetOs, TargetArch, DistroAbi) {
         match self {
             Self::MacosArm64 => (TargetOs::Macos, TargetArch::Aarch64, DistroAbi::Darwin),
             Self::LinuxX64 => (TargetOs::Linux, TargetArch::X86_64, DistroAbi::Musl),
@@ -45,7 +47,7 @@ impl CliTarget {
         }
     }
 
-    pub(super) fn matches(self, id: &ArtifactIdentity) -> bool {
+    pub(crate) fn matches(self, id: &ArtifactIdentity) -> bool {
         (id.os(), id.arch(), id.distro_abi()) == self.platform()
             && id.role() == ArtifactRole::Cli
             && id.format() == PackageFormat::TarGz
@@ -144,28 +146,6 @@ impl ExecContext {
     }
 }
 
-/// Facts about a pre-existing, unmanaged executable that an operator approved
-/// for adoption. Compared exactly against what is observed at apply time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExistingObservation {
-    pub sha256: ArtifactSha256,
-    pub version: String,
-    pub uid: u32,
-    pub gid: u32,
-    pub mode: u32,
-}
-
-impl ExistingObservation {
-    pub fn digest(&self) -> ArtifactSha256 {
-        let mut bytes = b"kanade/cli-adoption/v1\0".to_vec();
-        bytes.extend(kanade_shared::deploy_plan::canonical_json(
-            &serde_json::to_value(self).expect("observation serializes"),
-        ));
-        ArtifactSha256::of(&bytes)
-    }
-}
-
 /// Operator approval of exactly this deployment — a prerequisite that is
 /// distinct from package admission and never derived from it.
 #[derive(Debug, Clone)]
@@ -174,12 +154,28 @@ pub struct Approval {
     plan_digest: ArtifactSha256,
     adoption: Option<ExistingObservation>,
     manifest: Manifest,
+    basis: Basis,
+    target: String,
+}
+
+/// Where the approval comes from.
+#[derive(Debug, Clone)]
+enum Basis {
+    /// Offline gate inputs, re-evaluated in full by the shared gate.
+    Gate(Box<GateBasis>),
+    /// Evidence carried inside a verified signed command. Only what this host
+    /// can check itself is re-checked; approval state, operator authorization,
+    /// preflight and single use are facts the command signature asserts.
+    Signed { plan: Box<PlanContent> },
+}
+
+#[derive(Debug, Clone)]
+struct GateBasis {
     plan: Option<PlanRecord>,
     actor: DispatchActor,
     scope: RequestedScope,
     targets: Vec<TargetFacts>,
     signer: Option<String>,
-    target: String,
 }
 
 impl Approval {
@@ -199,25 +195,64 @@ impl Approval {
             plan_digest: authorized.plan_digest,
             adoption,
             manifest: gate.manifest.clone(),
-            plan: gate.plan.cloned(),
-            actor: gate.actor.clone(),
-            scope: gate.scope.clone(),
-            targets: gate.targets.to_vec(),
-            signer: gate.signer.map(str::to_owned),
+            basis: Basis::Gate(Box::new(GateBasis {
+                plan: gate.plan.cloned(),
+                actor: gate.actor.clone(),
+                scope: gate.scope.clone(),
+                targets: gate.targets.to_vec(),
+                signer: gate.signer.map(str::to_owned),
+            })),
             target: target.into(),
         })
     }
 
-    pub(super) fn gate_at(&self, now: i64) -> GateInput<'_> {
-        GateInput {
-            manifest: &self.manifest,
-            plan: self.plan.as_ref(),
-            actor: &self.actor,
-            scope: &self.scope,
-            targets: &self.targets,
-            signer: self.signer.as_deref(),
-            now,
+    /// The approval a verified signed command carries for `target`. The
+    /// caller has already verified the signature over the received bytes and
+    /// the evidence's binding to the command; this keeps the parts the
+    /// installer re-checks under its lock.
+    pub(crate) fn from_signed(
+        evidence: &DeployEvidence,
+        target: &str,
+        now: i64,
+    ) -> Result<Self, InstallError> {
+        let manifest = evidence
+            .job_manifest()
+            .map_err(|_| InstallError::Approval(EvidenceError::Missing.code().into()))?;
+        let approval = Self {
+            plan_id: evidence.plan.plan_id.clone(),
+            plan_digest: evidence.plan.digest(),
+            adoption: evidence.adoption.clone(),
+            manifest,
+            basis: Basis::Signed {
+                plan: Box::new(evidence.plan.clone()),
+            },
+            target: target.into(),
+        };
+        approval.check_signed(now)?;
+        Ok(approval)
+    }
+
+    fn check_signed(&self, now: i64) -> Result<(), InstallError> {
+        let Basis::Signed { plan } = &self.basis else {
+            return Ok(());
+        };
+        let refuse = |e: EvidenceError| InstallError::Approval(e.code().into());
+        plan.validate()
+            .and_then(|()| plan.verify_job(&self.manifest))
+            .map_err(|e| refuse(EvidenceError::Binding(e)))?;
+        if plan.digest() != self.plan_digest {
+            return Err(refuse(EvidenceError::Binding(String::new())));
         }
+        if now < plan.not_before {
+            return Err(refuse(EvidenceError::NotYetValid));
+        }
+        if now >= plan.expires_at {
+            return Err(refuse(EvidenceError::Expired));
+        }
+        if !plan.targets.iter().any(|t| t == &self.target) {
+            return Err(refuse(EvidenceError::NotTargeted));
+        }
+        Ok(())
     }
 
     pub fn validate(
@@ -226,9 +261,25 @@ impl Approval {
         exec: &ExecContext,
         now: i64,
     ) -> Result<(), InstallError> {
-        let authorized =
-            evaluate(&self.gate_at(now)).map_err(|e| InstallError::Approval(e.to_string()))?;
-        if !authorized.targets.contains(&self.target)
+        let approved = match &self.basis {
+            Basis::Gate(gate) => evaluate(&GateInput {
+                manifest: &self.manifest,
+                plan: gate.plan.as_ref(),
+                actor: &gate.actor,
+                scope: &gate.scope,
+                targets: &gate.targets,
+                signer: gate.signer.as_deref(),
+                now,
+            })
+            .map_err(|e| InstallError::Approval(e.to_string()))?
+            .targets
+            .contains(&self.target),
+            Basis::Signed { .. } => {
+                self.check_signed(now)?;
+                true
+            }
+        };
+        if !approved
             || self.manifest.id != exec.job_id
             || self
                 .manifest

@@ -1,0 +1,691 @@
+//! Receiving an approved admin CLI deployment (#1724 / #1725, SPEC
+//! §2.13.5.6–7 and §2.13.6). **Off unless `[typed_deploy] enabled = true`.**
+//!
+//! With the opt-in off — the default, and the only state on Windows — no
+//! [`Gate`] exists and every typed envelope takes the existing path, which
+//! refuses it as before: nothing is fetched, written, reported or advertised.
+//!
+//! With it on, a payload that names a typed operation inside a
+//! `kanade.command.v2` envelope goes through [`crate::command_intake`]:
+//!
+//! 1. the signature, recipient, expiry and key age are verified whatever this
+//!    host's enforcement setting for ordinary commands is;
+//! 2. the carried plan, job and approval (`DeployEvidence`) are re-digested and
+//!    bound to `deploy_authorization`; only `deploy_cli` for this host's own
+//!    platform (Linux x86_64 / aarch64, macOS arm64) passes, and only while the
+//!    plan is valid and names this exact pc_id;
+//! 3. the admission ledger records it and claims the plan (one install per
+//!    plan per host), queues the **Accepted** report and only then
+//!    acknowledges the delivery;
+//! 4. one worker runs it, off the command and heartbeat paths: revocation and
+//!    kill are watched, the bytes are re-verified at every installer handoff
+//!    under the keys and publisher trust in force then, the package comes from
+//!    the deployment artifact store through the Agent's own connection, and
+//!    the fixed platform installer is marked `Launching` in the ledger before
+//!    it is entered;
+//! 5. the terminal result goes through the result outbox, as JSON with a fixed
+//!    status and reason code. Only `installed_verified` exits 0.
+//!
+//! What this host does **not** verify, and the command signature asserts
+//! instead: that the plan is approved and not revoked, that the operator was
+//! authorized, the per-target preflight and the Backend's single-use ledger.
+//! A plan revoked after its command was signed stays executable until the
+//! envelope or the plan expires, unless this Agent receives the existing kill
+//! signal for the exec or the job's `script_status` revocation first.
+//!
+//! The Backend still publishes no typed command and no deploy capability is
+//! advertised (`deploy_handlers::END_TO_END_DEPLOY_READY` stays false).
+//! Production install roots are still refused by the installer, so the opt-in
+//! only takes effect in a debug build pointed at a disposable root
+//! ([`TEST_ROOT_ENV`]); a release build logs why it stays off.
+
+// The worker is Unix-only; Windows keeps only the refusal path.
+#![cfg_attr(not(unix), allow(dead_code))]
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use kanade_shared::config::{AgentConfig, PublisherTrustDeliverySection, TypedDeploySection};
+use kanade_shared::wire::{ExecResult, TypedCommand};
+use serde_json::json;
+use tracing::{error, info, warn};
+
+use crate::admission_ledger::{RecoveredTyped, Ticket};
+use crate::native_install::acquire::binding::check_command;
+
+/// `schema` of every typed deployment report (Accepted and terminal).
+pub const RESULT_SCHEMA: &str = "kanade.typed_deploy.v1";
+
+/// Debug builds only: run the installer against this disposable root
+/// (`<root>/bin` and `<root>/deploy`), which must be a temporary directory.
+/// Release builds compile [`test_root`] to `None`.
+pub(crate) const TEST_ROOT_ENV: &str = "KANADE_TEST_TYPED_DEPLOY_ROOT";
+
+/// Exit code of every terminal result that is not a verified installation.
+pub(crate) const EXIT_NOT_INSTALLED: i32 = 1;
+
+fn test_root() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        std::env::var_os(TEST_ROOT_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    } else {
+        None
+    }
+}
+
+/// What the opt-in resolved to at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Settings {
+    /// The publisher trust store `[publisher_trust_sync] store_dir` names.
+    pub store_dir: PathBuf,
+    /// The installer's root (see [`TEST_ROOT_ENV`]).
+    pub root: PathBuf,
+}
+
+/// Pure startup eligibility. `Ok(None)`: not requested. `Err(reason)`:
+/// requested but refused, with a fixed reason. Every doubt keeps it off.
+pub(crate) fn eligibility(
+    section: &Result<TypedDeploySection, impl std::fmt::Debug>,
+    trust: &Result<PublisherTrustDeliverySection, impl std::fmt::Debug>,
+    platform_supported: bool,
+    root: Option<PathBuf>,
+) -> Result<Option<Settings>, &'static str> {
+    let Ok(section) = section else {
+        return Err("invalid_settings");
+    };
+    if !section.enabled {
+        return Ok(None);
+    }
+    if !platform_supported {
+        return Err("unsupported_platform");
+    }
+    let store_dir = match trust {
+        Ok(PublisherTrustDeliverySection {
+            store_dir: Some(dir),
+            ..
+        }) if dir.is_absolute() => dir.clone(),
+        _ => return Err("trust_store_required"),
+    };
+    let root = root.ok_or("production_roots_unsupported")?;
+    if !root.is_absolute() {
+        return Err("absolute_root_required");
+    }
+    Ok(Some(Settings { store_dir, root }))
+}
+
+/// The settings for this process, logging why the opt-in stays off.
+pub(crate) fn settings(cfg: &AgentConfig) -> Option<Settings> {
+    let supported = crate::native_install::acquire::host_target().is_some() && cfg!(unix);
+    match eligibility(
+        &cfg.typed_deploy,
+        &cfg.publisher_trust_sync,
+        supported,
+        test_root(),
+    ) {
+        Ok(settings) => settings,
+        Err(reason) => {
+            warn!(reason, "typed deployment requested but disabled");
+            None
+        }
+    }
+}
+
+/// The process-wide intake handle, present only when the opt-in is active.
+pub(crate) struct Gate {
+    tx: tokio::sync::mpsc::UnboundedSender<Job>,
+}
+
+static GATE: OnceLock<Gate> = OnceLock::new();
+
+/// `None` means typed deployment is off: callers keep today's refusal.
+pub(crate) fn gate() -> Option<&'static Gate> {
+    GATE.get()
+}
+
+impl Gate {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Job>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Self { tx }, rx)
+    }
+
+    pub(crate) fn submit(&self, job: Job) {
+        if self.tx.send(job).is_err() {
+            // The worker only ends with the process; the ledger still holds
+            // the record, so the next start recovers it.
+            error!("typed deploy worker is gone; the admitted command waits for the next start");
+        }
+    }
+}
+
+/// One admitted typed deployment, as the ledger holds it.
+pub(crate) struct Job {
+    pub ticket: Ticket,
+    pub payload: Vec<u8>,
+    pub headers: kanade_shared::signing::SigHeaders,
+    pub job_id: String,
+    pub exec_id: String,
+    pub plan_digest: String,
+    /// Recovered in `Launching`: settle from the installer journal only.
+    pub launched: bool,
+}
+
+impl From<RecoveredTyped> for Job {
+    fn from(r: RecoveredTyped) -> Self {
+        Self {
+            ticket: r.ticket,
+            payload: r.payload,
+            headers: r.headers,
+            job_id: r.job_id,
+            exec_id: r.exec_id,
+            plan_digest: r.plan_digest,
+            launched: r.launched,
+        }
+    }
+}
+
+/// The checks the intake runs on a signature-verified typed command before
+/// anything is recorded: a `deploy_cli` for this very host's platform, with
+/// evidence that binds it and names this pc_id inside the plan's window.
+pub(crate) fn precheck(
+    command: &TypedCommand,
+    pc_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), &'static str> {
+    check_command(command, pc_id, now).map_err(|e| e.code())?;
+    let host = crate::native_install::acquire::host_target().ok_or("unsupported_platform")?;
+    if !host.matches(command.operation.artifact_identity()) {
+        return Err("target_mismatch");
+    }
+    Ok(())
+}
+
+/// Terminal classes. Only `InstalledVerified` is a success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Status {
+    InstalledVerified,
+    NoOp,
+    Refused,
+    Deferred,
+    Failed,
+    Timeout,
+    Cancelled,
+    RolledBack,
+    Interrupted,
+    RecoveryRequired,
+}
+
+impl Status {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::InstalledVerified => "installed_verified",
+            Self::NoOp => "no_op",
+            Self::Refused => "refused",
+            Self::Deferred => "deferred",
+            Self::Failed => "failed",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::RolledBack => "rolled_back",
+            Self::Interrupted => "interrupted",
+            Self::RecoveryRequired => "recovery_required",
+        }
+    }
+
+    /// The class of a fixed reason code from the acquisition and installer.
+    pub(crate) fn of_code(code: &str) -> Self {
+        match code {
+            "rolled_back" => Self::RolledBack,
+            "recovery_required"
+            | "staging_cleanup_pending"
+            | "staging_conflict"
+            | "receipt_corrupt"
+            | "journal_corrupt"
+            | "inconsistent_state" => Self::RecoveryRequired,
+            "lock_timeout" | "package_fetch_busy" => Self::Deferred,
+            "package_timeout" | "start_deadline_passed" => Self::Timeout,
+            "cancelled" | "revoked" => Self::Cancelled,
+            "interrupted" => Self::Interrupted,
+            "package_transport"
+            | "package_staging"
+            | "io_error"
+            | "probe_failed"
+            | "version_mismatch"
+            | "concurrent_modification"
+            | "ledger_unavailable" => Self::Failed,
+            _ => Self::Refused,
+        }
+    }
+}
+
+/// What one run came to. Carries fixed codes and verified facts only: no
+/// error text, paths or signed evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Outcome {
+    pub status: Status,
+    pub code: &'static str,
+    pub version: Option<String>,
+    pub binary_sha256: Option<String>,
+    pub execution: Option<String>,
+    pub recovered: bool,
+}
+
+impl Outcome {
+    pub(crate) fn code(code: &'static str) -> Self {
+        Self {
+            status: Status::of_code(code),
+            code,
+            version: None,
+            binary_sha256: None,
+            execution: None,
+            recovered: false,
+        }
+    }
+
+    fn with_status(status: Status, code: &'static str) -> Self {
+        Self {
+            status,
+            ..Self::code(code)
+        }
+    }
+}
+
+/// The terminal result for `job`, published under the ticket's result id.
+pub(crate) fn render(
+    job: &Job,
+    outcome: &Outcome,
+    started_at: chrono::DateTime<chrono::Utc>,
+    finished_at: chrono::DateTime<chrono::Utc>,
+) -> ExecResult {
+    let verified = outcome.status == Status::InstalledVerified;
+    ExecResult {
+        result_id: job.ticket.result_id().to_owned(),
+        request_id: job.ticket.request_id().to_owned(),
+        exec_id: Some(job.exec_id.clone()),
+        parent_result_id: None,
+        pc_id: job.ticket.pc_id().to_owned(),
+        exit_code: if verified { 0 } else { EXIT_NOT_INSTALLED },
+        skipped: Some(false),
+        stdout: json!({
+            "schema": RESULT_SCHEMA,
+            "status": outcome.status.as_str(),
+            "code": outcome.code,
+            "installed_verified": verified,
+            "plan_digest": job.plan_digest,
+            "version": outcome.version,
+            "binary_sha256": outcome.binary_sha256,
+            "execution": outcome.execution,
+            "recovered": outcome.recovered,
+        })
+        .to_string(),
+        stderr: if verified {
+            String::new()
+        } else {
+            outcome.code.to_owned()
+        },
+        started_at,
+        finished_at,
+        stdout_object: None,
+        stderr_object: None,
+        manifest_id: Some(job.job_id.clone()),
+        collect_object: None,
+    }
+}
+
+/// Record the outcome through the ledger and the result outbox.
+async fn finish(job: &Job, outcome: &Outcome, started_at: chrono::DateTime<chrono::Utc>) {
+    let result = render(job, outcome, started_at, chrono::Utc::now());
+    let ticket = job.ticket.clone();
+    let request_id = job.ticket.request_id().to_owned();
+    match tokio::task::spawn_blocking(move || ticket.finish(result)).await {
+        Ok(Ok(())) => info!(
+            request_id,
+            status = outcome.status.as_str(),
+            code = outcome.code,
+            "typed deployment finished"
+        ),
+        // `finish` keeps the outcome for maintenance to retry.
+        Ok(Err(e)) => warn!(request_id, error = %e, "typed deployment outcome not recorded yet"),
+        Err(e) => warn!(request_id, error = %e, "typed deployment finish task failed"),
+    }
+}
+
+/// With the opt-in off, settle typed records a previous run left without an
+/// outcome. A pending one never ran; a launching one may have been entered
+/// and cannot be read back without the installer, so it needs an operator.
+pub(crate) fn settle_disabled(recovered: Vec<RecoveredTyped>) {
+    for r in recovered {
+        let job = Job::from(r);
+        let outcome = if job.launched {
+            Outcome::with_status(Status::RecoveryRequired, "typed_deploy_disabled")
+        } else {
+            Outcome::with_status(Status::Refused, "typed_deploy_disabled")
+        };
+        let now = chrono::Utc::now();
+        if let Err(e) = job.ticket.finish(render(&job, &outcome, now, now)) {
+            warn!(error = %e, "typed deployment record not settled; retried at the next start");
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) use worker::start;
+
+#[cfg(unix)]
+mod worker {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use chrono::Utc;
+    use kanade_shared::artifact::ArtifactSha256;
+    use kanade_shared::publisher_trust::PublisherTrustStore;
+    use tracing::{info, warn};
+
+    use super::*;
+    use crate::command_verify::Verifier;
+    use crate::native_install::acquire::binding::{CommandKeys, SignedDeployment};
+    use crate::native_install::acquire::source::PackageSource;
+    use crate::native_install::acquire::source::nats::NatsSource;
+    use crate::native_install::acquire::{self, Local};
+    use crate::native_install::fs::Owner;
+    use crate::native_install::model::{ExecContext, HostInfo, InstallOutcome, Roots};
+    use crate::native_install::txn::{Installer, Resolved};
+
+    /// How often a running deployment re-reads the job's revocation flag.
+    const REVOCATION_POLL: Duration = Duration::from_secs(2);
+
+    /// Everything one run needs from this host.
+    pub(crate) struct Ctx<'a> {
+        pub pc_id: &'a str,
+        pub keys: &'a dyn CommandKeys,
+        pub store: &'a PublisherTrustStore,
+        pub installer: &'a Installer,
+        pub host: &'a HostInfo,
+        pub stage_dir: &'a Path,
+    }
+
+    struct Env {
+        pc_id: String,
+        client: async_nats::Client,
+        verifier: Arc<Verifier>,
+        store: PublisherTrustStore,
+        installer: Installer,
+        host: HostInfo,
+        stage_dir: PathBuf,
+    }
+
+    /// Start the worker and hand it the deployments a previous run left
+    /// without an outcome. Installs the [`Gate`] only once the worker exists.
+    pub(crate) fn start(
+        settings: Settings,
+        client: async_nats::Client,
+        pc_id: String,
+        verifier: Arc<Verifier>,
+        data_dir: &Path,
+        recovered: Vec<RecoveredTyped>,
+    ) {
+        let stage_dir = data_dir.join("typed-deploy");
+        if let Err(e) = private_dir(&stage_dir) {
+            warn!(error = %e, reason = "stage_dir", "typed deployment disabled");
+            settle_disabled(recovered);
+            return;
+        }
+        let roots = Roots {
+            install_dir: settings.root.join("bin"),
+            deploy_dir: settings.root.join("deploy"),
+            owner: Owner::current(),
+        };
+        let installer = Installer::for_host(roots);
+        let Some(installer) = installer else {
+            warn!(reason = "unsupported_platform", "typed deployment disabled");
+            settle_disabled(recovered);
+            return;
+        };
+        let env = Arc::new(Env {
+            pc_id,
+            client,
+            verifier,
+            store: PublisherTrustStore::open_system(settings.store_dir),
+            installer,
+            host: HostInfo {
+                os_version: host_os_version(),
+                capabilities: vec![],
+            },
+            stage_dir,
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
+        for r in recovered {
+            let _ = tx.send(Job::from(r));
+        }
+        if GATE.set(Gate { tx }).is_err() {
+            warn!("typed deployment gate already installed");
+            return;
+        }
+        info!("typed deployment enabled (admin CLI, disposable root)");
+        tokio::spawn(async move {
+            // One deployment at a time: the installer journal is single.
+            while let Some(job) = rx.recv().await {
+                run_one(&env, job).await;
+            }
+        });
+    }
+
+    /// The host version a package's `min_os_version` is compared with: the
+    /// macOS product version, or the Linux kernel release, reduced to the
+    /// manifest's dotted-digits syntax (`6.8.0-45-generic` → `6.8.0`).
+    /// Unknown reads as `0`.
+    fn host_os_version() -> String {
+        let raw = if cfg!(target_os = "macos") {
+            sysinfo::System::os_version()
+        } else {
+            sysinfo::System::kernel_version()
+        };
+        numeric_version(raw.as_deref().unwrap_or_default())
+    }
+
+    pub(crate) fn numeric_version(raw: &str) -> String {
+        let prefix: String = raw
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let parts: Vec<&str> = prefix
+            .split('.')
+            .take_while(|p| (1..=9).contains(&p.len()))
+            .take(4)
+            .collect();
+        if parts.is_empty() {
+            "0".into()
+        } else {
+            parts.join(".")
+        }
+    }
+
+    fn private_dir(dir: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+
+    async fn run_one(env: &Arc<Env>, job: Job) {
+        let started = Utc::now();
+        let outcome = if job.launched {
+            let env = env.clone();
+            let (exec, digest) = (exec_of(&job), job.plan_digest.clone());
+            tokio::task::spawn_blocking(move || resolve(&env.installer, &exec, &digest))
+                .await
+                .unwrap_or_else(|_| Outcome::with_status(Status::RecoveryRequired, "interrupted"))
+        } else {
+            run_live(env, &job).await
+        };
+        finish(&job, &outcome, started).await;
+    }
+
+    fn exec_of(job: &Job) -> ExecContext {
+        ExecContext {
+            job_id: job.job_id.clone(),
+            exec_id: job.exec_id.clone(),
+        }
+    }
+
+    async fn revoked(store: Option<&async_nats::jetstream::kv::Store>, job_id: &str) -> bool {
+        match store {
+            Some(s) => matches!(
+                s.get(job_id).await,
+                Ok(Some(v)) if v.as_ref() == kanade_shared::kv::SCRIPT_STATUS_REVOKED.as_bytes()
+            ),
+            None => false,
+        }
+    }
+
+    async fn run_live(env: &Arc<Env>, job: &Job) -> Outcome {
+        let status = async_nats::jetstream::new(env.client.clone())
+            .get_key_value(kanade_shared::kv::BUCKET_SCRIPT_STATUS)
+            .await
+            .ok();
+        if revoked(status.as_ref(), &job.job_id).await {
+            return Outcome::with_status(Status::Refused, "revoked");
+        }
+        // Kill and revocation both end the run before the installer is
+        // entered; once inside, the installer's own handoff checks apply.
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(None::<&'static str>);
+        let kill = crate::kill::KillSwitch::arm(Some(&env.client), Some(&job.exec_id)).await;
+        let watcher = {
+            let stop_tx = stop_tx.clone();
+            let job_id = job.job_id.clone();
+            tokio::spawn(async move {
+                let poll = async {
+                    loop {
+                        tokio::time::sleep(REVOCATION_POLL).await;
+                        if revoked(status.as_ref(), &job_id).await {
+                            return "revoked";
+                        }
+                    }
+                };
+                let why = tokio::select! {
+                    () = kill.killed() => "cancelled",
+                    why = poll => why,
+                };
+                stop_tx.send_replace(Some(why));
+            })
+        };
+        let cancel = async move {
+            let _ = stop_rx.wait_for(Option::is_some).await;
+        };
+        let source = NatsSource::new(env.client.clone());
+        let ctx = Ctx {
+            pc_id: &env.pc_id,
+            keys: env.verifier.as_ref(),
+            store: &env.store,
+            installer: &env.installer,
+            host: &env.host,
+            stage_dir: &env.stage_dir,
+        };
+        let mut outcome = execute(&ctx, job, &source, cancel, Utc::now).await;
+        watcher.abort();
+        if outcome.code == "cancelled"
+            && let Some(why) = *stop_tx.borrow()
+        {
+            outcome = Outcome::code(why);
+        }
+        outcome
+    }
+
+    /// One live run against `source`, with the wall clock injected. The
+    /// ledger moves to `Launching` only once the package is fetched, right
+    /// before the installer is entered: a crash before that re-runs the
+    /// deployment from the recorded bytes, one after it never does.
+    pub(crate) async fn execute(
+        ctx: &Ctx<'_>,
+        job: &Job,
+        source: &impl PackageSource,
+        cancel: impl Future<Output = ()>,
+        now: impl Fn() -> chrono::DateTime<Utc>,
+    ) -> Outcome {
+        if let Err(e) = ctx.installer.check_roots() {
+            return Outcome::code(e.code());
+        }
+        let signed =
+            match SignedDeployment::open(ctx.keys, ctx.pc_id, &job.payload, &job.headers, now()) {
+                Ok(signed) => signed,
+                Err(e) => return Outcome::code(e.code()),
+            };
+        let launch = || {
+            job.ticket
+                .mark_launching()
+                .map_err(|_| "ledger_unavailable")
+        };
+        let result = acquire::run(
+            &signed,
+            source,
+            Local {
+                stage_dir: ctx.stage_dir,
+                store: ctx.store,
+                installer: ctx.installer,
+                host: ctx.host,
+                launch: &launch,
+            },
+            cancel,
+            now,
+        )
+        .await;
+        match result {
+            Ok(report) => {
+                let mut outcome = Outcome::with_status(
+                    if report.outcome == InstallOutcome::NoOp {
+                        Status::NoOp
+                    } else {
+                        Status::InstalledVerified
+                    },
+                    match report.outcome {
+                        InstallOutcome::Installed => "installed",
+                        InstallOutcome::Updated => "updated",
+                        InstallOutcome::Adopted => "adopted",
+                        InstallOutcome::NoOp => "no_op",
+                    },
+                );
+                outcome.version = Some(report.receipt.body.identity.version().as_str().to_owned());
+                outcome.binary_sha256 = Some(report.receipt.body.binary_sha256.into());
+                outcome.execution = match &report.execution {
+                    crate::native_install::model::ExecutionObservation::VersionObserved {
+                        line,
+                    } => Some(line.clone()),
+                    crate::native_install::model::ExecutionObservation::NotObserved => None,
+                };
+                outcome.recovered = report.recovered.is_some();
+                outcome
+            }
+            Err(code) => Outcome::code(code),
+        }
+    }
+
+    /// Settle a deployment that was `Launching` when the Agent stopped.
+    pub(crate) fn resolve(installer: &Installer, exec: &ExecContext, digest: &str) -> Outcome {
+        let Ok(digest) = ArtifactSha256::try_from(digest.to_owned()) else {
+            return Outcome::with_status(Status::RecoveryRequired, "journal_corrupt");
+        };
+        let mut outcome = match installer.resolve(exec, &digest) {
+            Ok(Resolved::Committed(receipt)) => {
+                let mut o = Outcome::with_status(Status::InstalledVerified, "installed");
+                o.version = Some(receipt.body.identity.version().as_str().to_owned());
+                o.binary_sha256 = Some(receipt.body.binary_sha256.into());
+                o
+            }
+            Ok(Resolved::RolledBack) => Outcome::with_status(Status::RolledBack, "rolled_back"),
+            Ok(Resolved::NotStarted) => Outcome::with_status(Status::Interrupted, "interrupted"),
+            // Whatever stopped the read-back, the outcome is not known.
+            Err(e) => Outcome::with_status(Status::RecoveryRequired, e.code()),
+        };
+        outcome.recovered = true;
+        outcome
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) use worker::{Ctx, execute, numeric_version, resolve};
+
+#[cfg(test)]
+mod tests;

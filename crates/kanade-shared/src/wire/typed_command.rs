@@ -9,14 +9,18 @@
 //! unsigned `Command`, and the legacy signed form, cannot carry it.
 //!
 //! Building one is a pure, side-effect-free conversion and **not an
-//! authorisation**: no delivery path publishes it and no agent runs it while
-//! the shared approval / capability gates and native handlers are missing.
+//! authorisation**. The Backend still publishes none. An Agent with the local
+//! `[typed_deploy]` opt-in accepts only a `deploy_cli` command that carries
+//! its own [`DeployEvidence`] (the approved plan, the job and the approval
+//! facts), recomputes the digests and checks them against
+//! `deploy_authorization`; every other Agent refuses it.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::RunAs;
 use crate::artifact::ArtifactSha256;
+use crate::deploy_evidence::DeployEvidence;
 use crate::manifest::Manifest;
 use crate::typed_operation::{
     DeployAuthorization, ExpectedArtifact, KIND_TYPED_OPERATION, ManifestExecute,
@@ -46,6 +50,11 @@ pub struct TypedCommand {
     pub run_as: RunAs,
     pub operation: TypedOperation,
     pub deploy_authorization: DeployAuthorization,
+    /// The approved plan, job and approval the authorization refers to. Absent
+    /// from commands built without it, which keeps their bytes unchanged; an
+    /// Agent refuses to run a command without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_evidence: Option<DeployEvidence>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +74,8 @@ struct TypedCommandFields {
     pub run_as: RunAs,
     pub operation: TypedOperation,
     pub deploy_authorization: DeployAuthorization,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_evidence: Option<DeployEvidence>,
 }
 impl<'de> Deserialize<'de> for TypedCommand {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
@@ -116,7 +127,20 @@ impl TypedCommand {
             return Err(bad(format!("timeout_secs must be 1..={max}")));
         }
         self.deploy_authorization.validate().map_err(bad)?;
-        self.operation.validate().map_err(bad)
+        self.operation.validate().map_err(bad)?;
+        if let Some(evidence) = &self.deploy_evidence {
+            evidence.verify_binding(self).map_err(bad)?;
+        }
+        Ok(())
+    }
+
+    /// Attach the approved plan, job and approval this command was converted
+    /// under. Refuses evidence that does not bind every copied field, so an
+    /// inconsistent command is never signed.
+    pub fn with_evidence(mut self, evidence: DeployEvidence) -> Result<Self, TypedCommandError> {
+        self.deploy_evidence = Some(evidence);
+        self.validate()?;
+        Ok(self)
     }
 
     /// Validated, side-effect-free Manifest → Command conversion for one
@@ -156,6 +180,7 @@ impl TypedCommand {
                 plan_digest: auth.plan_digest,
                 manifest_digest: req.job_manifest_digest,
             },
+            deploy_evidence: None,
         };
         cmd.validate()?;
         Ok(cmd)
