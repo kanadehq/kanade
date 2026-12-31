@@ -238,8 +238,16 @@ enabled = true
   executable を照合して結果を出す（committed で一致すれば `installed_verified`、
   復元済みなら `rolled_back`、この実行の journal がなければ `interrupted`、
   それ以外は `recovery_required`）。ledger だけを根拠に成功を出さない。
-- 既存の kill（`kill.<exec_id>`）と `script_status` の失効は、installer に入る前の
-  取得中と開始時に効く。
+- 既存の kill（`kill.<exec_id>`）は受付（ack の前）の時点で購読してラッチするので、
+  前のデプロイの後ろで待っている間に送られた kill も取りこぼさない。kill と
+  `script_status` の失効は、開始時、取得中、installer の handoff の各時点で効く。
+  installer の journal に入った後の transaction は、完了するか rollback する。
+- 署名された job の `timeout` は、取得と handoff の検査全体を上限づける
+  （取得そのものの上限 300 秒より短い場合はそちらが優先）。超過は `timeout` /
+  `package_timeout`。
+- 再起動時は、ledger の書込みに失敗して outbox へ直接入った終端結果
+  （取消など）を先に採用し、そのデプロイを再実行しない。中断したインストールは、
+  未開始のものを実行して journal が上書きされる前に、必ず先に読み戻す。
 
 **既定で無効なもの、制約**
 

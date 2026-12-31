@@ -879,7 +879,10 @@ impl Ledger {
         }
         pending.sort_by_key(|(at, _)| *at);
         out.pending = pending.into_iter().map(|(_, p)| p).collect();
-        out.typed.sort_by_key(|t| t.ticket.admitted_at);
+        // Every interrupted installation is settled from the installer
+        // journal before any pending one may run and overwrite that journal.
+        out.typed
+            .sort_by_key(|t| (!t.launched, t.ticket.admitted_at));
         self.gc(self.now());
         out
     }
@@ -903,6 +906,33 @@ impl Ledger {
         let Some(typed) = rec.typed.clone() else {
             return;
         };
+        if !matches!(rec.state, State::Finished { .. }) {
+            // An outcome queued directly while the ledger write failed (a
+            // cancellation, say) is the outcome: adopt it, never run again.
+            match self.queued_outcome(&rec) {
+                Ok(Some(result)) => {
+                    let mut rec = rec;
+                    let finished_at = result.finished_at;
+                    rec.state = State::Finished {
+                        result: Box::new(result),
+                        outbox_enqueued: true,
+                        finished_at,
+                    };
+                    match self.write(stats, path, &rec) {
+                        Ok(()) => out.requeued += 1,
+                        Err(e) => {
+                            warn!(error = %e, "admission ledger: could not adopt a queued typed outcome; held until the next start")
+                        }
+                    }
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(request_id = %rec.request_id, error = %e, "admission ledger: an outbox result exists but cannot be read; holding the typed record until the next start");
+                    return;
+                }
+            }
+        }
         let launched = match &rec.state {
             State::Finished {
                 outbox_enqueued: false,

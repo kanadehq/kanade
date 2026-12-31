@@ -134,6 +134,9 @@ pub(crate) fn settings(cfg: &AgentConfig) -> Option<Settings> {
 /// The process-wide intake handle, present only when the opt-in is active.
 pub(crate) struct Gate {
     tx: tokio::sync::mpsc::UnboundedSender<Job>,
+    /// For arming the existing kill listener at admission (`None` in tests:
+    /// local kill only).
+    client: Option<async_nats::Client>,
 }
 
 static GATE: OnceLock<Gate> = OnceLock::new();
@@ -147,7 +150,13 @@ impl Gate {
     #[cfg(test)]
     pub(crate) fn for_test() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Job>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (Self { tx }, rx)
+        (Self { tx, client: None }, rx)
+    }
+
+    /// Arm the existing kill listener for an admitted deployment now, so a
+    /// kill sent while it waits behind another one is latched, not missed.
+    pub(crate) async fn arm(&self, exec_id: &str) -> crate::kill::KillSwitch {
+        crate::kill::KillSwitch::arm(self.client.as_ref(), Some(exec_id)).await
     }
 
     pub(crate) fn submit(&self, job: Job) {
@@ -169,6 +178,9 @@ pub(crate) struct Job {
     pub plan_digest: String,
     /// Recovered in `Launching`: settle from the installer journal only.
     pub launched: bool,
+    /// The kill listener armed when the job was queued; armed at run time
+    /// when absent.
+    pub kill: Option<crate::kill::KillSwitch>,
 }
 
 impl From<RecoveredTyped> for Job {
@@ -181,6 +193,7 @@ impl From<RecoveredTyped> for Job {
             exec_id: r.exec_id,
             plan_digest: r.plan_digest,
             launched: r.launched,
+            kill: None,
         }
     }
 }
@@ -457,16 +470,32 @@ mod worker {
             stage_dir,
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
-        for r in recovered {
-            let _ = tx.send(Job::from(r));
-        }
-        if GATE.set(Gate { tx }).is_err() {
+        let installed = Gate {
+            tx,
+            client: Some(env.client.clone()),
+        };
+        if GATE.set(installed).is_err() {
             warn!("typed deployment gate already installed");
             return;
         }
         info!("typed deployment enabled (admin CLI, disposable root)");
         tokio::spawn(async move {
-            // One deployment at a time: the installer journal is single.
+            // Recovered work first (settled `Launching` before any `Pending`,
+            // as the ledger orders it), each with its kill listener armed
+            // before the first one runs. One deployment at a time: the
+            // installer journal is single.
+            let gate = gate().expect("installed above");
+            let mut queued = Vec::with_capacity(recovered.len());
+            for r in recovered {
+                let mut job = Job::from(r);
+                if !job.launched {
+                    job.kill = Some(gate.arm(&job.exec_id).await);
+                }
+                queued.push(job);
+            }
+            for job in queued {
+                run_one(&env, job).await;
+            }
             while let Some(job) = rx.recv().await {
                 run_one(&env, job).await;
             }
@@ -512,7 +541,7 @@ mod worker {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
     }
 
-    async fn run_one(env: &Arc<Env>, job: Job) {
+    async fn run_one(env: &Arc<Env>, mut job: Job) {
         let started = Utc::now();
         let outcome = if job.launched {
             let env = env.clone();
@@ -521,7 +550,11 @@ mod worker {
                 .await
                 .unwrap_or_else(|_| Outcome::with_status(Status::RecoveryRequired, "interrupted"))
         } else {
-            run_live(env, &job).await
+            let kill = match job.kill.take() {
+                Some(kill) => kill,
+                None => crate::kill::KillSwitch::arm(Some(&env.client), Some(&job.exec_id)).await,
+            };
+            run_live(env, &job, kill).await
         };
         finish(&job, &outcome, started).await;
     }
@@ -543,7 +576,11 @@ mod worker {
         }
     }
 
-    async fn run_live(env: &Arc<Env>, job: &Job) -> Outcome {
+    async fn run_live(env: &Arc<Env>, job: &Job, kill: crate::kill::KillSwitch) -> Outcome {
+        // A kill latched while the job waited in the queue ends it here.
+        if kill.is_killed() {
+            return Outcome::code("cancelled");
+        }
         let status = async_nats::jetstream::new(env.client.clone())
             .get_key_value(kanade_shared::kv::BUCKET_SCRIPT_STATUS)
             .await
@@ -551,7 +588,6 @@ mod worker {
         // Kill and revocation both end the run before the installer is
         // entered; once inside, the installer's own handoff checks apply.
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(None::<&'static str>);
-        let kill = crate::kill::KillSwitch::arm(Some(&env.client), Some(&job.exec_id)).await;
         let watcher = {
             let stop_tx = stop_tx.clone();
             let job_id = job.job_id.clone();

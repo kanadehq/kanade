@@ -77,7 +77,8 @@ pub(crate) async fn run(
         let start_window = (bound.start_deadline() - checked_at)
             .to_std()
             .map_err(|_| InstallError::StartDeadline.code())?;
-        let end = started + source::TOTAL;
+        // The signed job timeout bounds the run, within the transport's own cap.
+        let end = started + source::TOTAL.min(bound.timeout());
         let mut cancel = std::pin::pin!(cancel);
         let (manifest, archive) = tokio::select! {
             biased;

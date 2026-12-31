@@ -82,9 +82,17 @@ pub(crate) struct BoundCli {
     start_deadline: DateTime<Utc>,
     plan_expires_at: i64,
     checked_at: DateTime<Utc>,
+    timeout: Duration,
 }
 
 impl BoundCli {
+    /// The signed job timeout. It bounds acquisition and every handoff check
+    /// up to the installer's journal; a transaction already under way is
+    /// completed or rolled back by the installer, never abandoned.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub(crate) fn operation(&self) -> &TypedOperation {
         &self.operation
     }
@@ -228,6 +236,7 @@ impl<'a> SignedDeployment<'a> {
             start_deadline,
             plan_expires_at,
             checked_at: now,
+            timeout: Duration::from_secs(command.timeout_secs),
         })
     }
 }
@@ -321,9 +330,33 @@ pub(crate) mod test_support {
         plan_id: &str,
         targets: &[&str],
     ) -> Command {
+        timed_command(
+            operation,
+            now,
+            plan_expires_at,
+            request_id,
+            exec_id,
+            plan_id,
+            targets,
+            "5m",
+        )
+    }
+
+    /// [`command`] with the job's signed `timeout`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn timed_command(
+        operation: TypedOperation,
+        now: DateTime<Utc>,
+        plan_expires_at: i64,
+        request_id: &str,
+        exec_id: &str,
+        plan_id: &str,
+        targets: &[&str],
+        timeout: &str,
+    ) -> Command {
         let mut manifest: Manifest = serde_json::from_value(serde_json::json!({
             "id": "job-1", "version": "1.0.0", "require_approval": true,
-            "execute": {"kind":"typed_operation", "payload_version":1, "timeout":"1m",
+            "execute": {"kind":"typed_operation", "payload_version":1, "timeout": timeout,
                         "run_as":"system", "operation": operation},
             "deploy_authorization": {"plan_id": plan_id, "plan_digest": ArtifactSha256::of(b"")}
         }))

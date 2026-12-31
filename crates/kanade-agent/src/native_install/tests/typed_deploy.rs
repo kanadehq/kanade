@@ -86,6 +86,7 @@ impl Run {
             exec_id: "exec-1".into(),
             plan_digest,
             launched: false,
+            kill: None,
         }
     }
 
@@ -236,6 +237,63 @@ async fn cancellation_during_the_download_leaves_a_rerunnable_record() {
         (Status::Cancelled, "cancelled")
     );
     assert!(!r.restart()[0].launched);
+    assert!(r.fx.exe().is_none());
+}
+
+#[tokio::test]
+async fn the_signed_job_timeout_bounds_the_acquisition() {
+    use crate::native_install::acquire::binding::test_support::timed_command;
+    let r = setup();
+    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let c = timed_command(
+        pkg.op.clone(),
+        now(),
+        now().timestamp() + 240,
+        "req-1",
+        "exec-1",
+        "plan-1",
+        &[PC],
+        "1s",
+    );
+    let plan_digest = String::from(c.command.deploy_authorization.plan_digest);
+    let (payload, headers) = sign(&r.signer, PC, c, now());
+    let AdmitOutcome::Admitted(ticket) = r
+        .ledger
+        .admit_typed(NewTypedAdmission {
+            request_id: "req-1".into(),
+            job_id: "job-1".into(),
+            exec_id: "exec-1".into(),
+            plan_id: "plan-1".into(),
+            plan_digest: plan_digest.clone(),
+            envelope_deadline: None,
+            subject: "commands.pc.PC1".into(),
+            payload: payload.clone(),
+            headers: headers.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("not admitted")
+    };
+    let job = Job {
+        ticket,
+        payload,
+        headers,
+        job_id: "job-1".into(),
+        exec_id: "exec-1".into(),
+        plan_digest,
+        launched: false,
+        kill: None,
+    };
+    let mut slow = Publication::new(&pkg);
+    slow.stall = true;
+    let started = std::time::Instant::now();
+    let outcome = r.execute(&job, &r.installer(), &slow, pending(), now).await;
+    assert_eq!(
+        (outcome.status, outcome.code),
+        (Status::Timeout, "package_timeout")
+    );
+    // Long before the transport's own 300 s budget.
+    assert!(started.elapsed() < Duration::from_secs(30));
     assert!(r.fx.exe().is_none());
 }
 

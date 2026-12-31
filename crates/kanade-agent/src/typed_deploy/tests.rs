@@ -318,6 +318,12 @@ mod accepted {
         );
         let job = w.rx.try_recv().unwrap();
         assert!(!job.launched);
+        // The kill listener is armed at admission: a kill sent while the job
+        // waits behind another deployment is latched for the worker.
+        let kill = job.kill.as_ref().expect("armed at admission");
+        assert!(!kill.is_killed());
+        assert!(crate::kill::trigger_local("exec-1"));
+        assert!(kill.is_killed());
         assert_eq!(
             (job.job_id.as_str(), job.exec_id.as_str()),
             ("job-1", "exec-1")
@@ -427,12 +433,13 @@ fn recovery_never_turns_a_typed_record_into_outcome_unknown() {
     let recovery = fx.open().recover();
     assert_eq!(recovery.unknown_reported, 0);
     assert!(recovery.pending.is_empty());
-    let mut typed: Vec<_> = recovery
+    // In run order: the older pending record comes after the interrupted
+    // installation, whose journal must be read before anything overwrites it.
+    let typed: Vec<_> = recovery
         .typed
         .iter()
         .map(|t| (t.ticket.request_id().to_owned(), t.launched))
         .collect();
-    typed.sort();
     assert_eq!(
         typed,
         [("req-l".to_owned(), true), ("req-p".to_owned(), false)]
@@ -441,6 +448,42 @@ fn recovery_never_turns_a_typed_record_into_outcome_unknown() {
     let queued = fx.outbox_files();
     assert_eq!(queued.len(), 2);
     assert!(queued.iter().all(|r| r.exit_code == EXIT_TYPED_ACCEPTED));
+}
+
+#[test]
+fn an_outcome_queued_while_the_ledger_was_unwritable_is_never_run_again() {
+    let fx = Fixture::new();
+    let ledger = fx.open();
+    let ticket = admit(&ledger, "req-1", "plan-1");
+    let job = Job {
+        ticket: ticket.clone(),
+        payload: vec![],
+        headers: SigHeaders::default(),
+        job_id: "job-1".into(),
+        exec_id: "exec-1".into(),
+        plan_digest: "0".repeat(64),
+        launched: false,
+        kill: None,
+    };
+    // Cancelled while still `Pending`; the ledger write fails, so the
+    // outcome goes straight to the outbox.
+    ledger.set_fault(true);
+    let now = Utc::now();
+    assert!(
+        ticket
+            .finish(render(&job, &Outcome::code("cancelled"), now, now))
+            .is_err()
+    );
+    drop((job, ticket, ledger));
+    let recovery = fx.open().recover();
+    assert!(recovery.typed.is_empty(), "a reported cancellation re-ran");
+    assert_eq!(recovery.requeued, 1);
+    assert!(
+        fx.outbox_files()
+            .iter()
+            .any(|r| stdout(r)["status"] == "cancelled")
+    );
+    assert!(fx.open().recover().typed.is_empty());
 }
 
 #[test]
@@ -498,6 +541,7 @@ fn accepted_and_terminal_reports_survive_an_unwritable_outbox() {
         exec_id: "exec-1".into(),
         plan_digest: "0".repeat(64),
         launched: false,
+        kill: None,
     };
     let now = Utc::now();
     let outcome = Outcome::code("trust_revoked");
@@ -568,6 +612,7 @@ fn only_a_verified_installation_reports_success() {
         exec_id: "exec-1".into(),
         plan_digest: "0".repeat(64),
         launched: false,
+        kill: None,
     };
     let now = Utc::now();
     for (code, status) in [
