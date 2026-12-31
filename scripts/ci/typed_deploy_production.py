@@ -91,15 +91,19 @@ OWNED_PATHS = {
     ),
 }
 # Paths whose pre-existence means this is not a disposable host.
+# The runtime directory is among them: the recovery test empties it as a
+# reboot would, which is only safe for a directory the run made itself.
 MUST_BE_ABSENT = {
     "linux": (
         "/usr/local/bin/kanade",
         "/var/lib/kanade-agent",
+        "/run/kanade",
         "/etc/kanade/command-keys.json",
     ),
     "darwin": (
         "/usr/local/bin/kanade",
         "/Library/Application Support/Kanade",
+        "/var/run/kanade",
         "/etc/kanade/command-keys.json",
     ),
 }

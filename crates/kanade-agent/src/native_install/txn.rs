@@ -1497,10 +1497,10 @@ impl Installer {
             .fsync()
             .and_then(|_| ctx.deploy.fsync())
             .map_err(|e| RollbackStop::Failed(format!("cannot flush the restore: {e}")))?;
-        // Prove the restored state before declaring it.
+        // Prove the restored state, mode included, before declaring it.
         match (&j.prev, self.read_exe_loose(ctx)) {
             (None, Ok(None)) => Ok(()),
-            (Some(p), Ok(Some((_, sha)))) if sha == p.binary_sha256 => Ok(()),
+            (Some(p), Ok(Some((st, sha)))) if sha == p.binary_sha256 && st.mode == p.mode => Ok(()),
             _ => Err(RollbackStop::Failed(
                 "restored state failed verification".into(),
             )),
@@ -1575,8 +1575,10 @@ impl Installer {
     /// Make the journalled original inode the file to restore, if it is still
     /// in staging: already under `RESTORE` (an earlier attempt moved it), or
     /// still where the exchange displaced it. Only that exact file qualifies
-    /// (same device and inode as journalled, its digest, a single link);
-    /// anything else leaves the backup copy to do the job.
+    /// (same device and inode as journalled, its digest, a single link, and
+    /// the journalled mode and the installer principal as owner, which the
+    /// backup copy would be given); anything else leaves the backup copy to
+    /// do the job.
     fn stage_displaced_original(&self, ctx: &Ctx, p: &PrevState) -> Result<bool, RollbackStop> {
         let Some(id) = p.file_id else {
             return Ok(false);
@@ -1585,7 +1587,12 @@ impl Installer {
             ctx.staging
                 .read_file(name, MAX_STREAM_BYTES)
                 .is_ok_and(|(bytes, st)| {
-                    [st.dev, st.ino] == id && st.nlink == 1 && digest(&bytes) == p.binary_sha256
+                    [st.dev, st.ino] == id
+                        && st.nlink == 1
+                        && st.mode == p.mode
+                        && st.uid == ctx.owner.uid
+                        && st.gid == ctx.owner.gid
+                        && digest(&bytes) == p.binary_sha256
                 })
         };
         if original(RESTORE) {

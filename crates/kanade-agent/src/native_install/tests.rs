@@ -1482,6 +1482,46 @@ fn disk_full_rollback_puts_the_displaced_original_back_without_writing_a_copy() 
     assert!(fx.staging_entries().is_empty());
 }
 
+#[test]
+fn a_displaced_original_whose_mode_changed_is_restored_from_the_backup() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let v1 = Pkg::new(&fx, "1.0.0");
+    fx.ok(&v1);
+    let receipt = fx.receipt_raw().unwrap();
+    let displaced = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
+    let err = fx
+        .run(
+            &fx.installer_with(move |q| {
+                if q == Point::ReceiptWrite {
+                    std::fs::set_permissions(&displaced, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                    Fault::Errno(ENOSPC)
+                } else {
+                    Fault::Pass
+                }
+            }),
+            &Pkg::new(&fx, "1.1.0"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, InstallError::RolledBack { .. }), "{err:?}");
+    assert_eq!(fx.exe().unwrap(), v1.binary);
+    assert_eq!(
+        std::fs::metadata(fx.exe_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o755
+    );
+    assert_eq!(fx.receipt_raw().unwrap(), receipt);
+    // Nothing drifted: the next update goes through.
+    assert_eq!(
+        fx.ok(&Pkg::new(&fx, "1.1.0")).outcome,
+        InstallOutcome::Updated
+    );
+}
+
 // ======================= verification failure, rollback, rollback failure ============
 
 #[test]

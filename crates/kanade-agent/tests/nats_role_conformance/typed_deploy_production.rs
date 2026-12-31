@@ -99,13 +99,15 @@ impl Host {
         );
         // SAFETY: geteuid has no preconditions and cannot fail.
         assert_eq!(unsafe { libc::geteuid() }, 0, "the Agent must run as root");
-        for path in [INSTALL, STAGING, STATE, RECEIPT] {
+        // The runtime directory too: the recovery test empties it as a reboot
+        // would, which is only safe for a directory this run made.
+        for path in [INSTALL, STAGING, STATE, RECEIPT, RUNTIME] {
             assert!(
                 std::fs::symlink_metadata(path).is_err(),
                 "{path} exists: not a clean disposable host"
             );
         }
-        let mut created = Vec::new();
+        let mut created = vec![PathBuf::from(RUNTIME)];
         // The data directory the real service unit and setup script make.
         #[cfg(target_os = "linux")]
         if !Path::new("/var/lib/kanade-agent").exists() {
