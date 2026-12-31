@@ -2,7 +2,15 @@ use super::*;
 
 pub(super) const PRIMARY: &str = "kanade-agent/trust-host";
 pub(super) const AUXILIARY: &str = "kanade-agent";
-const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+const SUPPORTED: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows"
+));
+
+#[cfg(windows)]
+#[path = "publisher_trust_windows.rs"]
+mod windows;
 
 pub(super) fn start_agent(url: &str, dir: &Path, store: &Path, enabled: bool) -> Proc {
     start_named_agent("trust-host", url, dir, store, enabled)

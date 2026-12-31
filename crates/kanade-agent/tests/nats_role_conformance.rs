@@ -14,8 +14,11 @@
 //!
 //! ```text
 //! cargo build -p kanade-backend -p kanade-agent -p kanade
-//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3::
+//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3:: --skip publisher_trust_agent::windows::
 //! ```
+//!
+//! `publisher_trust_agent::windows::` needs an elevated Windows shell, local
+//! NTFS and the `kanade` CLI; `magi-e2e.py --windows-publisher-trust` runs it.
 //!
 //! Locally it skips cleanly when `nats-server` or a binary is absent. Under CI
 //! (`CI` set) a missing prerequisite is a failure, not a skip, and the broker

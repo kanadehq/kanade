@@ -537,6 +537,160 @@ fn process_termination_before_and_after_rename_leaves_complete_records() {
 }
 
 #[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn confirmed_unchanged_records_are_not_flushed_again() {
+    let f = Fixture::new();
+    let s = store(&f.0, BASE);
+    let next = signed(2, false);
+    let sync = |s: &PublisherTrustStore, state: &[u8], outcome| {
+        assert_eq!(s.apply_synchronized(state).unwrap().outcome, outcome);
+    };
+    sync(&s, &next, ApplyOutcome::Advanced);
+    assert_eq!(s.delivery_volume_flushes(), 1);
+    for _ in 0..3 {
+        sync(&s, &next, ApplyOutcome::Unchanged);
+    }
+    assert_eq!(s.delivery_volume_flushes(), 1);
+    // A new instance, as after a restart, confirms the visible record once.
+    let restarted = store(&f.0, BASE);
+    for _ in 0..3 {
+        sync(&restarted, &next, ApplyOutcome::Unchanged);
+    }
+    assert_eq!(restarted.delivery_volume_flushes(), 1);
+    // A replacement refused before rename leaves the same file installed and
+    // keeps its confirmation.
+    let blocked = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(f.0.join(STATE_FILE))
+        .unwrap();
+    let err = s.apply_synchronized(&signed(3, false)).unwrap_err();
+    assert!(err.to_string().contains("previous value retained"), "{err}");
+    drop(blocked);
+    sync(&s, &next, ApplyOutcome::Unchanged);
+    assert_eq!(s.delivery_volume_flushes(), 1);
+    // Another writer's replacement is a different file and is confirmed again.
+    let third = signed(3, false);
+    assert_eq!(
+        store(&f.0, BASE).apply(&third).unwrap(),
+        ApplyOutcome::Advanced
+    );
+    for _ in 0..2 {
+        sync(&s, &third, ApplyOutcome::Unchanged);
+    }
+    assert_eq!(s.delivery_volume_flushes(), 2);
+    f.read(3, BASE);
+}
+
+#[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn stopped_writer_abandons_the_lock_wait_and_does_not_start_a_commit() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    // Clock reads: 0 at open, 1 under the writer lock, 2 just before rename
+    // (after staging). Raises the stop flag on the chosen read.
+    struct StopClock(Arc<AtomicBool>, AtomicU8, u8);
+    impl WallClock for StopClock {
+        fn unix_now(&self) -> u64 {
+            if self.1.fetch_add(1, Ordering::SeqCst) == self.2 {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            BASE
+        }
+        fn monotonic(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    let f = Fixture::new();
+    let old = f.read(1, BASE);
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop = flag.clone();
+    let s = PublisherTrustStore::open_windows_delivery_with_stop(
+        f.0.clone(),
+        Arc::new(Clock(BASE)),
+        Arc::new(move || stop.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    let held = Store::new(Some(f.0.clone())).unwrap().lock(false).unwrap();
+    let (send, receive) = mpsc::channel();
+    let writer = std::thread::spawn(move || send.send(s.apply_synchronized(&signed(2, false))));
+    assert!(matches!(
+        receive.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    flag.store(true, Ordering::SeqCst);
+    let result = receive.recv_timeout(WAIT).unwrap();
+    assert!(matches!(result, Err(TrustError::Storage(_))), "{result:?}");
+    writer.join().unwrap().unwrap();
+    drop(held);
+    assert_eq!(f.read(1, BASE), old);
+
+    // Stop under the lock (no staging), after staging (before rename), and
+    // before an unconfirmed unchanged record would be volume-flushed.
+    for (state, trigger) in [
+        (signed(2, false), 1),
+        (signed(2, false), 2),
+        (signed(1, false), 1),
+    ] {
+        let flag = Arc::new(AtomicBool::new(false));
+        let stop = flag.clone();
+        let s = PublisherTrustStore::open_windows_delivery_with_stop(
+            f.0.clone(),
+            Arc::new(StopClock(flag, AtomicU8::new(0), trigger)),
+            Arc::new(move || stop.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        let result = s.apply_synchronized(&state);
+        assert!(
+            matches!(result, Err(TrustError::Storage(_))),
+            "{trigger}: {result:?}"
+        );
+        assert_eq!(s.delivery_volume_flushes(), 0);
+        assert_eq!(f.read(1, BASE), old);
+        let mut names: Vec<_> = std::fs::read_dir(&f.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, [ROOT_FILE, STATE_FILE, LOCK_FILE]);
+    }
+}
+
+#[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn synchronization_refuses_a_missing_or_unsafe_lock_without_repair() {
+    let f = Fixture::new();
+    let s = store(&f.0, BASE);
+    s.synchronization_ready().unwrap();
+    let lock = f.0.join(LOCK_FILE);
+    let saved = f.0.join("saved-lock");
+    std::fs::rename(&lock, &saved).unwrap();
+    assert!(matches!(
+        s.synchronization_ready(),
+        Err(TrustError::Broken(_))
+    ));
+    assert!(!lock.exists(), "the probe recreated write.lock");
+    std::fs::rename(&saved, &lock).unwrap();
+    s.synchronization_ready().unwrap();
+    let icacls = |args: &[&str]| {
+        let o = Command::new("icacls.exe")
+            .arg(&lock)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    };
+    icacls(&["/grant", "*S-1-5-32-545:(R)"]);
+    assert!(matches!(
+        s.synchronization_ready(),
+        Err(TrustError::Broken(_))
+    ));
+    icacls(&["/remove:g", "*S-1-5-32-545"]);
+    s.synchronization_ready().unwrap();
+}
+
+#[test]
 fn artifact_setting_empty_invalid_and_overlap() {
     let dir = Store::new(None)
         .unwrap()

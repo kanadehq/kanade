@@ -9,8 +9,11 @@ use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{
@@ -45,8 +48,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_STANDARD_INFO, FILE_TRAVERSE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA,
     FileAttributeTagInfo, FileDispositionInfo, FileIdInfo, FileStandardInfo, FlushFileBuffers,
     GetDriveTypeW, GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW,
-    GetVolumeInformationByHandleW, LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, OPEN_EXISTING,
-    READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_GUID,
+    GetVolumeInformationByHandleW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_GUID,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED};
@@ -68,11 +71,25 @@ const TRUSTED_INSTALLER: PCWSTR =
     w!("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
 const LOCK_FILE: &str = "write.lock";
 
+pub(super) type Stop = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// A state record this store instance flushed: its volume, NTFS file ID and
+/// the digest of the verified record. Process memory only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Confirmed {
+    volume: u64,
+    file: [u8; 16],
+    record: [u8; 32],
+}
+
 pub(super) struct Store {
     path: PathBuf,
     program_data: PathBuf,
     create_kanade: bool,
     directory: Mutex<Option<Arc<Directory>>>,
+    confirmed: Mutex<Option<Confirmed>>,
+    flushes: AtomicU64,
+    stop: Option<Stop>,
 }
 
 impl Store {
@@ -92,7 +109,39 @@ impl Store {
             program_data,
             create_kanade,
             directory: Mutex::new(None),
+            confirmed: Mutex::new(None),
+            flushes: AtomicU64::new(0),
+            stop: None,
         })
+    }
+
+    /// Successful volume flushes performed by this store instance.
+    pub(super) fn volume_flushes(&self) -> u64 {
+        self.flushes.load(Ordering::Relaxed)
+    }
+
+    fn flush_volume(&self, volume: &File) -> io::Result<()> {
+        flush_volume(volume)?;
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// A long-lived caller abandons a writer-lock wait, and a commit that has
+    /// not reached rename, once `stop` returns true.
+    pub(super) fn with_stop(mut self, stop: Stop) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    fn check_stop(&self) -> Result<(), TrustError> {
+        if self.stop.as_ref().is_some_and(|stop| stop()) {
+            return Err(storage("delivery commit", "stopped before rename"));
+        }
+        Ok(())
+    }
+
+    fn confirm(&self, confirmed: Option<Confirmed>) {
+        *self.confirmed.lock().unwrap_or_else(|p| p.into_inner()) = confirmed;
     }
 
     fn exclusions(&self) -> Result<impl Fn(&Path) -> Result<(), TrustError>, TrustError> {
@@ -197,7 +246,10 @@ impl Store {
             file = Some(opened);
         }
         let file = file.ok_or_else(|| broken("missing write.lock"))?;
-        lock_writer(&file)?;
+        match &self.stop {
+            None => lock_writer(&file)?,
+            Some(stop) => lock_writer_until(&file, stop.as_ref())?,
+        }
         // An excluded namespace can change while the writer waits.
         #[cfg(test)]
         checkpoint(4)?;
@@ -206,10 +258,40 @@ impl Store {
         Ok(file)
     }
 
+    /// The provisioned writer lock exists and is safe. Nothing is created or
+    /// repaired, and the lock is not taken.
+    pub(super) fn check_lock(&self) -> Result<(), TrustError> {
+        let dir = self.directory(false)?.ok_or(TrustError::NoRoot)?;
+        retry_open(Instant::now() + WAIT, || {
+            dir.open_file(LOCK_FILE, CHECK, ALL_SHARE)
+        })?
+        .map(drop)
+        .ok_or_else(|| broken("provisioned store is missing write.lock"))
+    }
+
     pub(super) fn flush(&self) -> Result<(), TrustError> {
         let dir = self.directory(false)?.ok_or(TrustError::NoRoot)?;
-        flush_volume(&dir.volume.open_for_flush()?)
+        self.flush_volume(&dir.volume.open_for_flush()?)
             .map_err(|e| storage("sync visible delivery record", e))
+    }
+
+    /// Confirm the durability of the visible state record held open under the
+    /// writer lock. The volume is flushed unless this store already flushed
+    /// the same NTFS file with the same verified record. An administrator who
+    /// rewrites a record in place, keeping its file ID, is outside this check.
+    pub(super) fn flush_state(&self, file: &File, record: &[u8]) -> Result<(), TrustError> {
+        let dir = self.directory(false)?.ok_or(TrustError::NoRoot)?;
+        let observed = confirmed(file, record).map_err(|e| storage("identify state record", e))?;
+        if *self.confirmed.lock().unwrap_or_else(|p| p.into_inner()) == Some(observed) {
+            return Ok(());
+        }
+        self.confirm(None);
+        // Confirming an unflushed record is new work, not a finishing rename.
+        self.check_stop()?;
+        self.flush_volume(&dir.volume.open_for_flush()?)
+            .map_err(|e| storage("sync visible delivery record", e))?;
+        self.confirm(Some(observed));
+        Ok(())
     }
 
     pub(super) fn persist(
@@ -219,6 +301,10 @@ impl Store {
         replace: bool,
         mut before_rename: impl FnMut() -> Result<(), TrustError>,
     ) -> Result<(), TrustError> {
+        let state = name == STATE_FILE;
+        // Restored when a failed attempt verifiably left the same file installed.
+        let kept = *self.confirmed.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_stop()?;
         let dir = self.directory(false)?.ok_or(TrustError::NoRoot)?;
         // Acquire this before staging. A denied volume open must not publish.
         let volume = dir.volume.open_for_flush()?;
@@ -256,9 +342,14 @@ impl Store {
                 Ok(None)
             };
             before_rename()?;
+            self.check_stop()?;
             // Do not unlink the staged handle if the rename outcome is unknown:
             // the handle could already identify the installed record.
             staged.remove = false;
+            if state {
+                // Until the replacement is flushed, the visible record is unconfirmed.
+                self.confirm(None);
+            }
             match destination.and_then(|_guard| rename(&staged.file, &dir.file, name, replace)) {
                 Ok(()) => break,
                 Err(e) => {
@@ -271,6 +362,9 @@ impl Store {
                                 .is_err_and(|e| is_error(&e, ERROR_SHARING_VIOLATION.0)));
                     if !matches!(dir.record_id(name), Ok(current) if current == old) {
                         return Err(storage("delivery replacement outcome uncertain", e));
+                    }
+                    if state {
+                        self.confirm(kept);
                     }
                     staged.remove = true;
                     if !sharing || !wait(end) {
@@ -286,13 +380,44 @@ impl Store {
         }
         #[cfg(test)]
         checkpoint(2)?;
-        flush_volume(&volume).map_err(|e| {
+        self.flush_volume(&volume).map_err(|e| {
             storage(
                 "delivery replacement outcome uncertain (volume flush failed)",
                 e,
             )
-        })
+        })?;
+        if state {
+            // The staged handle now names the installed record.
+            if let Ok(installed) = confirmed(&staged.file, bytes) {
+                self.confirm(Some(installed));
+            }
+        }
+        Ok(())
     }
+}
+
+fn file_id(file: &File) -> io::Result<FILE_ID_INFO> {
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: live file on the pinned volume, correct output buffer.
+    unsafe {
+        GetFileInformationByHandleEx(
+            raw(file),
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .map_err(win_io)?;
+    Ok(id)
+}
+
+fn confirmed(file: &File, record: &[u8]) -> io::Result<Confirmed> {
+    let id = file_id(file)?;
+    Ok(Confirmed {
+        volume: id.VolumeSerialNumber,
+        file: id.FileId.Identifier,
+        record: Sha256::digest(record).into(),
+    })
 }
 
 #[cfg(test)]
@@ -350,6 +475,39 @@ fn lock_writer(file: &File) -> Result<(), TrustError> {
         )
     }
     .map_err(|e| storage("acquire delivery write.lock", win_io(e)))
+}
+
+/// [`lock_writer`] for a caller that must be able to stop while another
+/// writer holds the lock.
+fn lock_writer_until(
+    file: &File,
+    stop: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<(), TrustError> {
+    loop {
+        if stop() {
+            return Err(storage("acquire delivery write.lock", "stopped"));
+        }
+        // SAFETY: as in lock_writer; this call returns without waiting.
+        match unsafe {
+            LockFileEx(
+                raw(file),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                None,
+                1,
+                0,
+                &mut OVERLAPPED::default(),
+            )
+        } {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let e = win_io(e);
+                if !is_error(&e, ERROR_LOCK_VIOLATION.0) {
+                    return Err(storage("acquire delivery write.lock", e));
+                }
+            }
+        }
+        std::thread::sleep(INTERVAL);
+    }
 }
 
 fn retry_open<T>(end: Instant, mut open: impl FnMut() -> io::Result<T>) -> Result<T, TrustError> {
@@ -798,20 +956,7 @@ impl Directory {
 
     fn record_id(&self, name: &str) -> io::Result<Option<[u8; 16]>> {
         self.open_file(name, CHECK, ALL_SHARE)?
-            .map(|file| {
-                let mut id = FILE_ID_INFO::default();
-                // SAFETY: live file on the pinned volume, correct output buffer.
-                unsafe {
-                    GetFileInformationByHandleEx(
-                        raw(&file),
-                        FileIdInfo,
-                        (&raw mut id).cast(),
-                        size_of::<FILE_ID_INFO>() as u32,
-                    )
-                }
-                .map_err(win_io)?;
-                Ok(id.FileId.Identifier)
-            })
+            .map(|file| Ok(file_id(&file)?.FileId.Identifier))
             .transpose()
     }
 }

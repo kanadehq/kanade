@@ -148,7 +148,8 @@ Windows の管理 CLI は ProgramData の既知フォルダー配下の
 `Kanade\publisher-trust-delivery` に同じ形式を保存する。指定先の保護、
 プロセス間排他、昇格を要する確定操作は
 [Windows のローカル管理ストア](publisher-trust-delivery.md#windows-のローカル管理ストア)
-を参照。Windows の Agent／Backend 配送は無効のまま。
+を参照。Windows の Agent はこのストアへの opt-in の読み取り専用同期だけを行い、
+Windows の Backend 配送は無効のまま。
 各操作で毎回読み直し、pin 済み root で再検証するため、
 失効は再起動なしで反映される。破損・改ざん・別 root 署名のレコードは
 `Broken` として fail closed し、初期状態へ黙って戻さない。復旧は管理者が
