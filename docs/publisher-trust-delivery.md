@@ -337,6 +337,14 @@ flush の途中は外から保持できないため実 SCM 停止では試験し
 耐久置換と、プロセス起動後または別の書き手による置換後の初回確認でだけ起き、同値の
 ポーリングでは起きない。
 
+停止経路を変更した後のコミット `49894cf8` の
+[Windows Integration](https://github.com/kanadehq/kanade/actions/runs/52903219498/job/163782959130)
+では、Agent の harness を `--include-ignored` で実行し、必須 4 ケース（上表の Agent 試験 4 件。
+到達不能な broker での停止と、同期無効での停止を含む）と非昇格の 1 件が名前で `ok` となった
+（5 passed、0 ignored、計 412 秒）。各停止の所要時間は合格時に出力されないため記録していない。
+停止の 2 件の合格は、3 秒未満という断言を満たしたことだけを示す。SCM の Shutdown 制御と、`run_agent`
+開始前に届く停止は `sc` から再現できないため試験していない。
+
 それ以前の実行（[コミット `469e2f0e`](https://github.com/kanadehq/kanade/actions/runs/52871888732/job/163686313404)）では
 Agent の二試験とも失敗した。試験設定の `keep_days = 1` により Agent の起動ごとにその日の
 ログファイルが削除され、ログ位置がずれたためである（`07f7daad` で修正）。
