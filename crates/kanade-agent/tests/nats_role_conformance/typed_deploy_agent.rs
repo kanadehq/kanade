@@ -531,6 +531,21 @@ async fn a_broker_outage_and_an_agent_restart_neither_lose_nor_repeat_the_report
     let mut first = rig.agent("[agent-typed]").await;
     let (body, headers) = signed_command(&rig.signer, &rig.pkg.spec);
     rig.publish(&body, &headers).await;
+    // A publish is not a delivery: the broker may die before it reaches the
+    // Agent or its command stream. Wait until the Agent has admitted the
+    // deployment, so the outage below lands on a deployment that is running.
+    wait_until(
+        Waiter::new(&OPERATION, "typed deployment accepted", rig.watch(&first)),
+        || async {
+            let log = first.sentinel.tail();
+            if log.contains("typed deployment accepted") {
+                Ok(())
+            } else {
+                Err(log)
+            }
+        },
+    )
+    .await;
 
     // The broker goes away while the deployment is in flight, and the Agent
     // is killed and started again before it is back. Whatever stage the run
