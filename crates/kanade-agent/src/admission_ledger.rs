@@ -20,8 +20,13 @@
 //!
 //! ```text
 //! Pending ──mark_launching──▶ Launching ──finish──▶ Finished{outbox_enqueued}
-//!    └───────────────────────────finish──────────────▲
+//!    └──────────────finish / cancel_pending──────────▲
 //! ```
+//!
+//! A write is a commit only once the rename *and* the directory sync after it
+//! succeeded. When the sync fails the directory is marked unsynced and every
+//! later read of it repeats the sync first, so a retry never takes a record
+//! or a plan claim that may not survive a crash as already done.
 //!
 //! `Launching` is written before any side effect (the started event, the
 //! process spawn) and stands for both "launching" and "running": on restart it
@@ -40,6 +45,9 @@
 //! `Pending` typed record is re-verified and run again, and a `Launching` one
 //! is handed back to `typed_deploy`, which settles it from the installer's
 //! own journal; neither is reported "outcome unknown" from the ledger alone.
+//! A kill for a `Pending` typed record is recorded as its outcome
+//! ([`Ticket::cancel_pending`]) before it is acted on, so a restart never
+//! runs a deployment the operator cancelled.
 //!
 //! # What this is not
 //!
@@ -333,8 +341,17 @@ pub struct Ledger {
     /// memory and retried by maintenance, because the alternative is to drop a
     /// real result and let the next start replace it with "outcome unknown".
     unsaved: Mutex<Vec<(String, ExecResult)>>,
+    /// A rename into the record directory, or into the plan claims, whose
+    /// directory sync failed. Until a later sync succeeds, what is on disk
+    /// there is not durable, so nothing is read from it: every decision that
+    /// reads a record or a claim repeats the sync first.
+    records_unsynced: AtomicBool,
+    claims_unsynced: AtomicBool,
     #[cfg(test)]
     fault: AtomicBool,
+    /// Fail the directory sync of this directory, after the rename.
+    #[cfg(test)]
+    sync_fault: Mutex<Option<PathBuf>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -402,8 +419,12 @@ impl Ledger {
             clock,
             unavailable: AtomicBool::new(false),
             unsaved: Mutex::new(Vec::new()),
+            records_unsynced: AtomicBool::new(false),
+            claims_unsynced: AtomicBool::new(false),
             #[cfg(test)]
             fault: AtomicBool::new(false),
+            #[cfg(test)]
+            sync_fault: Mutex::new(None),
         })
     }
 
@@ -441,7 +462,37 @@ impl Ledger {
             .join(format!("{}.json", hex(h.finalize().as_slice())))
     }
 
+    /// Sync `dir` after a rename into it. A failure leaves `unsynced` set, so
+    /// the next read of that directory repeats the sync before trusting it.
+    fn sync(&self, dir: &Path, unsynced: &AtomicBool) -> Result<(), LedgerError> {
+        #[cfg(test)]
+        if lock(&self.sync_fault).as_deref() == Some(dir) {
+            unsynced.store(true, Ordering::SeqCst);
+            return Err(LedgerError::Io("injected sync fault".into()));
+        }
+        match crate::outbox::sync_dir(dir) {
+            Ok(()) => {
+                unsynced.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => {
+                unsynced.store(true, Ordering::SeqCst);
+                Err(io_err(&format!("sync {}", dir.display()), e))
+            }
+        }
+    }
+
+    /// Repeat a failed directory sync, if any, before reading from `dir`.
+    fn confirm(&self, dir: &Path, unsynced: &AtomicBool) -> Result<(), LedgerError> {
+        if unsynced.load(Ordering::SeqCst) {
+            self.sync(dir, unsynced)
+        } else {
+            Ok(())
+        }
+    }
+
     fn read_claim(&self, path: &Path) -> Result<Option<PlanClaim>, LedgerError> {
+        self.confirm(&self.dir.join(PLAN_CLAIMS), &self.claims_unsynced)?;
         match std::fs::read(path) {
             Ok(b) => serde_json::from_slice(&b)
                 .map(Some)
@@ -471,10 +522,11 @@ impl Ledger {
             let _ = std::fs::remove_file(&tmp);
             io_err(&format!("rename to {}", path.display()), e)
         })?;
-        crate::outbox::sync_dir(dir).map_err(|e| io_err("sync plan claims", e))
+        self.sync(dir, &self.claims_unsynced)
     }
 
     fn read(&self, path: &Path) -> Result<Option<Record>, LedgerError> {
+        self.confirm(&self.dir, &self.records_unsynced)?;
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -506,14 +558,15 @@ impl Ledger {
             let _ = std::fs::remove_file(&tmp);
             io_err(&format!("rename to {}", path.display()), e)
         })?;
-        if let Err(e) = crate::outbox::sync_dir(&self.dir) {
-            // Durability of the rename is unconfirmed, so this is not a commit.
-            // A brand-new record is withdrawn so the id is not left reserved by
+        if let Err(e) = self.sync(&self.dir, &self.records_unsynced) {
+            // Durability of the rename is unconfirmed, so this is not a commit,
+            // and no read trusts the directory until a later sync succeeds. A
+            // brand-new record is withdrawn so the id is not left reserved by
             // an admission that was never acknowledged or launched.
             if old_len.is_none() {
                 let _ = std::fs::remove_file(path);
             }
-            return Err(io_err(&format!("sync {}", self.dir.display()), e));
+            return Err(e);
         }
         match old_len {
             Some(old) => stats.bytes = stats.bytes.saturating_sub(old) + bytes.len() as u64,
@@ -722,6 +775,8 @@ impl Ledger {
         request_id: &str,
         f: impl FnOnce(&mut Record) -> Result<(), LedgerError>,
     ) -> Result<Record, LedgerError> {
+        // `read` repeats any failed directory sync first, so a state left by
+        // a write whose sync failed is never taken as committed.
         let path = self.path_for(request_id);
         let mut stats = lock(&self.inner);
         let mut rec = self
@@ -1291,6 +1346,12 @@ impl Ledger {
         self.fault.store(on, Ordering::SeqCst);
     }
 
+    /// Fail every directory sync of `dir` (after its rename) until cleared.
+    #[cfg(test)]
+    pub(crate) fn fail_sync_of(&self, dir: Option<PathBuf>) {
+        *lock(&self.sync_fault) = dir;
+    }
+
     #[cfg(test)]
     pub(crate) fn record_count_on_disk(&self) -> usize {
         self.record_paths().len()
@@ -1441,8 +1502,9 @@ impl Ticket {
     pub fn finish_durable(&self, mut result: ExecResult) -> Result<(), LedgerError> {
         result.result_id = self.result_id.clone();
         match self.persist_outcome(&result) {
-            Ok(()) => {}
-            Err(LedgerError::State(_)) => return Ok(()),
+            // Already finished: by a cancellation, or by an earlier attempt
+            // whose directory sync the read above has now confirmed.
+            Ok(()) | Err(LedgerError::State(_)) => {}
             Err(e) => {
                 self.ledger.report_failure(&self.request_id, &e);
                 return Err(e);
@@ -1452,6 +1514,46 @@ impl Ticket {
             warn!(request_id = %self.request_id, error = %e, "typed deploy: outcome recorded but not queued yet; maintenance will retry");
         }
         Ok(())
+    }
+
+    /// Settle a typed record that was never launched with `result`: a kill
+    /// taken while it waited. Durable before `Ok`, reported only then.
+    /// `Ok(false)`: the record is no longer `Pending` (the installer may have
+    /// been entered, or it already has an outcome), so nothing is written.
+    pub fn cancel_pending(&self, mut result: ExecResult) -> Result<bool, LedgerError> {
+        result.result_id = self.result_id.clone();
+        let finished_at = self.ledger.now();
+        let settled = self
+            .ledger
+            .transition(&self.request_id, |rec| match rec.state {
+                State::Pending => {
+                    rec.state = State::Finished {
+                        result: Box::new(result),
+                        outbox_enqueued: false,
+                        finished_at,
+                    };
+                    Ok(())
+                }
+                _ => Err(LedgerError::State(format!(
+                    "{} is not pending",
+                    rec.request_id
+                ))),
+            });
+        let recorded = match settled {
+            Ok(_) => true,
+            // An outcome may already be there: written by an earlier attempt
+            // whose directory sync the read above has now confirmed. It is
+            // queued below like a fresh one.
+            Err(LedgerError::State(_)) => false,
+            Err(e) => {
+                self.ledger.report_failure(&self.request_id, &e);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.queue_outcome() {
+            warn!(request_id = %self.request_id, error = %e, "typed deploy: cancellation recorded but not queued yet; maintenance will retry");
+        }
+        Ok(recorded)
     }
 
     /// As [`Self::finish`], keeping the result's own `result_id` — for the

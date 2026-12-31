@@ -26,7 +26,7 @@ use crate::admission_ledger::{
     Ticket, fingerprint_of,
 };
 use crate::command_verify::{Admission, Verifier, names_typed_envelope};
-use crate::typed_deploy::{Gate, Job};
+use crate::typed_deploy::{Cancel, Gate, Job};
 
 /// Acknowledges one delivery. A core subscription has nothing to acknowledge;
 /// a JetStream message does, and *when* is what this module exists to control.
@@ -298,7 +298,8 @@ async fn typed_intake(
     };
     // Listen for a kill before admission queues the Accepted report, so a
     // kill sent the moment an operator sees it (or while the job waits behind
-    // another deployment) is latched. Dropped if nothing is admitted.
+    // another deployment) is latched; once admitted it is recorded durably
+    // before it is taken (`Cancel`). Dropped if nothing is admitted.
     let kill = gate.arm(&exec_id).await;
     let l = ledger.clone();
     let admitted = tokio::task::spawn_blocking(move || l.admit_typed(new))
@@ -309,7 +310,7 @@ async fn typed_intake(
             ledger.report_healthy();
             acker.ack().await;
             info!(request_id = %request_id, "typed deployment accepted");
-            gate.submit(Job {
+            let mut job = Job {
                 ticket,
                 payload: d.payload.to_vec(),
                 headers: d.headers.clone(),
@@ -317,8 +318,10 @@ async fn typed_intake(
                 exec_id,
                 plan_digest,
                 launched: false,
-                kill: Some(kill),
-            });
+                cancel: None,
+            };
+            job.cancel = Some(Cancel::watch(kill, &job));
+            gate.submit(job);
             Intake::Settled(Settled::Typed)
         }
         Ok(AdmitOutcome::Duplicate(standing)) => {

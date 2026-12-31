@@ -264,126 +264,221 @@ fn signed_command(signer: &Signer, spec: &DeployCliSpec) -> (Vec<u8>, async_nats
     (body, headers)
 }
 
+/// A disposable broker with the installer-rendered users configuration and
+/// the delivery store, plus the Agent's local state. Agents are spawned
+/// from it, so a test can stop one and start another on the same state.
+struct Rig {
+    broker: Broker,
+    backend: RoleClient,
+    pkg: Package,
+    dir: TempDir,
+    signer: Signer,
+    root: PathBuf,
+    config: PathBuf,
+    keyring: PathBuf,
+}
+
+impl Rig {
+    /// `None`: skipped, outside CI, for want of a `nats-server`.
+    async fn start() -> Option<Self> {
+        use kanade_shared::deployment_artifacts::{BUCKET, RECORD};
+
+        if !common::nats_server_in_path() {
+            assert!(!in_ci(), "nats-server is required in CI");
+            eprintln!("skipping: nats-server not in PATH");
+            return None;
+        }
+        let broker = Broker::start_with_users_conf(Auth::Users, &users_conf()).await;
+        assert_eq!(broker.monitor("/varz").await["version"], "2.14.3");
+        let backend = RoleClient::open_with(&broker.url(), Role::Backend, None, false).await;
+        kanade_shared::bootstrap::ensure_jetstream_resources(&backend.js)
+            .await
+            .unwrap();
+
+        // The delivery store exactly as the opt-in Backend worker lays it out.
+        let pkg = package();
+        let store = backend
+            .js
+            .create_object_store(async_nats::jetstream::object_store::Config {
+                bucket: BUCKET.into(),
+                storage: jetstream::stream::StorageType::File,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let record = serde_json::json!({
+            "identity": pkg.spec.artifact_identity,
+            "integrity": {"sha256": pkg.spec.artifact_sha256, "size_bytes": pkg.spec.artifact_size_bytes},
+            "signed": {
+                "manifest": std::str::from_utf8(&pkg.manifest).unwrap(),
+                "manifest_sha256": pkg.spec.manifest_sha256,
+                "publisher_key_id": kanade_shared::package_manifest::claimed_key_id(&pkg.manifest).unwrap(),
+                "publisher_key": String::from_utf8(pkg.publisher.trusted_key().to_trust_json()).unwrap(),
+            }
+        });
+        let mut meta = object_store::ObjectMetadata {
+            name: pkg.spec.package_object_key.clone(),
+            ..Default::default()
+        };
+        meta.metadata.insert(RECORD.into(), record.to_string());
+        store.put(meta, &mut &pkg.archive[..]).await.unwrap();
+
+        // The Agent's local state: publisher trust, command keyring, install root.
+        let dir = TempDir::new().unwrap();
+        let trust_dir = dir.path().join("trust");
+        provision_trust(&trust_dir, &pkg.publisher);
+        let signer = Signer::new(generate_keypair().unwrap(), "backend-e2e");
+        let keyring = dir.path().join("command-keys.json");
+        std::fs::write(
+            &keyring,
+            serde_json::json!([{"kid": signer.kid(), "public_key": encode_public(&signer.verifying_key())}])
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let config = dir.path().join("agent.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[agent]\nid = '{PC_ID}'\nnats_url = '{}'\n\
+                 [log]\npath = {:?}\nlevel = 'info'\nkeep_days = 0\n\
+                 [publisher_trust_sync]\nenabled = false\nstore_dir = {:?}\n\
+                 [typed_deploy]\nenabled = true\n",
+                broker.url(),
+                dir.path().join("agent.log"),
+                trust_dir,
+            ),
+        )
+        .unwrap();
+        Some(Self {
+            broker,
+            backend,
+            pkg,
+            dir,
+            signer,
+            root,
+            config,
+            keyring,
+        })
+    }
+
+    /// A real Agent process on this rig's state, once its gate is installed.
+    async fn agent(&self, prefix: &'static str) -> Proc {
+        let agent = self.spawn_agent(prefix);
+        self.wait_enabled(&agent).await;
+        agent
+    }
+
+    fn spawn_agent(&self, prefix: &'static str) -> Proc {
+        let mut cmd = Command::new(agent_exe());
+        cmd.arg("--config")
+            .arg(&self.config)
+            .env("KANADE_AGENT_DATA_DIR", self.dir.path().join("data"))
+            .env("KANADE_KLP_SOCKET_PATH", self.dir.path().join("agent.sock"))
+            .env("KANADE_TEST_TYPED_DEPLOY_ROOT", &self.root)
+            .env("KANADE_TEST_COMMAND_KEYRING", &self.keyring)
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1");
+        creds_env(&mut cmd, Role::Agent, false);
+        Proc::spawn(cmd, prefix)
+    }
+
+    async fn wait_enabled(&self, agent: &Proc) {
+        wait_until(
+            Waiter::new(
+                &AGENT_FIRST_HEARTBEAT,
+                "typed deployment enabled",
+                self.watch(agent),
+            ),
+            || async {
+                // Logged once the gate is installed, after the command
+                // subscriptions and before any intake path runs.
+                let log = agent.sentinel.tail();
+                if log.contains("typed deployment enabled") {
+                    Ok(())
+                } else {
+                    Err(log)
+                }
+            },
+        )
+        .await;
+    }
+
+    fn watch(&self, agent: &Proc) -> Vec<Sentinel> {
+        vec![self.broker.sentinel.clone(), agent.sentinel.clone()]
+    }
+
+    async fn publish(&self, body: &[u8], headers: &async_nats::HeaderMap) {
+        self.backend
+            .client
+            .publish_with_headers(
+                kanade_shared::subject::commands_pc(PC_ID),
+                headers.clone(),
+                body.to_vec().into(),
+            )
+            .await
+            .unwrap();
+        self.backend.client.flush().await.unwrap();
+    }
+
+    /// Every result the broker durably holds for the command, in order.
+    async fn stored_results(&self) -> Result<Vec<ExecResult>, String> {
+        let mut stream = self
+            .backend
+            .js
+            .get_stream(kanade_shared::kv::STREAM_RESULTS)
+            .await
+            .map_err(|e| format!("get RESULTS: {e}"))?;
+        let state = stream
+            .info()
+            .await
+            .map_err(|e| format!("RESULTS info: {e}"))?
+            .state
+            .clone();
+        let subject = kanade_shared::subject::results("typed-e2e-request");
+        let mut out = Vec::new();
+        if state.messages == 0 {
+            return Ok(out);
+        }
+        for seq in state.first_sequence..=state.last_sequence {
+            let m = stream
+                .get_raw_message(seq)
+                .await
+                .map_err(|e| format!("RESULTS seq {seq}: {e}"))?;
+            if m.subject.as_str() == subject {
+                out.push(serde_json::from_slice(&m.payload).map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires pinned nats-server 2.14.3 in PATH"]
 async fn the_agent_installs_a_signed_cli_deployment_from_the_delivery_store() {
-    use kanade_shared::deployment_artifacts::{BUCKET, RECORD};
-
-    if !common::nats_server_in_path() {
-        assert!(!in_ci(), "nats-server is required in CI");
-        eprintln!("skipping: nats-server not in PATH");
+    let Some(rig) = Rig::start().await else {
         return;
-    }
-    let broker = Broker::start_with_users_conf(Auth::Users, &users_conf()).await;
-    assert_eq!(broker.monitor("/varz").await["version"], "2.14.3");
-    let backend = RoleClient::open_with(&broker.url(), Role::Backend, None, false).await;
-    kanade_shared::bootstrap::ensure_jetstream_resources(&backend.js)
-        .await
-        .unwrap();
-
-    // The delivery store exactly as the opt-in Backend worker lays it out.
-    let pkg = package();
-    let store = backend
-        .js
-        .create_object_store(async_nats::jetstream::object_store::Config {
-            bucket: BUCKET.into(),
-            storage: jetstream::stream::StorageType::File,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let record = serde_json::json!({
-        "identity": pkg.spec.artifact_identity,
-        "integrity": {"sha256": pkg.spec.artifact_sha256, "size_bytes": pkg.spec.artifact_size_bytes},
-        "signed": {
-            "manifest": std::str::from_utf8(&pkg.manifest).unwrap(),
-            "manifest_sha256": pkg.spec.manifest_sha256,
-            "publisher_key_id": kanade_shared::package_manifest::claimed_key_id(&pkg.manifest).unwrap(),
-            "publisher_key": String::from_utf8(pkg.publisher.trusted_key().to_trust_json()).unwrap(),
-        }
-    });
-    let mut meta = object_store::ObjectMetadata {
-        name: pkg.spec.package_object_key.clone(),
-        ..Default::default()
     };
-    meta.metadata.insert(RECORD.into(), record.to_string());
-    store.put(meta, &mut &pkg.archive[..]).await.unwrap();
+    let mut agent = rig.agent("[agent-typed]").await;
 
-    // The Agent's local state: publisher trust, command keyring, install root.
-    let dir = TempDir::new().unwrap();
-    let trust_dir = dir.path().join("trust");
-    provision_trust(&trust_dir, &pkg.publisher);
-    let signer = Signer::new(generate_keypair().unwrap(), "backend-e2e");
-    let keyring = dir.path().join("command-keys.json");
-    std::fs::write(
-        &keyring,
-        serde_json::json!([{"kid": signer.kid(), "public_key": encode_public(&signer.verifying_key())}])
-            .to_string(),
-    )
-    .unwrap();
-    std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let root = dir.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    let config = dir.path().join("agent.toml");
-    std::fs::write(
-        &config,
-        format!(
-            "[agent]\nid = '{PC_ID}'\nnats_url = '{}'\n\
-             [log]\npath = {:?}\nlevel = 'info'\nkeep_days = 0\n\
-             [publisher_trust_sync]\nenabled = false\nstore_dir = {:?}\n\
-             [typed_deploy]\nenabled = true\n",
-            broker.url(),
-            dir.path().join("agent.log"),
-            trust_dir,
-        ),
-    )
-    .unwrap();
-    let mut cmd = Command::new(agent_exe());
-    cmd.arg("--config")
-        .arg(&config)
-        .env("KANADE_AGENT_DATA_DIR", dir.path().join("data"))
-        .env("KANADE_KLP_SOCKET_PATH", dir.path().join("agent.sock"))
-        .env("KANADE_TEST_TYPED_DEPLOY_ROOT", &root)
-        .env("KANADE_TEST_COMMAND_KEYRING", &keyring)
-        .env("RUST_LOG", "info")
-        .env("NO_COLOR", "1");
-    creds_env(&mut cmd, Role::Agent, false);
-    let mut agent = Proc::spawn(cmd, "[agent-typed]");
-    let watch = || vec![broker.sentinel.clone(), agent.sentinel.clone()];
-    wait_until(
-        Waiter::new(&AGENT_FIRST_HEARTBEAT, "typed deployment enabled", watch()),
-        || async {
-            // Logged once the gate is installed, after the command
-            // subscriptions and before any intake path runs.
-            let log = agent.sentinel.tail();
-            if log.contains("typed deployment enabled") {
-                Ok(())
-            } else {
-                Err(log)
-            }
-        },
-    )
-    .await;
-
-    let (body, headers) = signed_command(&signer, &pkg.spec);
-    let mut results = backend
+    let (body, headers) = signed_command(&rig.signer, &rig.pkg.spec);
+    let mut results = rig
+        .backend
         .client
         .subscribe(kanade_shared::subject::results("typed-e2e-request"))
         .await
         .unwrap();
-    backend.client.flush().await.unwrap();
-    backend
-        .client
-        .publish_with_headers(
-            kanade_shared::subject::commands_pc(PC_ID),
-            headers.clone(),
-            body.clone().into(),
-        )
-        .await
-        .unwrap();
+    rig.backend.client.flush().await.unwrap();
+    rig.publish(&body, &headers).await;
 
     // Accepted first, then the terminal result; only a verified install is 0.
-    let mut w = Waiter::new(&OPERATION, "Accepted, then the terminal result", watch());
+    let mut w = Waiter::new(
+        &OPERATION,
+        "Accepted, then the terminal result",
+        rig.watch(&agent),
+    );
     let accepted: ExecResult =
         serde_json::from_slice(&next_message(&mut w, &mut results).await.payload).unwrap();
     assert_eq!(
@@ -402,26 +497,17 @@ async fn the_agent_installs_a_signed_cli_deployment_from_the_delivery_store() {
     assert_eq!(report["execution"], format!("kanade {VERSION}"));
     assert_eq!(terminal.exec_id.as_deref(), Some("typed-e2e-exec"));
     assert_ne!(terminal.result_id, accepted.result_id);
-    let installed = root.join("bin").join("kanade");
-    assert_eq!(std::fs::read(&installed).unwrap(), pkg.binary);
+    let installed = rig.root.join("bin").join("kanade");
+    assert_eq!(std::fs::read(&installed).unwrap(), rig.pkg.binary);
     assert_eq!(
         std::fs::metadata(&installed).unwrap().permissions().mode() & 0o7777,
         0o755
     );
-    assert!(root.join("deploy").join("cli.receipt.json").exists());
+    assert!(rig.root.join("deploy").join("cli.receipt.json").exists());
 
     // Redelivered: recognised by the ledger, never installed or reported again.
     let before = std::fs::metadata(&installed).unwrap().modified().unwrap();
-    backend
-        .client
-        .publish_with_headers(
-            kanade_shared::subject::commands_pc(PC_ID),
-            headers,
-            body.into(),
-        )
-        .await
-        .unwrap();
-    backend.client.flush().await.unwrap();
+    rig.publish(&body, &headers).await;
     assert!(
         tokio::time::timeout(Duration::from_secs(3), results.next())
             .await
@@ -434,4 +520,89 @@ async fn the_agent_installs_a_signed_cli_deployment_from_the_delivery_store() {
     );
     assert!(agent.alive());
     agent.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires pinned nats-server 2.14.3 in PATH"]
+async fn a_broker_outage_and_an_agent_restart_neither_lose_nor_repeat_the_reports() {
+    let Some(mut rig) = Rig::start().await else {
+        return;
+    };
+    let mut first = rig.agent("[agent-typed]").await;
+    let (body, headers) = signed_command(&rig.signer, &rig.pkg.spec);
+    rig.publish(&body, &headers).await;
+
+    // The broker goes away while the deployment is in flight, and the Agent
+    // is killed and started again before it is back. Whatever stage the run
+    // had reached, only the ledger, the result outbox and the retained
+    // command carry it across.
+    rig.broker.stop().await;
+    first.stop().await;
+    // Started while the broker is down: it retries its first connect.
+    let mut second = rig.spawn_agent("[agent-typed-2]");
+    rig.broker.restart(Auth::Users).await;
+    rig.wait_enabled(&second).await;
+
+    // Both reports reach the broker's RESULTS stream after the outage.
+    let rig_ref = &rig;
+    wait_until(
+        Waiter::new(
+            &OPERATION,
+            "Accepted and the terminal result after the outage",
+            rig.watch(&second),
+        ),
+        || async move {
+            let stored = rig_ref.stored_results().await?;
+            let accepted = stored.iter().any(|r| r.exit_code == EXIT_TYPED_ACCEPTED);
+            let terminal = stored.iter().any(|r| r.exit_code != EXIT_TYPED_ACCEPTED);
+            if accepted && terminal {
+                Ok(())
+            } else {
+                Err(format!("{} result(s) stored so far", stored.len()))
+            }
+        },
+    )
+    .await;
+    // Quiet for a while: nothing is reported again, by the restarted Agent's
+    // recovery or by the command it replays from the stream.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let stored = rig.stored_results().await.unwrap();
+
+    // Exactly one Accepted and one terminal result. The outbox publishes at
+    // least once, so a copy lost in the outage may be published again, but
+    // only as the same report under the same id.
+    let mut ids: Vec<&str> = stored.iter().map(|r| r.result_id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 2, "{stored:#?}");
+    for id in &ids {
+        let copies: Vec<_> = stored
+            .iter()
+            .filter(|r| r.result_id == *id)
+            .map(|r| (r.exit_code, r.stdout.clone(), r.finished_at))
+            .collect();
+        assert!(copies.windows(2).all(|w| w[0] == w[1]), "{copies:#?}");
+    }
+    let accepted: Vec<_> = stored
+        .iter()
+        .filter(|r| r.exit_code == EXIT_TYPED_ACCEPTED)
+        .collect();
+    let terminal: Vec<_> = stored
+        .iter()
+        .filter(|r| r.exit_code != EXIT_TYPED_ACCEPTED)
+        .collect();
+    assert_ne!(accepted[0].result_id, terminal[0].result_id);
+    let report: serde_json::Value = serde_json::from_str(&terminal[0].stdout).unwrap();
+    // The outage decides how far the first run got, so the status may be
+    // any terminal one; it is a success only if the CLI really is in place.
+    assert_ne!(report["status"], "accepted", "{report}");
+    let installed = rig.root.join("bin").join("kanade");
+    if report["status"] == "installed_verified" {
+        assert_eq!(terminal[0].exit_code, 0);
+        assert_eq!(std::fs::read(&installed).unwrap(), rig.pkg.binary);
+    } else {
+        assert_ne!(terminal[0].exit_code, 0, "{report}");
+    }
+    assert!(second.alive());
+    second.stop().await;
 }

@@ -86,7 +86,7 @@ impl Run {
             exec_id: "exec-1".into(),
             plan_digest,
             launched: false,
-            kill: None,
+            cancel: None,
         }
     }
 
@@ -282,7 +282,7 @@ async fn the_signed_job_timeout_bounds_the_acquisition() {
         exec_id: "exec-1".into(),
         plan_digest,
         launched: false,
-        kill: None,
+        cancel: None,
     };
     let mut slow = Publication::new(&pkg);
     slow.stall = true;
@@ -395,13 +395,16 @@ impl PackageSource for NoFetch {
 }
 
 #[tokio::test]
-async fn a_job_revoked_in_script_status_is_refused_before_any_fetch() {
+async fn a_job_revoked_in_script_status_is_cancelled_before_any_fetch() {
     let r = setup();
     let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
     let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
     let inst = r.installer();
     let outcome = execute(&r.ctx(&inst), &job, &NoFetch, ready(true), pending(), now).await;
-    assert_eq!((outcome.status, outcome.code), (Status::Refused, "revoked"));
+    assert_eq!(
+        (outcome.status, outcome.code),
+        (Status::Cancelled, "revoked")
+    );
     // Never reached the installer: the record stays rerunnable, the install
     // path untouched.
     assert!(!r.restart()[0].launched);

@@ -178,9 +178,76 @@ pub(crate) struct Job {
     pub plan_digest: String,
     /// Recovered in `Launching`: settle from the installer journal only.
     pub launched: bool,
-    /// The kill listener armed when the job was queued; armed at run time
+    /// The kill watch started when the job was queued; started at run time
     /// when absent.
-    pub kill: Option<crate::kill::KillSwitch>,
+    pub cancel: Option<Cancel>,
+}
+
+/// A kill for one admitted deployment, taken only once it is durable.
+///
+/// While the record is `Pending` the kill is first recorded as its outcome
+/// ([`Ticket::cancel_pending`], retried until the ledger takes it), so a
+/// restart settles it as cancelled and never runs it. Once the record is
+/// `Launching` — the installer may have been entered — nothing is written:
+/// the kill reaches the installer's handoff checks as before and the outcome
+/// is read from its journal. Dropping it stops the watch.
+pub(crate) struct Cancel {
+    taken: tokio::sync::watch::Receiver<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Cancel {
+    pub(crate) fn watch(kill: crate::kill::KillSwitch, job: &Job) -> Self {
+        let (tx, taken) = tokio::sync::watch::channel(false);
+        let ticket = job.ticket.clone();
+        let now = chrono::Utc::now();
+        let cancelled = render(job, &Outcome::code("cancelled"), now, now);
+        let task = tokio::spawn(async move {
+            kill.killed().await;
+            let request_id = ticket.request_id().to_owned();
+            let mut pause = std::time::Duration::from_secs(1);
+            loop {
+                let (t, mut result) = (ticket.clone(), cancelled.clone());
+                result.finished_at = chrono::Utc::now();
+                match tokio::task::spawn_blocking(move || t.cancel_pending(result)).await {
+                    Ok(Ok(true)) => {
+                        info!(request_id, "typed deployment cancelled before launch");
+                        break;
+                    }
+                    Ok(Ok(false)) => break,
+                    Ok(Err(e)) => {
+                        warn!(request_id, error = %e, "kill for a typed deployment not durable yet; retrying")
+                    }
+                    Err(e) => {
+                        warn!(request_id, error = %e, "typed deployment cancel task failed; retrying")
+                    }
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(DURABLE_RETRY_MAX);
+            }
+            tx.send_replace(true);
+        });
+        Self { taken, task }
+    }
+
+    /// Whether a kill has been taken.
+    pub(crate) fn is_taken(&self) -> bool {
+        *self.taken.borrow()
+    }
+
+    /// Resolves once a kill has been taken; never otherwise.
+    pub(crate) async fn taken(&self) {
+        let mut rx = self.taken.clone();
+        if rx.wait_for(|t| *t).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 impl From<RecoveredTyped> for Job {
@@ -193,7 +260,7 @@ impl From<RecoveredTyped> for Job {
             exec_id: r.exec_id,
             plan_digest: r.plan_digest,
             launched: r.launched,
-            kill: None,
+            cancel: None,
         }
     }
 }
@@ -247,16 +314,20 @@ impl Status {
         }
     }
 
-    /// The class of a fixed reason code from the acquisition and installer.
+    /// The one class of a fixed reason code. Every outcome takes its status
+    /// from here, so a code never stands for two statuses.
     pub(crate) fn of_code(code: &str) -> Self {
         match code {
+            "installed" | "updated" | "adopted" => Self::InstalledVerified,
+            "no_op_not_observed" => Self::Unverified,
             "rolled_back" => Self::RolledBack,
             "recovery_required"
             | "staging_cleanup_pending"
             | "staging_conflict"
             | "receipt_corrupt"
             | "journal_corrupt"
-            | "inconsistent_state" => Self::RecoveryRequired,
+            | "inconsistent_state"
+            | "disabled_after_launch" => Self::RecoveryRequired,
             "lock_timeout" | "package_fetch_busy" => Self::Deferred,
             "package_timeout" | "start_deadline_passed" => Self::Timeout,
             "cancelled" | "revoked" => Self::Cancelled,
@@ -294,13 +365,6 @@ impl Outcome {
             binary_sha256: None,
             execution: None,
             recovered: false,
-        }
-    }
-
-    fn with_status(status: Status, code: &'static str) -> Self {
-        Self {
-            status,
-            ..Self::code(code)
         }
     }
 }
@@ -385,16 +449,17 @@ async fn finish(job: &Job, outcome: &Outcome, started_at: chrono::DateTime<chron
 }
 
 /// With the opt-in off, settle typed records a previous run left without an
-/// outcome. A pending one never ran; a launching one may have been entered
-/// and cannot be read back without the installer, so it needs an operator.
+/// outcome. A pending one never ran (`typed_deploy_disabled`, refused); a
+/// launching one may have been entered and cannot be read back without the
+/// installer, so it needs an operator (`disabled_after_launch`).
 pub(crate) fn settle_disabled(recovered: Vec<RecoveredTyped>) {
     for r in recovered {
         let job = Job::from(r);
-        let outcome = if job.launched {
-            Outcome::with_status(Status::RecoveryRequired, "typed_deploy_disabled")
+        let outcome = Outcome::code(if job.launched {
+            "disabled_after_launch"
         } else {
-            Outcome::with_status(Status::Refused, "typed_deploy_disabled")
-        };
+            "typed_deploy_disabled"
+        });
         let now = chrono::Utc::now();
         if let Err(e) = job.ticket.finish_durable(render(&job, &outcome, now, now)) {
             warn!(error = %e, "typed deployment record not settled; retried at the next start");
@@ -508,7 +573,8 @@ mod worker {
             for r in recovered {
                 let mut job = Job::from(r);
                 if !job.launched {
-                    job.kill = Some(gate.arm(&job.exec_id).await);
+                    let kill = gate.arm(&job.exec_id).await;
+                    job.cancel = Some(Cancel::watch(kill, &job));
                 }
                 queued.push(job);
             }
@@ -567,13 +633,17 @@ mod worker {
             let (exec, digest) = (exec_of(&job), job.plan_digest.clone());
             tokio::task::spawn_blocking(move || resolve(&env.installer, &exec, &digest))
                 .await
-                .unwrap_or_else(|_| Outcome::with_status(Status::RecoveryRequired, "interrupted"))
+                .unwrap_or_else(|_| Outcome::code("recovery_required"))
         } else {
-            let kill = match job.kill.take() {
-                Some(kill) => kill,
-                None => crate::kill::KillSwitch::arm(Some(&env.client), Some(&job.exec_id)).await,
+            let cancel = match job.cancel.take() {
+                Some(cancel) => cancel,
+                None => {
+                    let kill =
+                        crate::kill::KillSwitch::arm(Some(&env.client), Some(&job.exec_id)).await;
+                    Cancel::watch(kill, &job)
+                }
             };
-            run_live(env, &job, kill).await
+            run_live(env, &job, cancel).await
         };
         finish(&job, &outcome, started).await;
     }
@@ -595,9 +665,10 @@ mod worker {
         }
     }
 
-    async fn run_live(env: &Arc<Env>, job: &Job, kill: crate::kill::KillSwitch) -> Outcome {
-        // A kill latched while the job waited in the queue ends it here.
-        if kill.is_killed() {
+    async fn run_live(env: &Arc<Env>, job: &Job, cancel: Cancel) -> Outcome {
+        // A kill taken while the job waited in the queue ends it here; its
+        // outcome is already durable.
+        if cancel.is_taken() {
             return Outcome::code("cancelled");
         }
         let status = async_nats::jetstream::new(env.client.clone())
@@ -621,7 +692,7 @@ mod worker {
                     }
                 };
                 let why = tokio::select! {
-                    () = kill.killed() => "cancelled",
+                    () = cancel.taken() => "cancelled",
                     why = poll => why,
                 };
                 stop_tx.send_replace(Some(why));
@@ -651,7 +722,7 @@ mod worker {
     }
 
     /// One live run against `source`, with the wall clock injected. A job
-    /// whose `script_status` reads revoked (`revoked`) is refused before
+    /// whose `script_status` reads revoked ends `revoked` (cancelled) before
     /// anything is opened or fetched. The ledger moves to `Launching` only
     /// once the package is fetched, right before the installer is entered: a
     /// crash before that re-runs the deployment from the recorded bytes, one
@@ -665,7 +736,7 @@ mod worker {
         now: impl Fn() -> chrono::DateTime<Utc>,
     ) -> Outcome {
         if revoked.await {
-            return Outcome::with_status(Status::Refused, "revoked");
+            return Outcome::code("revoked");
         }
         if let Err(e) = ctx.installer.check_roots() {
             return Outcome::code(e.code());
@@ -698,20 +769,12 @@ mod worker {
             Ok(report) => {
                 // A no-op never executes the installed CLI, so its version is
                 // not observed: it is reported apart and is not a success.
-                let mut outcome = match report.outcome {
-                    InstallOutcome::Installed => {
-                        Outcome::with_status(Status::InstalledVerified, "installed")
-                    }
-                    InstallOutcome::Updated => {
-                        Outcome::with_status(Status::InstalledVerified, "updated")
-                    }
-                    InstallOutcome::Adopted => {
-                        Outcome::with_status(Status::InstalledVerified, "adopted")
-                    }
-                    InstallOutcome::NoOp => {
-                        Outcome::with_status(Status::Unverified, "no_op_not_observed")
-                    }
-                };
+                let mut outcome = Outcome::code(match report.outcome {
+                    InstallOutcome::Installed => "installed",
+                    InstallOutcome::Updated => "updated",
+                    InstallOutcome::Adopted => "adopted",
+                    InstallOutcome::NoOp => "no_op_not_observed",
+                });
                 outcome.version = Some(report.receipt.body.identity.version().as_str().to_owned());
                 outcome.binary_sha256 = Some(report.receipt.body.binary_sha256.into());
                 outcome.execution = match &report.execution {
@@ -730,19 +793,28 @@ mod worker {
     /// Settle a deployment that was `Launching` when the Agent stopped.
     pub(crate) fn resolve(installer: &Installer, exec: &ExecContext, digest: &str) -> Outcome {
         let Ok(digest) = ArtifactSha256::try_from(digest.to_owned()) else {
-            return Outcome::with_status(Status::RecoveryRequired, "journal_corrupt");
+            return Outcome::code("journal_corrupt");
         };
         let mut outcome = match installer.resolve(exec, &digest) {
             Ok(Resolved::Committed(receipt)) => {
-                let mut o = Outcome::with_status(Status::InstalledVerified, "installed");
+                let mut o = Outcome::code("installed");
                 o.version = Some(receipt.body.identity.version().as_str().to_owned());
                 o.binary_sha256 = Some(receipt.body.binary_sha256.into());
                 o
             }
-            Ok(Resolved::RolledBack) => Outcome::with_status(Status::RolledBack, "rolled_back"),
-            Ok(Resolved::NotStarted) => Outcome::with_status(Status::Interrupted, "interrupted"),
-            // Whatever stopped the read-back, the outcome is not known.
-            Err(e) => Outcome::with_status(Status::RecoveryRequired, e.code()),
+            Ok(Resolved::RolledBack) => Outcome::code("rolled_back"),
+            Ok(Resolved::NotStarted) => Outcome::code("interrupted"),
+            // Whatever stopped the read-back, the outcome is not known. The
+            // error's own code is kept only where it already means that.
+            Err(e) => {
+                let code = e.code();
+                warn!(code, "typed deployment journal not read back");
+                Outcome::code(if Status::of_code(code) == Status::RecoveryRequired {
+                    code
+                } else {
+                    "recovery_required"
+                })
+            }
         };
         outcome.recovered = true;
         outcome

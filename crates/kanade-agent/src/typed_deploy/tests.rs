@@ -336,11 +336,11 @@ mod accepted {
         let job = w.rx.try_recv().unwrap();
         assert!(!job.launched);
         // The kill listener is armed at admission: a kill sent while the job
-        // waits behind another deployment is latched for the worker.
-        let kill = job.kill.as_ref().expect("armed at admission");
-        assert!(!kill.is_killed());
+        // waits behind another deployment is recorded, then taken.
+        let cancel = job.cancel.as_ref().expect("armed at admission");
+        assert!(!cancel.is_taken());
         assert!(crate::kill::trigger_local("exec-1"));
-        assert!(kill.is_killed());
+        taken(cancel).await;
         assert_eq!(
             (job.job_id.as_str(), job.exec_id.as_str()),
             ("job-1", "exec-1")
@@ -374,6 +374,42 @@ mod accepted {
         assert!(w.rx.try_recv().is_err());
         assert_eq!(w.ledger.record_count_on_disk(), 1);
         assert_eq!(accepted_reports(&w.fx).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_admission_write_is_redelivered_into_one_admission() {
+        let mut w = world(true);
+        let (body, headers) = envelope(&w, "req-f", "plan-f");
+        // Neither recorded nor acknowledged, so the broker redelivers it.
+        w.ledger.set_fault(true);
+        assert!(matches!(
+            deliver(&w, &body, &headers, Some(&w.gate)).await,
+            Intake::Held
+        ));
+        assert!(w.rx.try_recv().is_err());
+        assert!(w.fx.outbox_files().is_empty());
+        // The directory sync after the rename fails: still not an admission.
+        w.ledger.set_fault(false);
+        w.ledger.fail_sync_of(Some(w.fx.ledger_dir()));
+        assert!(matches!(
+            deliver(&w, &body, &headers, Some(&w.gate)).await,
+            Intake::Held
+        ));
+        assert!(w.rx.try_recv().is_err());
+        assert!(w.fx.outbox_files().is_empty());
+        w.ledger.fail_sync_of(None);
+        for expected in [Settled::Typed, Settled::Duplicate, Settled::Duplicate] {
+            assert_eq!(
+                settled(deliver(&w, &body, &headers, Some(&w.gate)).await),
+                expected
+            );
+        }
+        // One job for the worker, so one install, and one Accepted report.
+        assert!(w.rx.try_recv().is_ok());
+        assert!(w.rx.try_recv().is_err());
+        assert_eq!(accepted_reports(&w.fx).len(), 1);
+        assert_eq!(w.fx.outbox_files().len(), 1);
+        assert_eq!(w.ledger.record_count_on_disk(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -438,6 +474,165 @@ fn stdout(r: &ExecResult) -> Value {
     serde_json::from_str(&r.stdout).unwrap()
 }
 
+async fn taken(cancel: &Cancel) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), cancel.taken())
+        .await
+        .expect("the kill was not taken");
+}
+
+fn job_for(ticket: Ticket, exec_id: &str) -> Job {
+    Job {
+        ticket,
+        payload: vec![],
+        headers: SigHeaders::default(),
+        job_id: "job-1".into(),
+        exec_id: exec_id.into(),
+        plan_digest: "0".repeat(64),
+        launched: false,
+        cancel: None,
+    }
+}
+
+/// Terminal (non-Accepted) reports in the outbox, as `(status, code)`.
+fn terminal_reports(fx: &Fixture) -> Vec<(String, String)> {
+    fx.outbox_files()
+        .into_iter()
+        .filter(|r| r.exit_code != EXIT_TYPED_ACCEPTED)
+        .map(|r| {
+            let v = stdout(&r);
+            (
+                v["status"].as_str().unwrap().to_owned(),
+                v["code"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_kill_for_a_queued_deployment_is_durable_before_it_is_taken() {
+    let fx = Fixture::new();
+    let ledger = fx.open();
+    let ticket = admit(&ledger, "req-k", "plan-k");
+    let job = job_for(ticket, "exec-kill-queued");
+    let kill = crate::kill::KillSwitch::arm(None, Some("exec-kill-queued")).await;
+    ledger.set_fault(true);
+    let cancel = Cancel::watch(kill, &job);
+    assert!(crate::kill::trigger_local("exec-kill-queued"));
+    // The ledger cannot record it: the kill is not taken, nothing is
+    // reported, and a crash now still finds the record pending.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!cancel.is_taken());
+    assert!(terminal_reports(&fx).is_empty());
+    assert!(!fx.open().recover().typed[0].launched);
+    // Once it is recorded the kill is taken and reported...
+    ledger.set_fault(false);
+    taken(&cancel).await;
+    assert_eq!(
+        terminal_reports(&fx),
+        [("cancelled".to_owned(), "cancelled".to_owned())]
+    );
+    // ...and a crash after that never runs the deployment again.
+    drop((cancel, job));
+    let after = fx.open().recover();
+    assert!(after.typed.is_empty());
+    assert_eq!(terminal_reports(&fx).len(), 1);
+}
+
+#[tokio::test]
+async fn a_kill_waits_for_a_failed_directory_sync_to_be_repeated() {
+    let fx = Fixture::new();
+    let ledger = fx.open();
+    let ticket = admit(&ledger, "req-s", "plan-s");
+    let job = job_for(ticket, "exec-kill-sync");
+    let kill = crate::kill::KillSwitch::arm(None, Some("exec-kill-sync")).await;
+    ledger.fail_sync_of(Some(fx.ledger_dir()));
+    let cancel = Cancel::watch(kill, &job);
+    assert!(crate::kill::trigger_local("exec-kill-sync"));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Renamed into place but not synced: neither taken nor reported.
+    assert!(!cancel.is_taken());
+    assert!(terminal_reports(&fx).is_empty());
+    ledger.fail_sync_of(None);
+    taken(&cancel).await;
+    assert_eq!(
+        terminal_reports(&fx),
+        [("cancelled".to_owned(), "cancelled".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_kill_after_launch_is_taken_without_writing_an_outcome() {
+    let fx = Fixture::new();
+    let ledger = fx.open();
+    let ticket = admit(&ledger, "req-l", "plan-l");
+    ticket.mark_launching().unwrap();
+    let job = job_for(ticket, "exec-kill-launched");
+    let kill = crate::kill::KillSwitch::arm(None, Some("exec-kill-launched")).await;
+    let cancel = Cancel::watch(kill, &job);
+    assert!(crate::kill::trigger_local("exec-kill-launched"));
+    // The installer's handoff checks take it; the outcome comes from the
+    // journal, so the record stays `Launching`.
+    taken(&cancel).await;
+    assert!(terminal_reports(&fx).is_empty());
+    assert!(fx.open().recover().typed[0].launched);
+}
+
+#[test]
+fn a_transition_whose_directory_sync_failed_is_not_taken_as_done_on_retry() {
+    let fx = Fixture::new();
+    let ledger = fx.open();
+    let ticket = admit(&ledger, "req-1", "plan-1");
+    let job = job_for(ticket.clone(), "exec-1");
+    let records = fx.ledger_dir();
+
+    // `Launching`: renamed, not synced. Not a licence to start, and the
+    // retry does not read the unsynced state back as already launched.
+    ledger.fail_sync_of(Some(records.clone()));
+    assert!(ticket.mark_launching().is_err());
+    assert!(ticket.mark_launching().is_err());
+    ledger.fail_sync_of(None);
+    // Synced now: `Launching` is durable, and still never a second launch.
+    assert!(ticket.mark_launching().is_err());
+
+    // The outcome: renamed, not synced. Nothing is reported, and a retry
+    // while the sync still fails is not taken as already finished.
+    let now = Utc::now();
+    let result = render(&job, &Outcome::code("ledger_unavailable"), now, now);
+    ledger.fail_sync_of(Some(records));
+    assert!(ticket.finish_durable(result.clone()).is_err());
+    assert!(ticket.finish_durable(result.clone()).is_err());
+    assert!(terminal_reports(&fx).is_empty());
+    // Once a later sync succeeds it is durable, and reported then.
+    ledger.fail_sync_of(None);
+    ticket.finish_durable(result).unwrap();
+    assert_eq!(
+        terminal_reports(&fx),
+        [("failed".to_owned(), "ledger_unavailable".to_owned())]
+    );
+}
+
+#[test]
+fn an_admission_waits_for_its_plan_claim_to_be_synced() {
+    let fx = Fixture::new();
+    let ledger = fx.open();
+    let claims = fx.ledger_dir().join("typed-plans");
+    ledger.fail_sync_of(Some(claims.clone()));
+    let new = || admission("req-1", "plan-1", b"req-1");
+    assert!(ledger.admit_typed(new()).is_err());
+    // The claim was renamed into place. While its sync still fails, a
+    // redelivery does not take that claim as made.
+    assert!(claims.read_dir().unwrap().next().is_some());
+    assert!(ledger.admit_typed(new()).is_err());
+    assert_eq!(ledger.record_count_on_disk(), 0);
+    assert!(fx.outbox_files().is_empty());
+    ledger.fail_sync_of(None);
+    assert!(matches!(
+        ledger.admit_typed(new()).unwrap(),
+        AdmitOutcome::Admitted(_)
+    ));
+    assert_eq!(fx.outbox_files().len(), 1);
+}
+
 #[test]
 fn recovery_never_turns_a_typed_record_into_outcome_unknown() {
     let fx = Fixture::new();
@@ -480,7 +675,7 @@ fn an_outcome_is_reported_only_once_it_is_durable_in_the_ledger() {
         exec_id: "exec-1".into(),
         plan_digest: "0".repeat(64),
         launched: false,
-        kill: None,
+        cancel: None,
     };
     let now = Utc::now();
     let cancelled = render(&job, &Outcome::code("cancelled"), now, now);
@@ -520,7 +715,7 @@ fn a_finish_that_could_not_be_queued_is_still_durable_and_requeued() {
         exec_id: "exec-1".into(),
         plan_digest: "0".repeat(64),
         launched: false,
-        kill: None,
+        cancel: None,
     };
     std::fs::remove_dir_all(fx.outbox_dir()).unwrap();
     std::fs::write(fx.outbox_dir(), b"down").unwrap();
@@ -588,7 +783,7 @@ fn accepted_and_terminal_reports_survive_an_unwritable_outbox() {
         exec_id: "exec-1".into(),
         plan_digest: "0".repeat(64),
         launched: false,
-        kill: None,
+        cancel: None,
     };
     let now = Utc::now();
     let outcome = Outcome::code("trust_revoked");
@@ -634,7 +829,7 @@ fn with_the_opt_in_turned_off_leftover_records_are_settled_without_success() {
                 "req-l".to_owned(),
                 EXIT_NOT_INSTALLED,
                 "recovery_required".to_owned(),
-                "typed_deploy_disabled".to_owned()
+                "disabled_after_launch".to_owned()
             ),
             (
                 "req-p".to_owned(),
@@ -651,24 +846,22 @@ fn only_a_verified_installation_reports_success() {
     let fx = Fixture::new();
     let ledger = fx.open();
     let ticket = admit(&ledger, "req-1", "plan-1");
-    let job = Job {
-        ticket,
-        payload: vec![],
-        headers: SigHeaders::default(),
-        job_id: "job-1".into(),
-        exec_id: "exec-1".into(),
-        plan_digest: "0".repeat(64),
-        launched: false,
-        kill: None,
-    };
+    let job = job_for(ticket, "exec-1");
     let now = Utc::now();
+    // Every code the Agent reports, with its one status. The Backend relies
+    // on this mapping: a code never stands for two statuses.
     for (code, status) in [
         ("installed", Status::InstalledVerified),
+        ("updated", Status::InstalledVerified),
+        ("adopted", Status::InstalledVerified),
         ("no_op_not_observed", Status::Unverified),
         ("trust_revoked", Status::Refused),
         ("approval_refused", Status::Refused),
+        ("typed_deploy_disabled", Status::Refused),
         ("lock_timeout", Status::Deferred),
+        ("package_fetch_busy", Status::Deferred),
         ("package_transport", Status::Failed),
+        ("ledger_unavailable", Status::Failed),
         ("package_timeout", Status::Timeout),
         ("start_deadline_passed", Status::Timeout),
         ("cancelled", Status::Cancelled),
@@ -677,11 +870,10 @@ fn only_a_verified_installation_reports_success() {
         ("interrupted", Status::Interrupted),
         ("recovery_required", Status::RecoveryRequired),
         ("journal_corrupt", Status::RecoveryRequired),
+        ("disabled_after_launch", Status::RecoveryRequired),
     ] {
-        let outcome = Outcome::with_status(status, code);
-        if status != Status::InstalledVerified && status != Status::Unverified {
-            assert_eq!(Status::of_code(code), status, "{code}");
-        }
+        let outcome = Outcome::code(code);
+        assert_eq!(outcome.status, status, "{code}");
         let r = render(&job, &outcome, now, now);
         let v = stdout(&r);
         let success = status == Status::InstalledVerified;

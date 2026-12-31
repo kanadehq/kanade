@@ -228,7 +228,8 @@ enabled = true
   `kanade.typed_deploy.v1` の JSON で、`status` は `installed_verified`、
   `unverified`、`refused`、`deferred`、`failed`、`timeout`、`cancelled`、
   `rolled_back`、`interrupted`、`recovery_required` のいずれか。`code` は固定の
-  理由コードで、例外の文言、パス、署名済みの証拠、秘密は含めない。
+  理由コードで、例外の文言、パス、署名済みの証拠、秘密は含めない。各理由コードが
+  表す `status` は 1 つだけ（例: `revoked` は常に `cancelled`）。
   終了コード 0 は `installed_verified` だけ。既に同じ版が導入済みの no-op は
   CLI を実行しないので版が観測されておらず、`unverified`（理由コード
   `no_op_not_observed`）として成功と区別する。
@@ -239,9 +240,19 @@ enabled = true
   復元済みなら `rolled_back`、この実行の journal がなければ `interrupted`、
   それ以外は `recovery_required`）。ledger だけを根拠に成功を出さない。
 - 既存の kill（`kill.<exec_id>`）は ledger への記録と Accepted の送出より前に購読してラッチするので、
-  前のデプロイの後ろで待っている間に送られた kill も取りこぼさない。kill と
-  `script_status` の失効は、開始時、取得中、installer の handoff の各時点で効く。
+  前のデプロイの後ろで待っている間に送られた kill も取りこぼさない。記録がまだ
+  `Pending`（installer に入る前）の間に届いた kill は、まず `cancelled` の結果として
+  ledger に永続化し、それができてから初めて kill として扱い報告する。書込みが
+  失敗している間は再試行し、その間は `Launching` への遷移も書けないので
+  installer にも入らない。永続化した後で落ちても、再起動時にその記録は再実行
+  されない。`Launching` になった後の kill は従来どおり installer の handoff で効き、
+  結果は journal から読む。kill と `script_status` の失効は、開始時、取得中、
+  installer の handoff の各時点で効く（`script_status` の失効は永続化しない）。
   installer の journal に入った後の transaction は、完了するか rollback する。
+- ledger の書込みは、rename の後のディレクトリ同期が成功して初めて確定とみなす。
+  同期に失敗したら、そのディレクトリを読む次の操作（admission、plan claim、
+  kill の記録、`Launching`、終端結果）がまず同期をやり直し、成功するまで何も
+  報告も開始もしない。
 - 署名された job の `timeout` は、取得と handoff の検査全体を上限づける
   （取得そのものの上限 300 秒より短い場合はそちらが優先）。超過は `timeout` /
   `package_timeout`。
@@ -259,8 +270,8 @@ enabled = true
 - `[typed_deploy]` が無い・不正・`false`、Windows、非対応 platform、
   `store_dir` 未設定または相対パスのいずれかなら無効で、typed envelope は
   これまでどおり全て拒否する。無効のまま再起動すると、残った typed 記録は
-  `typed_deploy_disabled`（未開始は `refused`、開始済みは `recovery_required`）
-  で閉じる。
+  未開始なら `typed_deploy_disabled`（`refused`）、開始済みなら
+  `disabled_after_launch`（`recovery_required`）で閉じる。
 - installer は本番の配置先（`/usr/local/bin` など）をまだ受け付けない。
   install root を与える手段は debug build だけが読む
   `KANADE_TEST_TYPED_DEPLOY_ROOT`（一時ディレクトリに限る）しかないため、
@@ -287,7 +298,7 @@ Client、Backend、Agent role。
 | Agent の読取（installer 出力の ACL を使う実 broker） | `cargo test -p kanade-agent --bins -- native_install::acquire::source::nats:: --ignored` |
 | Agent の取得とインストール（Linux / macOS、一時 root） | `cargo test -p kanade-agent --bins -- native_install::tests::acquisition::the_agent_installs_from_the_deployment_artifact_store --ignored` |
 | typed コマンドの受信・ledger・crash 復旧（Linux / macOS） | `cargo test -p kanade-agent --bin kanade-agent -- typed_deploy` |
-| 実 Agent プロセスによる署名済みコマンドの受信からインストールまで（Linux） | `cargo test -p kanade-agent --test nats_role_conformance -- typed_deploy:: --ignored` |
+| 実 Agent プロセスによる署名済みコマンドの受信からインストールまで、および実行中の broker 切断と Agent 再起動で Accepted と終端結果が 1 件ずつ届くこと（Linux） | `cargo test -p kanade-agent --test nats_role_conformance -- typed_deploy:: --ignored` |
 | broker 権限 | `cargo test -p kanade-agent --test nats_role_conformance deployment_artifact_acl_is_an_exact_one_grant_opt_in -- --ignored` |
 | 配備スクリプト（publisher trust との独立性を両方向で含む） | `bash deploy/test-nats-auth-mode.sh`、`pwsh scripts/deploy/nats-users.Tests.ps1` |
 
