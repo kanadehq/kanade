@@ -1,8 +1,9 @@
-//! Internal boundary only. A `PackageSource` supplies untrusted bytes, not
-//! authority. Nothing in the running agent constructs or calls this path.
+//! Acquisition of an approved admin CLI package. A `PackageSource` supplies
+//! untrusted bytes, not authority. The running Agent reaches this path only
+//! through `typed_deploy` behind its local opt-in.
 
-pub(super) mod binding;
-pub(super) mod source;
+pub(crate) mod binding;
+pub(crate) mod source;
 
 use std::path::Path;
 
@@ -12,7 +13,7 @@ use super::model::{CliTarget, InstallReport};
 use binding::SignedDeployment;
 use source::PackageSource;
 
-pub(super) struct Local<'a> {
+pub(crate) struct Local<'a> {
     pub stage_dir: &'a Path,
     #[cfg(unix)]
     pub store: &'a kanade_shared::publisher_trust::PublisherTrustStore,
@@ -20,9 +21,14 @@ pub(super) struct Local<'a> {
     pub installer: &'a super::txn::Installer,
     #[cfg(unix)]
     pub host: &'a super::model::HostInfo,
+    /// Runs once, after the package is fetched and immediately before the
+    /// installer is entered: the caller's durable "launching" record. An
+    /// error stops the run before anything on the install path is touched.
+    #[cfg(unix)]
+    pub launch: &'a (dyn Fn() -> Result<(), &'static str> + Sync),
 }
 
-pub(super) fn host_target() -> Option<CliTarget> {
+pub(crate) fn host_target() -> Option<CliTarget> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some(CliTarget::LinuxX64),
         ("linux", "aarch64") => Some(CliTarget::LinuxArm64),
@@ -31,7 +37,7 @@ pub(super) fn host_target() -> Option<CliTarget> {
     }
 }
 
-pub(super) async fn acquire(
+pub(crate) async fn acquire(
     signed: &SignedDeployment<'_>,
     source: &impl PackageSource,
     local: Local<'_>,
@@ -40,7 +46,7 @@ pub(super) async fn acquire(
     run(signed, source, local, cancel, Utc::now).await
 }
 
-pub(super) async fn run(
+pub(crate) async fn run(
     signed: &SignedDeployment<'_>,
     source: &impl PackageSource,
     local: Local<'_>,
@@ -71,7 +77,8 @@ pub(super) async fn run(
         let start_window = (bound.start_deadline() - checked_at)
             .to_std()
             .map_err(|_| InstallError::StartDeadline.code())?;
-        let end = started + source::TOTAL;
+        // The signed job timeout bounds the run, within the transport's own cap.
+        let end = started + source::TOTAL.min(bound.timeout());
         let mut cancel = std::pin::pin!(cancel);
         let (manifest, archive) = tokio::select! {
             biased;
@@ -116,9 +123,10 @@ pub(super) async fn run(
             Ok(())
         };
         let handoff = || {
+            (local.launch)()?;
             local
                 .installer
-                .install_acquired(&trust, &inputs, signed.approval, signed.exec, guard)
+                .install_acquired(&trust, &inputs, signed.approval(), signed.exec(), guard)
                 .map_err(|e| e.code())
         };
 

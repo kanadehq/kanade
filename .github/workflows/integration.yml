@@ -258,6 +258,37 @@ jobs:
             exit 1
           fi
 
+      - name: Typed deployment intake, ledger and installer runs (Unix)
+        # The Unix-only half of `typed_deploy` (#1725): refusals, duplicate and
+        # concurrent delivery, every crash point and the journal read-back.
+        # A filter that matches nothing, or leaves a test ignored, fails.
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/typed-deploy-unit.log"
+          cargo test -p kanade-agent --bin kanade-agent -- typed_deploy 2>&1 | tee "$out"
+          if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored' "$out"; then
+            echo "::error::expected passing typed deployment tests with none ignored"
+            exit 1
+          fi
+
+      - name: Agent receives and installs a signed typed deployment (Linux)
+        # A real Agent process, the installer-rendered users ACL, the delivery
+        # store and a disposable install root, end to end; then a broker
+        # outage and an Agent restart while a deployment is in flight.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/typed-deploy-e2e.log"
+          cargo test -p kanade-agent --test nats_role_conformance -- \
+            typed_deploy:: --ignored 2>&1 | tee "$out"
+          if ! grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored' "$out"; then
+            echo "::error::expected exactly two passing typed deployment end-to-end tests"
+            exit 1
+          fi
+
       - name: NATS role-level authorization conformance
         # Runs the suite `conformance_repeat` times (1 unless dispatched by
         # hand) without rebuilding, keeps going after a failed run so the
@@ -282,8 +313,9 @@ jobs:
             echo "::group::conformance run $i of $CONFORMANCE_REPEAT"
             start=$SECONDS
             # The elevated Windows Agent sync cases run, with their own
-            # count checks, in the publisher trust step above.
-            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture --skip gate3:: --skip publisher_trust_agent::windows::
+            # count checks, in the publisher trust step above; the typed
+            # deployment end-to-end case runs in its own Linux step.
+            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture --skip gate3:: --skip publisher_trust_agent::windows:: --skip typed_deploy::
             rc=$?
             secs=$((SECONDS - start))
             echo "::endgroup::"

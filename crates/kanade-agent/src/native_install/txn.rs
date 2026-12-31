@@ -141,6 +141,17 @@ struct Ctx<'a> {
     owner: Owner,
 }
 
+/// What [`Installer::resolve`] read back for one earlier transaction.
+#[derive(Debug)]
+pub(crate) enum Resolved {
+    /// Committed, and the live receipt and executable match the journal.
+    Committed(Box<Receipt>),
+    /// The install path was changed and has been restored.
+    RolledBack,
+    /// Nothing of this transaction reached the install path.
+    NotStarted,
+}
+
 #[derive(Debug)]
 enum Exe {
     Missing,
@@ -188,6 +199,17 @@ impl Installer {
             lock_wait: DEFAULT_LOCK_WAIT,
             clock: Box::new(SystemClock::new()),
         }
+    }
+
+    /// The fixed installer for this host's CLI platform, executing the real
+    /// bounded `--version` probe. `None` on any other platform.
+    pub(crate) fn for_host(roots: Roots) -> Option<Self> {
+        let target = super::acquire::host_target()?;
+        Some(Self::for_target(
+            roots,
+            Box::new(super::probe::RealProbe::default()),
+            target,
+        ))
     }
 
     pub fn with_clock(mut self, clock: Box<dyn WallClock>) -> Self {
@@ -370,6 +392,78 @@ impl Installer {
                 rep.recovered = recovered;
                 Ok(rep)
             }
+        }
+    }
+
+    /// Refuse roots this installer will not touch, before anything is fetched.
+    pub(crate) fn check_roots(&self) -> R<()> {
+        self.validate_roots()
+    }
+
+    /// After a restart, settle what became of the transaction a durable
+    /// "launching" record names, without accepting new input or retrying it.
+    /// Holds the installer lock. An interrupted transaction is first taken
+    /// through the installer's own journal recovery (Linux only ever restores
+    /// the previous pair; macOS completes or restores as at the next install),
+    /// then the outcome is read back from the journal **and** the live
+    /// receipt and executable. Only a committed journal whose receipt and
+    /// executable still match it counts as installed.
+    pub(crate) fn resolve(&self, exec: &ExecContext, plan_digest: &ArtifactSha256) -> R<Resolved> {
+        self.validate_roots()?;
+        let deploy = match self.open_deploy(None) {
+            Ok(deploy) => deploy,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Resolved::NotStarted),
+            Err(e) => return Err(InstallError::UnsafeRoot(format!("deploy directory: {e}"))),
+        };
+        let _lock = self.lock(&deploy)?;
+        let ours = |j: &JournalBody| {
+            j.job_id == exec.job_id
+                && j.exec_id == exec.exec_id
+                && j.new_receipt.plan_digest == *plan_digest
+        };
+        let journal = self.read_journal(&deploy)?;
+        // Another (earlier) transaction's journal, or none: this run never
+        // wrote one, so nothing it did reached the install path.
+        if !journal.as_ref().is_some_and(ours) {
+            return Ok(Resolved::NotStarted);
+        }
+        if self.target.is_linux() {
+            // Staging cleanup is reported by the next install, not here.
+            let _ = self.recover_linux_locked(&deploy, journal)?;
+        } else {
+            let ctx = self
+                .open_ctx(&deploy, false)
+                .map_err(|e| InstallError::RecoveryRequired(e.to_string()))?;
+            self.recover(&ctx, journal)?;
+        }
+        let j = self
+            .read_journal(&deploy)?
+            .filter(ours)
+            .ok_or_else(|| InstallError::RecoveryRequired("journal changed".into()))?;
+        match j.phase {
+            Phase::Committed => {
+                let install = self.open_install(None)?;
+                let live = match (self.read_exe(&install)?, self.read_receipt(&deploy)?) {
+                    (Exe::Present { sha, stat, .. }, RcptState::Valid { receipt, .. })
+                        if receipt.body == j.new_receipt
+                            && sha == receipt.body.binary_sha256
+                            && stat.mode == receipt.body.mode =>
+                    {
+                        Some(Box::new(receipt))
+                    }
+                    _ => None,
+                };
+                live.map(Resolved::Committed).ok_or_else(|| {
+                    InstallError::RecoveryRequired(
+                        "the live pair no longer matches the committed journal".into(),
+                    )
+                })
+            }
+            Phase::RolledBack => Ok(Resolved::RolledBack),
+            Phase::Abandoned => Ok(Resolved::NotStarted),
+            _ => Err(InstallError::RecoveryRequired(
+                "the transaction is not terminal after recovery".into(),
+            )),
         }
     }
 

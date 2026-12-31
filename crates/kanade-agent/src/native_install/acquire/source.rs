@@ -1,6 +1,7 @@
 //! Transport supplies raw committed objects, never locations or authorization.
-//! No implementation is connected to the daemon. Dropping `fetch` cancels
-//! the active read and closes the unlinked scratch file and admission lock.
+//! The daemon connects only `nats::NatsSource`, and only through
+//! `typed_deploy`. Dropping `fetch` cancels the active read and closes the
+//! unlinked scratch file and admission lock.
 //! The NATS implementation (`nats`) reads the dedicated deployment artifact
 //! store; the Agent holds no HTTP client, Backend URL or download credential.
 use std::time::Duration;

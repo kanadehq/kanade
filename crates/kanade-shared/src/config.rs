@@ -14,6 +14,42 @@ pub struct AgentConfig {
         deserialize_with = "deserialize_delivery_section"
     )]
     pub publisher_trust_sync: DeliverySection,
+    /// Local opt-in for receiving approved admin CLI deployments (#1725).
+    /// Absent, malformed or `enabled = false` all leave it off.
+    #[serde(
+        default = "default_typed_deploy_section",
+        deserialize_with = "deserialize_typed_deploy_section"
+    )]
+    pub typed_deploy: TypedDeploySetting,
+}
+
+/// `[typed_deploy]` in `agent.toml`. Only an explicit boolean `enabled = true`
+/// turns it on; the trust store is the one `[publisher_trust_sync]` names.
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TypedDeploySection {
+    pub enabled: bool,
+}
+
+/// Malformed typed deployment settings disable it, not the daemon.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("invalid typed deployment settings: expected only a boolean enabled")]
+pub struct TypedDeployConfigError;
+
+pub type TypedDeploySetting = Result<TypedDeploySection, TypedDeployConfigError>;
+
+fn default_typed_deploy_section() -> TypedDeploySetting {
+    Ok(TypedDeploySection::default())
+}
+
+fn deserialize_typed_deploy_section<'de, D>(deserializer: D) -> Result<TypedDeploySetting, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Discard decoder diagnostics: they can quote config contents.
+    Ok(toml::Value::deserialize(deserializer)?
+        .try_into()
+        .map_err(|_| TypedDeployConfigError))
 }
 
 #[derive(Deserialize, Debug, Clone)]

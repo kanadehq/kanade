@@ -962,3 +962,29 @@ mise を使わない環境では、子プロセスまで Python 3.11 以上が�
   active config reload that changes its HTTPPort option from `-1` to that number.
   The initial process retains its random options on reload; replacement processes
   use the saved concrete ports. Keep both reload and restart scenarios covered.
+
+## Agent typed deployment intake (#1724 / #1725)
+
+- `crates/kanade-agent/src/typed_deploy.rs` is the only daemon path into the
+  Unix admin CLI installer. It is off unless `[typed_deploy] enabled = true`
+  and `[publisher_trust_sync] store_dir` is absolute; with it off, every
+  typed envelope must keep taking the existing refusal path, recording,
+  fetching and reporting nothing. Keep the Backend dispatch barrier and
+  `deploy_handlers::END_TO_END_DEPLOY_READY = false` untouched here.
+- Authority is the Backend command signature over self-contained evidence
+  (`kanade_shared::deploy_evidence`). The Agent re-digests the plan and job
+  and checks only what it can observe (`verify_signed_evidence`); never feed
+  invented principal, scope or other hosts' facts into `deploy_plan::evaluate`.
+- Two debug-build-only overrides exist for disposable end-to-end tests:
+  `KANADE_TEST_TYPED_DEPLOY_ROOT` (`typed_deploy::test_root`) and
+  `KANADE_TEST_COMMAND_KEYRING` (`command_verify::test_keyring_file`).
+  Release builds compile both to `None`; keep it that way. The names are also
+  spelled in `tests/nats_role_conformance/typed_deploy_agent.rs` and
+  `docs/deployment-artifact-delivery.md`.
+- The typed ledger record omits `command` so an older Agent holds it as
+  unreadable; shell records must stay byte-identical. The plan claim lives in
+  `admission/typed-plans/`. The Accepted report is
+  `<request_id>.accepted.json`, exit `EXIT_TYPED_ACCEPTED` (120), under
+  `typed_accepted_result_id`; only `installed_verified` exits 0.
+- A `Launching` typed record is never re-run: `Installer::resolve` reads the
+  outcome back from the journal and the live pair under the installer lock.

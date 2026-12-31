@@ -5,12 +5,14 @@
 //! installers. Client changes
 //! always use installer, never the CLI raw swap.
 //!
-//! The CLI and Client lifecycle APIs are **local and offline**. The daemon
-//! does not call them: the handler registry that feeds the heartbeat stays
-//! empty, the backend's typed-delivery barrier is untouched, and there is no
-//! remote path, scheduler hook or privilege-escalating shortcut. A later stage wires
-//! a verified signed command, replay protection, current plan/target evidence and result
-//! publication to the installer APIs.
+//! The Client lifecycle and the Windows CLI APIs are **local and offline**.
+//! The Unix admin CLI installer is reached from the daemon only through
+//! `crate::typed_deploy`, behind its local opt-in, for a verified signed
+//! command whose carried plan evidence names this host; that path brings the
+//! admission ledger, the acquisition in [`acquire`] and the result outbox.
+//! The handler registry that feeds the heartbeat stays empty, the backend's
+//! typed-delivery barrier is untouched, and there is no scheduler hook or
+//! privilege-escalating shortcut.
 //!
 //! What it does *not* do, by design: kill processes, register services,
 //! launch anything in a user session, or run a shell. The CLI executes its
@@ -21,10 +23,10 @@
 //! platform so they are tested everywhere; the filesystem transaction needs
 //! Unix primitives (`openat`, `renameat`-with-flags, `flock`).
 
-// Unused until a later stage wires the handler (see above).
+// Parts stay unused until their platform's handler is wired (see above).
 #![allow(dead_code)]
 
-mod acquire;
+pub(crate) mod acquire;
 pub mod admit;
 pub mod archive;
 mod elf;

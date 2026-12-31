@@ -90,6 +90,17 @@ def commands():
     if os.name == "posix":
         yield ["cargo", "test", "-p", "kanade-agent", "--bins", "--",
                "native_install::client_pkg::"]
+        # #1725, Unix only: refusals, duplicate delivery, every crash point,
+        # the journal read-back, revocation and cancellation against the real
+        # installer. Its own nonempty harness, so a filter matching nothing
+        # cannot pass; a Windows host runs none of it.
+        yield ["cargo", "test", "-p", "kanade-agent", "--bins", "--",
+               "typed_deploy"]
+    if sys.platform.startswith("linux"):
+        # A real Agent process receives the signed command through the
+        # broker with installer-rendered permissions and installs it.
+        yield ["cargo", "test", "-p", "kanade-agent", "--test",
+               "nats_role_conformance", "--", "typed_deploy::", "--ignored"]
     yield ["cargo", "test", "-p", "kanade-shared", "--lib", "--", "client_lifecycle::"]
     yield ["cargo", "test", "-p", "kanade-client", "--lib", "--", "startup::", "session::", "macos_storage::", "macos_lifecycle::"]
     yield ["cargo", "test", "-p", "kanade-agent", "--bins", "--", "typed"]

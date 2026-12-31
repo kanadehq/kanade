@@ -8,6 +8,7 @@ pub mod client_lifecycle;
 pub mod config;
 pub mod config_field;
 pub mod default_paths;
+pub mod deploy_evidence;
 pub mod deploy_plan;
 pub mod deployment_artifacts;
 pub mod exe_version;

@@ -2,6 +2,8 @@
 
 **Unix/Windows Backend ミラーと Linux/macOS/Windows Agent の読み取り専用同期を実装。いずれも既定無効・未配備。** Windows で有効にできるのは Backend ミラー（[Windows Backend ミラー](#windows-backend-ミラー)）、昇格した管理者による `publisher-trust-init`、Agent の読み取り専用同期。Windows の配送カナリア（Gate 3/4 相当、publisher rotation と root 交代を含む）、Windows Agent の admission と package 取得は対象外。 [SPEC §2.13.4.3](SPEC.md#21343-署名付きマニフェスト-packagemanifestjson) と [ローカル trust 契約](package-manifest.md#stage-2b-管理された-publisher-信頼と-admission) を前提とする。Stage 2d 全体の成功条件は、管理者が適用済みの署名付き state が Agent の既存ローカルストアまで届き、永続化されること。Agent の常駐 admission、plan の `manifest_sha256` 束縛、capability 広告、typed dispatch、`deploy apply`、署名付き CLI producer、Windows の汎用ストアは含まない。
 
+**typed deploy の受信（#1724、既定無効）での使われ方**: Linux/macOS Agent の `[typed_deploy] enabled = true` は、`[publisher_trust_sync] store_dir` のストアを、署名済み `deploy_cli` コマンドで取得した package の admission と installer の handoff ごとの再確認に使う（同期そのものの有効化とは独立）。ストアの未設定・相対パスでは typed deploy は無効のまま。失効した publisher は取得後・lock 取得後にも拒否され、`refused` / `trust_revoked` で報告される。Backend からの typed コマンドの発行、capability 広告、Windows は引き続き未実装。詳細は [配送の設計](deployment-artifact-delivery.md#agent-での受信1724既定無効)。
+
 ## main との照合
 
 Backend ミラーの実装起点 `63b46b3b` は #1791・#1793・#1794 のローカル耐久化を含む。並行する認証計測 #1598 には依存しない。[既存の app artifact API](app-artifacts.md) は、正確な manifest 原文・digest・検証鍵を条件付き `ObjectInfo` で成果物と一緒に確定する。応答喪失時は勝った試行の認可を特定し、確定が不明な chunks を回収しない。読み戻しは現在の trust を参照しない履歴証拠。これらの規則は変更しない。将来の Agent 利用認可は履歴証拠や配送完了とは別の境界である。
