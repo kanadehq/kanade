@@ -613,8 +613,9 @@ cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate
 ```
 
 The switch scenario needs a signal-driven reload and runs on Unix only; the
-rest also runs on Windows in CI. The skipped Windows publisher trust Agent cases
-need an elevated shell and run through
+rest also runs on Windows in CI. The skipped Windows publisher trust cases (Agent
+sync, and the Backend mirror end to end and under a real SCM stop) need an
+elevated shell and a release Backend, and run through
 `python scripts/ci/magi-e2e.py --windows-publisher-trust`. Re-run the test
 after any edit to the block.
 

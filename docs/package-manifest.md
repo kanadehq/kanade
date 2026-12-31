@@ -148,8 +148,9 @@ Windows の管理 CLI は ProgramData の既知フォルダー配下の
 `Kanade\publisher-trust-delivery` に同じ形式を保存する。指定先の保護、
 プロセス間排他、昇格を要する確定操作は
 [Windows のローカル管理ストア](publisher-trust-delivery.md#windows-のローカル管理ストア)
-を参照。Windows の Agent はこのストアへの opt-in の読み取り専用同期だけを行い、
-Windows の Backend 配送は無効のまま。
+を参照。Windows の Agent はこのストアへの opt-in の読み取り専用同期だけを行う。
+Windows の Backend は opt-in した場合に限り、このストアを配送元として開く
+（作成・修復はしない）。
 各操作で毎回読み直し、pin 済み root で再検証するため、
 失効は再起動なしで反映される。破損・改ざん・別 root 署名のレコードは
 `Broken` として fail closed し、初期状態へ黙って戻さない。復旧は管理者が
@@ -198,11 +199,11 @@ sequence を上げた state を再署名・適用。⑤ rotation／失効は上�
 
 ### 実装境界と残る判断
 
-* **管理配送は Unix Backend ミラーと Linux/macOS Agent の同期まで実装**:
+* **管理配送は Unix/Windows Backend ミラーと Linux/macOS/Windows Agent の同期まで実装**:
   [Stage 2d の設定と受入マトリクス](publisher-trust-delivery.md) を参照。
   専用 KV への反映と Agent の同期は明示 opt-in で、
   root pin と初期基準 state は独立経路の管理操作のまま。既存 CLI の使い方は
-  変わらず、Windows の配送、常駐 admission、heartbeat 報告や typed dispatch は接続しない。
+  変わらず、Windows の配送カナリア、常駐 admission、heartbeat 報告や typed dispatch は接続しない。
 * 特権配備、typed command 配送、job 実行、install／update、Agent self-update、
   CI 署名秘密は変更しない。artifact publication は既定無効のまま。
 * 署名付き publication（Stage 2c）は既存の backend-exclusive な

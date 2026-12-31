@@ -111,7 +111,32 @@ WINDOWS_AGENT_TRUST_CASES = (
     "scm_stop_during_a_commit_keeps_one_complete_record",
     "scm_stop_with_an_unreachable_broker_is_prompt_and_clean",
     "scm_stop_with_sync_disabled_is_prompt_and_clean",
+    # The Windows Backend mirror against the real Agent and the real SCM.
+    "backend_mirror_reaches_the_agent_durably_within_120_seconds",
+    "backend_scm_stop_when_idle_is_prompt_with_and_without_the_opt_in",
+    "backend_scm_stop_during_a_checkpoint_keeps_one_complete_record",
 )
+WINDOWS_BACKEND_MIRROR_FILTER = "publisher_trust_mirror::windows::"
+WINDOWS_BACKEND_MIRROR_CASES = (
+    "disabled_mirror_starts_nothing_and_touches_no_store",
+    "init_refuses_without_elevation_before_any_io",
+    "explicit_initialization_needs_a_pristine_stream",
+    "successor_unchanged_and_revocation_flush_only_new_records",
+    "expiry_while_running_or_stopped_and_clock_rollback_are_never_published",
+    "lost_ack_is_confirmed_by_reading_back_current",
+    "broker_disconnect_reconnect_and_backend_restart_keep_the_value",
+    "concurrent_cli_apply_wins_and_is_mirrored",
+    "missing_or_unsafe_store_lock_and_ancestors_stop_only_the_mirror",
+    "shared_or_aliased_stores_stop_only_the_mirror",
+    "stop_is_prompt_when_idle_and_during_a_lock_wait_or_commit",
+)
+
+
+def release_backend(env):
+    # A debug Backend overflows the 1 MiB main-thread stack on Windows; the
+    # conformance cases run the release binary, as shipped.
+    target = Path(env.get("CARGO_TARGET_DIR") or ROOT / "target")
+    return target / "release" / "kanade-backend.exe"
 
 
 def windows_publisher_trust():
@@ -125,13 +150,23 @@ def windows_publisher_trust():
         result = run(command, os.environ.copy())
         if result:
             return result
-    # The Agent sync cases need the pinned broker and the real CLI binary for
-    # the concurrent apply; their count is checked separately.
+    # The Backend mirror and Agent sync cases need the pinned broker; the
+    # conformance cases also need the real CLI and the release Backend. Each
+    # harness has its own count check, and every case must pass by name.
     env = prepare_nats(os.environ.copy())
-    build = subprocess.run(["cargo", "build", "--locked", "-p", "kanade"], cwd=ROOT, env=env)
-    if build.returncode:
-        return max(1, build.returncode)
     # `--include-ignored`, not `--ignored`: a case without `#[ignore]` still runs.
+    result = run(["cargo", "test", "--locked", "-p", "kanade-backend", "--bin",
+                  "kanade-backend", "--", "--include-ignored",
+                  WINDOWS_BACKEND_MIRROR_FILTER], env,
+                 [WINDOWS_BACKEND_MIRROR_FILTER + case for case in WINDOWS_BACKEND_MIRROR_CASES])
+    if result:
+        return result
+    for build in (["cargo", "build", "--locked", "-p", "kanade"],
+                  ["cargo", "build", "--locked", "--release", "-p", "kanade-backend"]):
+        built = subprocess.run(build, cwd=ROOT, env=env)
+        if built.returncode:
+            return max(1, built.returncode)
+    env.setdefault("KANADE_CONFORMANCE_BACKEND_BIN", str(release_backend(env)))
     return run(["cargo", "test", "--locked", "-p", "kanade-agent", "--test",
                 "nats_role_conformance", "--", "--include-ignored",
                 WINDOWS_AGENT_TRUST_FILTER], env,

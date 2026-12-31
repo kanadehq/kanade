@@ -828,6 +828,22 @@ Widening either allow list is a licensing decision, not a build fix.
 - The elevated cases (`publisher_trust_agent::windows::`) run only through
   `magi-e2e.py --windows-publisher-trust`; the generic conformance step skips them.
 
+## Windows publisher trust Backend mirror
+
+- The Windows Backend runs the shared `publisher_trust_mirror` worker; only the
+  store differs (`PublisherTrustStore::open_windows_publication`). Never let it
+  create or repair the store, pin or `write.lock`, and never add a broker grant.
+- Separation from `KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR` and the installer
+  area is proven by name and by handle identity (`check_identity` in
+  `windows_store.rs`) before the first snapshot, after the lock and on reopen.
+- The stop drain `MIRROR_DRAIN_BUDGET` (3 seconds, `shutdown.rs`) runs
+  concurrently with the SQLite close inside `CLOSE_TIMEOUT` (25 seconds), so it
+  adds nothing to the SCM wait hint or the 30-second `backend.ps1` wait. Keep it
+  concurrent; a sequential join would need every copy above re-checked.
+- Its elevated cases (`publisher_trust_mirror::windows::` and the Backend cases in
+  `publisher_trust_agent::windows::`) run only through
+  `magi-e2e.py --windows-publisher-trust`, which also builds the release Backend.
+
 ## Local magi verification (`magi.toml`)
 
 broker identity producer は Go 1.27.2 を使用する。ローカルの

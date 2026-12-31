@@ -845,3 +845,213 @@ fn process_helper() {
             .unwrap();
     }
 }
+
+fn publication(path: &Path, artifact: Option<PathBuf>, now: u64) -> PublisherTrustStore {
+    PublisherTrustStore::open_windows_publication(
+        path.to_owned(),
+        artifact,
+        Arc::new(Clock(now)),
+        Arc::new(|| false),
+    )
+    .unwrap()
+}
+
+fn names(path: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn publication_snapshot_flushes_only_new_records_and_checkpoints() {
+    use crate::publisher_trust::{CLOCK_TOLERANCE_SECS, HIGH_WATER_PERSIST_SECS};
+
+    let f = Fixture::new();
+    let canonical = |sequence| {
+        verify_trust_state(
+            &signed(sequence, false),
+            &TrustRoot::from_signing_key(&root()),
+        )
+        .unwrap()
+    };
+    // First confirmation after open flushes once; unchanged snapshots,
+    // including the pre-CAS retake, do not.
+    let s = publication(&f.0, None, BASE + 10);
+    for _ in 0..4 {
+        let (snapshot, pin) = s.publication_snapshot_with_pin().unwrap();
+        assert_eq!(pin, TrustRoot::from_signing_key(&root()));
+        assert_eq!(snapshot.sequence, 1);
+        assert_eq!(snapshot.canonical_bytes, canonical(1).canonical_bytes());
+        assert_eq!(snapshot.digest, canonical(1).digest_hex());
+    }
+    assert_eq!(s.delivery_volume_flushes(), 1);
+    f.read(1, BASE);
+
+    // A CLI replacement is a new file and is confirmed once.
+    assert_eq!(
+        store(&f.0, BASE + 10).apply(&signed(2, false)).unwrap(),
+        ApplyOutcome::Advanced
+    );
+    for _ in 0..3 {
+        assert_eq!(s.publication_snapshot().unwrap().sequence, 2);
+    }
+    assert_eq!(s.delivery_volume_flushes(), 2);
+
+    // The hourly checkpoint persists and flushes once; the checkpointed
+    // record is then already confirmed.
+    let hourly = BASE + 10 + HIGH_WATER_PERSIST_SECS;
+    let s = publication(&f.0, None, hourly);
+    for _ in 0..3 {
+        assert_eq!(s.publication_snapshot().unwrap().sequence, 2);
+    }
+    assert_eq!(s.delivery_volume_flushes(), 1);
+    f.read(2, hourly);
+
+    // The first observed expiry is checkpointed durably and never returned.
+    let expired = EXPIRES + 1;
+    let s = publication(&f.0, None, expired);
+    for _ in 0..3 {
+        assert_eq!(s.publication_snapshot().unwrap_err(), TrustError::Expired);
+    }
+    assert_eq!(s.delivery_volume_flushes(), 1);
+    let record = f.read(2, expired);
+
+    // A clock moved backwards: beyond the tolerance it is uncertain, within
+    // it the persisted high-water mark still expires the state.
+    let s = publication(&f.0, None, expired - CLOCK_TOLERANCE_SECS - 1);
+    assert!(matches!(
+        s.publication_snapshot(),
+        Err(TrustError::ClockUncertain(_))
+    ));
+    let s = publication(&f.0, None, expired - CLOCK_TOLERANCE_SECS + 1);
+    assert_eq!(s.publication_snapshot().unwrap_err(), TrustError::Expired);
+    assert_eq!(f.read(2, expired), record);
+    assert_eq!(names(&f.0), [ROOT_FILE, STATE_FILE, LOCK_FILE]);
+}
+
+#[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn publication_source_refuses_other_operations_and_stops_waiting() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let f = Fixture::new();
+    let old = f.read(1, BASE);
+    let s = publication(&f.0, None, BASE);
+    assert!(matches!(
+        s.apply(&signed(2, false)),
+        Err(TrustError::Broken(_))
+    ));
+    assert!(matches!(
+        s.apply_synchronized(&signed(2, false)),
+        Err(TrustError::Broken(_))
+    ));
+    assert!(matches!(
+        s.provision_root(&TrustRoot::from_signing_key(&root()).to_root_json()),
+        Err(TrustError::Broken(_))
+    ));
+    assert!(matches!(
+        s.synchronization_ready(),
+        Err(TrustError::Broken(_))
+    ));
+    assert_eq!(s.status().health, "broken");
+    // A synchronization store never serves publication.
+    assert!(matches!(
+        store(&f.0, BASE).publication_snapshot(),
+        Err(TrustError::Broken(_))
+    ));
+    assert_eq!(s.delivery_volume_flushes(), 0);
+    assert_eq!(f.read(1, BASE), old);
+
+    // A stop abandons the writer-lock wait without touching the record.
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop = flag.clone();
+    let s = PublisherTrustStore::open_windows_publication(
+        f.0.clone(),
+        None,
+        Arc::new(Clock(BASE)),
+        Arc::new(move || stop.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    let held = Store::new(Some(f.0.clone())).unwrap().lock(false).unwrap();
+    let (send, receive) = mpsc::channel();
+    let waiter = std::thread::spawn(move || send.send(s.publication_snapshot()));
+    assert!(matches!(
+        receive.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    flag.store(true, Ordering::SeqCst);
+    let result = receive.recv_timeout(WAIT).unwrap();
+    assert!(matches!(result, Err(TrustError::Storage(_))), "{result:?}");
+    waiter.join().unwrap().unwrap();
+    drop(held);
+    assert_eq!(f.read(1, BASE), old);
+
+    // Missing write.lock is refused and not recreated.
+    let lock = f.0.join(LOCK_FILE);
+    let saved = f.0.join("saved-lock");
+    std::fs::rename(&lock, &saved).unwrap();
+    let s = publication(&f.0, None, BASE);
+    assert!(matches!(
+        s.publication_snapshot(),
+        Err(TrustError::Broken(_))
+    ));
+    assert!(
+        !lock.exists(),
+        "the publication source recreated write.lock"
+    );
+    std::fs::rename(&saved, &lock).unwrap();
+    assert_eq!(f.read(1, BASE), old);
+}
+
+#[test]
+#[ignore = "requires elevated Windows on real local NTFS"]
+fn publication_source_proves_separation_by_handle_identity() {
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let f = Fixture::new();
+    let old = f.read(1, BASE);
+    let refused = |artifact: PathBuf, case: &str| {
+        let s = publication(&f.0, Some(artifact), BASE + 10);
+        let result = s.publication_snapshot();
+        assert!(
+            matches!(result, Err(TrustError::Broken(_))),
+            "{case}: {result:?}"
+        );
+        assert_eq!(s.delivery_volume_flushes(), 0, "{case}");
+        assert_eq!(f.read(1, BASE), old, "{case}");
+        assert_eq!(names(&f.0), [ROOT_FILE, STATE_FILE, LOCK_FILE], "{case}");
+    };
+    refused(f.0.clone(), "same path");
+    let upper = PathBuf::from(f.0.to_string_lossy().to_uppercase());
+    refused(upper, "different letter case");
+    refused(f.0.parent().unwrap().to_owned(), "ancestor");
+    refused(f.0.with_extension("missing"), "missing artifact directory");
+    let alias = f.0.with_extension("alias");
+    std::os::windows::fs::symlink_dir(&f.0, &alias).unwrap();
+    refused(alias.clone(), "directory symbolic link");
+    std::fs::remove_dir(&alias).unwrap();
+    // An 8.3 alias names the same directory without any reparse point; only
+    // the handle identity can tell. Volumes without short names skip it.
+    let wide = wide_z(f.0.as_os_str());
+    let mut short = vec![0u16; 1024];
+    // SAFETY: NUL-terminated input and a writable output buffer.
+    let len = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut short)) } as usize;
+    let short = PathBuf::from(OsString::from_wide(&short[..len]));
+    if len > 0 && short != f.0 {
+        refused(short, "8.3 short name");
+    } else {
+        eprintln!("8.3 names unavailable on this volume; short-name alias not exercised");
+    }
+
+    // A separate protected artifact store does not stop the mirror.
+    let artifact = Fixture::new();
+    let s = publication(&f.0, Some(artifact.0.clone()), BASE + 10);
+    assert_eq!(s.publication_snapshot().unwrap().sequence, 1);
+    assert_eq!(s.delivery_volume_flushes(), 1);
+    // The artifact store is never written by the publication source.
+    artifact.read(1, BASE);
+}
