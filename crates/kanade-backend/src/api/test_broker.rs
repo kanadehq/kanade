@@ -2,7 +2,9 @@
 //!
 //! Startup readiness is decided by events, not by a wall-clock deadline:
 //! the broker is ready once its own PID's ports file announces a port and a
-//! client connects, and it has failed once the child exits. A loaded host
+//! client connects, and it has failed once the child exits or logs an
+//! error (NATS reports every path that leaves the ports file unwritten with
+//! an `[ERR]` line and keeps running). A loaded host
 //! can stall a healthy broker for seconds before it binds, so any fixed
 //! startup budget turns scheduler latency into a test failure; a broker that
 //! truly hangs is left to the outer test-run time limit.
@@ -68,6 +70,9 @@ impl TestBroker {
                 let client = connect(&url).await.context("connect to the broker's announced port")?;
                 Ok((client, url))
             } => result,
+            line = logged_error(&log_path) => {
+                Err(anyhow::anyhow!("broker logged an error before ready: {line}"))
+            }
             result = wait_for_exit(&mut broker.child) => match result {
                 Ok(status) => Err(anyhow::anyhow!("broker exited before ready: {status}")),
                 Err(err) => Err(anyhow::Error::new(err).context("poll broker exit status")),
@@ -106,6 +111,25 @@ async fn wait_for_exit(child: &mut Child) -> io::Result<ExitStatus> {
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
+}
+
+async fn logged_error(log_path: &Path) -> String {
+    loop {
+        if let Some(line) = fs::read(log_path)
+            .ok()
+            .and_then(|log| first_error_line(&String::from_utf8_lossy(&log)))
+        {
+            return line;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+fn first_error_line(log: &str) -> Option<String> {
+    log.lines()
+        // `[pid] date time [LEVEL] message`: match the level field only.
+        .find(|line| line.split_whitespace().nth(3) == Some("[ERR]"))
+        .map(str::to_owned)
 }
 
 async fn announced_url(dir: &Path, suffix: &str) -> String {
@@ -156,6 +180,21 @@ fn announced_port_requires_the_child_pid_and_a_complete_nonzero_port() {
     assert_eq!(announced_port(dir.path(), suffix), None);
     fs::write(path, ports).unwrap();
     assert_eq!(announced_port(dir.path(), suffix), Some(41351));
+}
+
+#[test]
+fn first_error_line_finds_only_error_level_lines() {
+    let healthy = "[6128] 2026/12/31 08:49:02.908254 [INF] Starting nats-server\n\
+                   [6128] 2026/12/31 08:49:06.103225 [INF] ] [ERR] in a message\n";
+    assert_eq!(first_error_line(healthy), None);
+
+    let failed = format!(
+        "{healthy}[6128] 2026/12/31 08:49:07.000000 [ERR] Error writing ports file (x): denied\n"
+    );
+    assert_eq!(
+        first_error_line(&failed).as_deref(),
+        Some("[6128] 2026/12/31 08:49:07.000000 [ERR] Error writing ports file (x): denied")
+    );
 }
 
 #[tokio::test]
