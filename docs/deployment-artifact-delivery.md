@@ -407,6 +407,15 @@ root:root 0777 で、0755 にした（`/usr/local` は root:root 0755 のまま�
 `macos-15` runner では `/usr/local/bin` が uid 501（runner）:gid 80（admin）0775 で、root 所有の
 0755 にした（`/usr/local` は root:wheel 0755 のまま）。どちらも未加工のままなら
 `unsafe_install_dir` で拒否される layout である。
+
+hosted job の実行記録: commit `8c9be536` で、Linux x86_64・Linux arm64・macOS arm64 の
+3 段すべてが必須の 3 試験（install・update、`root:wheel` / `root:admin` の非管理 CLI の
+拒否、SIGKILL 後の復旧）を 1 件も ignored にせず通過した
+（[run 53017221957](https://github.com/kanadehq/kanade/actions/runs/53017221957)）。
+macOS 段の `/usr/local/bin` は group `admin` のままで、Kanade 自身のファイルと directory が
+`root:wheel` になることもこの run で確認している。この job は必須 check ではないため、
+取り消された run も緑に見える。以後の変更では、該当 head で macOS 段が実際に通ったことを
+確認してからこの記録を更新する。
 再起動は runtime ディレクトリの削除で模しただけで、実機の再起動は未検証。
 
 **macOS の `/usr/local/bin` が root 所有でない Mac は拒否される。** 例えば Intel 版
