@@ -51,7 +51,9 @@ pub(crate) fn sqlite_options(path: &str) -> Result<SqliteConnectOptions> {
         .with_context(|| format!("parse sqlite path {path}"))?
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
+        // Commits precede external effects (command publish and result ACK).
+        // This must also hold on restart with dispatch disabled and during rebuild.
+        .synchronous(SqliteSynchronous::Full)
         .busy_timeout(BUSY_TIMEOUT)
         .pragma("journal_size_limit", WAL_RETAIN_BYTES.to_string()))
 }
@@ -193,6 +195,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(limit, WAL_RETAIN_BYTES as i64);
+            let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+                .fetch_one(&mut **connection)
+                .await
+                .unwrap();
+            assert_eq!(synchronous, 2, "every writer must sync each WAL commit");
         }
         sqlx::query("CREATE TABLE payload (data BLOB)")
             .execute(&mut *first)

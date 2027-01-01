@@ -61,8 +61,11 @@ pub async fn run(
                 Some(msg) => {
                     match serde_json::from_slice::<Heartbeat>(&msg.payload) {
                         Ok(hb) => {
-                            if let Some(key) = settings.as_ref().and_then(|s| s.authenticate_heartbeat(&hb, &msg)) {
-                                buffer_verified(&mut verified, &hb, key, chrono::Utc::now().timestamp());
+                            if let Some(settings) = &settings {
+                                let seen_at = chrono::Utc::now().timestamp();
+                                if let Some(key) = settings.capability_report_key(&hb, &msg, seen_at) {
+                                    buffer_verified(&mut verified, &hb, key, seen_at);
+                                }
                             }
                             buf.insert(hb.pc_id.clone(), hb);
                             if buf.len() >= FLUSH_MAX_BUFFERED {

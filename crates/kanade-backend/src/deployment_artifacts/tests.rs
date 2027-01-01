@@ -371,7 +371,10 @@ fn job_json(artifact: &PlanArtifact, auth: (&str, &ArtifactSha256)) -> serde_jso
 }
 
 fn plan_request(plan_id: &str, artifact: &PlanArtifact, now: i64, expires_at: i64) -> CreatePlan {
-    let draft = job_json(artifact, ("x", &ArtifactSha256::of(b"x")));
+    let mut draft = job_json(artifact, ("x", &ArtifactSha256::of(b"x")));
+    if plan_id == "wrong_package_id" {
+        draft["execute"]["operation"]["spec"]["package_id"] = "com.kanade.other".into();
+    }
     let job: Manifest =
         kanade_shared::strict::from_json_slice(&serde_json::to_vec(&draft).unwrap()).unwrap();
     let typed = job.execute.typed().unwrap();
@@ -389,10 +392,11 @@ fn plan_request(plan_id: &str, artifact: &PlanArtifact, now: i64, expires_at: i6
         execution_policy: ExecutionPolicy::SingleUsePerTarget,
     };
     let digest = content.digest();
+    draft["deploy_authorization"] = serde_json::json!({"plan_id": plan_id, "plan_digest": digest});
     serde_json::from_value(serde_json::json!({
         "plan_id": plan_id,
         "plan_digest": digest,
-        "job": job_json(artifact, (plan_id, &digest)),
+        "job": draft,
         "artifact": artifact,
         "targets": ["PC-a"],
         "not_before": content.not_before,
@@ -529,6 +533,8 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
     let worker = fx.worker(MIB).await;
     for (case, expected) in [
         ("success", StatusCode::ACCEPTED),
+        ("wrong_package_id", StatusCode::UNPROCESSABLE_ENTITY),
+        ("unsigned_withdrawal", StatusCode::UNPROCESSABLE_ENTITY),
         ("typed_keys_unreported", StatusCode::UNPROCESSABLE_ENTITY),
         ("audited_signer", StatusCode::UNPROCESSABLE_ENTITY),
         ("revoked_during_lookup", StatusCode::CONFLICT),
@@ -579,6 +585,35 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
         deploy_dispatch::record_capability(&mut conn, &beat, &agent_key, NOW)
             .await
             .unwrap();
+        if case == "unsigned_withdrawal" {
+            let mut withdrawn = beat.clone();
+            withdrawn.deploy_capabilities = Some(DeployCapabilities::from_handlers(&[]));
+            let msg = async_nats::Message {
+                subject: kanade_shared::subject::heartbeat(&withdrawn.pc_id).into(),
+                reply: None,
+                payload: serde_json::to_vec(&withdrawn).unwrap().into(),
+                headers: None,
+                status: None,
+                description: None,
+                length: 0,
+            };
+            let settings = state.typed_dispatch.as_ref().unwrap();
+            let key = settings
+                .capability_report_key(&withdrawn, &msg, NOW)
+                .unwrap();
+            deploy_dispatch::record_capability(&mut conn, &withdrawn, &key, NOW)
+                .await
+                .unwrap();
+            // The startup withdrawal can share the preceding report's millisecond.
+            let stored: String = sqlx::query_scalar(
+                "SELECT heartbeat FROM deploy_capability_reports WHERE pc_id = 'PC-a'",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+            let stored: Heartbeat = serde_json::from_str(&stored).unwrap();
+            assert!(deploy_dispatch::capability_withdrawn(&stored));
+        }
         drop(conn);
 
         if case == "corrupt_bytes" {
@@ -611,8 +646,8 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
                 let (pool, now, key, beat) = (pool.clone(), now.clone(), key.clone(), beat.clone());
                 async move {
                     match case {
-                        "typed_keys_unreported" | "audited_signer" => {
-                            panic!("{case}: refused signer evidence reached artifact lookup");
+                        "typed_keys_unreported" | "audited_signer" | "unsigned_withdrawal" => {
+                            panic!("{case}: refused capability evidence reached artifact lookup");
                         }
                         "revoked_during_lookup" => {
                             deploy_plans::revoke_plan(&pool, case, "revoker", None, NOW)

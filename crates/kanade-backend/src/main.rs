@@ -1281,10 +1281,8 @@ async fn run_backend_inner(
     //   * WAL — readers and the writer no longer block each other,
     //     which is the actual shape of this workload (8-conn pool:
     //     projectors writing while the API/scheduler read).
-    //   * synchronous=NORMAL — safe with WAL (power loss can drop the
-    //     last commit(s) but never corrupts), and this DB is a
-    //     projection that re-derives from JetStream anyway (#389
-    //     WipeDb replay), so FULL's per-commit fsync tax buys nothing.
+    //   * synchronous=FULL — the deployment outbox and result ledger are
+    //     durable state, not just a rebuildable projection.
     //   * busy_timeout 30 s — headroom over the worst observed stall
     //     so residual writer-writer contention waits instead of
     //     erroring into the redelivery path.

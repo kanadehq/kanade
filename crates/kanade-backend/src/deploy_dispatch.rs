@@ -110,20 +110,39 @@ impl Settings {
         Ok(Some(Arc::new(Self { keys, signer })))
     }
 
-    pub(crate) fn authenticate_heartbeat(
+    pub(crate) fn capability_report_key(
         &self,
         hb: &Heartbeat,
         msg: &async_nats::Message,
+        now: i64,
     ) -> Option<PublicKey> {
         let key = self.keys.get(&hb.pc_id)?;
-        let signature = msg.headers.as_ref()?.get(deploy_identity::HEADER)?.as_str();
-        let now = Utc::now().timestamp();
         let at = hb.at.timestamp();
-        (msg.subject.as_str() == subject::heartbeat(&hb.pc_id)
-            && at <= now
-            && now.saturating_sub(at) <= deploy_plan::MAX_CAPABILITY_EVIDENCE_AGE_SECS
-            && deploy_identity::verify(key, Domain::Heartbeat, &msg.payload, signature))
-        .then_some(*key)
+        if msg.subject.as_str() != subject::heartbeat(&hb.pc_id)
+            || at > now
+            || now.saturating_sub(at) > deploy_plan::MAX_CAPABILITY_EVIDENCE_AGE_SECS
+        {
+            return None;
+        }
+        if let Some(signature) = msg
+            .headers
+            .as_ref()
+            .and_then(|h| h.get(deploy_identity::HEADER))
+        {
+            return deploy_identity::verify(
+                key,
+                Domain::Heartbeat,
+                &msg.payload,
+                signature.as_str(),
+            )
+            .then_some(*key);
+        }
+        // An Agent that lost its identity can explicitly withdraw, but cannot
+        // advertise (or refresh) a handler. Missing fields in pings aren't vetoes.
+        hb.deploy_capabilities
+            .as_ref()
+            .filter(|c| c.handlers.is_empty())?;
+        Some(*key)
     }
 }
 
@@ -393,6 +412,20 @@ pub(crate) async fn dispatch_with(
             || record.signed.manifest_sha256 != artifact.manifest_sha256
         {
             return Err(unavailable());
+        }
+        // The committed admission verified the signature over these exact bytes;
+        // the delivery digest above binds the manifest to that publication.
+        #[derive(Deserialize)]
+        struct PackageId<'a> {
+            #[serde(borrow)]
+            package_id: std::borrow::Cow<'a, str>,
+        }
+        let claims: PackageId<'_> =
+            serde_json::from_str(&record.signed.manifest).map_err(|_| unavailable())?;
+        if claims.package_id != plan.content.operation.package_id() {
+            return Err(refused(DeployRefusal::JobMismatch(
+                "the approved job package_id differs from the signed manifest".into(),
+            )));
         }
         let remaining = plan.content.expires_at.saturating_sub(clock().timestamp());
         tokio::time::timeout(Duration::from_secs(remaining.max(0) as u64), async {
@@ -759,9 +792,21 @@ mod tests {
             description: None,
             length: 0,
         };
-        assert_eq!(settings.authenticate_heartbeat(&beat, &msg), Some(public));
+        assert_eq!(
+            settings.capability_report_key(&beat, &msg, now.timestamp()),
+            Some(public)
+        );
         msg.subject = subject::heartbeat("pc-A").into();
-        assert_eq!(settings.authenticate_heartbeat(&beat, &msg), None);
+        assert_eq!(
+            settings.capability_report_key(&beat, &msg, now.timestamp()),
+            None
+        );
+        msg.subject = subject::heartbeat("PC-a").into();
+        msg.headers = None;
+        assert_eq!(
+            settings.capability_report_key(&beat, &msg, now.timestamp()),
+            None
+        );
         crate::projector::heartbeat::upsert_baseline(&mut *conn, &beat)
             .await
             .unwrap();
@@ -775,6 +820,11 @@ mod tests {
             .unwrap();
         let mut withdrew = advertised.clone();
         withdrew.deploy_capabilities = None;
+        msg.payload = serde_json::to_vec(&withdrew).unwrap().into();
+        assert_eq!(
+            settings.capability_report_key(&withdrew, &msg, now.timestamp()),
+            None
+        );
         record_capability(&mut conn, &withdrew, &public, now.timestamp())
             .await
             .unwrap();
