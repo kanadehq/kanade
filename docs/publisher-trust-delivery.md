@@ -1,6 +1,6 @@
 # 管理された publisher trust の配送設計（#1723、Stage 2d）
 
-**Unix/Windows Backend ミラーと Linux/macOS/Windows Agent の読み取り専用同期を実装。いずれも既定無効・未配備。** Windows で有効にできるのは Backend ミラー（[Windows Backend ミラー](#windows-backend-ミラー)）、昇格した管理者による `publisher-trust-init`、Agent の読み取り専用同期。Windows の配送カナリア（Gate 3/4 相当、publisher rotation と root 交代を含む）、Windows Agent の admission と package 取得は対象外。 [SPEC §2.13.4.3](SPEC.md#21343-署名付きマニフェスト-packagemanifestjson) と [ローカル trust 契約](package-manifest.md#stage-2b-管理された-publisher-信頼と-admission) を前提とする。Stage 2d 全体の成功条件は、管理者が適用済みの署名付き state が Agent の既存ローカルストアまで届き、永続化されること。Agent の常駐 admission、plan の `manifest_sha256` 束縛、capability 広告、typed dispatch、`deploy apply`、署名付き CLI producer、Windows の汎用ストアは含まない。
+**Unix/Windows Backend ミラーと Linux/macOS/Windows Agent の読み取り専用同期を実装。いずれも既定無効・未配備。** Windows で有効にできるのは Backend ミラー（[Windows Backend ミラー](#windows-backend-ミラー)）、昇格した管理者による `publisher-trust-init`、Agent の読み取り専用同期。[Windows Gate 4](#windows-の-gate-4) は使い捨て環境での検証であり、Windows Agent の常駐 admission と package 取得は対象外。[SPEC §2.13.4.3](SPEC.md#21343-署名付きマニフェスト-packagemanifestjson) と [ローカル trust 契約](package-manifest.md#stage-2b-管理された-publisher-信頼と-admission) を前提とする。Stage 2d 全体の成功条件は、管理者が適用済みの署名付き state が Agent の既存ローカルストアまで届き、永続化されること。Agent の常駐 admission、plan の `manifest_sha256` 束縛、capability 広告、typed dispatch、`deploy apply`、署名付き CLI producer、Windows の汎用ストアは含まない。
 
 **typed deploy の受信（#1724、既定無効）での使われ方**: Linux/macOS Agent の `[typed_deploy] enabled = true` は、`[publisher_trust_sync] store_dir` のストアを、署名済み `deploy_cli` コマンドで取得した package の admission と installer の handoff ごとの再確認に使う（同期そのものの有効化とは独立）。ストアの未設定・相対パスでは typed deploy は無効のまま。失効した publisher は取得後・lock 取得後にも拒否され、`refused` / `trust_revoked` で報告される。Backend からの typed コマンドの発行、capability 広告、Windows は引き続き未実装。詳細は [配送の設計](deployment-artifact-delivery.md#agent-での受信1724既定無効)。
 
@@ -20,6 +20,10 @@ main）を起点とする。作業時点で未マージの #1835（Agent の typ
 `integration.yml`、`AGENTS.md`、`nats_role_conformance.rs`、SPEC に変更を加えるが、
 publisher trust のストア・ミラー・broker grant には触れない。この変更はその差分に依存せず、
 両者の CI 手順は別のステップとして並存する。
+
+Windows Gate 4 の起点は `c483a87a`（#1824・#1831・#1837 を含む main）。
+未マージの #1810 は Windows Agent と統合試験に、#1598 は NATS 認証計測に触れるが、
+どちらの差分にも依存せず、broker の許可を追加しない。
 
 ## 配送方式の選択
 
@@ -698,3 +702,27 @@ JSON 証跡パーサーの集中試験は
 時間未満）、sequence/digest 不一致、保存未確定、または 120 秒超過があれば拡大しない。
 配送だけを停止できることを確認し、停止しても確定値と root pin は保持する。この実装では
 配備・信頼の登録・本番 broker の操作を行わない。
+
+### Windows の Gate 4
+
+Windows Integration の昇格した専用ジョブで、上記と同じ `rotation_canary` と
+`root_switchover_canary` を直列で実行する。単一の使い捨てランナー上で、独立した Agent
+プロセスと保護 NTFS ストアを 2 台または 3 台分用意する。release Backend と実 Agent
+の停止は SCM の正常停止とプロセス終了で確認する。root pin は内容だけでなく、
+ボリュームシリアルと NTFS ファイル ID も比較する。Windows でも公開確認または
+認証済み再接続の観測から耐久読み戻しまでの上限は 120 秒であり、切断中の Agent は
+失効未反映、旧 root の Agent は交代未反映と報告する。
+
+使い捨ての Windows ホストの昇格シェルでは、既存と同じ二つのエントリポイントで実行する。
+
+```powershell
+python scripts/ci/magi-e2e.py --publisher-trust-gate4 gate4.json
+python scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover gate4-switchover.json
+```
+
+対象コミットの hosted Windows 実行は JSON の `tested_sha`、`job_url`、`run_attempt` で
+照合する。同じ試行の `publisher-trust-gate4-windows-x64-<SHA>-<run attempt>` にある
+`rotation.json`（全 6 段階）と `switchover.json`（全 11 段階）の `readback_ms` を確認する。
+この変更では hosted Windows での実行結果は未取得。仮に両ケースが成功しても、
+電源断、実配備 host 間の通信・収束、本番鍵・broker、常駐 Agent の admission や
+package 取得を実証するものではない。

@@ -19,9 +19,11 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+import uuid
 import zipfile
 
 import gate3_process_groups as groups
+import gate4_windows_job as windows_job
 
 ROOT = Path(__file__).resolve().parents[2]
 OFFLINE_MIRROR_TEST = "publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback"
@@ -733,6 +735,23 @@ def gate4_switchover_cases(path, accepted):
     return len(accepted) == len(GATE4_SWITCHOVER_CASES)
 
 
+def gate3_checkout_identity(record, tested_sha, *, hosted=False):
+    head_sha = os.environ.get("GATE3_PR_HEAD_SHA")
+    job_url = os.environ.get("GATE3_JOB_URL")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
+    expected = head_sha
+    if hosted and os.environ.get("GITHUB_EVENT_NAME") != "pull_request" and expected is None:
+        expected = os.environ.get("GITHUB_SHA")
+    identified = hosted or head_sha is not None
+    if (not gate3_token(tested_sha, r"[a-f0-9]{40}")
+            or (identified and (expected != tested_sha or not gate3_token(attempt, r"[1-9][0-9]*")))
+            or ((head_sha is not None or (hosted and job_url is not None)) and not gate3_token(
+                job_url, r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/[0-9]+/job/[0-9]+"))):
+        raise Gate3Failure(Gate3Reason.IDENTITY_MISMATCH)
+    record.update(tested_sha=tested_sha, pr_head_sha=head_sha,
+                  job_url=job_url if identified else None, run_attempt=attempt if identified else None)
+
+
 def run_publisher_trust_gate3(record, *, rotation=False, switchover=False):
     macos = sys.platform == "darwin"
     arch = platform.machine()
@@ -751,16 +770,7 @@ def run_publisher_trust_gate3(record, *, rotation=False, switchover=False):
     record.update(os="macos" if macos else "linux", os_version=os_version, arch=arch)
     tested_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
                                          stderr=subprocess.PIPE, text=True).strip()
-    head_sha = os.environ.get("GATE3_PR_HEAD_SHA")
-    job_url = os.environ.get("GATE3_JOB_URL")
-    attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
-    sha = r"[a-f0-9]{40}"
-    if not gate3_token(tested_sha, sha) or (head_sha is not None and (
-            head_sha != tested_sha or not gate3_token(attempt, r"[1-9][0-9]*")
-            or not gate3_token(job_url, r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/[0-9]+/job/[0-9]+"))):
-        raise Gate3Failure(Gate3Reason.IDENTITY_MISMATCH)
-    record.update(tested_sha=tested_sha, pr_head_sha=head_sha,
-                  job_url=job_url if head_sha else None, run_attempt=attempt if head_sha else None)
+    gate3_checkout_identity(record, tested_sha)
     record["stage"] = "prepare_workspace"
     work_parent = os.environ.get("GATE3_WORK_PARENT")
     registry = None
@@ -864,24 +874,239 @@ def run_publisher_trust_gate3(record, *, rotation=False, switchover=False):
             signal.signal(sig, handler)
 
 
+WINDOWS_GATE4_ROOT = "KANADE_GATE4_WINDOWS_ROOT"
+WINDOWS_GATE4_CLEANUP = ROOT / "scripts" / "ci" / "cleanup-gate4-windows.ps1"
+
+
+def gate4_windows_command(command, env, timeout, *, cancelled, work=None, canary=False):
+    # Provision/validate/cleanup must not write a log under the managed root.
+    with (open(os.devnull, "w") if work is None else
+          (work / "command.log").open("w+", encoding="utf-8", errors="replace")) as log:
+        try:
+            status = windows_job.run(command, cwd=ROOT, env=env, log=log,
+                                     timeout=timeout, cancelled=cancelled)
+        except windows_job.CleanupError:
+            raise Gate3Failure(Gate3Reason.CLEANUP_FAILED) from None
+        except windows_job.SupervisionError:
+            raise Gate3Failure(Gate3Reason.SUPERVISION_UNAVAILABLE) from None
+        except windows_job.Interrupted:
+            raise Gate3Failure(Gate3Reason.INTERRUPTED) from None
+        except subprocess.TimeoutExpired:
+            raise Gate3Failure(Gate3Reason.DEADLINE_EXCEEDED) from None
+        except OSError:
+            raise Gate3Failure(Gate3Reason.SPAWN_FAILED) from None
+        if work is not None:
+            log.seek(0)
+        if status:
+            reason = Gate3Reason.COMMAND_FAILED
+            if canary and any(line.startswith("test result: FAILED.") for line in log):
+                reason = Gate3Reason.TEST_FAILED
+            raise Gate3Failure(reason)
+        return log.read() if work is not None else ""
+
+
+def gate4_windows_workspace(work, env, timeout, *options):
+    return gate4_windows_command(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(WINDOWS_GATE4_CLEANUP),
+         "-RunRoot", str(work), *options], env, timeout, cancelled=lambda: False)
+
+
+def gate4_windows_result(output, test):
+    return (gate3_counts(output)
+            and re.findall(r"^test (\S+) \.\.\. ok[ \t\r]*$", output, re.MULTILINE) == [test])
+
+
+def windows_cargo_binaries(output, binaries):
+    # Cargo reports the real artifact paths even with a managed target dir,
+    # configured target triple or build directory, including cached builds.
+    paths = {}
+    for line in output.splitlines():
+        if line.startswith("{"):
+            artifact = json.loads(line)
+            if artifact.get("reason") == "compiler-artifact" and artifact.get("executable"):
+                target = artifact["target"]
+                if target["kind"] == ["bin"] and target["name"] in binaries:
+                    paths[target["name"]] = ROOT / artifact["executable"]
+    if paths.keys() != set(binaries):
+        raise Gate3Failure(Gate3Reason.INVALID_RESULT)
+    return paths
+
+
+def run_publisher_trust_gate4_windows(record, work, outer_env, cancelled, *, switchover):
+    def run_gate(stage, command, seconds):
+        record["stage"] = stage
+        return gate4_windows_command(command, env, seconds, cancelled=cancelled, work=work,
+                                     canary=stage == "canary")
+
+    env = {key: value for key, value in outer_env.items() if not key.startswith("KANADE_")
+           and key not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
+    temp = str(work / "tmp")
+    env.update(TEMP=temp, TMP=temp, TMPDIR=temp, CARGO_TERM_COLOR="never", NO_COLOR="1", CI="true")
+    record["stage"] = "identify_run"
+    arch, os_version = platform.machine(), platform.version()
+    if not (gate3_token(arch, r"[A-Za-z0-9_]{1,24}")
+            and gate3_token(os_version, r"[0-9][A-Za-z0-9.+_-]{0,127}")):
+        raise Gate3Failure(Gate3Reason.INVALID_VERSION)
+    record.update(os="windows", os_version=os_version, arch=arch)
+    tested_sha = run_gate("identify_run", ["git", "rev-parse", "HEAD"], 15).strip()
+    gate3_checkout_identity(record, tested_sha, hosted=outer_env.get("GITHUB_ACTIONS") == "true")
+    record["stage"] = "prepare_nats"
+    version = nats_version()
+    record["nats_version"] = version
+    bin_dir = work / "bin"
+    bin_dir.mkdir()
+    binary = bin_dir / "nats-server.exe"
+    if source := outer_env.get("KANADE_TEST_NATS_SERVER"):
+        shutil.copy2(Path(source).resolve(strict=True), binary)
+    else:
+        download_nats(version, nats_platform(), binary, announce=False)
+    env.update(PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""),
+               NATS_SERVER_BIN=str(binary), NATS_SERVER_VERSION=version)
+    if run_gate("check_nats_version", [str(binary), "--version"], 15).strip() != f"nats-server: v{version}":
+        raise Gate3Failure(Gate3Reason.INVALID_VERSION)
+
+    record["stage"] = "prepare_fixtures"
+    fixtures = work / "acl"
+    fixtures.mkdir()
+    env["KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES"] = str(fixtures)
+    env[WINDOWS_GATE4_ROOT] = str(work)
+    if switchover:
+        case_env, test, validate = "KANADE_GATE4_SWITCHOVER_CASES", GATE4_SWITCHOVER_TEST, gate4_switchover_cases
+    else:
+        case_env, test, validate = "KANADE_GATE4_CASES", GATE4_TEST, gate4_cases
+    cases_path = work / "cases.jsonl"
+    cases_path.touch()
+    env[case_env] = str(cases_path)
+    try:
+        run_gate("render_installer_acl", ["pwsh", "-NoProfile", "-NonInteractive", "-File",
+                                         "scripts/deploy/nats-users.Tests.ps1", "-AclFixtures", str(fixtures)], 90)
+        if not (fixtures / "enabled.conf").is_file():
+            raise Gate3Failure(Gate3Reason.INVALID_RESULT)
+        cargo_build = ["cargo", "build", "--locked", "--message-format=json"]
+        backend = run_gate("build_binaries", [*cargo_build, "--release", "-p", "kanade-backend",
+                                               "--bin", "kanade-backend"], 1800)
+        clients = run_gate("build_binaries", [*cargo_build, "-p", "kanade-agent", "-p", "kanade",
+                                               "--bin", "kanade-agent", "--bin", "kanade"], 1800)
+        record["stage"] = "stage_binaries"
+        binaries = windows_cargo_binaries(backend, ("kanade-backend",))
+        binaries.update(windows_cargo_binaries(clients, ("kanade-agent", "kanade")))
+        for name, artifact in binaries.items():
+            shutil.copy2(artifact, bin_dir / f"{name}.exe")
+        env["KANADE_GATE3_AGENT_BIN"] = str(bin_dir / "kanade-agent.exe")
+        env["KANADE_CONFORMANCE_BACKEND_BIN"] = str(bin_dir / "kanade-backend.exe")
+        record["binary_versions"] = {}
+        for name in binaries:
+            banner = run_gate("check_binary_versions", [str(bin_dir / f"{name}.exe"), "--version"], 15).strip()
+            if not gate3_token(banner, re.escape(name) + r" [0-9]+\.[0-9]+\.[0-9]+"):
+                raise Gate3Failure(Gate3Reason.INVALID_VERSION)
+            record["binary_versions"][name] = banner.split()[1]
+        output = run_gate("canary", ["cargo", "test", "--locked", "-p", "kanade-agent", "--test",
+                                     "nats_role_conformance", test, "--", "--ignored", "--exact"], 900)
+    finally:
+        cases_complete = validate(cases_path, record["cases"])
+    if not gate4_windows_result(output, test):
+        raise Gate3Failure(Gate3Reason.INVALID_RESULT)
+    if not cases_complete:
+        raise Gate3Failure(Gate3Reason.INVALID_EVIDENCE)
+    record["test_counts"] = {"passed": 1, "failed": 0, "ignored": 0}
+    if cancelled():
+        raise Gate3Failure(Gate3Reason.INTERRUPTED)
+    record["stage"] = "cleanup"
+
+
+def publisher_trust_gate4_windows(evidence_path, *, switchover):
+    env = os.environ.copy()
+    try:
+        program_data = Path(env["PROGRAMDATA"]).resolve(strict=True)
+        provided = env.get(WINDOWS_GATE4_ROOT)
+        work = Path(provided) if provided is not None else program_data / f"kanade-gate4-{uuid.uuid4().hex}"
+        if (not work.is_absolute() or work.parent != program_data
+                or not gate3_token(work.name, r"kanade-gate4-[0-9a-f]{32}")):
+            raise ValueError("invalid Gate 4 root")
+    except (KeyError, OSError, ValueError):
+        print("Gate 4 failed: stage=prepare_workspace reason=operation_failed", file=sys.stderr)
+        return 1
+
+    # The workflow keeps these outside the root. Also handle local callers
+    # with TEMP/TMP pointing into the run tree: cleanup cannot use that tree.
+    for key in ("TEMP", "TMP", "TMPDIR"):
+        if (value := env.get(key)) and Path(value).absolute().is_relative_to(work):
+            env[key] = str(program_data)
+
+    interrupted = False
+
+    def on_signal(_number, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    def cleanup():
+        try:
+            gate4_windows_workspace(work, env, 180)
+            return not work.exists()
+        except (Gate3Failure, OSError, ValueError):
+            return False
+
+    def run(record):
+        record["stage"] = "prepare_workspace"
+        if sys.version_info < (3, 11):
+            raise Gate3Failure(Gate3Reason.UNSUPPORTED_HOST)
+        option = "-ValidateOnly" if provided is not None else "-Provision"
+        gate4_windows_workspace(work, env, 60, option)
+        run_publisher_trust_gate4_windows(record, work, env, lambda: interrupted, switchover=switchover)
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    if hasattr(signal, "SIGBREAK"):
+        signals += (signal.SIGBREAK,)
+    previous = {sig: signal.signal(sig, on_signal) for sig in signals}
+    try:
+        try:
+            destinations = [evidence_path]
+            if summary := env.get("GITHUB_STEP_SUMMARY"):
+                destinations.append(Path(summary))
+            for path in destinations:
+                if path.absolute().is_relative_to(work) or path.resolve().is_relative_to(work):
+                    raise ValueError("Gate 4 evidence must be outside the run root")
+        except (OSError, RuntimeError, ValueError):
+            if not cleanup():
+                return gate4_windows_cleanup_failure()
+            return gate3_report_failure(4)
+        cases = GATE4_SWITCHOVER_CASES if switchover else GATE4_CASES
+        return publisher_trust_canary(evidence_path, 4, cases, run, cleanup=cleanup,
+                                      cancelled=lambda: interrupted)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def gate4_windows_cleanup_failure():
+    print("Gate 4 failed: stage=cleanup reason=cleanup_failed", file=sys.stderr)
+    return 1
+
+
 def publisher_trust_gate3(evidence_path):
     return publisher_trust_canary(evidence_path, 3, GATE3_CASES, run_publisher_trust_gate3)
 
 
 def publisher_trust_gate4(evidence_path):
+    if sys.platform == "win32":
+        return publisher_trust_gate4_windows(evidence_path, switchover=False)
     return publisher_trust_canary(evidence_path, 4, GATE4_CASES,
                                   lambda record: run_publisher_trust_gate3(record, rotation=True))
 
 
 def publisher_trust_gate4_switchover(evidence_path):
+    if sys.platform == "win32":
+        return publisher_trust_gate4_windows(evidence_path, switchover=True)
     return publisher_trust_canary(evidence_path, 4, GATE4_SWITCHOVER_CASES,
                                   lambda record: run_publisher_trust_gate3(record, switchover=True))
 
 
-def publisher_trust_canary(evidence_path, gate, cases, run_canary):
+def publisher_trust_canary(evidence_path, gate, cases, run_canary, *, cleanup=None, cancelled=None):
     try:
         evidence_path.unlink(missing_ok=True)
     except (OSError, ValueError):
+        if cleanup is not None and not cleanup():
+            return gate4_windows_cleanup_failure()
         return gate3_report_failure(gate)
     record = {"stage": "startup", "passed": False, "cases": []}
     try:
@@ -897,6 +1122,11 @@ def publisher_trust_canary(evidence_path, gate, cases, run_canary):
         record["reason"] = Gate3Reason.OPERATION_FAILED.value
     else:
         record.update(stage="complete", passed=True)
+    if cleanup is not None:
+        if not cleanup() or record.get("reason") == Gate3Reason.CLEANUP_FAILED.value:
+            return gate4_windows_cleanup_failure()
+        if record["passed"] and cancelled():
+            record.update(stage="cleanup", passed=False, reason=Gate3Reason.INTERRUPTED.value)
     draft = None
     try:
         serialized = json.dumps(record, indent=2) + "\n"

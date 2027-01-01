@@ -89,6 +89,12 @@ Check 'Throws: only the exception satisfies rejection, even after output' ($resu
 if ($env:OS -eq 'Windows_NT') {
     $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry64')
     $record = 'SOFTWARE\kanade-nats-test-' + [guid]::NewGuid().ToString('N')
+    if ($env:KANADE_GATE4_WINDOWS_ROOT) {
+        $scope = [IO.Path]::GetFileName($env:KANADE_GATE4_WINDOWS_ROOT)
+        if ($scope -cnotmatch '^kanade-gate4-[0-9a-f]{32}\z') { throw 'Invalid Gate 4 fixture scope.' }
+        # Independent cleanup derives this exact HKCU key if this process is killed.
+        $record = "SOFTWARE\$scope-nats-render"
+    }
     try {
         $installed = Join-Path $tmp 'acl-users.conf'
         foreach ($case in 'default', 'enabled', 'redeployed', 'disabled') {

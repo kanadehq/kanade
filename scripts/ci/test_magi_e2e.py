@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -298,6 +299,7 @@ class Gate4EvidenceTests(unittest.TestCase):
 
             stderr = io.StringIO()
             with patch.object(e2e, "run_publisher_trust_gate3", side_effect=run), \
+                    patch.object(e2e.sys, "platform", "linux"), \
                     patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)), redirect_stderr(stderr):
                 self.assertEqual(e2e.publisher_trust_gate4(report), 1)
             raw = report.read_text(encoding="utf-8")
@@ -460,6 +462,203 @@ class Gate4SwitchoverEvidenceTests(unittest.TestCase):
                              "next_case=prepared_hosts_resumed\n")
             for text in (raw, summary.read_text(encoding="utf-8"), diagnostics):
                 self.assertNotIn(secret, text)
+
+
+class Gate4WindowsTests(unittest.TestCase):
+    def exercise(self, *, switchover=False, provided=True, cleanup_ok=True, valid_identity=True, push=False):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            work = base / ("kanade-gate4-" + "e" * 32)
+            report, summary = base / "evidence.json", base / "summary.md"
+            report.write_text("stale evidence", encoding="utf-8")
+            sha = "a" * 40
+            job_url = "https://github.com/owner/repo/actions/runs/12/job/34"
+            case_env, case, rows, invoke = (
+                ("KANADE_GATE4_SWITCHOVER_CASES", e2e.GATE4_SWITCHOVER_TEST,
+                 Gate4SwitchoverEvidenceTests.rows(), e2e.publisher_trust_gate4_switchover)
+                if switchover else
+                ("KANADE_GATE4_CASES", e2e.GATE4_TEST,
+                 Gate4EvidenceTests.rows(), e2e.publisher_trust_gate4))
+            env = {
+                "PROGRAMDATA": str(base), "GITHUB_STEP_SUMMARY": str(summary), "PATH": os.defpath,
+                "GITHUB_RUN_ATTEMPT": "3", "GITHUB_ACTIONS": "true",
+                "CARGO_TARGET_DIR": str(base / "managed-target"), "KANADE_GATE3_CASES": "must be stripped",
+            }
+            if push:
+                env.update(GITHUB_EVENT_NAME="push", GITHUB_SHA=sha)
+            else:
+                env.update(GITHUB_EVENT_NAME="pull_request", GITHUB_SHA="c" * 40,
+                           GATE3_PR_HEAD_SHA=sha, GATE3_JOB_URL=job_url)
+            if provided:
+                env[e2e.WINDOWS_GATE4_ROOT] = str(work)
+                (work / "tmp").mkdir(parents=True)
+            source_nats = base / "pinned-nats.exe"
+            source_nats.write_bytes(b"pinned nats")
+            env["KANADE_TEST_NATS_SERVER"] = str(source_nats)
+            bin_dir = work / "bin"
+
+            def artifact(name, profile):
+                path = base / "managed-target" / "custom-target" / profile / f"{name}.exe"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(profile.encode("ascii") + b" " + name.encode("ascii"))
+                return json.dumps({"reason": "compiler-artifact", "executable": str(path),
+                                   "target": {"name": name, "kind": ["bin"]}})
+
+            def command(args, child_env, _timeout, *, cancelled, work=None, canary=False):
+                self.assertFalse(cancelled())
+                if args[0] == "pwsh" and args[4] == str(e2e.WINDOWS_GATE4_CLEANUP):
+                    self.assertIsNone(work)
+                    self.assertEqual(args[5:7], ["-RunRoot", str(bin_dir.parent)])
+                    if args[7:] == ["-Provision"]:
+                        self.assertFalse(provided)
+                        (bin_dir.parent / "tmp").mkdir(parents=True)
+                    elif args[7:] == ["-ValidateOnly"]:
+                        self.assertTrue(provided)
+                    else:
+                        self.assertEqual(args[7:], [])
+                        self.assertFalse(report.exists())
+                        self.assertFalse(summary.exists())
+                        if not cleanup_ok:
+                            raise e2e.Gate3Failure(e2e.Gate3Reason.COMMAND_FAILED)
+                        shutil.rmtree(bin_dir.parent)
+                    return ""
+                self.assertEqual(work, bin_dir.parent)
+                self.assertEqual(child_env["TEMP"], str(work / "tmp"))
+                self.assertEqual(child_env["TMP"], child_env["TEMP"])
+                if args[0] == "git":
+                    return sha if valid_identity else "b" * 40
+                self.assertTrue(valid_identity, "must not enter setup for a different checkout")
+                if args[-1] == "--version":
+                    binary = Path(args[0])
+                    if binary.name == "nats-server.exe":
+                        self.assertEqual(binary.read_bytes(), b"pinned nats")
+                        return "nats-server: v2.14.3"
+                    return f"{binary.stem} 0.116.0"
+                if args[0] == "pwsh":
+                    self.assertEqual(args[4], "scripts/deploy/nats-users.Tests.ps1")
+                    self.assertEqual(child_env["NATS_SERVER_BIN"], str(bin_dir / "nats-server.exe"))
+                    (Path(args[-1]) / "enabled.conf").write_text("from installer", encoding="utf-8")
+                    return ""
+                if args[:2] == ["cargo", "build"]:
+                    self.assertEqual(child_env["CARGO_TARGET_DIR"], env["CARGO_TARGET_DIR"])
+                    if "--release" in args:
+                        self.assertEqual(args[-4:], ["-p", "kanade-backend", "--bin", "kanade-backend"])
+                        return artifact("kanade-backend", "release")
+                    return "\n".join(artifact(name, "debug") for name in ("kanade-agent", "kanade"))
+                self.assertTrue(canary)
+                self.assertEqual(args[-5:], ["nats_role_conformance", case, "--", "--ignored", "--exact"])
+                self.assertEqual(child_env[e2e.WINDOWS_GATE4_ROOT], str(work))
+                self.assertEqual(Path(child_env["KANADE_CONFORMANCE_BACKEND_BIN"]).read_bytes(),
+                                 b"release kanade-backend")
+                self.assertEqual(Path(child_env["KANADE_GATE3_AGENT_BIN"]).read_bytes(), b"debug kanade-agent")
+                self.assertEqual((bin_dir / "kanade.exe").read_bytes(), b"debug kanade")
+                acl = Path(child_env["KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES"]) / "enabled.conf"
+                self.assertEqual(acl.read_text(encoding="utf-8"), "from installer")
+                self.assertNotIn("KANADE_GATE3_CASES", child_env)
+                self.assertNotIn("KANADE_GATE4_CASES" if switchover else "KANADE_GATE4_SWITCHOVER_CASES", child_env)
+                Path(child_env[case_env]).write_text("".join(json.dumps(row) + "\n" for row in rows),
+                                                      encoding="utf-8")
+                return f"test {case} ... ok\n" + output(1, 1)
+
+            diagnostics = io.StringIO()
+            with patch.dict(os.environ, env, clear=True), patch.object(e2e.sys, "platform", "win32"), \
+                    patch.object(e2e.platform, "machine", return_value="AMD64"), \
+                    patch.object(e2e.platform, "version", return_value="10.0.26300"), \
+                    patch.object(e2e.uuid, "uuid4", return_value=e2e.uuid.UUID(hex="e" * 32)), \
+                    patch.object(e2e, "nats_version", return_value="2.14.3"), \
+                    patch.object(e2e, "gate4_windows_command", side_effect=command), redirect_stderr(diagnostics):
+                self.assertEqual(invoke(report), int(not (cleanup_ok and valid_identity)))
+
+            self.assertEqual(work.exists(), not cleanup_ok)
+            if not cleanup_ok:
+                self.assertFalse(report.exists())
+                self.assertFalse(summary.exists())
+                self.assertEqual(diagnostics.getvalue(), "Gate 4 failed: stage=cleanup reason=cleanup_failed\n")
+                return
+            result = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(result["passed"], valid_identity)
+            if valid_identity:
+                self.assertEqual(result["cases"], rows)
+                self.assertEqual(result["os"], "windows")
+                self.assertEqual(result["tested_sha"], sha)
+                self.assertEqual(result["pr_head_sha"], None if push else sha)
+                self.assertEqual(result["job_url"], None if push else job_url)
+                self.assertEqual(result["run_attempt"], "3")
+            else:
+                self.assertEqual(result["reason"], "identity_mismatch")
+                self.assertEqual(result["cases"], [])
+
+    def test_gate4_windows_rejects_missing_ignored_and_wrong_test(self):
+        case = e2e.GATE4_TEST
+        self.assertTrue(e2e.gate4_windows_result(f"test {case} ... ok\n" + output(1, 1), case))
+        for summary in (
+            output(0, 0),
+            f"test {case} ... ignored\n" + output(1, 0, 1),
+            "test another_case ... ok\n" + output(1, 1),
+            output(1, 1),
+        ):
+            with self.subTest(summary=summary):
+                self.assertFalse(e2e.gate4_windows_result(summary, case))
+
+    def test_hosted_rotation_runs_and_reports_after_cleanup(self):
+        self.exercise()
+
+    def test_hosted_push_uses_the_workflow_commit_without_pr_only_metadata(self):
+        self.exercise(push=True)
+
+    def test_local_switchover_uses_the_provisioned_scope_and_its_own_evidence(self):
+        self.exercise(switchover=True, provided=False)
+
+    def test_cleanup_failure_publishes_neither_evidence_nor_summary(self):
+        self.exercise(cleanup_ok=False)
+
+    def test_checkout_mismatch_fails_before_starting_fixtures(self):
+        self.exercise(valid_identity=False)
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows Job Objects")
+class Gate4WindowsJobTests(unittest.TestCase):
+    def test_job_drains_descendants_on_success_and_timeout(self):
+        import _winapi
+
+        descendant = """
+import os, sys, time
+from pathlib import Path
+Path(sys.argv[1]).write_text(str(os.getpid()))
+time.sleep(15)
+"""
+        leader = """
+import subprocess, sys, time
+from pathlib import Path
+subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]],
+                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+while not Path(sys.argv[2]).exists():
+    time.sleep(0.01)
+if sys.argv[3] == 'timeout':
+    time.sleep(15)
+"""
+        for mode in ("success", "timeout"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                ready = root / "descendant-pid"
+                command = [sys.executable, "-c", leader, descendant, str(ready), mode]
+                with (root / "commands.log").open("w+") as log:
+                    kwargs = dict(cwd=root, env=os.environ.copy(), log=log, cancelled=lambda: False)
+                    if mode == "timeout":
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            e2e.windows_job.run(command, timeout=3, **kwargs)
+                    else:
+                        self.assertEqual(e2e.windows_job.run(command, timeout=5, **kwargs), 0)
+                pid = int(ready.read_text(encoding="utf-8"))
+                try:
+                    handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+                except OSError as error:
+                    self.assertEqual(error.winerror, 87)  # exited PID no longer exists
+                else:
+                    try:
+                        self.assertEqual(_winapi.WaitForSingleObject(handle, 0), 0)
+                    finally:
+                        _winapi.CloseHandle(handle)
 
 
 GROUP_WORKER = """

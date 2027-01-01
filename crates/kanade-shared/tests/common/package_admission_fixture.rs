@@ -3,12 +3,10 @@ use super::shared::artifact::{
     TargetOs,
 };
 use super::shared::package_admission::CompatibilityPolicy;
-#[cfg(unix)]
 use super::shared::package_admission::{
     AdmissionError, AdmissionRequest, AdmittedPackage, admit_package,
 };
 use super::shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest};
-#[cfg(unix)]
 use super::shared::publisher_trust::PublisherTrustStore;
 
 pub(super) const BYTES: &[u8] = b"package bytes";
@@ -48,7 +46,10 @@ pub(super) fn manifest(k: &PublisherSigningKey, id: ArtifactIdentity, bytes: &[u
     sign_manifest(claims, k).to_canonical_bytes()
 }
 
-#[cfg(unix)]
+#[cfg_attr(
+    windows,
+    allow(dead_code, reason = "used by the elevated Gate 4 harness")
+)]
 pub(super) fn admit(
     store: &PublisherTrustStore,
     manifest: &[u8],

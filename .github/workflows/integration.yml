@@ -41,7 +41,7 @@ jobs:
     # broker restart. The suite is `#[ignore]`-gated so the main
     # `cargo test` in ci.yml stays fast for runners without
     # `nats-server`; this job explicitly opts in via `-- --ignored`.
-    name: offline-boot (${{ matrix.os }})
+    name: ${{ matrix.os == 'windows-latest' && 'Windows offline-boot integration' || format('offline-boot ({0})', matrix.os) }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -343,3 +343,104 @@ jobs:
             status=1
           fi
           exit "$status"
+
+  publisher-trust-gate4-windows:
+    name: Windows publisher trust Gate 4
+    runs-on: windows-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Identify the checkout and job attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $jobUrl = gh api --paginate `
+            "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs" `
+            --jq '.jobs[] | select(.name == "Windows publisher trust Gate 4") | .html_url' 2>$null
+          if ($LASTEXITCODE -ne 0 -or $jobUrl -isnot [string] -or
+              $jobUrl -cnotmatch '^https://github\.com/[\w.-]+/[\w.-]+/actions/runs/[0-9]+/job/[0-9]+\z') {
+            throw 'Gate 4 failed: stage=identify_run reason=identity_mismatch'
+          }
+          if ($env:PR_HEAD_SHA) { "GATE3_PR_HEAD_SHA=$env:PR_HEAD_SHA" >> $env:GITHUB_ENV }
+          "GATE3_JOB_URL=$jobUrl" >> $env:GITHUB_ENV
+      - name: Verify Windows cleanup and evidence validation
+        run: |
+          ./scripts/ci/cleanup-gate4-windows.Tests.ps1
+          python -m unittest discover -s scripts/ci -p test_magi_e2e.py -k Gate4 -k gate4
+      - name: Provision protected run scopes (requires elevation)
+        run: |
+          $programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+          foreach ($case in 'ROTATION', 'SWITCHOVER') {
+            $root = Join-Path $programData "kanade-gate4-$([guid]::NewGuid().ToString('N'))"
+            # Record each scope before creation for the independent cleanup.
+            "GATE4_${case}_ROOT=$root" >> $env:GITHUB_ENV
+            $null = ./scripts/ci/cleanup-gate4-windows.ps1 -Provision -RunRoot $root
+          }
+      - name: Run publisher rotation and administrative root switchover
+        id: gate4
+        timeout-minutes: 65
+        run: |
+          $evidence = Join-Path $env:RUNNER_TEMP "publisher-trust-gate4-$([guid]::NewGuid().ToString('N'))"
+          $null = [IO.Directory]::CreateDirectory($evidence)
+          $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_ROTATION_ROOT
+          $rotation = Join-Path $evidence 'rotation.json'
+          python scripts/ci/magi-e2e.py --publisher-trust-gate4 $rotation
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_SWITCHOVER_ROOT
+          $switchover = Join-Path $evidence 'switchover.json'
+          python scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover $switchover
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ([IO.File]::Exists($rotation) -and [IO.File]::Exists($switchover))) {
+            throw 'Gate 4 failed: stage=write_report reason=operation_failed'
+          }
+          "report=$evidence" >> $env:GITHUB_OUTPUT
+      - name: Remove SCM services and disposable state
+        id: cleanup
+        if: always()
+        timeout-minutes: 3
+        run: |
+          $failed = $false
+          foreach ($root in $env:GATE4_ROTATION_ROOT, $env:GATE4_SWITCHOVER_ROOT) {
+            if ($root) {
+              try { ./scripts/ci/cleanup-gate4-windows.ps1 -RunRoot $root }
+              catch { $failed = $true }
+            }
+          }
+          if ($failed) { throw 'Gate 4 failed: stage=cleanup reason=cleanup_failed' }
+      - name: Upload verified Windows Gate 4 evidence
+        if: always() && steps.gate4.outcome == 'success' && steps.cleanup.outcome == 'success' && steps.gate4.outputs.report != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: publisher-trust-gate4-windows-x64-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.gate4.outputs.report }}
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-integration-status:
+    # Keep the existing branch protection context and require both Windows
+    # jobs without changing the two Unix matrix status names.
+    name: offline-boot (windows-latest)
+    needs: [offline-boot, publisher-trust-gate4-windows]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require offline-boot integration and Windows Gate 4
+        env:
+          OFFLINE_BOOT: ${{ needs.offline-boot.result }}
+          WINDOWS_GATE4: ${{ needs.publisher-trust-gate4-windows.result }}
+        run: test "$OFFLINE_BOOT" = success && test "$WINDOWS_GATE4" = success

@@ -1,6 +1,10 @@
 use super::*;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+
+#[cfg(windows)]
+use super::super::windows::{publication_snapshot, sync_admin_directory};
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::oneshot;
 
@@ -237,24 +241,31 @@ struct AdministrativeRecord {
 
 impl AdministrativeRecord {
     fn save(&self, path: &Path) {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(path).unwrap();
         serde_json::to_writer(&file, self).unwrap();
         file.sync_all().unwrap();
+        #[cfg(unix)]
         std::fs::File::open(path.parent().unwrap())
             .unwrap()
             .sync_all()
             .unwrap();
+        #[cfg(windows)]
+        sync_admin_directory(path);
     }
 
     fn reopen(path: &Path) -> Self {
         serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path).unwrap()))
             .unwrap()
     }
+}
+
+#[cfg(unix)]
+fn publication_snapshot(path: &Path) -> kanade_shared::publisher_trust::TrustPublicationSnapshot {
+    local_store(path).publication_snapshot().unwrap()
 }
 
 async fn initialize_recorded_baseline(
@@ -267,9 +278,7 @@ async fn initialize_recorded_baseline(
     baseline: &State,
 ) -> Result<(), &'static str> {
     let record = AdministrativeRecord::reopen(record_path);
-    let snapshot = PublisherTrustStore::open_system(source)
-        .publication_snapshot()
-        .unwrap();
+    let snapshot = publication_snapshot(source);
     assert_eq!(snapshot.canonical_bytes, baseline.bytes);
     let verified = verify_trust_state(&snapshot.canonical_bytes, root).unwrap();
     let claims = verified.claims();
@@ -291,7 +300,7 @@ async fn initialize_recorded_baseline(
     Ok(())
 }
 
-async fn provision(dir: &Path, root_file: &Path, staged: &Path, state: &State) {
+pub(super) async fn provision(dir: &Path, root_file: &Path, staged: &Path, state: &State) {
     let output = trust_command(
         Command::new(exe("kanade"))
             .args(["app", "trust-store-provision", "--dir"])
@@ -373,7 +382,7 @@ async fn root_switchover_canary() {
     let old_next = signed(&old_signer, &old_root, 4, now - 60, vec![a_id]);
     let (old_proxy, lost) = proxy_losing_cas_ack(broker.port, 1, &old_next.bytes).await;
     let mut fleet = Fleet::with_broker(broker, false, None);
-    let admin_dir = fleet.backend_dir.path().canonicalize().unwrap();
+    let admin_dir = admin_dir(&fleet);
     let old_source = admin_dir.join("old-trust");
     let new_source = admin_dir.join("new-trust");
     let staged = admin_dir.join("candidate.json");
@@ -413,9 +422,7 @@ async fn root_switchover_canary() {
 
     let before_backend = kanade_cids(&fleet.broker).await;
     fleet.dial_url = format!("nats://127.0.0.1:{}", old_proxy.port);
-    fleet
-        .start_backend_command(fleet.backend_command(&old_config))
-        .await;
+    start_mirror(&mut fleet, &old_config).await;
     mirror_commit(&fleet, &admin.client, deadline(), &old_initial).await;
     apply(&old_source, &staged, &old_next).await;
     let writer_cid = tokio::time::timeout_at(deadline().into(), lost)
@@ -495,14 +502,11 @@ async fn root_switchover_canary() {
     assert_eq!(current.revision, receipt.revision);
     assert!(current.payload() == old_next.bytes);
     std::fs::write(&archive, current.payload()).unwrap();
+    #[cfg(windows)]
+    sync_admin_directory(&archive);
     let mut observed = vec![std::fs::read(&archive).unwrap()];
     for dir in std::iter::once(&old_source).chain(hosts.iter().map(|host| &host.store)) {
-        observed.push(
-            PublisherTrustStore::open_system(dir)
-                .publication_snapshot()
-                .unwrap()
-                .canonical_bytes,
-        );
+        observed.push(publication_snapshot(dir).canonical_bytes);
     }
     let mut max_sequence = 0;
     let mut max_issued_at = 0;
@@ -544,7 +548,7 @@ async fn root_switchover_canary() {
     std::fs::write(&root_file, new_root.to_root_json()).unwrap();
     provision(&new_source, &root_file, &staged, &baseline).await;
     for host in &mut hosts[..2] {
-        host.store = host.store.with_file_name("new-trust");
+        host.select_new_store();
         provision(&host.store, &root_file, &staged, &baseline).await;
     }
     let pins = [
@@ -560,9 +564,7 @@ async fn root_switchover_canary() {
     // These negative probes deliberately reconnect only in the disposable
     // fixture. Stop them again before retiring the stream.
     fleet.dial_url = fleet.broker.url();
-    fleet
-        .start_backend_command(fleet.backend_command(&new_config))
-        .await;
+    start_mirror(&mut fleet, &new_config).await;
     for host in &mut hosts[..2] {
         host.proxy.disconnect(false);
         host.start();
@@ -706,9 +708,7 @@ async fn root_switchover_canary() {
         json!({"state": identity_at(&baseline, 2, 1), "prior_messages": pristine.state.messages, "prior_last_sequence": pristine.state.last_sequence}),
     );
 
-    fleet
-        .start_backend_command(fleet.backend_command(&new_config))
-        .await;
+    start_mirror(&mut fleet, &new_config).await;
     for host in &mut hosts {
         host.proxy.disconnect(false);
         host.start();
@@ -784,7 +784,7 @@ async fn root_switchover_canary() {
         assert!(file_stamp(&new_source.join("root.json")) == pins[0]);
         for (slot, host) in hosts[..2].iter().enumerate() {
             successor.readback(&host.store);
-            let store = PublisherTrustStore::open_system(&host.store);
+            let store = local_store(&host.store);
             for manifest in &revoked_manifests {
                 assert_eq!(
                     admit(&store, manifest, BYTES, &package_id, &policy).unwrap_err(),
