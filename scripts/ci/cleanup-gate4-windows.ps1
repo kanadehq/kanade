@@ -9,7 +9,9 @@ param(
     [Parameter(ParameterSetName = 'Provision')]
     [string]$RunRoot,
     [Parameter(Mandatory, ParameterSetName = 'Validate')]
-    [switch]$ValidateOnly
+    [switch]$ValidateOnly,
+    [Parameter(ParameterSetName = 'Cleanup')]
+    [switch]$AfterProvisionFailure
 )
 
 Set-StrictMode -Version Latest
@@ -54,6 +56,28 @@ function Assert-PlainTree([string]$Path) {
             Assert-PlainTree $entry.FullName
         }
     }
+}
+
+function Assert-ProvisioningDirectory([string]$Path) {
+    Assert-ProtectedRoot $Path
+    Assert-PlainTree $Path
+    # A scope not yet handed to a canary may only contain its receipt and
+    # empty scratch directory. Never remove a service or an arbitrary tree here.
+    foreach ($entry in [IO.DirectoryInfo]::new($Path).EnumerateFileSystemInfos()) {
+        if ($entry.Name -ceq 'owner.txt' -and $entry -is [IO.FileInfo]) { continue }
+        if ($entry.Name -ceq 'tmp' -and $entry -is [IO.DirectoryInfo] -and
+            -not @($entry.EnumerateFileSystemInfos()).Count) { continue }
+        throw 'Unexpected contents in provisioning directory.'
+    }
+}
+
+function Remove-ProvisioningDirectory([string]$Path) {
+    if ($null -eq (Get-PathAttributes $Path)) { return }
+    Assert-ProvisioningDirectory $Path
+    $tmp = Join-Path $Path 'tmp'
+    if ([IO.Directory]::Exists($tmp)) { [IO.Directory]::Delete($tmp) }
+    [IO.File]::Delete((Join-Path $Path 'owner.txt'))
+    [IO.Directory]::Delete($Path)
 }
 
 function Get-ScopedServiceNames {
@@ -127,13 +151,17 @@ try {
     $ownerToken = $env:KANADE_GATE4_WINDOWS_OWNER
     if ($ownerToken -cnotmatch '^[0-9a-f]{32}\z') { throw 'Missing or invalid run ownership token.' }
     $receipt = Join-Path $RunRoot 'owner.txt'
+    # The independent cleaner knows this private name before any directory
+    # exists. Only the fully provisioned directory is renamed to the run root.
+    $staging = Join-Path $programData "$prefix-staging-$ownerToken"
 
     $trustedSids = @('S-1-5-18', 'S-1-5-32-544') # SYSTEM and built-in Administrators
     $trustedOwners = $trustedSids
     # Same per-run key as the installer ACL renderer in nats-users.Tests.ps1.
     $rendererKey = "HKCU:\SOFTWARE\$prefix-nats-render"
     if ($Provision) {
-        if ($null -ne (Get-PathAttributes $RunRoot) -or @(Get-ScopedServiceNames).Count -or
+        if ($null -ne (Get-PathAttributes $RunRoot) -or $null -ne (Get-PathAttributes $staging) -or
+            @(Get-ScopedServiceNames).Count -or
             (Test-Path -LiteralPath $rendererKey)) {
             throw 'Run scope already exists.'
         }
@@ -148,22 +176,33 @@ try {
         }
         # Supply the DACL to the create call rather than opening a window with
         # the inherited ProgramData permissions before a separate ACL update.
-        [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($RunRoot), $acl)
-        Assert-ProtectedRoot $RunRoot
-        $file = [IO.FileStream]::new($receipt, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($staging), $acl)
+        Assert-ProtectedRoot $staging
+        $file = [IO.FileStream]::new((Join-Path $staging 'owner.txt'),
+            [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
         try {
             $bytes = [Text.Encoding]::ASCII.GetBytes($ownerToken)
             $file.Write($bytes, 0, $bytes.Length)
             $file.Flush($true)
         } finally { $file.Dispose() }
-        try {
-            $null = [IO.Directory]::CreateDirectory((Join-Path $RunRoot 'tmp'))
-        } catch {
-            # No canary has started; undo just the scope whose receipt we wrote.
-            [IO.Directory]::Delete($RunRoot, $true)
-            throw
-        }
+        $null = [IO.Directory]::CreateDirectory((Join-Path $staging 'tmp'))
+        [IO.Directory]::Move($staging, $RunRoot)
         $RunRoot
+        return
+    }
+    if (-not $ValidateOnly) { Remove-ProvisioningDirectory $staging }
+    if ($AfterProvisionFailure) {
+        # A pre-existing root can be why provisioning failed. Only collect a
+        # published root if the move completed and our full receipt is present.
+        if ($null -eq (Get-PathAttributes $RunRoot)) { return }
+        Assert-ProtectedRoot $RunRoot
+        Assert-PlainTree $RunRoot
+        if ([IO.File]::Exists($receipt) -and [IO.File]::ReadAllText($receipt) -ceq $ownerToken) {
+            Assert-ProvisioningDirectory $RunRoot
+            # Keep the receipt intact at the live name until the move succeeds.
+            [IO.Directory]::Move($RunRoot, $staging)
+            Remove-ProvisioningDirectory $staging
+        }
         return
     }
     if (-not $ValidateOnly -and $null -eq (Get-PathAttributes $RunRoot)) {

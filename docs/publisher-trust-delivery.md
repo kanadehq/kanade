@@ -726,6 +726,7 @@ python scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover gate4-switchove
 対象コミットの hosted Windows 実行は JSON の `tested_sha`、`job_url`、`run_attempt` で
 照合する。同じ試行の `publisher-trust-gate4-windows-x64-<SHA>-<run attempt>` にある
 `rotation.json`（全 6 段階）と `switchover.json`（全 11 段階）の `readback_ms` を確認する。
+失敗時も、後片付けが成功した場合は生成済みのサニタイズ済み JSON を取得できる。
 この変更では hosted Windows での実行結果は未取得。仮に両ケースが成功しても、
 電源断、実配備 host 間の通信・収束、本番鍵・broker、常駐 Agent の admission や
 package 取得を実証するものではない。

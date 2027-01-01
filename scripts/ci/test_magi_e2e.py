@@ -587,29 +587,44 @@ class Gate4WindowsTests(unittest.TestCase):
                 self.assertEqual(result["reason"], "identity_mismatch")
                 self.assertEqual(result["cases"], [])
 
-    def test_gate4_windows_does_not_clean_an_unacquired_scope(self):
-        for failure in ("report_inside_scope", "provision_conflict"):
+    def test_gate4_windows_provision_failure_only_collects_its_staging(self):
+        for failure in ("report_inside_scope", "provision_conflict", "interrupted_provision"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 base = Path(directory).resolve()
                 work = base / ("kanade-gate4-" + "e" * 32)
-                work.mkdir()
+                staging = base / f"{work.name}-staging-{'a' * 32}"
                 marker = work / "foreign"
-                marker.write_text("keep", encoding="utf-8")
+                if failure != "interrupted_provision":
+                    work.mkdir()
+                    marker.write_text("keep", encoding="utf-8")
                 report = work / "report.json" if failure == "report_inside_scope" else base / "report.json"
                 env = {"PROGRAMDATA": str(base), e2e.WINDOWS_GATE4_ROOT: str(work),
                        e2e.WINDOWS_GATE4_OWNER: "a" * 32}
+                def workspace_command(path, _env, _timeout, option):
+                    self.assertEqual(path, work)
+                    if option == "-Provision":
+                        if failure == "interrupted_provision":
+                            staging.mkdir()
+                            (staging / "owner.txt").write_text("partial", encoding="utf-8")
+                        raise e2e.Gate3Failure(e2e.Gate3Reason.COMMAND_FAILED)
+                    self.assertEqual(option, "-AfterProvisionFailure")
+                    if staging.exists():
+                        shutil.rmtree(staging)
+
                 with patch.dict(os.environ, env, clear=True), \
-                        patch.object(e2e, "gate4_windows_workspace", side_effect=e2e.Gate3Failure(
-                            e2e.Gate3Reason.COMMAND_FAILED)) as workspace, redirect_stderr(io.StringIO()):
+                        patch.object(e2e, "gate4_windows_workspace", side_effect=workspace_command) as workspace, \
+                        redirect_stderr(io.StringIO()):
                     self.assertEqual(e2e.publisher_trust_gate4_windows(report, switchover=False), 1)
                 if failure == "report_inside_scope":
                     workspace.assert_not_called()
                     self.assertFalse(report.exists())
                 else:
-                    self.assertEqual(workspace.call_count, 1)
-                    self.assertEqual(workspace.call_args.args[-1], "-Provision")
+                    self.assertEqual([call.args[-1] for call in workspace.call_args_list],
+                                     ["-Provision", "-AfterProvisionFailure"])
                     self.assertFalse(json.loads(report.read_text(encoding="utf-8"))["passed"])
-                self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+                self.assertFalse(staging.exists())
+                if failure != "interrupted_provision":
+                    self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
     def test_gate4_windows_rejects_missing_ignored_and_wrong_test(self):
         case = e2e.GATE4_TEST

@@ -88,11 +88,31 @@ try {
     }
     $created = $false
     & $cleanup -RunRoot $root # independent always step may run after prior cleanup
+
+    # Recreate each on-disk boundary reachable if provisioning is killed.
+    $staging = "$root-staging-$owner"
+    foreach ($phase in 'before-receipt', 'partial-receipt', 'after-move') {
+        $null = & $cleanup -Provision -RunRoot $root
+        if ($phase -ne 'after-move') {
+            [IO.Directory]::Move($root, $staging)
+            [IO.Directory]::Delete((Join-Path $staging 'tmp'))
+            $receipt = Join-Path $staging 'owner.txt'
+            if ($phase -eq 'before-receipt') { [IO.File]::Delete($receipt) }
+            else { [IO.File]::WriteAllText($receipt, $owner.Substring(0, 8)) }
+            # The hosted always step has the reserved identity but no receipt.
+            & $cleanup -RunRoot $root
+        } else {
+            & $cleanup -RunRoot $root -AfterProvisionFailure
+        }
+        if ([IO.Directory]::Exists($root) -or [IO.Directory]::Exists($staging)) {
+            throw 'Interrupted provisioning left test state behind.'
+        }
+    }
 } finally {
     if ($created -and (Test-Path -LiteralPath $key)) { Invoke-Sc @('delete', $name) }
     if ([IO.Directory]::Exists($root)) {
         if ([IO.Directory]::Exists($link)) { [IO.Directory]::Delete($link) }
         [IO.File]::Delete($ledger)
-        & $cleanup -RunRoot $root
     }
+    & $cleanup -RunRoot $root
 }

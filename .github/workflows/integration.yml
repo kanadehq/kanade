@@ -397,20 +397,25 @@ jobs:
         run: |
           $evidence = Join-Path $env:RUNNER_TEMP "publisher-trust-gate4-$([guid]::NewGuid().ToString('N'))"
           $null = [IO.Directory]::CreateDirectory($evidence)
-          $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_ROTATION_ROOT
-          $env:KANADE_GATE4_WINDOWS_OWNER = $env:KANADE_GATE4_ROTATION_OWNER
           $rotation = Join-Path $evidence 'rotation.json'
-          python scripts/ci/magi-e2e.py --publisher-trust-gate4 $rotation
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_SWITCHOVER_ROOT
-          $env:KANADE_GATE4_WINDOWS_OWNER = $env:KANADE_GATE4_SWITCHOVER_OWNER
           $switchover = Join-Path $evidence 'switchover.json'
-          python scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover $switchover
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not ([IO.File]::Exists($rotation) -and [IO.File]::Exists($switchover))) {
-            throw 'Gate 4 failed: stage=write_report reason=operation_failed'
+          try {
+            $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_ROTATION_ROOT
+            $env:KANADE_GATE4_WINDOWS_OWNER = $env:KANADE_GATE4_ROTATION_OWNER
+            python scripts/ci/magi-e2e.py --publisher-trust-gate4 $rotation
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_SWITCHOVER_ROOT
+            $env:KANADE_GATE4_WINDOWS_OWNER = $env:KANADE_GATE4_SWITCHOVER_OWNER
+            python scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover $switchover
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not ([IO.File]::Exists($rotation) -and [IO.File]::Exists($switchover))) {
+              throw 'Gate 4 failed: stage=write_report reason=operation_failed'
+            }
+          } finally {
+            if ([IO.File]::Exists($rotation) -or [IO.File]::Exists($switchover)) {
+              "report=$evidence" >> $env:GITHUB_OUTPUT
+            }
           }
-          "report=$evidence" >> $env:GITHUB_OUTPUT
       - name: Remove SCM services and disposable state
         id: cleanup
         if: always()
@@ -427,11 +432,13 @@ jobs:
           }
           if ($failed) { throw 'Gate 4 failed: stage=cleanup reason=cleanup_failed' }
       - name: Upload verified Windows Gate 4 evidence
-        if: always() && steps.gate4.outcome == 'success' && steps.cleanup.outcome == 'success' && steps.gate4.outputs.report != ''
+        if: always() && steps.cleanup.outcome == 'success' && steps.gate4.outputs.report != '' && (steps.gate4.outcome == 'success' || steps.gate4.outcome == 'failure')
         uses: actions/upload-artifact@v7
         with:
           name: publisher-trust-gate4-windows-x64-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
-          path: ${{ steps.gate4.outputs.report }}
+          path: |
+            ${{ steps.gate4.outputs.report }}/rotation.json
+            ${{ steps.gate4.outputs.report }}/switchover.json
           if-no-files-found: error
           retention-days: 14
 

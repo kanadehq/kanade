@@ -1039,28 +1039,33 @@ def publisher_trust_gate4_windows(evidence_path, *, switchover):
         if (value := env.get(key)) and Path(value).absolute().is_relative_to(work):
             env[key] = str(program_data)
 
+    staging = work.with_name(f"{work.name}-staging-{env[WINDOWS_GATE4_OWNER]}")
     interrupted = False
 
     def on_signal(_number, _frame):
         nonlocal interrupted
         interrupted = True
 
-    acquired = False
+    attempted = acquired = False
 
     def cleanup():
-        if not acquired:
-            return True
         try:
-            gate4_windows_workspace(work, env, 180)
-            return not work.exists()
+            if acquired:
+                gate4_windows_workspace(work, env, 180)
+                return not work.exists() and not staging.exists()
+            if attempted and (staging.exists() or work.exists()):
+                gate4_windows_workspace(work, env, 180, "-AfterProvisionFailure")
+                return not staging.exists()
+            return True
         except (Gate3Failure, OSError, ValueError):
             return False
 
     def run(record):
-        nonlocal acquired
+        nonlocal attempted, acquired
         record["stage"] = "prepare_workspace"
         if sys.version_info < (3, 11):
             raise Gate3Failure(Gate3Reason.UNSUPPORTED_HOST)
+        attempted = True
         gate4_windows_workspace(work, env, 60, "-Provision")
         acquired = True
         run_publisher_trust_gate4_windows(record, work, env, lambda: interrupted, switchover=switchover)
@@ -1075,8 +1080,9 @@ def publisher_trust_gate4_windows(evidence_path, *, switchover):
             if summary := env.get("GITHUB_STEP_SUMMARY"):
                 destinations.append(Path(summary))
             for path in destinations:
-                if path.absolute().is_relative_to(work) or path.resolve().is_relative_to(work):
-                    raise ValueError("Gate 4 evidence must be outside the run root")
+                if any(candidate.is_relative_to(scope) for candidate in (path.absolute(), path.resolve())
+                       for scope in (work, staging)):
+                    raise ValueError("Gate 4 evidence must be outside the run scope")
         except (OSError, RuntimeError, ValueError):
             return gate3_report_failure(4)
         cases = GATE4_SWITCHOVER_CASES if switchover else GATE4_CASES
