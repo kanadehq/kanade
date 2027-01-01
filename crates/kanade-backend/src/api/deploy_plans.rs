@@ -5,10 +5,10 @@
 //! deployment needs: who published a package (publisher trust) and whether this
 //! exact package was admitted (package admission). Registering and approving a
 //! plan verify that a committed publication in `OBJECT_APP_PACKAGES` matches
-//! the plan's `artifact.identity` and `artifact.integrity` (`sha256` and
-//! `size_bytes`), without proving publisher trust, signed manifest validity
-//! (`manifest_sha256`), or live chunk bytes. Neither publisher trust nor
-//! package admission proves a human approved the rollout. Approval alone also
+//! the plan's artifact identity, integrity and digest of the exact signed
+//! manifest. The committed signature is historical publication evidence, not
+//! a check of live chunk bytes or of current Agent-side trust. Neither publisher
+//! trust nor package admission proves a human approved the rollout. Approval alone also
 //! does not make a typed job deliverable: the dispatch gate
 //! (`crate::deploy_gate`) re-checks everything and ends in the
 //! handler-unavailable barrier.
@@ -148,7 +148,7 @@ impl ArtifactCatalog {
     }
 }
 
-async fn admit_within_validity(
+pub(crate) async fn admit_within_validity(
     catalog: &ArtifactCatalog,
     artifact: &PlanArtifact,
     reject_status: StatusCode,
@@ -476,6 +476,62 @@ async fn load_full_on(
     Ok((record, r))
 }
 
+/// The artifacts that approved, unexpired plans of `roles` reference, each
+/// re-read through the same integrity checks as every other plan read. A
+/// record that fails them is reported and skipped, never trusted; storage
+/// failures fail closed. Run inside a write transaction this also orders the
+/// answer against concurrent approvals and revocations. Each artifact comes
+/// with its plan's `expires_at`.
+pub(crate) async fn approved_artifacts_on(
+    conn: &mut sqlx::SqliteConnection,
+    roles: &[kanade_shared::artifact::ArtifactRole],
+    now: i64,
+) -> Result<Vec<(PlanArtifact, i64)>, LoadError> {
+    let ids: Vec<(String, String)> = sqlx::query_as(
+        "SELECT plan_id, role FROM deploy_plans WHERE state = 'approved' AND expires_at > ? \
+         ORDER BY plan_id",
+    )
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|_| LoadError::Storage)?;
+    let mut artifacts = Vec::new();
+    for (plan_id, role) in ids {
+        if !roles.iter().any(|r| r.as_str() == role) {
+            continue;
+        }
+        match load_full_on(conn, &plan_id).await {
+            Ok((record, _))
+                if record.state == PlanState::Approved
+                    && record.content.expires_at > now
+                    && roles.contains(&record.content.role) =>
+            {
+                let expires_at = record.content.expires_at;
+                artifacts.push((record.content.artifact, expires_at));
+            }
+            Ok(_) | Err(LoadError::Missing) => {}
+            Err(LoadError::Corrupt(reason)) => {
+                tracing::warn!(%plan_id, %reason, "approved deploy plan failed its integrity check; not delivered");
+            }
+            Err(LoadError::Storage) => return Err(LoadError::Storage),
+        }
+    }
+    Ok(artifacts)
+}
+
+/// The earliest future expiry among approved plans, so delivery cleanup can
+/// run when the first approval lapses instead of on the next periodic pass.
+pub(crate) async fn next_approved_expiry(pool: &SqlitePool, now: i64) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT MIN(expires_at) FROM deploy_plans WHERE state = 'approved' AND expires_at > ?",
+    )
+    .bind(now)
+    .fetch_one(pool)
+    .await
+    .ok()
+    .flatten()
+}
+
 fn view_of(record: PlanRecord, r: Row_, now: i64) -> PlanView {
     PlanView {
         plan_id: record.content.plan_id.clone(),
@@ -618,8 +674,8 @@ fn approval_refusal(
     }
 }
 
-/// Register a pending plan using an explicit clock so expiry is checked both
-/// before and after the artifact-store lookup. Returns the stored view.
+/// Register a pending plan using an explicit clock so expiry is checked around
+/// the artifact-store lookup and after acquiring the write lock.
 pub async fn create_plan_with_clock(
     pool: &SqlitePool,
     catalog: &ArtifactCatalog,
@@ -661,6 +717,9 @@ pub async fn create_plan_with_clock(
     let job_json = serde_json::to_string(&job).expect("job serializes");
     let digest = String::from(content.digest());
     let role = content.role.as_str();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    let write_now = clock();
+    validate_create_validity(content.expires_at, write_now)?;
     let res = sqlx::query(
         "INSERT INTO deploy_plans (plan_id, record_version, plan_digest, content, job_manifest, \
          job_id, role, not_before, expires_at, state, revision, created_by, created_at) \
@@ -676,11 +735,11 @@ pub async fn create_plan_with_clock(
     .bind(content.not_before)
     .bind(content.expires_at)
     .bind(created_by)
-    .bind(post_now)
-    .execute(pool)
+    .bind(write_now)
+    .execute(&mut *tx)
     .await;
     match res {
-        Ok(_) => {}
+        Ok(_) => tx.commit().await.map_err(db_error)?,
         Err(sqlx::Error::Database(d)) if d.is_unique_violation() => {
             return Err(err(
                 StatusCode::CONFLICT,
@@ -692,7 +751,7 @@ pub async fn create_plan_with_clock(
     let (record, row) = load_full(pool, &content.plan_id)
         .await
         .map_err(load_error)?;
-    Ok(view_of(record, row, post_now))
+    Ok(view_of(record, row, write_now))
 }
 
 /// Register a pending plan. Returns the stored view.
@@ -972,6 +1031,7 @@ pub async fn approve(
 ) -> Result<Json<PlanView>, Error> {
     let who = actor(&caller)?;
     let view = approve_plan_with_clock(&pool, &catalog, &plan_id, &who, &req, now).await?;
+    crate::deployment_artifacts::wake();
     audit_event(&sink, &caller, &who, "deploy_plan.approve", &view).await;
     Ok(Json(view))
 }
@@ -996,6 +1056,7 @@ pub async fn revoke(
         return Err(err(StatusCode::BAD_REQUEST, "reason is at most 256 bytes"));
     }
     let view = revoke_plan(&pool, &plan_id, &who, reason.as_deref(), now()).await?;
+    crate::deployment_artifacts::wake();
     audit_event(&sink, &caller, &who, "deploy_plan.revoke", &view).await;
     Ok(Json(view))
 }
@@ -1006,6 +1067,8 @@ pub(crate) mod test_support {
     //! database with the production migrations, the production plan routes with
     //! the production layers, and a valid typed backend plan.
     use super::*;
+    use crate::api::app_artifacts::signed_plan_fixture;
+    use async_nats::jetstream::object_store::ObjectInfo;
     use axum::body::Body;
     use axum::http::Request;
     use kanade_shared::artifact::{ArtifactIdentity, ArtifactIntegrity};
@@ -1014,7 +1077,15 @@ pub(crate) mod test_support {
 
     pub const NOW: i64 = 1_800_000_000;
     pub const ARTIFACT_BYTES: &[u8] = b"backend package bytes";
-    pub const SIGNED_MANIFEST_BYTES: &[u8] = b"signed package manifest bytes";
+
+    static PUBLICATION: std::sync::LazyLock<(PlanArtifact, ObjectInfo)> =
+        std::sync::LazyLock::new(|| {
+            signed_plan_fixture(
+                identity(),
+                ArtifactIntegrity::of(ARTIFACT_BYTES),
+                "committed-backend",
+            )
+        });
 
     #[derive(Clone)]
     pub struct TestState {
@@ -1038,31 +1109,13 @@ pub(crate) mod test_support {
         }
     }
 
-    pub fn committed_info(
-        artifact: &PlanArtifact,
-        nuid: &str,
-    ) -> async_nats::jetstream::object_store::ObjectInfo {
-        let publication = crate::api::app_artifacts::Publication {
-            identity: artifact.identity.clone(),
-            integrity: artifact.integrity.clone(),
-        };
-        serde_json::from_value(serde_json::json!({
-            "name": publication.identity.app_package_key().unwrap(),
-            "bucket": kanade_shared::kv::OBJECT_APP_PACKAGES,
-            "nuid": nuid,
-            "size": publication.integrity.size_bytes,
-            "chunks": 1,
-            "digest": publication.integrity.sha256.to_object_store_digest(),
-            "metadata": {
-                "kanade.artifact.v1": serde_json::to_string(&publication).unwrap(),
-            }
-        }))
-        .unwrap()
+    pub fn committed_info() -> ObjectInfo {
+        PUBLICATION.1.clone()
     }
 
     /// Fixed catalog seeded with the committed publication matching [`artifact()`].
     pub fn catalog() -> ArtifactCatalog {
-        ArtifactCatalog::fixed([committed_info(&artifact(), "committed-backend")])
+        ArtifactCatalog::fixed([committed_info()])
     }
 
     /// In-memory database (one connection) with the real migrations and agents
@@ -1098,11 +1151,7 @@ pub(crate) mod test_support {
     }
 
     pub fn artifact() -> PlanArtifact {
-        PlanArtifact {
-            identity: identity(),
-            integrity: ArtifactIntegrity::of(ARTIFACT_BYTES),
-            manifest_sha256: ArtifactSha256::of(SIGNED_MANIFEST_BYTES),
-        }
+        PUBLICATION.0.clone()
     }
 
     /// A typed backend job. `auth` is the (plan id, digest) it names.
@@ -1253,6 +1302,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+    use crate::api::app_artifacts::signed_plan_fixture;
     use serde_json::json;
 
     #[tokio::test]
@@ -1268,7 +1318,7 @@ mod tests {
             .await
             .unwrap();
         let other = create_request(request("plan-2", &["PC-a"], NOW));
-        let info = committed_info(&artifact(), "committed-backend");
+        let info = committed_info();
         let key = info.name.clone();
         for case in 0..5 {
             catalog.remove(&key);
@@ -1282,12 +1332,12 @@ mod tests {
                 2 => {
                     let mut wrong = artifact();
                     wrong.integrity.sha256 = ArtifactSha256::of(b"wrong");
-                    catalog.insert(committed_info(&wrong, "wrong-digest"));
+                    catalog.insert(signed_plan_fixture(wrong.identity, wrong.integrity, "wrong").1);
                 }
                 3 => {
                     let mut wrong = artifact();
                     wrong.integrity.size_bytes += 1;
-                    catalog.insert(committed_info(&wrong, "wrong-size"));
+                    catalog.insert(signed_plan_fixture(wrong.identity, wrong.integrity, "wrong").1);
                 }
                 _ => catalog.fail(&key, "unavailable"),
             }
@@ -1358,13 +1408,36 @@ mod tests {
             "arch": "aarch64", "distro_abi": "musl", "format": "tar_gz"
         }))
         .unwrap();
-        let info = committed_info(&other, "other-version");
+        let (other, info) = signed_plan_fixture(other.identity, other.integrity, "other-version");
         // The catalog indexes by identity-derived key, so exercise admission
         // directly rather than turning a different identity into a missing lookup.
         assert!(admit_plan_artifact(&other, Some(&info)).is_ok());
         assert_eq!(
             admit_plan_artifact(&expected, Some(&info)).unwrap_err(),
             PlanArtifactAdmissionError::IdentityMismatch
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_during_registration_precedes_artifact_refusal() {
+        let db = pool().await;
+        let catalog = ArtifactCatalog::fixed([]);
+        let req = create_request(request("expires", &["PC-a"], NOW));
+        let error = create_plan_with_clock(&db, &catalog, "alice", &req, || {
+            if catalog.lookup_count() == 0 {
+                NOW
+            } else {
+                req.expires_at
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert!(error.1.contains("expired"));
+        assert_eq!(catalog.lookup_count(), 1);
+        assert_eq!(
+            load_record(&db, "expires").await.unwrap_err(),
+            LoadError::Missing
         );
     }
 
@@ -1983,6 +2056,44 @@ mod tests {
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         seed_agents(&pool).await;
         pool
+    }
+
+    #[tokio::test]
+    async fn sqlite_write_lock_wait_cannot_extend_registration_validity() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = shared_pool(&dir).await;
+        let catalog = catalog();
+        let req = create_request(request("expires", &["PC-a"], NOW));
+        let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let (checked, after_lookup) = tokio::sync::oneshot::channel();
+        let checked = Cell::new(Some(checked));
+        let now = Cell::new(NOW);
+        let registration = create_plan_with_clock(&pool, &catalog, "alice", &req, || {
+            if catalog.lookup_count() == 1
+                && let Some(checked) = checked.take()
+            {
+                checked.send(()).unwrap();
+            }
+            now.get()
+        });
+        tokio::pin!(registration);
+
+        tokio::select! {
+            result = &mut registration => panic!("registration finished before release: {result:?}"),
+            result = after_lookup => result.unwrap(),
+        }
+        now.set(req.expires_at);
+        writer.rollback().await.unwrap();
+
+        let error = registration.await.unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert!(error.1.contains("already expired"));
+        assert_eq!(
+            load_record(&pool, "expires").await.unwrap_err(),
+            LoadError::Missing
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

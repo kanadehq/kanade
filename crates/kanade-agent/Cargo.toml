@@ -36,6 +36,7 @@ sha2       = { workspace = true }
 tokio      = { workspace = true }
 thiserror  = { workspace = true }
 tokio-cron-scheduler = { workspace = true }
+toml_edit  = { version = "0.25", default-features = false, features = ["parse"] }
 tracing    = { workspace = true }
 tracing-appender   = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -60,13 +61,14 @@ roxmltree  = "0.21.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { workspace = true, features = ["test-util"] }
 # Integration test harness (Issue #141) needs to talk to the same
 # broker the agent does — pin to workspace `async-nats` so wire
 # protocol stays in lockstep.
 async-nats = { workspace = true }
 # JetStream bootstrap helper lives in kanade-shared. Reuse from the
 # integration tests instead of duplicating the stream / KV catalogue.
-kanade-shared = { workspace = true }
+kanade-shared = { workspace = true, features = ["test-util"] }
 # Allocate a free TCP port per spawned nats-server so multiple
 # integration tests can run in parallel without colliding.
 # Skip integration tests cleanly when `nats-server` isn't in PATH
@@ -88,6 +90,7 @@ libc = "0.2.189"
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+tempfile = "3.27.0"
 # wmi crate dropped in v0.12.0 — inventory now shells out to
 # powershell.exe to get past WBEM_E_INVALID_CLASS under LocalSystem.
 # SCM (Service Control Manager) integration. Without this the agent

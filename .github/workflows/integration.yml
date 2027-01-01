@@ -107,6 +107,10 @@ jobs:
       - name: Offline-boot integration tests
         run: cargo test -p kanade-agent --test offline_boot -- --ignored
 
+      - name: Protected Windows publisher trust storage, CLI, Backend mirror and Agent sync
+        if: runner.os == 'Windows'
+        run: python scripts/ci/magi-e2e.py --windows-publisher-trust
+
       - name: Install agent admission coverage tools (Linux)
         if: runner.os == 'Linux'
         run: rustup component add llvm-tools-preview
@@ -116,27 +120,46 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
-      - name: Publication, deployment and passkey settings coverage (backend HTTP, real NATS)
+      - name: Backend API coverage (real NATS)
         if: runner.os == 'Linux'
         # The default coverage job skips these NATS-dependent ignored tests.
-        # Measure publication, typed exec refusal and persisted passkey settings
-        # tests, including cross-instance ceremony invalidation, and merge into Codecov.
         env:
           KANADE_APP_ARTIFACT_PUBLICATION: backend-exclusive
-        run: cargo llvm-cov --locked -p kanade-backend --bin kanade-backend --lcov --output-path agent-admission-lcov.info -- api::agent_releases api::app_artifacts api::exec::typed_gate_e2e api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies --ignored
+        run: >-
+          cargo llvm-cov --locked -p kanade-backend -p kanade-shared --bin kanade-backend
+          --lcov --output-path agent-admission-lcov.info --
+          api::agent_releases api::app_artifacts api::exec::typed_gate_e2e
+          api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies
+          api::agent_config api::agent_meta api::test_broker
+          publisher_trust_mirror::broker::tests::
+          projector::nats_conns::tests::publisher_trust_dedicated_user_preserves_backend_auth_audit
+          --ignored
+
+      - name: Agent publisher trust coverage (real NATS)
+        if: runner.os == 'Linux'
+        run: >-
+          cargo llvm-cov --locked -p kanade-agent --bin kanade-agent --test nats_role_conformance
+          --lcov --output-path publisher-trust-agent-lcov.info --
+          publisher_trust_sync::tests::
+          publisher_trust_agent::unix::reconnect_checks_the_store_and_commits_without_backend
+          --ignored
 
       - uses: codecov/codecov-action@v5
         if: runner.os == 'Linux'
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: agent-admission-lcov.info
+          files: agent-admission-lcov.info,publisher-trust-agent-lcov.info
           fail_ci_if_error: false
 
       - name: Publication, deployment and passkey settings (backend HTTP, real NATS)
         if: runner.os != 'Linux'
         env:
           KANADE_APP_ARTIFACT_PUBLICATION: backend-exclusive
-        run: cargo test -p kanade-backend -- api::agent_releases api::app_artifacts api::exec::typed_gate_e2e api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies --ignored
+        run: >-
+          cargo test -p kanade-backend --
+          api::agent_releases api::app_artifacts api::exec::typed_gate_e2e
+          api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies --ignored
+          --skip publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback
 
       - uses: actions/setup-go@v6
         if: runner.os != 'Windows'
@@ -161,6 +184,10 @@ jobs:
         # The WSS fixture uses Python's standard-library TLS byte tunnel and
         # an OpenSSL test certificate; no production credentials or endpoints are used.
         run: cargo test --locked -p kanade-backend --bin kanade-backend projector::nats_conns::tests::live_connz_ -- --ignored
+
+      - name: Publisher trust mirror (Backend, pinned NATS)
+        if: runner.os != 'Windows'
+        run: python3 scripts/ci/magi-e2e.py --publisher-trust-mirror
 
       - name: NATS auth (user / token fallback) integration tests
         run: cargo test -p kanade-shared --test nats_auth_live -- --ignored
@@ -191,6 +218,77 @@ jobs:
       - name: Build the role conformance test once
         run: cargo test -p kanade-agent --test nats_role_conformance --no-run
 
+      - name: Broker auth-mode deploy scripts (Linux setup.sh, hash helper)
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        run: |
+          fixtures="$(mktemp -d "$RUNNER_TEMP/publisher-trust-acl.XXXXXX")"
+          bash deploy/test-nats-auth-mode.sh "$fixtures"
+          echo "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES=$fixtures" >> "$GITHUB_ENV"
+          echo "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES=$fixtures" >> "$GITHUB_ENV"
+
+      - name: Broker auth-mode deploy script (deploy-nats.ps1 users config)
+        if: always()
+        shell: pwsh
+        run: |
+          if ($IsWindows) {
+            $fixtures = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "publisher-trust-acl-$([guid]::NewGuid())")
+            ./scripts/deploy/nats-users.Tests.ps1 -AclFixtures $fixtures.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES=$($fixtures.FullName)" >> $env:GITHUB_ENV
+            "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES=$($fixtures.FullName)" >> $env:GITHUB_ENV
+          } else {
+            ./scripts/deploy/nats-users.Tests.ps1
+          }
+
+      - name: Agent installs from the deployment artifact store (Unix)
+        # The end-to-end fetch and install through the installer-rendered
+        # users ACL. Ignored by default; a filter that matches nothing must
+        # not pass as a green run.
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/agent-delivery-install.log"
+          cargo test -p kanade-agent --bin kanade-agent -- \
+            native_install::tests::acquisition::the_agent_installs_from_the_deployment_artifact_store \
+            --ignored --exact 2>&1 | tee "$out"
+          if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$out"; then
+            echo "::error::expected exactly one passing deployment artifact install test"
+            exit 1
+          fi
+
+      - name: Typed deployment intake, ledger and installer runs (Unix)
+        # The Unix-only half of `typed_deploy` (#1725): refusals, duplicate and
+        # concurrent delivery, every crash point and the journal read-back.
+        # A filter that matches nothing, or leaves a test ignored, fails.
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/typed-deploy-unit.log"
+          cargo test -p kanade-agent --bin kanade-agent -- typed_deploy 2>&1 | tee "$out"
+          if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored' "$out"; then
+            echo "::error::expected passing typed deployment tests with none ignored"
+            exit 1
+          fi
+
+      - name: Agent receives and installs a signed typed deployment (Linux)
+        # A real Agent process, the installer-rendered users ACL, the delivery
+        # store and a disposable install root, end to end; then a broker
+        # outage and an Agent restart while a deployment is in flight.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/typed-deploy-e2e.log"
+          cargo test -p kanade-agent --test nats_role_conformance -- \
+            typed_deploy:: --ignored 2>&1 | tee "$out"
+          if ! grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored' "$out"; then
+            echo "::error::expected exactly two passing typed deployment end-to-end tests"
+            exit 1
+          fi
+
       - name: NATS role-level authorization conformance
         # Runs the suite `conformance_repeat` times (1 unless dispatched by
         # hand) without rebuilding, keeps going after a failed run so the
@@ -214,7 +312,10 @@ jobs:
           for i in $(seq 1 "$CONFORMANCE_REPEAT"); do
             echo "::group::conformance run $i of $CONFORMANCE_REPEAT"
             start=$SECONDS
-            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture
+            # The elevated Windows Agent sync cases run, with their own
+            # count checks, in the publisher trust step above; the typed
+            # deployment end-to-end case runs in its own Linux step.
+            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture --skip gate3:: --skip publisher_trust_agent::windows:: --skip typed_deploy:: --skip typed_deploy_production::
             rc=$?
             secs=$((SECONDS - start))
             echo "::endgroup::"
@@ -242,12 +343,3 @@ jobs:
             status=1
           fi
           exit "$status"
-
-      - name: Broker auth-mode deploy scripts (Linux setup.sh, hash helper)
-        if: always() && runner.os != 'Windows'
-        run: bash deploy/test-nats-auth-mode.sh
-
-      - name: Broker auth-mode deploy script (deploy-nats.ps1 users config)
-        if: always()
-        shell: pwsh
-        run: ./scripts/deploy/nats-users.Tests.ps1

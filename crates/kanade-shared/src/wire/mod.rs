@@ -29,9 +29,9 @@ pub use deploy_capabilities::{
 };
 pub use envelope::{
     CommandEnvelope, ENVELOPE_KIND_V2, EnvelopeError, FUTURE_SKEW_ALLOWANCE, MAX_ENVELOPE_VALIDITY,
-    PROTOCOL_LEGACY, PROTOCOL_V2, VerifiedEnvelope, VerifiedTypedEnvelope, sign_envelope,
-    sign_typed_envelope, start_deadline_passed, supported_command_protocols, verify_envelope,
-    verify_typed_envelope,
+    MAX_TYPED_ENVELOPE_BYTES, PROTOCOL_LEGACY, PROTOCOL_V2, VerifiedEnvelope,
+    VerifiedTypedEnvelope, sign_envelope, sign_typed_envelope, start_deadline_passed,
+    supported_command_protocols, verify_envelope, verify_typed_envelope,
 };
 pub use event::EventStarted;
 pub use group_contacts::GroupContacts;
@@ -48,8 +48,8 @@ pub use remote::{
 };
 pub use result::{
     EXIT_REJECTED_UNSIGNED, EXIT_RESTARTED_OUTCOME_UNKNOWN, EXIT_SKIP_DEADLINE, EXIT_SKIP_REVOKED,
-    EXIT_SKIP_STALENESS, EXIT_SKIP_UNSUPPORTED, EXIT_SKIP_VERSION_PIN, ExecResult,
-    signature_refusal_result_id,
+    EXIT_SKIP_STALENESS, EXIT_SKIP_UNSUPPORTED, EXIT_SKIP_VERSION_PIN, EXIT_TYPED_ACCEPTED,
+    ExecResult, signature_refusal_result_id, typed_accepted_result_id,
 };
 pub use server_settings::{
     AgentInstallSection, DEFAULT_AGENT_RELEASES_CAP_MIB, DEFAULT_APP_PACKAGES_CAP_MIB,

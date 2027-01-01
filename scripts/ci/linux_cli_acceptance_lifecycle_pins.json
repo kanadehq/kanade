@@ -1,0 +1,46 @@
+{
+  "x86_64": [
+    {
+      "tag": "v0.112.4",
+      "version": "0.112.4",
+      "arch": "x86_64",
+      "asset_name": "kanade-x86_64-unknown-linux-musl.tar.gz",
+      "url": "https://github.com/kanadehq/kanade/releases/download/v0.112.4/kanade-x86_64-unknown-linux-musl.tar.gz",
+      "asset_id": 904843632,
+      "size": 8655496,
+      "sha256": "045b43b1b64dbb29cb99e67d9fe185a996a76f4adc9986c3f20ea88ca47338c8"
+    },
+    {
+      "tag": "v0.112.5",
+      "version": "0.112.5",
+      "arch": "x86_64",
+      "asset_name": "kanade-x86_64-unknown-linux-musl.tar.gz",
+      "url": "https://github.com/kanadehq/kanade/releases/download/v0.112.5/kanade-x86_64-unknown-linux-musl.tar.gz",
+      "asset_id": 904908087,
+      "size": 8655506,
+      "sha256": "834a10dd7120ff7f75d0222d369c369dea682e91f5b8cbc87424800692ea0ad5"
+    }
+  ],
+  "aarch64": [
+    {
+      "tag": "v0.112.4",
+      "version": "0.112.4",
+      "arch": "aarch64",
+      "asset_name": "kanade-aarch64-unknown-linux-musl.tar.gz",
+      "url": "https://github.com/kanadehq/kanade/releases/download/v0.112.4/kanade-aarch64-unknown-linux-musl.tar.gz",
+      "asset_id": 904843644,
+      "size": 8265878,
+      "sha256": "3e9df9df9a8b157c8831d72e2b8cfd4e6c42727b2d566d4c3914e2d1c63dab6b"
+    },
+    {
+      "tag": "v0.112.5",
+      "version": "0.112.5",
+      "arch": "aarch64",
+      "asset_name": "kanade-aarch64-unknown-linux-musl.tar.gz",
+      "url": "https://github.com/kanadehq/kanade/releases/download/v0.112.5/kanade-aarch64-unknown-linux-musl.tar.gz",
+      "asset_id": 904908072,
+      "size": 8264929,
+      "sha256": "297e4d09316bed8c7c3043b8a402fdff546f3d4d068c16b661c07fa6ed58f0ed"
+    }
+  ]
+}

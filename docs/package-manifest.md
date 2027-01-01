@@ -133,22 +133,24 @@ active・非失効・自身の `[not_before, not_after)` 内であること。
 
 ### 永続化と時計の不確実性
 
-trust directory（既定 `<data_dir>/package-trust`）に `root.json` と
+Unix の trust directory（既定 `<data_dir>/package-trust`）に `root.json` と
 `state.json` を置く。`state.json` は署名済み state と時刻 high-water を持つ
 1 レコードで、private な一時ファイル→fsync→rename→ディレクトリ fsync により
 原子的に置換する（クラッシュ時は旧／新のどちらか、残った一時ファイルは無視）。
-保存アダプターは Unix のみ対応。作成時は 0700/0600。読込時に symlink・group/other
+Unix での作成時は 0700/0600。読込時に symlink・group/other
 アクセスを拒否する。Unix では実行ユーザー所有・通常ファイル・リンク数1を確認し、
 `O_NOFOLLOW` で開いた descriptor の属性も検査する。trust directory は
 相対成分・symlink を含まない絶対パスを指定する。祖先は root または実行ユーザー
 所有とし、他者が書ける祖先は sticky bit が必要。macOS では保存先・祖先の
 extended ACL も拒否する。Unix の root pin・state 適用・high-water 更新は
 同じ `write.lock` の `flock` でプロセス間も直列化する（このファイルは削除しない）。
-Windows を含む非 Unix では、owner／DACL／祖先の保護・プロセス間排他・耐久性のある
-原子的置換を保証できる保存アダプターが未実装のため、provision はディレクトリ作成前に
-拒否する。既存の root/state があっても読込・適用・admission を `Broken` で拒否し、
-status は `broken` を返す。未設定時は `no-root` のまま、既存の Agent 動作は維持する。
-手動 ACL 設定や管理操作の直列実行でこの制限を解除することはできない。
+Windows の管理 CLI は ProgramData の既知フォルダー配下の
+`Kanade\publisher-trust-delivery` に同じ形式を保存する。指定先の保護、
+プロセス間排他、昇格を要する確定操作は
+[Windows のローカル管理ストア](publisher-trust-delivery.md#windows-のローカル管理ストア)
+を参照。Windows の Agent はこのストアへの opt-in の読み取り専用同期だけを行う。
+Windows の Backend は opt-in した場合に限り、このストアを配送元として開く
+（作成・修復はしない）。
 各操作で毎回読み直し、pin 済み root で再検証するため、
 失効は再起動なしで反映される。破損・改ざん・別 root 署名のレコードは
 `Broken` として fail closed し、初期状態へ黙って戻さない。復旧は管理者が
@@ -197,19 +199,26 @@ sequence を上げた state を再署名・適用。⑤ rotation／失効は上�
 
 ### 実装境界と残る判断
 
-* **配送は blocked**: 既存の管理経路（command 鍵 provisioning と NATS KV）には、
-  pin 済み root とは独立に認証された trust state の配送口が無い。本変更は暗黙の
-  bootstrap を作らず、ローカルの provision／apply／status と検証境界のみを実装した。
-  state は root 署名自体で認証されるため将来 NATS 等で運んでも信頼は増減しないが、
-  Agent 常駐処理への組込み・自動 apply・heartbeat 報告は別タスク。
+* **管理配送は Unix/Windows Backend ミラーと Linux/macOS/Windows Agent の同期まで実装**:
+  [Stage 2d の設定と受入マトリクス](publisher-trust-delivery.md) を参照。
+  専用 KV への反映と Agent の同期は明示 opt-in で、
+  root pin と初期基準 state は独立経路の管理操作のまま。既存 CLI の使い方は
+  変わらず、Windows の配送カナリア、常駐 admission、heartbeat 報告や typed dispatch は接続しない。
 * 特権配備、typed command 配送、job 実行、install／update、Agent self-update、
-  CI 署名秘密、app artifact の publication は変更しない。既存の artifact
-  publication は既定無効のまま。
-* 署名付き publication は未統合。署名 metadata を artifact と同じ不可分な公開点で
-  確定し、冪等／衝突比較にも含める限定的な統合が必要である。可変 sidecar の追加や
-  確定済み unsigned record の書換えでは代用できない。既存 unsigned record の移行と
-  鍵 rotation 時の再署名の不変性、OS ごとの最低版の意味、package ID／capability
-  registry、初回鍵の生成・保管方法は明示的な判断が必要。
+  CI 署名秘密は変更しない。artifact publication は既定無効のまま。
+* 署名付き publication（Stage 2c）は既存の backend-exclusive な
+  [`/api/app-artifacts`](app-artifacts.md) に統合済み。`metadata → manifest → file`
+  の multipart を、`KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR` で明示指定した
+  ローカルの検証済み trust で認可する。マニフェスト原文は単一の条件付き
+  `ObjectInfo` 書込みで成果物と同時に確定し、完全再送と競合の判定にも含める。
+  可変 sidecar の追加や確定済み unsigned record の書換えは行わない。
+  plan の登録・承認・実行ゲートはそれぞれ、同一の確定レコード内の identity・
+  integrity と署名を検証し、manifest 原文の SHA-256 を plan の `manifest_sha256`
+  と照合する。一致は公開時の履歴証拠であり、現在の publisher 認可は Agent 側の
+  admission が別途必要。未署名の成果物は読み取れるが、plan の判定には使えない。
+  CLI の署名付き公開・取得、Agent 実行統合は対象外。既存 unsigned record の移行、
+  OS ごとの最低版の意味、package ID／capability registry、初回鍵の生成・保管方法は
+  別途判断が必要。
 
 ## SPEC §2.13 のオフライン受入範囲（#1723）
 

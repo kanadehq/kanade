@@ -20,13 +20,34 @@
 //!
 //! ```text
 //! Pending ──mark_launching──▶ Launching ──finish──▶ Finished{outbox_enqueued}
-//!    └───────────────────────────finish──────────────▲
+//!    └──────────────finish / cancel_pending──────────▲
 //! ```
+//!
+//! A write is a commit only once the rename *and* the directory sync after it
+//! succeeded. When the sync fails the directory is marked unsynced and every
+//! later read of it repeats the sync first, so a retry never takes a record
+//! or a plan claim that may not survive a crash as already done.
 //!
 //! `Launching` is written before any side effect (the started event, the
 //! process spawn) and stands for both "launching" and "running": on restart it
 //! is indeterminate. `Finished` carries the outcome, written to the ledger
 //! *before* it is queued for upload, so an outcome is never in neither place.
+//!
+//! # Typed deployments
+//!
+//! A verified typed deployment (`typed_deploy`) is admitted through the same
+//! records with [`Ledger::admit_typed`]. Its record carries `typed` metadata
+//! instead of a shell `command`, so an Agent that predates it reads the
+//! record as unreadable and holds it (fail closed) rather than running or
+//! collecting it. Under the same lock it also claims the plan
+//! (`typed-plans/`): one plan installs at most once on this host, so a
+//! second request id for an already-claimed plan is a conflict. On restart a
+//! `Pending` typed record is re-verified and run again, and a `Launching` one
+//! is handed back to `typed_deploy`, which settles it from the installer's
+//! own journal; neither is reported "outcome unknown" from the ledger alone.
+//! A kill for a `Pending` typed record is recorded as its outcome
+//! ([`Ticket::cancel_pending`]) before it is acted on, so a restart never
+//! runs a deployment the operator cancelled.
 //!
 //! # What this is not
 //!
@@ -46,7 +67,9 @@ use chrono::{DateTime, Utc};
 use kanade_shared::ExecResult;
 use kanade_shared::bootstrap::COMMAND_STREAM_MAX_AGE;
 use kanade_shared::signing::SigHeaders;
-use kanade_shared::wire::{Command, EXIT_RESTARTED_OUTCOME_UNKNOWN};
+use kanade_shared::wire::{
+    Command, EXIT_RESTARTED_OUTCOME_UNKNOWN, EXIT_TYPED_ACCEPTED, typed_accepted_result_id,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
@@ -94,6 +117,9 @@ pub enum LedgerError {
     Corrupt(String),
     /// A transition that the record's current state does not allow.
     State(String),
+    /// A kill for this record arrived and is not durable yet: it may not be
+    /// launched meanwhile.
+    KillPending,
 }
 
 impl std::fmt::Display for LedgerError {
@@ -106,6 +132,7 @@ impl std::fmt::Display for LedgerError {
             Self::Io(e) => write!(f, "admission ledger I/O failed: {e}"),
             Self::Corrupt(e) => write!(f, "admission ledger record is unreadable: {e}"),
             Self::State(e) => write!(f, "admission ledger state error: {e}"),
+            Self::KillPending => write!(f, "a kill for this command is being recorded"),
         }
     }
 }
@@ -171,14 +198,70 @@ struct Record {
     subject: String,
     payload_b64: String,
     headers: StoredHeaders,
-    /// The command as the verifier produced it.
-    command: Command,
+    /// The command as the verifier produced it. Absent only for a typed
+    /// deployment, whose bytes are re-verified from `payload_b64` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<Command>,
     envelope_deadline: Option<DateTime<Utc>>,
     /// The id the eventual result is published under, fixed at admission so a
     /// re-published outcome lands on the same backend row.
     result_id: String,
     admitted_at: DateTime<Utc>,
     state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    typed: Option<TypedMeta>,
+}
+
+/// What a typed deployment record holds besides its verified bytes.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+struct TypedMeta {
+    job_id: String,
+    exec_id: String,
+    plan_id: String,
+    plan_digest: String,
+    /// Whether the Accepted report has reached the outbox.
+    accepted_queued: bool,
+}
+
+/// The one-install-per-plan claim, kept beside the records.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+struct PlanClaim {
+    schema: u32,
+    plan_id: String,
+    plan_digest: String,
+    request_id: String,
+    fingerprint: String,
+}
+
+/// Directory of plan claims, inside the ledger directory.
+const PLAN_CLAIMS: &str = "typed-plans";
+
+/// What the typed intake hands the ledger for a verified typed deployment.
+pub struct NewTypedAdmission {
+    pub request_id: String,
+    pub job_id: String,
+    pub exec_id: String,
+    pub plan_id: String,
+    pub plan_digest: String,
+    pub envelope_deadline: Option<DateTime<Utc>>,
+    pub subject: String,
+    pub payload: Vec<u8>,
+    pub headers: SigHeaders,
+}
+
+/// A typed deployment found by recovery that has no outcome yet.
+pub struct RecoveredTyped {
+    pub ticket: Ticket,
+    pub payload: Vec<u8>,
+    pub headers: SigHeaders,
+    pub job_id: String,
+    pub exec_id: String,
+    pub plan_digest: String,
+    /// `Launching`: the installer may have been entered. Never re-run; the
+    /// outcome is read back from the installer's journal.
+    pub launched: bool,
 }
 
 /// What the intake hands the ledger for a verified command.
@@ -225,6 +308,8 @@ pub struct RecoveredPending {
 pub struct Recovery {
     /// Admitted but never started: to be re-verified and run locally.
     pub pending: Vec<RecoveredPending>,
+    /// Typed deployments without an outcome, oldest first.
+    pub typed: Vec<RecoveredTyped>,
     /// `Launching` records reported as "outcome unknown".
     pub unknown_reported: usize,
     /// Finished records whose outcome was re-queued for upload.
@@ -260,8 +345,20 @@ pub struct Ledger {
     /// memory and retried by maintenance, because the alternative is to drop a
     /// real result and let the next start replace it with "outcome unknown".
     unsaved: Mutex<Vec<(String, ExecResult)>>,
+    /// A rename into the record directory, or into the plan claims, whose
+    /// directory sync failed. Until a later sync succeeds, what is on disk
+    /// there is not durable, so nothing is read from it: every decision that
+    /// reads a record or a claim repeats the sync first.
+    records_unsynced: AtomicBool,
+    claims_unsynced: AtomicBool,
+    /// Request ids with a kill received and not yet recorded. Such a record
+    /// is refused `Launching` until the kill is durable or found moot.
+    kills_pending: Mutex<std::collections::HashSet<String>>,
     #[cfg(test)]
     fault: AtomicBool,
+    /// Fail the directory sync of this directory, after the rename.
+    #[cfg(test)]
+    sync_fault: Mutex<Option<PathBuf>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -329,8 +426,15 @@ impl Ledger {
             clock,
             unavailable: AtomicBool::new(false),
             unsaved: Mutex::new(Vec::new()),
+            // A previous process may have died between a rename and its
+            // directory sync: nothing on disk counts until a first sync here.
+            records_unsynced: AtomicBool::new(true),
+            claims_unsynced: AtomicBool::new(true),
+            kills_pending: Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
             fault: AtomicBool::new(false),
+            #[cfg(test)]
+            sync_fault: Mutex::new(None),
         })
     }
 
@@ -358,7 +462,97 @@ impl Ledger {
             .join(format!("{}.json", hex(h.finalize().as_slice())))
     }
 
+    fn claim_path(&self, plan_id: &str) -> PathBuf {
+        let mut h = Sha256::new();
+        h.update(self.pc_id.as_bytes());
+        h.update([0u8]);
+        h.update(plan_id.as_bytes());
+        self.dir
+            .join(PLAN_CLAIMS)
+            .join(format!("{}.json", hex(h.finalize().as_slice())))
+    }
+
+    /// Sync `dir` after a rename into it. A failure leaves `unsynced` set, so
+    /// the next read of that directory repeats the sync before trusting it.
+    fn sync(&self, dir: &Path, unsynced: &AtomicBool) -> Result<(), LedgerError> {
+        // Nothing was ever renamed into a directory that does not exist.
+        if matches!(dir.try_exists(), Ok(false)) {
+            unsynced.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+        #[cfg(test)]
+        if lock(&self.sync_fault).as_deref() == Some(dir) {
+            unsynced.store(true, Ordering::SeqCst);
+            return Err(LedgerError::Io("injected sync fault".into()));
+        }
+        match crate::outbox::sync_dir(dir) {
+            Ok(()) => {
+                unsynced.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => {
+                unsynced.store(true, Ordering::SeqCst);
+                Err(io_err(&format!("sync {}", dir.display()), e))
+            }
+        }
+    }
+
+    /// Repeat a failed directory sync, if any, before reading from `dir`.
+    fn confirm(&self, dir: &Path, unsynced: &AtomicBool) -> Result<(), LedgerError> {
+        if unsynced.load(Ordering::SeqCst) {
+            self.sync(dir, unsynced)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn read_claim(&self, path: &Path) -> Result<Option<PlanClaim>, LedgerError> {
+        self.confirm(&self.dir.join(PLAN_CLAIMS), &self.claims_unsynced)?;
+        match std::fs::read(path) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map(Some)
+                .map_err(|e| LedgerError::Corrupt(format!("{}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_err(&format!("read {}", path.display()), e)),
+        }
+    }
+
+    /// Durably create a plan claim (tmp → fsync → rename → fsync dir).
+    fn write_claim(&self, path: &Path, claim: &PlanClaim) -> Result<(), LedgerError> {
+        #[cfg(test)]
+        if self.fault.load(Ordering::SeqCst) {
+            return Err(LedgerError::Io("injected write fault".into()));
+        }
+        let dir = path.parent().expect("claims live in a directory");
+        if !dir.is_dir() {
+            std::fs::create_dir_all(dir).map_err(|e| io_err("create plan claims", e))?;
+            // The new directory's own entry, so the claim cannot vanish with it.
+            self.sync(&self.dir, &self.records_unsynced)?;
+        }
+        let bytes = serde_json::to_vec(claim).map_err(|e| io_err("serialise claim", e))?;
+        let tmp = path.with_extension("json.tmp");
+        let write_tmp = || -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()
+        };
+        write_tmp().map_err(|e| io_err(&format!("write {}", tmp.display()), e))?;
+        rename_with_retry(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            io_err(&format!("rename to {}", path.display()), e)
+        })?;
+        self.sync(dir, &self.claims_unsynced)
+    }
+
     fn read(&self, path: &Path) -> Result<Option<Record>, LedgerError> {
+        self.confirm(&self.dir, &self.records_unsynced)?;
+        self.read_unconfirmed(path)
+    }
+
+    /// [`Self::read`] without repeating a failed directory sync. Only for
+    /// recovery, which must hand every record without an outcome back even
+    /// while the sync fails, and reports nothing from them until it succeeds.
+    fn read_unconfirmed(&self, path: &Path) -> Result<Option<Record>, LedgerError> {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -390,14 +584,15 @@ impl Ledger {
             let _ = std::fs::remove_file(&tmp);
             io_err(&format!("rename to {}", path.display()), e)
         })?;
-        if let Err(e) = crate::outbox::sync_dir(&self.dir) {
-            // Durability of the rename is unconfirmed, so this is not a commit.
-            // A brand-new record is withdrawn so the id is not left reserved by
+        if let Err(e) = self.sync(&self.dir, &self.records_unsynced) {
+            // Durability of the rename is unconfirmed, so this is not a commit,
+            // and no read trusts the directory until a later sync succeeds. A
+            // brand-new record is withdrawn so the id is not left reserved by
             // an admission that was never acknowledged or launched.
             if old_len.is_none() {
                 let _ = std::fs::remove_file(path);
             }
-            return Err(io_err(&format!("sync {}", self.dir.display()), e));
+            return Err(e);
         }
         match old_len {
             Some(old) => stats.bytes = stats.bytes.saturating_sub(old) + bytes.len() as u64,
@@ -444,18 +639,160 @@ impl Ledger {
             subject: new.subject,
             payload_b64: base64::engine::general_purpose::STANDARD.encode(&new.payload),
             headers: StoredHeaders::from(&new.headers),
-            command: new.command,
+            command: Some(new.command),
             envelope_deadline: new.envelope_deadline,
             result_id: uuid::Uuid::new_v4().to_string(),
             admitted_at: self.now(),
             state: State::Pending,
+            typed: None,
         };
         self.write(&mut stats, &path, &rec)?;
         Ok(AdmitOutcome::Admitted(Ticket {
             ledger: self.clone(),
             request_id,
             result_id: rec.result_id,
+            admitted_at: rec.admitted_at,
         }))
+    }
+
+    /// Admit a verified typed deployment: the request record and the plan
+    /// claim, decided under the one lock. A second request id for a plan this
+    /// host already claimed is a [`AdmitOutcome::Conflict`], as is the same id
+    /// with different bytes. The claim is written first, so a crash between
+    /// the two writes leaves a claim naming this very request, which its
+    /// redelivery then completes. The Accepted report is queued once the
+    /// record is durable; if that fails, maintenance and recovery queue it.
+    pub fn admit_typed(
+        self: &Arc<Self>,
+        new: NewTypedAdmission,
+    ) -> Result<AdmitOutcome, LedgerError> {
+        let fingerprint = fingerprint_of(&new.payload);
+        let path = self.path_for(&new.request_id);
+        let claim_path = self.claim_path(&new.plan_id);
+        let mut stats = lock(&self.inner);
+
+        if let Some(existing) = self.read(&path)? {
+            if existing.fingerprint != fingerprint || existing.typed.is_none() {
+                return Ok(AdmitOutcome::Conflict);
+            }
+            return Ok(AdmitOutcome::Duplicate(standing_of(&existing.state)));
+        }
+        let claim = self.read_claim(&claim_path)?;
+        if let Some(c) = &claim
+            && (c.request_id != new.request_id || c.fingerprint != fingerprint)
+        {
+            return Ok(AdmitOutcome::Conflict);
+        }
+        if stats.entries >= self.limits.max_entries || stats.bytes >= self.limits.max_bytes {
+            self.gc_locked(&mut stats, self.now());
+            if stats.entries >= self.limits.max_entries || stats.bytes >= self.limits.max_bytes {
+                return Err(LedgerError::Full {
+                    entries: stats.entries,
+                    bytes: stats.bytes,
+                });
+            }
+        }
+        if claim.is_none() {
+            self.write_claim(
+                &claim_path,
+                &PlanClaim {
+                    schema: SCHEMA,
+                    plan_id: new.plan_id.clone(),
+                    plan_digest: new.plan_digest.clone(),
+                    request_id: new.request_id.clone(),
+                    fingerprint: fingerprint.clone(),
+                },
+            )?;
+        }
+        let rec = Record {
+            schema: SCHEMA,
+            pc_id: self.pc_id.clone(),
+            request_id: new.request_id.clone(),
+            fingerprint,
+            subject: new.subject,
+            payload_b64: base64::engine::general_purpose::STANDARD.encode(&new.payload),
+            headers: StoredHeaders::from(&new.headers),
+            command: None,
+            envelope_deadline: new.envelope_deadline,
+            result_id: uuid::Uuid::new_v4().to_string(),
+            admitted_at: self.now(),
+            state: State::Pending,
+            typed: Some(TypedMeta {
+                job_id: new.job_id,
+                exec_id: new.exec_id,
+                plan_id: new.plan_id,
+                plan_digest: new.plan_digest,
+                accepted_queued: false,
+            }),
+        };
+        self.write(&mut stats, &path, &rec)?;
+        let (result_id, admitted_at) = (rec.result_id.clone(), rec.admitted_at);
+        if let Err(e) = self.queue_accepted_locked(&mut stats, &path, rec) {
+            warn!(request_id = %new.request_id, error = %e, "typed deploy: Accepted report not queued yet; maintenance will retry");
+        }
+        Ok(AdmitOutcome::Admitted(Ticket {
+            ledger: self.clone(),
+            request_id: new.request_id,
+            result_id,
+            admitted_at,
+        }))
+    }
+
+    /// The Accepted report of a typed record: verified and recorded, nothing
+    /// more. Deterministic id, so a re-queue lands on the same row.
+    fn accepted_result(&self, rec: &Record, typed: &TypedMeta) -> ExecResult {
+        ExecResult {
+            result_id: typed_accepted_result_id(&rec.request_id, &self.pc_id),
+            request_id: rec.request_id.clone(),
+            exec_id: Some(typed.exec_id.clone()),
+            parent_result_id: None,
+            pc_id: self.pc_id.clone(),
+            exit_code: EXIT_TYPED_ACCEPTED,
+            skipped: Some(true),
+            stdout: serde_json::json!({
+                "schema": crate::typed_deploy::RESULT_SCHEMA,
+                "status": "accepted",
+                "code": "accepted",
+                "plan_id": typed.plan_id,
+                "plan_digest": typed.plan_digest,
+                "terminal_result_id": rec.result_id,
+            })
+            .to_string(),
+            stderr: String::new(),
+            started_at: rec.admitted_at,
+            finished_at: rec.admitted_at,
+            stdout_object: None,
+            stderr_object: None,
+            manifest_id: Some(typed.job_id.clone()),
+            collect_object: None,
+        }
+    }
+
+    /// Queue a typed record's Accepted report if it is not queued yet.
+    fn queue_accepted_locked(
+        &self,
+        stats: &mut Stats,
+        path: &Path,
+        mut rec: Record,
+    ) -> Result<Record, LedgerError> {
+        let Some(typed) = rec.typed.clone() else {
+            return Ok(rec);
+        };
+        if typed.accepted_queued {
+            return Ok(rec);
+        }
+        let result = self.accepted_result(&rec, &typed);
+        crate::outbox::enqueue_as(
+            &self.outbox_dir,
+            &format!("{}.accepted", rec.request_id),
+            &result,
+        )
+        .map_err(|e| io_err("enqueue Accepted report", format!("{e:#}")))?;
+        if let Some(t) = rec.typed.as_mut() {
+            t.accepted_queued = true;
+        }
+        self.write(stats, path, &rec)?;
+        Ok(rec)
     }
 
     /// Move a record forward, holding the lock across read and write.
@@ -464,6 +801,8 @@ impl Ledger {
         request_id: &str,
         f: impl FnOnce(&mut Record) -> Result<(), LedgerError>,
     ) -> Result<Record, LedgerError> {
+        // `read` repeats any failed directory sync first, so a state left by
+        // a write whose sync failed is never taken as committed.
         let path = self.path_for(request_id);
         let mut stats = lock(&self.inner);
         let mut rec = self
@@ -483,12 +822,18 @@ impl Ledger {
         let Some(mut rec) = self.read(&path)? else {
             return Ok(false);
         };
-        let State::Finished {
-            result,
-            outbox_enqueued: false,
-            ..
-        } = &rec.state
-        else {
+        if !matches!(
+            rec.state,
+            State::Finished {
+                outbox_enqueued: false,
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        // Accepted always precedes the terminal result in the queue.
+        rec = self.queue_accepted_locked(&mut stats, &path, rec)?;
+        let State::Finished { result, .. } = &rec.state else {
             return Ok(false);
         };
         crate::outbox::enqueue(&self.outbox_dir, result)
@@ -514,9 +859,25 @@ impl Ledger {
     pub fn recover(self: &Arc<Self>) -> Recovery {
         let mut out = Recovery::default();
         let mut pending: Vec<(DateTime<Utc>, RecoveredPending)> = Vec::new();
+        // Until the first directory sync succeeds nothing read here may be
+        // reported: what a previous process renamed may not survive a power
+        // loss. Records without an outcome are still handed back, because
+        // recovery runs once; every step they take next (launching, finishing)
+        // writes through the ledger, which repeats the sync first. Queued
+        // reports are left to maintenance, which reads through it too.
+        let synced = match self
+            .confirm(&self.dir, &self.records_unsynced)
+            .and_then(|()| self.confirm(&self.dir.join(PLAN_CLAIMS), &self.claims_unsynced))
+        {
+            Ok(()) => true,
+            Err(e) => {
+                error!(error = %e, "admission ledger: directory sync failed at startup; nothing is reported until it succeeds");
+                false
+            }
+        };
         for path in self.record_paths() {
             let mut stats = lock(&self.inner);
-            let rec = match self.read(&path) {
+            let rec = match self.read_unconfirmed(&path) {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
                 Err(e) => {
@@ -524,7 +885,19 @@ impl Ledger {
                     continue;
                 }
             };
+            if rec.typed.is_some() {
+                self.recover_typed_locked(&mut stats, &path, rec, &mut out, synced);
+                continue;
+            }
+            let Some(command) = rec.command.clone() else {
+                error!(request_id = %rec.request_id, "admission ledger: a record carries neither a command nor typed metadata; holding it");
+                continue;
+            };
             match &rec.state {
+                State::Finished {
+                    outbox_enqueued: false,
+                    ..
+                } if !synced => {}
                 State::Finished {
                     outbox_enqueued: false,
                     ..
@@ -594,8 +967,9 @@ impl Ledger {
                                 ledger: self.clone(),
                                 request_id: rec.request_id.clone(),
                                 result_id: rec.result_id.clone(),
+                                admitted_at: rec.admitted_at,
                             },
-                            command: rec.command.clone(),
+                            command,
                             subject: rec.subject.clone(),
                             payload,
                             headers: rec.headers.clone().into(),
@@ -606,25 +980,103 @@ impl Ledger {
         }
         pending.sort_by_key(|(at, _)| *at);
         out.pending = pending.into_iter().map(|(_, p)| p).collect();
+        // Every interrupted installation is settled from the installer
+        // journal before any pending one may run and overwrite that journal.
+        out.typed
+            .sort_by_key(|t| (!t.launched, t.ticket.admitted_at));
         self.gc(self.now());
         out
     }
 
-    /// Queue every `Finished` outcome that has not reached the outbox. Run
-    /// periodically so a transient outbox failure does not wait for a restart.
+    /// Recovery of one typed record. A finished one is re-queued like any
+    /// other; one without an outcome goes back to `typed_deploy`.
+    fn recover_typed_locked(
+        self: &Arc<Self>,
+        stats: &mut Stats,
+        path: &Path,
+        rec: Record,
+        out: &mut Recovery,
+        synced: bool,
+    ) {
+        let rec = if !synced {
+            rec
+        } else {
+            match self.queue_accepted_locked(stats, path, rec.clone()) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    warn!(request_id = %rec.request_id, error = %e, "typed deploy: could not queue the Accepted report; will retry");
+                    rec
+                }
+            }
+        };
+        let Some(typed) = rec.typed.clone() else {
+            return;
+        };
+        let launched = match &rec.state {
+            State::Finished {
+                outbox_enqueued: false,
+                ..
+            } if !synced => return,
+            State::Finished {
+                outbox_enqueued: false,
+                ..
+            } => {
+                match self.requeue_locked(stats, path, rec) {
+                    Ok(()) => out.requeued += 1,
+                    Err(e) => {
+                        warn!(error = %e, "admission ledger: could not re-queue an outcome; will retry")
+                    }
+                }
+                return;
+            }
+            State::Finished { .. } => return,
+            State::Pending => false,
+            State::Launching { .. } => true,
+        };
+        out.typed.push(RecoveredTyped {
+            ticket: Ticket {
+                ledger: self.clone(),
+                request_id: rec.request_id.clone(),
+                result_id: rec.result_id.clone(),
+                admitted_at: rec.admitted_at,
+            },
+            payload: base64::engine::general_purpose::STANDARD
+                .decode(&rec.payload_b64)
+                .unwrap_or_default(),
+            headers: rec.headers.clone().into(),
+            job_id: typed.job_id,
+            exec_id: typed.exec_id,
+            plan_digest: typed.plan_digest,
+            launched,
+        });
+    }
+
+    /// Queue every `Finished` outcome that has not reached the outbox, and
+    /// every typed Accepted report that has not either. Run periodically so a
+    /// transient outbox failure does not wait for a restart.
     pub fn requeue_unsent(&self) -> usize {
         let mut n = self.retry_unsaved();
         for path in self.record_paths() {
             let mut stats = lock(&self.inner);
-            if let Ok(Some(rec)) = self.read(&path)
-                && matches!(
-                    rec.state,
-                    State::Finished {
-                        outbox_enqueued: false,
-                        ..
-                    }
-                )
-                && self.requeue_locked(&mut stats, &path, rec).is_ok()
+            let Ok(Some(mut rec)) = self.read(&path) else {
+                continue;
+            };
+            // A finished record queues its Accepted report in `requeue_locked`.
+            if rec.typed.as_ref().is_some_and(|t| !t.accepted_queued)
+                && !matches!(rec.state, State::Finished { .. })
+            {
+                match self.queue_accepted_locked(&mut stats, &path, rec) {
+                    Ok(queued) => rec = queued,
+                    Err(_) => continue,
+                }
+            }
+            if matches!(
+                rec.state,
+                State::Finished {
+                    outbox_enqueued: false,
+                    ..
+                }
+            ) && self.requeue_locked(&mut stats, &path, rec).is_ok()
             {
                 n += 1;
             }
@@ -674,6 +1126,10 @@ impl Ledger {
         path: &Path,
         mut rec: Record,
     ) -> Result<(), LedgerError> {
+        if !matches!(rec.state, State::Finished { .. }) {
+            return Ok(());
+        }
+        rec = self.queue_accepted_locked(stats, path, rec)?;
         let State::Finished {
             result,
             outbox_enqueued,
@@ -699,7 +1155,7 @@ impl Ledger {
             // the report closes the row the start opened instead of adding one.
             result_id: rec.result_id.clone(),
             request_id: rec.request_id.clone(),
-            exec_id: rec.command.exec_id.clone(),
+            exec_id: rec.command.as_ref().and_then(|c| c.exec_id.clone()),
             parent_result_id: None,
             pc_id: self.pc_id.clone(),
             exit_code: EXIT_RESTARTED_OUTCOME_UNKNOWN,
@@ -710,7 +1166,7 @@ impl Ledger {
             finished_at: now,
             stdout_object: None,
             stderr_object: None,
-            manifest_id: Some(rec.command.id.clone()),
+            manifest_id: rec.command.as_ref().map(|c| c.id.clone()),
             collect_object: None,
         }
     }
@@ -734,9 +1190,11 @@ impl Ledger {
         let name = format!("{request_id}.json");
         // Anything other than a definite "not there" counts as held: a
         // directory that cannot be inspected must never be read as empty.
-        match self.outbox_dir.join(&name).try_exists() {
-            Ok(false) => {}
-            _ => return true,
+        for file in [name.clone(), format!("{request_id}.accepted.json")] {
+            match self.outbox_dir.join(file).try_exists() {
+                Ok(false) => {}
+                _ => return true,
+            }
         }
         match std::fs::read_dir(self.outbox_dir.join(crate::outbox_retry::STUCK_DIR)) {
             Ok(rd) => rd.into_iter().any(|e| match e {
@@ -876,6 +1334,11 @@ impl Ledger {
                 stats.entries = stats.entries.saturating_sub(1);
                 stats.bytes = stats.bytes.saturating_sub(len);
                 removed += 1;
+                // The plan expired long before the tombstone horizon, so its
+                // claim can go with the record.
+                if let Some(typed) = &rec.typed {
+                    let _ = std::fs::remove_file(self.claim_path(&typed.plan_id));
+                }
             }
         }
         if removed > 0 {
@@ -938,9 +1401,30 @@ impl Ledger {
         self.fault.store(on, Ordering::SeqCst);
     }
 
+    /// Fail every directory sync of `dir` (after its rename) until cleared.
+    #[cfg(test)]
+    pub(crate) fn fail_sync_of(&self, dir: Option<PathBuf>) {
+        *lock(&self.sync_fault) = dir;
+    }
+
     #[cfg(test)]
     pub(crate) fn record_count_on_disk(&self) -> usize {
         self.record_paths().len()
+    }
+
+    /// Remove a record but not its plan claim: what a crash between the two
+    /// typed admission writes leaves behind.
+    #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn forget_record_for_test(&self, request_id: &str) {
+        let mut stats = lock(&self.inner);
+        std::fs::remove_file(self.path_for(request_id)).unwrap();
+        stats.entries -= 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_bytes_for_test(&self, request_id: &str) -> Vec<u8> {
+        std::fs::read(self.path_for(request_id)).unwrap()
     }
 
     #[cfg(test)]
@@ -1017,6 +1501,7 @@ pub struct Ticket {
     ledger: Arc<Ledger>,
     request_id: String,
     result_id: String,
+    admitted_at: DateTime<Utc>,
 }
 
 impl Ticket {
@@ -1025,17 +1510,26 @@ impl Ticket {
         &self.result_id
     }
 
-    #[cfg(test)]
     pub fn request_id(&self) -> &str {
         &self.request_id
+    }
+
+    pub fn pc_id(&self) -> &str {
+        &self.ledger.pc_id
     }
 
     /// Record that a side effect is about to start. Must succeed before
     /// anything is launched: if it fails the command does not run.
     pub fn mark_launching(&self) -> Result<(), LedgerError> {
         let at = self.ledger.now();
+        let kills = &self.ledger.kills_pending;
         self.ledger
             .transition(&self.request_id, |rec| match rec.state {
+                // Checked under the ledger lock, which `cancel_pending` also
+                // takes: a kill noted before this never loses to the launch.
+                State::Pending if lock(kills).contains(&rec.request_id) => {
+                    Err(LedgerError::KillPending)
+                }
                 State::Pending => {
                     rec.state = State::Launching { at };
                     Ok(())
@@ -1046,7 +1540,22 @@ impl Ticket {
                 ))),
             })
             .map(|_| ())
-            .inspect_err(|e| self.ledger.report_failure(&self.request_id, e))
+            .inspect_err(|e| {
+                if !matches!(e, LedgerError::KillPending) {
+                    self.ledger.report_failure(&self.request_id, e)
+                }
+            })
+    }
+
+    /// A kill for this record arrived: refuse `Launching` until
+    /// [`Self::cancel_pending`] settles it.
+    pub fn note_kill(&self) {
+        lock(&self.ledger.kills_pending).insert(self.request_id.clone());
+    }
+
+    /// Withdraw [`Self::note_kill`] once the kill is durable or moot.
+    pub fn forget_kill(&self) {
+        lock(&self.ledger.kills_pending).remove(&self.request_id);
     }
 
     /// Record the outcome and queue it for upload: ledger first, then outbox,
@@ -1056,6 +1565,72 @@ impl Ticket {
     /// The result is published under the ticket's fixed `result_id`.
     pub fn finish(&self, result: ExecResult) -> Result<(), LedgerError> {
         self.finish_inner(result, true)
+    }
+
+    /// Record the outcome of a typed deployment: durable in the ledger first,
+    /// and reported only then. Unlike [`Self::finish`] nothing is queued when
+    /// the ledger write fails — a result the Backend could see while the
+    /// record still says it may run would let a restart run it again — and
+    /// nothing is kept in memory for later: the caller retries until this
+    /// returns `Ok`. `Ok` means durable; a failed queue is left to
+    /// maintenance, which re-queues `Finished` records. Finishing a record
+    /// that already has an outcome is `Ok`.
+    pub fn finish_durable(&self, mut result: ExecResult) -> Result<(), LedgerError> {
+        result.result_id = self.result_id.clone();
+        match self.persist_outcome(&result) {
+            // Already finished: by a cancellation, or by an earlier attempt
+            // whose directory sync the read above has now confirmed.
+            Ok(()) | Err(LedgerError::State(_)) => {}
+            Err(e) => {
+                self.ledger.report_failure(&self.request_id, &e);
+                return Err(e);
+            }
+        }
+        if let Err(e) = self.queue_outcome() {
+            warn!(request_id = %self.request_id, error = %e, "typed deploy: outcome recorded but not queued yet; maintenance will retry");
+        }
+        Ok(())
+    }
+
+    /// Settle a typed record that was never launched with `result`: a kill
+    /// taken while it waited. Durable before `Ok`, reported only then.
+    /// `Ok(false)`: the record is no longer `Pending` (the installer may have
+    /// been entered, or it already has an outcome), so nothing is written.
+    pub fn cancel_pending(&self, mut result: ExecResult) -> Result<bool, LedgerError> {
+        result.result_id = self.result_id.clone();
+        let finished_at = self.ledger.now();
+        let settled = self
+            .ledger
+            .transition(&self.request_id, |rec| match rec.state {
+                State::Pending => {
+                    rec.state = State::Finished {
+                        result: Box::new(result),
+                        outbox_enqueued: false,
+                        finished_at,
+                    };
+                    Ok(())
+                }
+                _ => Err(LedgerError::State(format!(
+                    "{} is not pending",
+                    rec.request_id
+                ))),
+            });
+        let recorded = match settled {
+            Ok(_) => true,
+            // An outcome may already be there: written by an earlier attempt
+            // whose directory sync the read above has now confirmed. It is
+            // queued below like a fresh one.
+            Err(LedgerError::State(_)) => false,
+            Err(e) => {
+                self.ledger.report_failure(&self.request_id, &e);
+                return Err(e);
+            }
+        };
+        self.forget_kill();
+        if let Err(e) = self.queue_outcome() {
+            warn!(request_id = %self.request_id, error = %e, "typed deploy: cancellation recorded but not queued yet; maintenance will retry");
+        }
+        Ok(recorded)
     }
 
     /// As [`Self::finish`], keeping the result's own `result_id` — for the
@@ -1530,6 +2105,7 @@ mod tests {
             ledger: l.clone(),
             request_id: "a".into(),
             result_id: "r".into(),
+            admitted_at: Utc::now(),
         };
         t.mark_launching().unwrap();
         t.finish(result_for("a", 0)).unwrap();

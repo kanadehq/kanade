@@ -92,6 +92,42 @@ test('loading, failure, retry and empty history are distinct', async ({ mount, p
 });
 
 
+for (const { language, explanation, technical, codeLabel, failure } of [
+  { language: 'en', explanation: 'The broker address points to this machine.', technical: 'Technical details', codeLabel: 'Connection diagnostic code', failure: 'The connection failed.' },
+  { language: 'ja', explanation: 'ブローカーのアドレスが対象マシン自身を指しています。', technical: '技術詳細', codeLabel: '接続診断コード', failure: '接続に失敗しました。' },
+]) {
+  test(`connection diagnostic is localized and scoped to its report (${language})`, async ({ mount, page }) => {
+    const attemptFailure = { status: 'failed', last_stage: 'connection_check', last_outcome: 'failed', last_error_kind: 'connection_failed' };
+    const failedCheck = { seq: 2, stage: 'connection_check', outcome: 'failed', error_kind: 'connection_failed', exit_code: 5, received_at: recent.created_at };
+    const unexpectedDiagnostic = 'arbitrary installer output';
+    await page.route('**/api/agents/install-attempts', (r) => r.fulfill({ json: [{ ...recent, ...attemptFailure }, { ...old, ...attemptFailure }] }));
+    await page.route('**/api/agents/install-attempts/*', (r) => r.fulfill({ json: r.request().url().endsWith(oldId) ? [
+      { ...failedCheck, seq: 1, outcome: 'progress', diagnostic: 'broker_loopback', exit_code: 0, error_kind: null },
+      failedCheck,
+    ] : [
+      { ...failedCheck, seq: 1, diagnostic: unexpectedDiagnostic },
+      { ...failedCheck, diagnostic: 'broker_loopback' },
+    ] }));
+    const component = await mount(<InstallHistoryHost language={language} />);
+    const reports = component.locator('ol > li');
+    await expect(reports.last().getByText(explanation, { exact: false })).toBeVisible();
+    await reports.first().getByText(technical, { exact: true }).click();
+    await expect(reports.first()).not.toContainText(unexpectedDiagnostic);
+    await expect(reports.first()).not.toContainText(codeLabel);
+    await expect(reports.last().getByText('broker_loopback', { exact: true })).toBeHidden();
+    await reports.last().getByText(technical, { exact: true }).click();
+    await expect(reports.last().getByText(codeLabel, { exact: true })).toBeVisible();
+    await expect(reports.last().getByText('broker_loopback', { exact: true })).toBeVisible();
+
+    await component.locator('button[aria-expanded]').nth(1).click();
+    await expect(reports.last().getByText(failure, { exact: true })).toBeVisible();
+    await reports.last().getByText(technical, { exact: true }).click();
+    await expect(reports.last()).not.toContainText(codeLabel);
+    await expect(component.getByText(explanation, { exact: false })).toHaveCount(0);
+    await expect(component.getByText('broker_loopback', { exact: true })).toHaveCount(0);
+  });
+}
+
 test('Japanese failure stages and technical details remain readable at 375px', async ({ mount, page }, testInfo) => {
   await page.setViewportSize({ width: 375, height: 800 });
   await page.route('**/api/agents/install-attempts', (r) => r.fulfill({ json: [{ ...recent, status: 'failed', last_stage: 'placement', last_outcome: 'failed', last_error_kind: 'permission_denied', last_received_at: recent.created_at }] }));

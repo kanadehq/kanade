@@ -75,8 +75,180 @@ foreach ($p in @($agentPs1, $assetPs1)) {
 
 # The call sites exist: the early check and the write path.
 $src = [System.IO.File]::ReadAllText($agentPs1)
-Check 'agent.ps1 validates before touching the machine' ($src.IndexOf('Assert-KanadeCommandKeys -Entries @($earlyEntries)') -ge 0 -and $src.IndexOf('Assert-KanadeCommandKeys -Entries @($earlyEntries)') -lt $src.IndexOf('Stop-Service'))
+Check 'agent.ps1 validates before touching the machine' ($src.IndexOf('Assert-KanadeCommandKeys -Entries @($earlyEntries)') -ge 0 -and $src.IndexOf('Assert-KanadeCommandKeys -Entries @($earlyEntries)') -lt $src.IndexOf('$installerMutex = $null'))
 Check 'agent.ps1 validates the existing registry ring for -RequireSignedCommands' ($src.Contains('Assert-KanadeCommandKeys -Entries @($validEntries)'))
+
+Import-ScriptFunctions $agentPs1 @(
+    'Assert-KanadeBrokerRepairService', 'Get-KanadeBrokerFallbackNames',
+    'Assert-KanadeBrokerServiceEnvironment', 'Invoke-KanadeBrokerRepair'
+)
+
+function Expect-Refusal($name, [scriptblock]$action, $message) {
+    $observed = ''
+    try { & $action | Out-Null } catch { $observed = $_.Exception.Message }
+    Check $name ($observed -eq $message) $observed
+}
+
+# Exercise argument validation without requiring elevation or installing anything.
+$deploy = [scriptblock]::Create(($src -replace '(?m)^#Requires[^\r\n]*', ''))
+$absentSource = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+Expect-Refusal 'repair refuses staging before checking the source or touching the service' {
+    & $deploy -SourceDir $absentSource -RepairBroker -NoStart -ForceConfig -Recreate
+} 'Broker repair cannot be combined with -NoStart.'
+
+if ($env:OS -eq 'Windows_NT') {
+    $source = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    $null = New-Item -ItemType Directory -Path $source
+    try {
+        $null = New-Item -ItemType File -Path (Join-Path $source 'kanade-agent.exe'), (Join-Path $source 'agent.toml')
+        function Assert-InstallerMutexHeld {
+            # Mutex ownership is per thread; a probe on this thread could
+            # reenter the installer's mutex and give the wrong result.
+            $probe = [PowerShell]::Create()
+            try {
+                $null = $probe.AddScript({
+                    $mutex = [System.Threading.Mutex]::OpenExisting('Global\KanadeAgentInstaller')
+                    try {
+                        $acquired = $mutex.WaitOne(0)
+                        if ($acquired) { $mutex.ReleaseMutex() }
+                        -not $acquired
+                    } finally {
+                        $mutex.Dispose()
+                    }
+                })
+                $result = $probe.EndInvoke($probe.BeginInvoke())
+                if ($probe.HadErrors -or $result.Count -ne 1 -or -not $result[0]) {
+                    throw 'Service detection is not protected by the shared installer mutex.'
+                }
+            } finally {
+                $probe.Dispose()
+            }
+        }
+        function Get-CimInstance { [CmdletBinding()] param($ClassName, $Filter) Assert-InstallerMutexHeld }
+        function Get-Service {
+            [CmdletBinding()] param($Name)
+            Assert-InstallerMutexHeld
+            throw 'Reached fresh installation'
+        }
+        Expect-Refusal 'a legacy bundle holds the installer mutex through service detection and fresh fallback' {
+            & $deploy -SourceDir $source -RepairBroker -BrokerEditorUnavailable
+        } 'Reached fresh installation'
+        Expect-Refusal 'standalone deployment holds the same mutex before it can stop a service' {
+            & $deploy -SourceDir $source
+        } 'Reached fresh installation'
+        Expect-Refusal 'standalone staging serializes with managed service detection too' {
+            & $deploy -SourceDir $source -NoStart
+        } 'Reached fresh installation'
+    } finally {
+        Remove-Item Function:\Get-CimInstance, Function:\Get-Service
+        Remove-Item -LiteralPath $source -Recurse -Force
+    }
+}
+
+$canonicalExe = 'C:\Program Files\Kanade\kanade-agent.exe'
+$canonicalConfig = 'C:\ProgramData\Kanade\config\agent.toml'
+$registration = @{
+    StartName = 'LocalSystem'; ServiceType = 'Own Process'; StartMode = 'Auto'
+    PathName = "`"$canonicalExe`" --config `"$canonicalConfig`""
+}
+foreach ($case in @(
+    @{ Name = 'a different account'; Field = 'StartName'; Value = 'NT AUTHORITY\LocalService' },
+    @{ Name = 'an interactive service type'; Field = 'ServiceType'; Value = 'Interactive Process' },
+    @{ Name = 'a different executable'; Field = 'PathName'; Value = $registration.PathName.Replace('kanade-agent.exe', 'other.exe') },
+    @{ Name = 'a different config'; Field = 'PathName'; Value = $registration.PathName.Replace('agent.toml', 'other.toml') },
+    @{ Name = 'additional arguments'; Field = 'PathName'; Value = ($registration.PathName + ' --foo') },
+    @{ Name = 'incorrect option casing'; Field = 'PathName'; Value = $registration.PathName.Replace('--config', '--CONFIG') }
+)) {
+    $different = $registration.Clone()
+    $different[$case.Field] = $case.Value
+    Expect-Refusal "repair refuses $($case.Name)" {
+        Assert-KanadeBrokerRepairService -Service $different -ExePath $canonicalExe -ConfigPath $canonicalConfig
+    } 'Broker repair requires the canonical KanadeAgent service registration.'
+}
+
+$desired = @{ NatsToken = 'example-token'; NatsUser = ''; NatsPassword = '' }
+$fallback = @(Get-KanadeBrokerFallbackNames -Installed $desired -Expected $desired)
+Check 'token-only repair must rule out both user fallbacks' `
+    (($fallback -join ',') -ceq 'KANADE_NATS_USER,KANADE_NATS_PASSWORD')
+Expect-Refusal 'a service credential fallback is not proof, even when empty and differently cased' {
+    Assert-KanadeBrokerServiceEnvironment -Environment @('kanade_nats_password=') -Fallbacks $fallback
+} 'Service environment supplies an unprovisioned NATS credential.'
+Expect-Refusal 'an extra installed user is not an exact credential match' {
+    Get-KanadeBrokerFallbackNames -Installed @{ NatsToken = $desired.NatsToken; NatsUser = 'old-user' } -Expected $desired
+} 'The installed NATS credentials do not match this installer.'
+Expect-Refusal 'a token differing only in case is not a match' {
+    Get-KanadeBrokerFallbackNames -Installed @{ NatsToken = 'Example-token' } -Expected $desired
+} 'The installed NATS credentials do not match this installer.'
+
+# Exercise retry ordering without registry or SCM mutations. The first check
+# fails after the edit; the second still restarts and checks the unchanged URL.
+& {
+    $script:repairTestState = @{ Config = 'loopback'; Stops = 0; Starts = 0; Rejected = $false; SupportsCheck = $true }
+    $stages = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    $null = New-Item -ItemType Directory -Path $stages
+    $PSScriptRoot = $stages
+    try {
+        function Assert-KanadeBrokerRepairPath($Path) {}
+        function Assert-KanadeBrokerRepairProvisioning($Expected, $RequestedKeys, $RequireSigned) {
+            if ($script:repairTestState.Rejected) { throw 'signing mismatch' }
+        }
+        function Test-KanadeConnectionCheckSupport($ExePath) {
+            if ($ExePath -ne $canonicalExe) { throw 'Wrong binary for capability check' }
+            return $script:repairTestState.SupportsCheck
+        }
+        function Invoke-KanadeBrokerEditor($ExePath, $ConfigPath, $SourceConfigPath) {
+            if ($ExePath -ne 'bundled.exe' -or $ConfigPath -ne $canonicalConfig -or $SourceConfigPath -ne 'incoming.toml') {
+                throw 'Wrong editor or config paths'
+            }
+            $script:repairTestState.Config = 'destination'
+            return $true
+        }
+        function Get-Service($Name) {
+            $controller = [pscustomobject]@{ Status = 'Running' }
+            $controller | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value { param($Status, $Timeout) }
+            return $controller
+        }
+        function Stop-Service($InputObject) { $script:repairTestState.Stops++ }
+        function Invoke-KanadeAgentStartAndCheck($Name, $ExePath, $ConfigPath) {
+            if ($ExePath -ne $canonicalExe -or $ConfigPath -ne $canonicalConfig) { throw 'Wrong installed paths' }
+            $script:repairTestState.Starts++
+            if ($script:repairTestState.Starts -eq 1) { return 5 }
+            return 0
+        }
+        $argsForRepair = @{
+            Service = $registration; ExePath = $canonicalExe; ConfigPath = $canonicalConfig
+            EditorPath = 'bundled.exe'; SourceConfigPath = 'incoming.toml'; Expected = $desired
+        }
+        $blocked = Invoke-KanadeBrokerRepair @argsForRepair -EditorUnavailable
+        Check 'a legacy bundle refuses repair without editing or stopping the service' `
+            ($blocked -eq 3 -and $script:repairTestState.Config -eq 'loopback' -and $script:repairTestState.Stops -eq 0)
+        $registration.StartMode = 'Disabled'
+        $blocked = Invoke-KanadeBrokerRepair @argsForRepair
+        Check 'disabled running service is neither edited, stopped nor started' `
+            ($blocked -eq 3 -and $script:repairTestState.Config -eq 'loopback' -and
+             $script:repairTestState.Stops -eq 0 -and $script:repairTestState.Starts -eq 0)
+        $registration.StartMode = 'Auto'
+        $script:repairTestState.SupportsCheck = $false
+        $blocked = Invoke-KanadeBrokerRepair @argsForRepair
+        Check 'an installed agent without the checker is not edited or stopped' `
+            ($blocked -eq 3 -and $script:repairTestState.Config -eq 'loopback' -and $script:repairTestState.Stops -eq 0)
+        $script:repairTestState.SupportsCheck = $true
+        $script:repairTestState.Rejected = $true
+        $blocked = Invoke-KanadeBrokerRepair @argsForRepair
+        Check 'provisioning mismatch neither edits the config nor stops the service' `
+            ($blocked -eq 3 -and $script:repairTestState.Config -eq 'loopback' -and $script:repairTestState.Stops -eq 0)
+        $script:repairTestState.Rejected = $false
+        $failed = Invoke-KanadeBrokerRepair @argsForRepair
+        Check 'failed connection preserves the repaired config and diagnostic exit code' `
+            ($failed -eq 5 -and $script:repairTestState.Config -eq 'destination')
+        $retried = Invoke-KanadeBrokerRepair @argsForRepair
+        Check 'retry still stops, starts, and validates the existing service' `
+            ($retried -eq 0 -and $script:repairTestState.Stops -eq 2 -and $script:repairTestState.Starts -eq 2)
+    } finally {
+        Remove-Item -LiteralPath $stages -Recurse -Force
+        Remove-Variable repairTestState -Scope Script
+    }
+}
 
 if ($fail) { Write-Host "$fail check(s) failed"; exit 1 }
 Write-Host 'all checks passed'

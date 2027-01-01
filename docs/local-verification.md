@@ -186,6 +186,28 @@ doctor はコマンドの発見・合成の検証であり、gate/e2e の成功�
 - `integration.yml` の OS matrix による offline boot、NATS 認証切替、
   role conformance、PowerShell/deploy-script テストも別の範囲である。
   focused publication e2e で全 integration の成功とは扱わない。
+- 署名済み typed deployment の Agent 側（#1725）のうち、installer を実際に
+  動かす試験（`native_install::tests::typed_deploy::` と
+  `typed_deploy::tests::accepted::`）は Linux x86_64 / aarch64 と macOS arm64
+  でだけ build・実行される Unix 限定の試験で、Windows の magi gate では 0 件に
+  なる。Windows では opt-in の fail-closed、refusal、ledger の typed record と
+  結果の分類だけを実行する。実 Agent プロセスが固定版 nats-server 2.14.3 と
+  installer 生成の権限で署名済みコマンドを受け取り、配信 store から取得して
+  使い捨て root に導入する 1 件
+  （`nats_role_conformance` の `typed_deploy::`、`--ignored`）は Linux 限定。
+  `scripts/ci/magi-e2e.py` は Unix ホストでこれらを独立した非空の harness として
+  実行し、`integration.yml` の Unix 段も 0 件や ignored を失敗にする。
+  Windows ホストでの magi 実行ではどちらも未実施で、macOS 段と Linux の
+  broker 経由 e2e は CI でのみ確認される。
+- Agent から固定の本番配置先へ入れる変更（#1726）の Unix 限定試験
+  （`native_install::production::`、`native_install::tests::linux::production_policy::`、
+  `native_install::fs::tests` の lock 試験、`typed_deploy_production::` の実 release Agent e2e と
+  `scripts/ci/typed_deploy_production.py`）は Windows の magi gate では実行されない。
+  e2e は `typed-deploy-production.yml` が GitHub-hosted の使い捨て runner
+  （Linux x86_64 / arm64、macOS arm64）で、公式リリース 2 本のピンを使って実行する。
+  `native_install::txn::lock_tests`（二重 lock の順序・期限共有・timeout 時の解放）も
+  Unix 限定で、Windows の magi gate では実行されない。macOS 固有の分岐（`/var` link、
+  `fstatfs` の mount flag）と実電源断・実 fleet ホストはどのローカル検証でも未実施である。
 - editorconfig、coverage、ライセンス・notice・SBOM、docs の専用ジョブは
   引き続き CI 側の確認が必要。既存 workflow の必須検査は変更しない。
 

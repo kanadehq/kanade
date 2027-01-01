@@ -1,0 +1,50 @@
+name: Offline macOS admin CLI acceptance
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/macos-cli-offline-acceptance.yml
+      - crates/kanade-agent/src/native_install/*.rs
+      - '!crates/kanade-agent/src/native_install/linux_cli_acceptance.rs'
+      - crates/kanade-agent/src/native_install/tests/macos_cli.rs
+      - crates/kanade-agent/src/native_install/txn/**
+      - scripts/ci/cli_acceptance_release.py
+      - scripts/ci/macos_cli_acceptance.py
+      - scripts/ci/macos_cli_acceptance_pins.json
+      - scripts/ci/release_archive.py
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    name: Offline CLI lifecycle (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exercise unmodified official tarballs under test-only trust
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_ID: ${{ job.check_run_id }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 scripts/ci/macos_cli_acceptance.py run-installer --disposable-runner --download \
+            --cache-dir "$RUNNER_TEMP/kanade-release-cache" \
+            --evidence-dir "$RUNNER_TEMP/cli-evidence" --job-id "$JOB_ID"
+      - name: Upload acceptance evidence
+        id: evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos-cli-acceptance-arm64-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cli-evidence/
+          if-no-files-found: error
+      - name: Link this attempt's evidence
+        if: ${{ always() && steps.evidence.outputs.artifact-url != '' }}
+        env:
+          ARTIFACT_URL: ${{ steps.evidence.outputs.artifact-url }}
+        run: printf '[Download acceptance evidence](%s)\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"

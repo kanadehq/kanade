@@ -1824,3 +1824,273 @@ fn native_fixed_path_probe_executes_a_static_elf_on_this_host() {
         }
     );
 }
+
+// ---- the production policy, over a temporary layout ---------------------------------
+
+mod production_policy {
+    use super::super::super::production::{Layout, Step, admin, admin_made, owned};
+    use super::*;
+
+    const INSTALL: &[Step] = &[admin_made("usr-local-bin")];
+    const STATE: &[Step] = &[owned("deploy")];
+    const LOCK: &[Step] = &[admin("run"), admin_made("kanade")];
+
+    fn prod(fx: &Fx, target: CliTarget) -> Installer {
+        let run_dir = fx.base.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Installer::for_layout(
+            Layout::under(fx.base.clone(), INSTALL, STATE, LOCK),
+            fx.roots.clone(),
+            Box::new(Shared(fx.probe.clone())),
+            target,
+        )
+        .with_clock(Box::new(Clock))
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn installs_updates_and_leaves_an_unmanaged_executable_alone() {
+        for target in TARGETS {
+            let fx = Fx::new();
+            let installer = prod(&fx, target);
+            let a = build(&fx, target, "1.0.0").build();
+            let b = build(&fx, target, "2.0.0").build();
+            assert_eq!(
+                run(&fx, &installer, &a).unwrap().outcome,
+                InstallOutcome::Installed
+            );
+            assert_eq!(mode(&fx.roots.deploy_dir), 0o700);
+            assert_eq!(mode(&fx.base.join("run/kanade/deploy.lock")), 0o600);
+            assert_eq!(mode(&fx.exe_path()), 0o755);
+            assert_eq!(
+                run(&fx, &installer, &b).unwrap().outcome,
+                InstallOutcome::Updated
+            );
+            assert_eq!(fx.exe().unwrap(), b.binary);
+
+            // Something else put a CLI there: it is refused, byte for byte intact.
+            let other = Fx::new();
+            let installer = prod(&other, target);
+            let theirs = b"installed by the native script".to_vec();
+            std::fs::create_dir(&other.roots.install_dir).unwrap();
+            std::fs::set_permissions(
+                &other.roots.install_dir,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::fs::write(other.exe_path(), &theirs).unwrap();
+            std::fs::set_permissions(other.exe_path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert!(matches!(
+                run(&other, &installer, &a),
+                Err(InstallError::UnmanagedExisting(_))
+            ));
+            assert_eq!(other.exe().unwrap(), theirs);
+            assert_eq!(other.receipt_raw(), None);
+            assert!(other.probe.calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_directory_that_does_not_qualify_is_refused_and_not_repaired() {
+        let fx = Fx::new();
+        let installer = prod(&fx, TARGETS[0]);
+        std::fs::create_dir(&fx.roots.install_dir).unwrap();
+        std::fs::set_permissions(
+            &fx.roots.install_dir,
+            std::fs::Permissions::from_mode(0o775),
+        )
+        .unwrap();
+        let pkg = build(&fx, TARGETS[0], "1.0.0").build();
+        let err = run(&fx, &installer, &pkg).unwrap_err();
+        assert_eq!(err.code(), "unsafe_install_dir", "{err}");
+        // The detail names the directory and why, for the Agent log.
+        assert!(err.to_string().contains("mode 775"), "{err}");
+        assert_eq!(mode(&fx.roots.install_dir), 0o775);
+        assert_eq!(fx.exe(), None);
+        assert!(fx.probe.calls().is_empty());
+    }
+
+    #[test]
+    fn the_locks_are_taken_in_one_order_and_one_bound_and_the_runtime_directory_returns() {
+        let target = TARGETS[0];
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        let installer = prod(&fx, target).with_lock_wait(Duration::ZERO);
+        run(&fx, &installer, &a).unwrap();
+        let owner = fx.roots.owner;
+        let runtime = || {
+            let dir = Dir::open_absolute(&fx.base.join("run/kanade"), None, owner).unwrap();
+            FileLock::acquire(&dir, "deploy.lock", owner, Duration::ZERO).unwrap()
+        };
+
+        // The runtime lock is the outer one: while it is held nothing of the
+        // state lock is taken.
+        let held = runtime().unwrap();
+        assert_eq!(run(&fx, &installer, &b), Err(InstallError::LockTimeout));
+        assert_eq!(installer.recover_linux(), Err(InstallError::LockTimeout));
+        drop(operator_lock(&fx));
+        drop(held);
+
+        // The legacy lock alone also blocks, and releases the runtime lock.
+        let legacy = operator_lock(&fx);
+        assert_eq!(run(&fx, &installer, &b), Err(InstallError::LockTimeout));
+        drop(runtime().expect("a timed-out attempt keeps no lock"));
+        drop(legacy);
+
+        // The wait is bounded as a whole.
+        let held = runtime().unwrap();
+        let waiting = prod(&fx, target).with_lock_wait(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        assert_eq!(run(&fx, &waiting, &b), Err(InstallError::LockTimeout));
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(held);
+
+        // After a reboot the runtime directory is gone and made again.
+        std::fs::remove_dir_all(fx.base.join("run/kanade")).unwrap();
+        run(&fx, &installer, &b).unwrap();
+        assert!(fx.base.join("run/kanade/deploy.lock").exists());
+    }
+
+    #[test]
+    fn every_crash_and_disk_fault_ends_with_the_whole_old_pair_or_the_whole_new_one() {
+        let target = TARGETS[0];
+        let phases = [
+            Phase::Prepared,
+            Phase::Staged,
+            Phase::BackedUp,
+            Phase::Swapping,
+            Phase::Swapped,
+            Phase::ReceiptWritten,
+            Phase::Committed,
+        ];
+        for update in [false, true] {
+            let crashes = phases
+                .into_iter()
+                .filter(|&p| update || p != Phase::BackedUp)
+                .flat_map(|p| [Point::BeforePhase(p), Point::AfterPhase(p)])
+                .chain([
+                    Point::StageWrite,
+                    Point::Swap,
+                    Point::ReceiptWrite,
+                    Point::AfterReceiptSwap,
+                ])
+                .map(|p| (p, Fault::Crash));
+            let full_disk = [
+                Point::StageWrite,
+                Point::BackupWrite,
+                Point::Swap,
+                Point::ReceiptWrite,
+            ]
+            .into_iter()
+            .filter(|&p| update || p != Point::BackupWrite)
+            .map(|p| (p, Fault::Errno(ENOSPC)));
+            for (point, fault) in crashes.chain(full_disk) {
+                let fx = Fx::new();
+                let a = build(&fx, target, "1.0.0").build();
+                let b = build(&fx, target, "2.0.0").build();
+                if update {
+                    run(&fx, &prod(&fx, target), &a).unwrap();
+                }
+                let (old, receipt) = (fx.exe(), fx.receipt_raw());
+                let faulty = prod(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+                    if p == point { fault } else { Fault::Pass }
+                }))));
+                assert!(run(&fx, &faulty, &b).is_err(), "{point:?} {fault:?}");
+                prod(&fx, target).recover_linux().unwrap();
+                if (point, fault) == (Point::AfterPhase(Phase::Committed), Fault::Crash) {
+                    assert_eq!(fx.exe().unwrap(), b.binary);
+                    assert_eq!(
+                        fx.receipt().unwrap().body.identity.version().as_str(),
+                        "2.0.0"
+                    );
+                } else {
+                    assert_eq!(fx.exe(), old, "{point:?} {fault:?}");
+                    assert_eq!(fx.receipt_raw(), receipt, "{point:?} {fault:?}");
+                }
+                assert_eq!(prod(&fx, target).recover_linux().unwrap(), None);
+            }
+        }
+    }
+
+    /// The exchange works through the held staging handle, and recovery
+    /// opens the path afresh. A staging directory replaced or mounted over
+    /// between the two would hide the displaced executable, so it is refused
+    /// before the exchange and the old pair stays.
+    #[test]
+    fn a_staging_directory_replaced_before_the_exchange_is_refused() {
+        let target = TARGETS[0];
+        let fx = Fx::new();
+        let a = build(&fx, target, "1.0.0").build();
+        let b = build(&fx, target, "2.0.0").build();
+        run(&fx, &prod(&fx, target), &a).unwrap();
+        let (old, receipt) = (fx.exe(), fx.receipt_raw());
+        let staging = fx.roots.install_dir.join(STAGING_DIR);
+        let aside = fx.base.join("staging-aside");
+        let faulty = prod(&fx, target).with_faults(Box::new(Hook(Box::new(move |p| {
+            if p == Point::Swap {
+                std::fs::rename(&staging, &aside).unwrap();
+                std::fs::create_dir(&staging).unwrap();
+                std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            Fault::Pass
+        }))));
+        let err = run(&fx, &faulty, &b).unwrap_err();
+        assert_eq!(err.code(), "unsafe_staging_dir", "{err}");
+        assert_eq!(fx.exe(), old);
+        assert_eq!(fx.receipt_raw(), receipt);
+    }
+}
+
+/// The Linux half of `a_lost_journal_write_then_a_stop_after_any_later_step_ends_in_a_whole_pair`:
+/// the same lost journal writes and stops, through the Linux transaction and
+/// `recover_linux`.
+#[test]
+fn a_lost_journal_write_then_a_stop_after_any_later_step_ends_in_a_whole_linux_pair() {
+    use super::{LOSABLE_JOURNAL_WRITES, journal_loss};
+    let target = TARGETS[0];
+    for rollback in [false, true] {
+        for sticky in [false, true] {
+            for phase in LOSABLE_JOURNAL_WRITES {
+                for stop in 0.. {
+                    let case = format!("{phase:?} sticky={sticky} rollback={rollback} stop={stop}");
+                    let fx = Fx::new();
+                    let a = build(&fx, target, "1.0.0").build();
+                    let b = build(&fx, target, "2.0.0").build();
+                    run(&fx, &inst(&fx, target), &a).unwrap();
+                    let (hook, loss) = journal_loss(phase, sticky, rollback, stop);
+                    let faulty = inst(&fx, target).with_faults(Box::new(Hook(Box::new(hook))));
+                    let first = run(&fx, &faulty, &b);
+                    let (injected, stopped) = {
+                        let l = loss.lock().unwrap();
+                        (l.injected, l.stopped)
+                    };
+                    assert!(
+                        !matches!(first, Err(InstallError::RecoveryRequired(_))),
+                        "{case}: {first:?}"
+                    );
+                    inst(&fx, target)
+                        .recover_linux()
+                        .unwrap_or_else(|e| panic!("{case}: restart: {e:?}"));
+                    let exe = fx.exe().unwrap();
+                    assert!(exe == a.binary || exe == b.binary, "{case}");
+                    assert_eq!(
+                        fx.receipt().unwrap().body.binary_sha256,
+                        ArtifactSha256::of(&exe),
+                        "{case}"
+                    );
+                    assert_eq!(inst(&fx, target).recover_linux().unwrap(), None, "{case}");
+                    if !injected || !stopped {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}

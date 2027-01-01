@@ -1,0 +1,18 @@
+[
+  {
+    "tag": "v0.112.4",
+    "asset_name": "kanade-x86_64-pc-windows-msvc.zip",
+    "url": "https://github.com/kanadehq/kanade/releases/download/v0.112.4/kanade-x86_64-pc-windows-msvc.zip",
+    "asset_id": 904843640,
+    "size": 6886084,
+    "sha256": "154f5e6fa11c8097092738f7b93e0e05068c2487742d7bb91a5ad2034931d53f"
+  },
+  {
+    "tag": "v0.112.5",
+    "asset_name": "kanade-x86_64-pc-windows-msvc.zip",
+    "url": "https://github.com/kanadehq/kanade/releases/download/v0.112.5/kanade-x86_64-pc-windows-msvc.zip",
+    "asset_id": 904908082,
+    "size": 6884823,
+    "sha256": "2b8d92537243886fd8b2ddc823d96c6fbe2b70a6dd85550f03b682a5116fe128"
+  }
+]

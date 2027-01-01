@@ -20,9 +20,11 @@
 #![cfg(target_os = "windows")]
 
 use std::ffi::OsString;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use windows_service::define_windows_service;
 use windows_service::service::{
@@ -34,6 +36,38 @@ use windows_service::service_dispatcher;
 
 const SERVICE_NAME: &str = "KanadeAgent";
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
+/// #500: the whole stop, from the SCM request to Stopped, so a stop never
+/// takes longer than before.
+const STOP_BUDGET: Duration = Duration::from_secs(5);
+/// The share of `STOP_BUDGET` that `run_agent` may spend draining the
+/// publisher trust worker; the runtime teardown keeps the rest.
+const DRAIN_BUDGET: Duration = Duration::from_secs(3);
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static STOP_NOTIFY: Notify = Notify::const_new();
+static DRAINING: AtomicBool = AtomicBool::new(false);
+
+/// Called by `run_agent` right before it joins the publisher trust worker.
+/// Without it — sync disabled, or a stop that arrives before `run_agent`
+/// reaches its final wait — the SCM stop cancels `run_agent` at once.
+pub(crate) fn draining() {
+    DRAINING.store(true, Ordering::SeqCst);
+}
+
+/// Resolves once the SCM has asked this service to stop; never in console
+/// mode. The control handler runs on the SCM dispatcher thread, which only
+/// sets the flag and wakes the waiters.
+pub(crate) async fn stop_requested() {
+    loop {
+        let notified = STOP_NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if STOP.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
 
 /// Try connecting to SCM. Returns `Ok(())` after a clean Service
 /// dispatcher round-trip (service started, SCM sent Stop, we
@@ -66,13 +100,11 @@ fn service_main(_args: Vec<OsString>) {
 }
 
 fn run_service() -> windows_service::Result<()> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-
-    let handler_shutdown = shutdown.clone();
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         match control_event {
             ServiceControl::Stop | ServiceControl::Shutdown => {
-                handler_shutdown.store(true, Ordering::SeqCst);
+                STOP.store(true, Ordering::SeqCst);
+                STOP_NOTIFY.notify_waiters();
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -120,12 +152,10 @@ fn run_service() -> windows_service::Result<()> {
         process_id: None,
     })?;
 
-    // Build a multi-thread tokio runtime and drive run_agent inside
-    // a select! against the shutdown flag. The flag is polled rather
-    // than channelled because the control handler runs on the SCM
-    // dispatcher thread, where reaching into tokio's async primitives
-    // is awkward; AtomicBool + a short polling loop is portable +
-    // small + race-free.
+    // Build a multi-thread tokio runtime and drive run_agent against the
+    // stop request. `agent` is polled first, so when a stop wakes both,
+    // run_agent has already announced a drain if it has one. Then it is
+    // awaited for at most DRAIN_BUDGET; otherwise it is cancelled at once.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -134,31 +164,43 @@ fn run_service() -> windows_service::Result<()> {
             windows_service::Error::Winapi(e)
         })?;
 
-    let failed = runtime.block_on(async {
-        tokio::select! {
-            res = crate::run_agent() => {
-                match res {
-                    Err(e) => {
-                        tracing::error!(error = %e, "run_agent exited with error");
-                        true
-                    }
-                    Ok(()) => false,
-                }
-            }
-            _ = poll_shutdown(shutdown) => {
+    let (failed, deadline) = runtime.block_on(async {
+        let agent = crate::run_agent();
+        tokio::pin!(agent);
+        let (result, deadline) = tokio::select! {
+            biased;
+            result = &mut agent => (result, Instant::now() + STOP_BUDGET),
+            () = stop_requested() => {
                 tracing::info!("SCM stop received; agent shutting down");
-                false
+                let stopped = Instant::now();
+                let result = if DRAINING.load(Ordering::SeqCst) {
+                    tokio::time::timeout(DRAIN_BUDGET, &mut agent)
+                        .await
+                        .unwrap_or(Ok(()))
+                } else {
+                    Ok(())
+                };
+                (result, stopped + STOP_BUDGET)
             }
-        }
+        };
+        let failed = match result {
+            Err(e) => {
+                tracing::error!(error = %e, "run_agent exited with error");
+                true
+            }
+            Ok(()) => false,
+        };
+        (failed, deadline)
     });
 
     // #500: bound the runtime teardown. `Runtime::drop` blocks until
     // spawn_blocking tasks finish — a `run_as: user` child parked in
     // WaitForSingleObject(..., INFINITE) (process_as_user.rs's
     // blocking reader/waiter threads) would otherwise hang the SCM
-    // stop transition indefinitely. 5 s gives in-flight DB/NATS
-    // writes a fair chance; stragglers are abandoned to process exit.
-    runtime.shutdown_timeout(Duration::from_secs(5));
+    // stop transition indefinitely. The rest of the stop budget gives
+    // in-flight DB/NATS writes a fair chance; stragglers are abandoned
+    // to process exit.
+    runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
 
     status_handle.set_service_status(ServiceStatus {
         service_type: SERVICE_TYPE,
@@ -181,10 +223,4 @@ fn run_service() -> windows_service::Result<()> {
     })?;
 
     Ok(())
-}
-
-async fn poll_shutdown(flag: Arc<AtomicBool>) {
-    while !flag.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
 }

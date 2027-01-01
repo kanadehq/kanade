@@ -32,10 +32,10 @@ use sha2::{Digest, Sha256};
 
 use crate::artifact::{ArtifactIdentity, ArtifactIntegrity, TargetArch, TargetOs};
 use crate::package_manifest::{
-    ManifestClaims, ManifestError, PublisherKeyId, claimed_key_id, validate_min_os_version,
-    verify_offline,
+    ManifestClaims, ManifestError, OfflineVerified, PublisherKeyId, claimed_key_id,
+    validate_min_os_version, verify_offline,
 };
-use crate::publisher_trust::{PublisherTrustStore, TrustError};
+use crate::publisher_trust::{AuthorizedPublisher, PublisherTrustStore, TrustError};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AdmissionError {
@@ -157,6 +157,27 @@ impl AdmittedPackage {
     }
 }
 
+/// Verify the manifest's signature and artifact binding using the current managed
+/// publisher trust. Returns the verified claims and the trust decision that
+/// authorized the signature, not a host compatibility or deployment decision.
+pub fn authorize_manifest(
+    store: &PublisherTrustStore,
+    manifest_bytes: &[u8],
+    expected_identity: &ArtifactIdentity,
+    observed_integrity: &ArtifactIntegrity,
+) -> Result<(OfflineVerified, AuthorizedPublisher), AdmissionError> {
+    // The claimed id only selects a managed key; it grants nothing.
+    let claimed = claimed_key_id(manifest_bytes)?;
+    let publisher = store.authorize(&claimed)?;
+    let verified = verify_offline(
+        manifest_bytes,
+        publisher.key(),
+        expected_identity,
+        observed_integrity,
+    )?;
+    Ok((verified, publisher))
+}
+
 /// Fails closed: any error means "do not admit this package". Unrelated
 /// agent operation never calls this and is unaffected.
 pub fn admit_package(
@@ -170,15 +191,8 @@ pub fn admit_package(
     if observed.sha256 != req.expected_integrity.sha256 {
         return Err(ManifestError::DigestMismatch.into());
     }
-    // The claimed id only *selects* a managed key; it grants nothing.
-    let claimed = claimed_key_id(req.manifest_bytes)?;
-    let authorized = store.authorize(&claimed)?;
-    let ok = verify_offline(
-        req.manifest_bytes,
-        authorized.key(),
-        req.expected_identity,
-        &observed,
-    )?;
+    let (ok, authorized) =
+        authorize_manifest(store, req.manifest_bytes, req.expected_identity, &observed)?;
     if ok.claims().package_id() != req.expected_package_id {
         return Err(AdmissionError::PackageIdMismatch);
     }
@@ -193,6 +207,12 @@ pub fn admit_package(
 }
 
 #[cfg(test)]
+#[path = "../tests/common/package_admission_fixture.rs"]
+mod admission_fixture;
+#[cfg(test)]
+use crate as shared;
+
+#[cfg(test)]
 mod tests {
     #[cfg(unix)]
     use std::sync::Arc;
@@ -201,9 +221,11 @@ mod tests {
     #[cfg(unix)]
     use std::time::Duration;
 
+    #[cfg(unix)]
+    use super::admission_fixture::admit;
+    use super::admission_fixture::{BYTES, identity, manifest, policy};
     use super::*;
-    use crate::artifact::{ArtifactRole, DistroAbi, PackageFormat};
-    use crate::package_manifest::{PublisherSigningKey, sign_manifest};
+    use crate::package_manifest::PublisherSigningKey;
     #[cfg(unix)]
     use crate::publisher_trust::{
         PublisherEntry, TrustRoot, TrustStateClaims, WallClock, sign_trust_state,
@@ -213,7 +235,6 @@ mod tests {
     const T0: u64 = 1_800_000_000;
     #[cfg(unix)]
     const DAY: u64 = 86_400;
-    const BYTES: &[u8] = b"package bytes";
 
     #[cfg(unix)]
     struct Clock(AtomicU64);
@@ -231,40 +252,6 @@ mod tests {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).unwrap();
         PublisherSigningKey::from_seed(seed)
-    }
-
-    fn identity(version: &str) -> ArtifactIdentity {
-        ArtifactIdentity::new(
-            ArtifactRole::Cli,
-            version.parse().unwrap(),
-            TargetOs::Macos,
-            TargetArch::Aarch64,
-            DistroAbi::Darwin,
-            PackageFormat::TarGz,
-        )
-        .unwrap()
-    }
-
-    fn policy(os_version: &str, caps: &[&str]) -> CompatibilityPolicy {
-        CompatibilityPolicy::new(
-            TargetOs::Macos,
-            TargetArch::Aarch64,
-            os_version.into(),
-            caps.iter().map(|s| (*s).to_owned()).collect(),
-        )
-        .unwrap()
-    }
-
-    fn manifest(k: &PublisherSigningKey, id: ArtifactIdentity, bytes: &[u8]) -> Vec<u8> {
-        let claims = ManifestClaims::new(
-            id,
-            "com.kanade.cli".into(),
-            "14.0".into(),
-            vec!["a_cap".into()],
-            ArtifactIntegrity::of(bytes),
-        )
-        .unwrap();
-        sign_manifest(claims, k).to_canonical_bytes()
     }
 
     #[cfg(unix)]
@@ -325,17 +312,7 @@ mod tests {
             id: &ArtifactIdentity,
             pol: &CompatibilityPolicy,
         ) -> Result<AdmittedPackage, AdmissionError> {
-            admit_package(
-                &self.store,
-                &AdmissionRequest {
-                    manifest_bytes: manifest,
-                    artifact_bytes: artifact,
-                    expected_identity: id,
-                    expected_integrity: &ArtifactIntegrity::of(BYTES),
-                    expected_package_id: "com.kanade.cli",
-                    policy: pol,
-                },
-            )
+            admit(&self.store, manifest, artifact, id, pol)
         }
     }
 

@@ -57,6 +57,15 @@ It retains the normal user-credential probe and shared-token fallback policy.
 
 A failed check leaves the installed service in place, still able to reconnect,
 but the installer exits nonzero and reports failure at `connection_check`.
+If the diagnostic is `broker_loopback`, rerun a fresh one-liner from the
+intended backend. The installer can repair a standard installed service
+in place when its existing broker credentials match the bundle. It
+replaces the loopback address, restarts the existing service, and checks
+its connection. It does not replace the executable, service definition,
+or credentials. If the connection check still fails, the repaired
+address is retained for the next retry. Changing between different
+non-loopback brokers or provisioning new credentials is not part of
+this repair.
 Fix the provisioning credentials or network before retrying with a fresh
 one-liner. Windows `-NoStart` is explicitly staging-only and skips both service
 startup and the connection check.
@@ -73,6 +82,13 @@ cancellation, HTTP failures and generic command failure. Windows classifies exce
 fixed categories and numeric native codes; neither the message nor source text
 is retained. The elevated child leaves the same safe classification in
 `install-error-kind` and `install.log`, including manual ZIP installs.
+When the connection check fails, the same HTTP event can carry a fixed
+diagnostic code for the underlying failure. This distinguishes the installed
+configuration, loopback destinations, authentication rejection, and available
+transport errors such as DNS failure, connection refusal, and timeout.
+Launch failure or an older agent without a diagnostic record is reported
+separately. The operator sees the reason in **Installation logs** even when
+NATS is unreachable, provided the HTTP report reaches the backend.
 No command output, exception text, transcript, config,
 environment or source lines are uploaded. Invalid/extra fields are rejected
 instead of storing and attempting to mask potentially secret content.
@@ -83,12 +99,21 @@ terminal outcomes are refused. Gaps are accepted so a lost progress request
 does not block the final outcome. Reporting is best effort with a short
 network timeout and cannot replace the installer's failure exit code.
 
-The console prints the attempt ID at startup. On failure it also prints the location of
-`progress.jsonl` in the private temporary extraction directory. If reporting
-fails on a successful installation, that directory is retained too. On Unix,
-failures before temporary-directory creation print the safe final event and
-attempt ID to stderr. Windows has no local file before directory creation,
-but prints the attempt ID. The Windows child also writes fixed safe outcome
+The one-liner displays the result in the original terminal and waits for Enter
+when run interactively. On failure it shows the last stage, safe error kind and
+exit code when available. If the script could not be fetched, the one-liner shows
+a separate download failure; no attempt ID may be available. In PowerShell,
+the command leaves the caller open and sets `$LASTEXITCODE` to the installer
+status. For unattended automation, append `; exit $LASTEXITCODE` to return
+that exact status rather than PowerShell's generic command failure code.
+On Linux and macOS, paste the one-liner in Bash, Zsh, or Fish.
+Turn off shell tracing and terminal recording before pasting:
+the caller sees the token in the paste before the installer runs.
+
+The console prints the attempt ID at startup. On failure it also prints the
+location of `progress.jsonl` if available in the private temporary extraction
+directory. If reporting fails on a successful installation, that directory is
+retained too. The Windows child also writes fixed safe outcome
 labels to `install.log`; raw transcripts are deliberately disabled. The
 retained archive/config contains provisioning credentials: share only the
 safe event files, and delete the directory after investigation. Never share

@@ -3138,6 +3138,1774 @@ impl From<ExecuteShell> for Shell {
     }
 }
 
+/// Periodic schedule (spec §2.4.3). v0.18.0 carries the fanout plan
+/// (target + optional rollout + optional jitter) inline; the
+/// referenced job (`job_id` → [`BUCKET_JOBS`]) supplies only the
+/// script body. Two schedules of the same job can target different
+/// groups on different cadences without copying the manifest.
+///
+/// #418 Phase 1: the cadence is the single [`When`] field. The old
+/// `cron` × `mode` × `cooldown` × `auto_disable_when_done` quartet
+/// is gone (no back-compat — pre-Phase-1 KV blobs fail to parse and
+/// are warn-skipped; re-`schedule create` to upgrade them). The
+/// engine underneath is unchanged: [`Schedule::lowered`] maps `when`
+/// onto the same (cron, ExecMode, cooldown) trio the scheduler and
+/// `decide_fire` always ran on.
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone)]
+pub struct Schedule {
+    pub id: String,
+    /// When to fire — a reconcile cadence (`per_pc` / `per_target`)
+    /// or a calendar time trigger (`at` / `days`). See [`When`].
+    ///
+    /// `singleton_map`: serde_yaml 0.9 renders externally-tagged
+    /// enums as `!per_pc` YAML tags by default; this keeps the
+    /// operator-facing map shape (`when: { per_pc: once }`). JSON
+    /// output is identical either way, and the schemars schema
+    /// (external tagging = oneOf of single-key objects) already
+    /// matches the singleton-map wire shape.
+    #[serde(with = "serde_yaml::with::singleton_map")]
+    #[schemars(with = "When")]
+    pub when: When,
+    /// Key into [`crate::kv::BUCKET_JOBS`]. Must equal a registered
+    /// Manifest's `id`.
+    pub job_id: String,
+    /// Who + how-to-phase + when-to-stagger. The Manifest doesn't
+    /// carry these any more — same job + different fanout = different
+    /// schedule.
+    #[serde(flatten)]
+    pub plan: FanoutPlan,
+    /// Optional validity window. Outside `[from, until)` the
+    /// schedule is dormant — still registered, still visible, but
+    /// every tick is skipped (deleted ≠ dormant: a campaign that
+    /// ended stays inspectable and can be re-armed by editing the
+    /// window). Checked at tick time on both the backend scheduler
+    /// and the agent's local scheduler.
+    #[serde(default, skip_serializing_if = "Active::is_empty")]
+    pub active: Active,
+    /// #418 operational constraints gating *when within an active
+    /// period* a fire may happen: a maintenance `window`, a fleet
+    /// `max_concurrent` cap, and `skip_dates` (holiday exclusion). The
+    /// wall-clock ones are evaluated in the schedule's `tz`; future
+    /// `require` (env gates) lands in the same namespace. Checked at
+    /// tick time on both schedulers (and surfaced by `preview`).
+    #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+    pub constraints: Constraints,
+    /// #418 Phase 4: what to do after a fire's script comes back
+    /// failed. Currently just `retry` (fixed-backoff in-process
+    /// re-run); future `notify` / `disable` join the same namespace.
+    /// Applied fire-side in `handle_command` (the retry policy is
+    /// lowered onto every Command this schedule produces), so it
+    /// covers both `runs_on` locations.
+    #[serde(default, skip_serializing_if = "OnFailure::is_empty")]
+    pub on_failure: OnFailure,
+    /// #418 Phase 2: the timezone this schedule's wall-clock fields
+    /// are evaluated in — both the calendar `at` firing time AND the
+    /// `active.{from,until}` window bounds. `local` (default) = the
+    /// running host's TZ (the agent's for `runs_on: agent`, the
+    /// backend server's otherwise); `utc` for TZ-independent
+    /// schedules. Reconcile shapes (`per_pc`/`per_target`) ignore it
+    /// for firing (poll cron runs every minute regardless) but still
+    /// honor it for the `active` window.
+    #[serde(default)]
+    pub tz: ScheduleTz,
+    /// v0.22: optional humantime window after a cron tick during
+    /// which the Command is still considered "live". The scheduler
+    /// computes `tick_at + starting_deadline` and stamps it onto
+    /// each Command as `deadline_at`; agents skip Commands they
+    /// receive after that absolute time. `None` (default) = no
+    /// deadline, meaning a Command queued in the broker / stream
+    /// during agent downtime runs whenever the agent reconnects —
+    /// good for kitting / inventory / cleanup. Set this for
+    /// time-of-day notifications, lunch reminders, etc., where
+    /// "fire 3 hours late" would be wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_deadline: Option<String>,
+    /// v0.23: where does the cron tick happen? `Backend` (default,
+    /// historical) = backend's scheduler fires Commands via NATS;
+    /// agents passively receive. `Agent` = each targeted agent runs
+    /// its own internal cron and fires locally, so the schedule
+    /// keeps ticking even when the broker is unreachable (laptop on
+    /// the train, broker maintenance window, full WAN outage). The
+    /// two locations are mutually exclusive — when `Agent`, the
+    /// backend scheduler stays out and just keeps the definition in
+    /// KV for agents to read.
+    #[serde(default)]
+    pub runs_on: RunsOn,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Free-form operator taxonomy for the Schedules page — the
+    /// schedule-side mirror of `Manifest.tags` (added in #640; a plain
+    /// code ref rather than an intra-doc link, since that field isn't
+    /// on this branch until #640 merges). Purely a SPA-side
+    /// organisational aid (search / filter chips alongside the
+    /// id-prefix grouping); the scheduler never reads it, so any
+    /// string is allowed and it carries no firing semantics. A
+    /// schedule's own tags are independent of its job's: the same job
+    /// may back a `weekly` maintenance schedule and a `canary` rollout
+    /// schedule. Empty by default and `skip_serializing_if`-elided per
+    /// the #492 gradual-upgrade wire rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// GitOps provenance (#695) — see [`RepoOrigin`]. Stamped by
+    /// `kanade schedule create` when the source YAML lives inside a Git
+    /// work tree, so the SPA renders the schedule read-only and points
+    /// edits back at the repo (SPEC design principle #3: 設定駆動 YAML +
+    /// Git), parity with a job's [`Manifest::origin`]. `None` for
+    /// SPA-born schedules and ones applied from outside any repo. Purely
+    /// informational — the scheduler never reads it. New field ⇒ #492
+    /// wire rule (`default` + `skip_serializing_if`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<RepoOrigin>,
+}
+
+impl Schedule {
+    /// Every valid top-level key on a Schedule YAML/JSON document —
+    /// this struct's own fields PLUS the fields of the
+    /// `#[serde(flatten)] plan: FanoutPlan`. The strict create
+    /// boundary needs this because serde's flatten buffering hides
+    /// unknown top-level keys from `serde_ignored`, so a typo like
+    /// `jiter:` or `enabledd:` would otherwise be silently dropped
+    /// (#924). Kept in sync with the field list by
+    /// `schedule_top_level_keys_cover_serialized_fields`.
+    pub const TOP_LEVEL_KEYS: &'static [&'static str] = &[
+        // Schedule's own fields:
+        "id",
+        "when",
+        "job_id",
+        "active",
+        "constraints",
+        "on_failure",
+        "tz",
+        "starting_deadline",
+        "runs_on",
+        "enabled",
+        "tags",
+        "origin",
+        // flattened FanoutPlan:
+        "target",
+        "rollout",
+        "jitter",
+        "deadline_at",
+    ];
+}
+
+impl crate::strict::StrictSchema for Schedule {
+    fn strict_top_level_keys() -> Option<&'static [&'static str]> {
+        Some(Self::TOP_LEVEL_KEYS)
+    }
+}
+
+/// Manifest has no `#[serde(flatten)]` field, so `serde_ignored`
+/// already catches every top-level typo — the default (`None`) is
+/// correct.
+impl crate::strict::StrictSchema for Manifest {}
+
+/// View likewise has no flattened field.
+impl crate::strict::StrictSchema for View {}
+
+/// GroupDef likewise has no flattened field.
+impl crate::strict::StrictSchema for GroupDef {}
+
+/// v0.23 — where the cron tick fires from.
+#[derive(
+    Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RunsOn {
+    /// Backend's central scheduler ticks and publishes Commands to
+    /// NATS. Historical default, what every pre-v0.23 schedule
+    /// uses. Agent offline ⇒ Command queued in STREAM_EXEC; agent
+    /// reconnects ⇒ catch-up via [`command_replay`](crate)
+    /// (see kanade-agent's command_replay module).
+    #[default]
+    Backend,
+    /// Each targeted agent runs the cron tick locally. Survives
+    /// broker / WAN outages. Best for laptops / mobile devices that
+    /// roam off the corporate network. Agent must be online for the
+    /// initial schedule + job-catalog pull, but once cached the
+    /// agent fires the script standalone.
+    Agent,
+}
+
+/// Per-pc/per-target dedup semantics for a [`Schedule`] (v0.19).
+#[derive(
+    Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecMode {
+    /// Fire on every cron tick at the whole target. Historical
+    /// (pre-v0.19) behavior; no dedup.
+    #[default]
+    EveryTick,
+    /// Fire at each pc until that pc succeeds; then skip it until
+    /// the optional cooldown elapses (or forever if no cooldown).
+    /// Use for kitting / first-boot / per-pc compliance checks.
+    OncePerPc,
+    /// Fire at the whole target until **any** pc succeeds; then
+    /// skip the whole target until the optional cooldown elapses
+    /// (or forever if no cooldown). Use for "one delegate is
+    /// enough" tasks like license check-in.
+    OncePerTarget,
+    /// Like [`OncePerPc`](ExecMode::OncePerPc), but the "already
+    /// succeeded ⇒ skip" check is scoped to the CURRENT manifest
+    /// version: a pc whose only successful run recorded an OLDER
+    /// manifest version re-fires so the new version reaches it. Bumping
+    /// the job's YAML `version` is the redistribution trigger. Plain
+    /// `OncePerPc` (kitting) is version-blind — a pc that ever succeeded
+    /// is skipped forever; this mode re-arms per version. per_pc only —
+    /// `Schedule::validate` rejects `per_target: once_per_version`.
+    OncePerPcVersion,
+    /// #418 OS-native event trigger (`when: { on: [...] }`). There is
+    /// no cron — the agent fires it from an OS event source (boot /
+    /// session-change), not a tick — so the scheduler skips
+    /// `tokio-cron` registration for it. Each event occurrence fires
+    /// once, gated by the standard freeze / active / window /
+    /// skip_dates checks.
+    Event,
+}
+
+/// #418 Phase 1 — the single "when does this fire" axis.
+///
+/// Replaces the old `cron` + `mode` + `cooldown` trio whose
+/// interactions were implicit (cron doubled as both a real
+/// time-of-day trigger and a reconcile poll period; contradictory
+/// combinations silently no-opped). Two shapes:
+///
+/// * **reconcile** (`per_pc` / `per_target`) — desired-state: "each
+///   pc (or one delegate) should have run this within `every`".
+///   The poll period is system-generated ([`POLL_CRON`], every
+///   minute) and no longer the operator's concern.
+/// * **calendar** (`{ at, days }`) — a wall-clock time trigger
+///   (#418 Phase 2, replacing the old raw-cron escape hatch). Fires
+///   the whole target at the given time, no dedup. `at: "09:00"` +
+///   `days` repeats; `at: "2026-06-10 09:00"` (a date+time) fires
+///   exactly once. Evaluated in the schedule's top-level `tz`.
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum When {
+    /// Fire at each targeted pc: `once` (kitting — succeed once,
+    /// skip forever, forever catching brand-new / re-imaged pcs)
+    /// or `{ every: <humantime> }` (patrol — re-arm per pc after
+    /// the interval).
+    PerPc(PerPolicy),
+    /// Fire until **any** one pc of the target succeeds, then skip
+    /// the whole target (`once`) or re-arm after `every`. Needs
+    /// fleet-wide completion data, so it is backend-only —
+    /// `runs_on: agent` + `per_target` is rejected by
+    /// [`Schedule::validate`].
+    PerTarget(PerPolicy),
+    /// Calendar time trigger: `{ at: "09:00", days: [mon-fri] }`
+    /// (repeating) or `{ at: "2026-06-10 09:00" }` (one-shot). Fires
+    /// the whole target at that wall-clock time in the schedule's
+    /// `tz` — no dedup, no cooldown.
+    Calendar(CalendarSpec),
+    /// #418 OS-native event trigger: `when: { on: [startup, logon] }`.
+    /// Fires when the agent observes the listed OS event(s) rather than
+    /// on a clock — there is no cron. `runs_on: agent` only (the agent
+    /// owns the event source); [`Schedule::validate`] rejects it on
+    /// `backend` and rejects an empty list. Each event occurrence fires
+    /// once, gated by the same freeze / active / `constraints.window` /
+    /// `skip_dates` checks as the cron path. `startup` fires once per OS
+    /// boot (deduped via the host boot time); a `starting_deadline`, if
+    /// set, limits it to "agent came up within that long after boot".
+    /// Only `startup` has an event source on every OS; `logon` / `lock` /
+    /// `unlock` / `network_change` are Windows-only — on macOS / Linux
+    /// they never fire, and the agent says so once per schedule / job
+    /// version (WARN + a synthetic skipped result, exit 122) when it loads it.
+    On(Vec<OnTrigger>),
+}
+
+/// An OS event the agent can fire a schedule on (#418 `when: { on }`).
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum OnTrigger {
+    /// Once per OS boot (the agent's first run for that boot). Catches
+    /// freshly-imaged / reinstalled hosts at their next startup.
+    Startup,
+    /// On an interactive-session user logon — console, RDP, or
+    /// auto-logon (Windows `WTS_SESSION_LOGON`; Windows only). Does not fire for
+    /// service / network / batch logons (no interactive session).
+    Logon,
+    /// When the workstation is locked (Win+L / idle lock; Windows
+    /// `WTS_SESSION_LOCK`; Windows only). Use for step-away compliance / cleanup.
+    Lock,
+    /// When the workstation is unlocked — the user returns to a locked
+    /// session (Windows `WTS_SESSION_UNLOCK`; Windows only). Use to re-check
+    /// compliance / refresh state when work resumes.
+    Unlock,
+    /// When the host's network changes — IP address table change on
+    /// connect / disconnect / DHCP renew / VPN / Wi-Fi roam (Windows
+    /// `NotifyAddrChange`; Windows only). Debounced agent-side (a burst of changes
+    /// from one transition fires once after the network settles), so
+    /// use it for "re-check connectivity / re-register on network move"
+    /// rather than expecting one fire per raw adapter event.
+    ///
+    /// IPv4 only: `NotifyAddrChange` watches the IPv4 address table, so a
+    /// transition that touches only IPv6 addresses won't fire. In practice
+    /// dual-stack networks change both tables together, but a pure-IPv6
+    /// move (e.g. an IPv6-only Wi-Fi roam) is not detected.
+    NetworkChange,
+}
+
+/// Calendar time trigger (#418 Phase 2). `at` is either a time of
+/// day (`"HH:MM"`, repeating — combine with `days`) or a full
+/// date+time (`"YYYY-MM-DD HH:MM"`, a one-shot that fires once and
+/// never again). Evaluated in the schedule's top-level `tz`.
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, PartialEq, Eq)]
+pub struct CalendarSpec {
+    /// `"HH:MM"` (24h) for a repeating trigger, or
+    /// `"YYYY-MM-DD HH:MM"` (hyphen / slash / `T` separators all
+    /// accepted) for a one-shot. Parsed lazily —
+    /// [`Schedule::validate`] rejects garbage at create time.
+    pub at: String,
+    /// Day-of-week filter for a time-of-day `at`: `["mon-fri"]`,
+    /// `["mon","wed","fri"]`, … (passed verbatim to the cron DOW
+    /// field, so ranges and names both work). An **nth-weekday**
+    /// `["tue#2"]` fires only on the 2nd Tuesday of each month
+    /// ("Patch Tuesday"); the ordinal is `1..5`. A **last-weekday**
+    /// `["friL"]` fires only on the last Friday of each month (handy
+    /// for monthly maintenance). Empty = every day. Must be empty
+    /// when `at` carries a date (the date already pins the day).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<String>,
+}
+
+/// Parsed `CalendarSpec.at`: the wall-clock minute/hour, plus the
+/// date for a one-shot (`None` = repeating time-of-day).
+struct ParsedAt {
+    minute: u32,
+    hour: u32,
+    date: Option<chrono::NaiveDate>,
+}
+
+impl CalendarSpec {
+    /// Parse `at`: a date+time (`YYYY-MM-DD HH:MM`, hyphen / slash /
+    /// `T` separators) is a one-shot; a bare `HH:MM` is repeating.
+    fn parse_at(&self) -> Result<ParsedAt, String> {
+        use chrono::Timelike;
+        let s = self.at.trim();
+        for fmt in ["%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y/%m/%d %H:%M"] {
+            if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+                return Ok(ParsedAt {
+                    minute: dt.minute(),
+                    hour: dt.hour(),
+                    date: Some(dt.date()),
+                });
+            }
+        }
+        if let Ok(t) = chrono::NaiveTime::parse_from_str(s, "%H:%M") {
+            return Ok(ParsedAt {
+                minute: t.minute(),
+                hour: t.hour(),
+                date: None,
+            });
+        }
+        Err(format!(
+            "when.at: unparseable '{}' (want HH:MM or YYYY-MM-DD HH:MM)",
+            self.at
+        ))
+    }
+
+    /// Pre-flight check on the `days` tokens so a bad day name gives
+    /// a `when.days:`-scoped error instead of croner's confusing
+    /// "when.at lowered to invalid cron" (claude #432 review). Each
+    /// token is a day name (`mon`..`sun`), a numeric DOW (`0`..`7`),
+    /// `*`, a `-` range of those, an **nth-weekday** like `tue#2`
+    /// (2nd Tuesday of the month — "Patch Tuesday"), or a
+    /// **last-weekday** like `friL` (last Friday of the month).
+    fn validate_days(&self) -> Result<(), String> {
+        const NAMES: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+        let is_day = |p: &str| NAMES.contains(&p) || p.parse::<u8>().is_ok_and(|n| n <= 7);
+        for tok in &self.days {
+            // Report the whole token on a malformed range like `mon-`
+            // (which would otherwise split to a cryptic empty part —
+            // claude #432 follow-up).
+            let invalid = |reason: &str| {
+                Err(format!(
+                    "when.days: invalid day token '{tok}' ({reason}; \
+                     want mon..sun, 0-7, a range like mon-fri, an nth-weekday \
+                     like tue#2, a last-weekday like friL, or *)"
+                ))
+            };
+            // #418: nth-weekday suffix (`tue#2` = 2nd Tuesday). Croner
+            // accepts `<dow>#<n>` (n = 1..5) in the DOW field, and
+            // `to_cron` passes the token through verbatim, so the
+            // engine fires only on that occurrence. It's a single
+            // weekday + ordinal — not combinable with a range.
+            if let Some((day_part, nth_part)) = tok.split_once('#') {
+                // Normalize once and use `d` consistently (gemini #547);
+                // the outer `invalid` already echoes the raw `tok`.
+                let d = day_part.trim().to_ascii_lowercase();
+                if d.contains('-') || !is_day(&d) {
+                    return invalid("the part before # must be a single weekday");
+                }
+                match nth_part.trim().parse::<u8>() {
+                    Ok(n) if (1..=5).contains(&n) => {}
+                    _ => return invalid("the # ordinal must be 1..5 (e.g. tue#2 = 2nd Tuesday)"),
+                }
+                continue;
+            }
+            // #418: last-weekday suffix (`friL` = last Friday of the
+            // month — the monthly-maintenance sibling of Patch Tuesday).
+            // Croner accepts `<dow>L` in the DOW field with verified
+            // last-<dow>-of-month semantics, and `to_cron` passes it
+            // through verbatim. A single weekday + `L` — bare `L` and
+            // ranges are rejected (croner would read bare `L` as
+            // Saturday, which is a confusing footgun).
+            if let Some(day_part) = tok.strip_suffix(['L', 'l']) {
+                // No `.trim()`: a cron DOW token can't carry internal
+                // whitespace, so `"fri L"` must be *rejected* here (its
+                // strip leaves `"fri "`, and `is_day` catches the space)
+                // rather than trimmed into a clean `"fri"` that then
+                // produces a malformed `fri L` cron downstream and a
+                // confusing croner error (gemini #560).
+                let d = day_part.to_ascii_lowercase();
+                if d.is_empty() {
+                    return invalid("`L` (last-weekday) needs a weekday before it, e.g. friL");
+                }
+                if d.contains('-') || !is_day(&d) {
+                    return invalid(
+                        "the part before L must be a single weekday (e.g. friL = last Friday)",
+                    );
+                }
+                continue;
+            }
+            for part in tok.split('-') {
+                let p = part.trim().to_ascii_lowercase();
+                if p.is_empty() {
+                    return invalid("empty range bound");
+                }
+                if p != "*" && !is_day(&p) {
+                    return invalid(&format!("'{part}' is not a day"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// For a one-shot (`at` carries a date), the absolute instant it
+    /// fires in `tz`. `None` for a repeating calendar. Used to warn
+    /// about a one-shot whose date is already in the past (it would
+    /// never fire).
+    pub fn oneshot_instant(&self, tz: ScheduleTz) -> Option<chrono::DateTime<chrono::Utc>> {
+        let p = self.parse_at().ok()?;
+        let date = p.date?;
+        let naive = date.and_hms_opt(p.hour, p.minute, 0)?;
+        tz.naive_to_utc(naive)
+    }
+
+    /// The wall-clock time-of-day this calendar fires at (`None` if
+    /// `at` is unparseable — validate() guards that). Used to detect
+    /// a calendar whose fire time can never fall inside its
+    /// `constraints.window` (claude #452 review).
+    pub fn fire_time(&self) -> Option<chrono::NaiveTime> {
+        let p = self.parse_at().ok()?;
+        chrono::NaiveTime::from_hms_opt(p.hour, p.minute, 0)
+    }
+
+    /// Lower to the cron string the scheduler engine runs. Repeating
+    /// → 6-field `0 {min} {hour} * * {dow}`; one-shot → 7-field
+    /// `0 {min} {hour} {day} {month} * {year}` (a past year never
+    /// fires — that's what makes it one-shot).
+    fn to_cron(&self) -> Result<String, String> {
+        use chrono::Datelike;
+        let ParsedAt { minute, hour, date } = self.parse_at()?;
+        match date {
+            Some(d) => {
+                if !self.days.is_empty() {
+                    return Err(
+                        "when.at with a date is a one-shot and cannot be combined with days".into(),
+                    );
+                }
+                Ok(format!(
+                    "0 {minute} {hour} {} {} * {}",
+                    d.day(),
+                    d.month(),
+                    d.year()
+                ))
+            }
+            None => {
+                let dow = if self.days.is_empty() {
+                    "*".to_string()
+                } else {
+                    self.validate_days()?;
+                    self.days.join(",")
+                };
+                Ok(format!("0 {minute} {hour} * * {dow}"))
+            }
+        }
+    }
+}
+
+/// The timezone a schedule's wall-clock fields (`when.at`,
+/// `active.{from,until}`) are evaluated in (#418 Phase 2).
+#[derive(
+    Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleTz {
+    /// The running host's local timezone — the agent's for
+    /// `runs_on: agent`, the backend server's otherwise. Default.
+    #[default]
+    Local,
+    /// UTC — for timezone-independent schedules.
+    Utc,
+}
+
+impl ScheduleTz {
+    /// Interpret a naive (zoneless) datetime as being in this tz and
+    /// convert to UTC. On a DST *fold* (the local time occurs twice
+    /// when clocks go back) we pick `.earliest()` rather than
+    /// rejecting it; `None` is reserved for a true DST *gap* (a local
+    /// time that never exists). `Utc` is fixed-offset so neither ever
+    /// happens; `Local` is whatever timezone the running host is set
+    /// to and *can* hit a gap/fold on any DST-observing host — not
+    /// just the JST we run today (gemini + claude #432 review).
+    fn naive_to_utc(self, naive: chrono::NaiveDateTime) -> Option<chrono::DateTime<chrono::Utc>> {
+        use chrono::TimeZone;
+        match self {
+            ScheduleTz::Utc => Some(chrono::DateTime::from_naive_utc_and_offset(
+                naive,
+                chrono::Utc,
+            )),
+            ScheduleTz::Local => chrono::Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .map(|dt| dt.with_timezone(&chrono::Utc)),
+        }
+    }
+
+    /// The wall-clock time-of-day `now` reads as in this tz — used by
+    /// [`Constraints::allows`] to test a maintenance window
+    /// (#418 Phase 3). `Utc` is the naive UTC time; `Local` is the
+    /// running host's local time.
+    fn wall_time(self, now: chrono::DateTime<chrono::Utc>) -> chrono::NaiveTime {
+        match self {
+            ScheduleTz::Utc => now.time(),
+            ScheduleTz::Local => now.with_timezone(&chrono::Local).time(),
+        }
+    }
+
+    /// The wall-clock *date* `now` reads as in this tz — used by
+    /// [`Constraints::allows`] to test `skip_dates` (#418 holiday
+    /// exclusion). Same tz semantics as [`Self::wall_time`].
+    fn wall_date(self, now: chrono::DateTime<chrono::Utc>) -> chrono::NaiveDate {
+        match self {
+            ScheduleTz::Utc => now.date_naive(),
+            ScheduleTz::Local => now.with_timezone(&chrono::Local).date_naive(),
+        }
+    }
+
+    /// Stable lowercase wire/display label (`local` / `utc`) — matches
+    /// the serde `snake_case` representation. Used for the preview
+    /// response's `tz` field so the JSON shape isn't coupled to the
+    /// `Debug` repr (claude #578 review).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScheduleTz::Local => "local",
+            ScheduleTz::Utc => "utc",
+        }
+    }
+}
+
+impl std::fmt::Display for ScheduleTz {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `once` / `once_per_version` / `{ every: <humantime> }` — shared by
+/// `per_pc` / `per_target`. Untagged so the YAML stays the bare keyword
+/// or a one-key map, nothing more ceremonial. `once_per_version` is
+/// per_pc + backend only (see the variant doc and `Schedule::validate`).
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum PerPolicy {
+    /// The bare string `once`: succeed once, then skip permanently
+    /// (cooldown = infinity), version-blind. Backend per-PC successes are
+    /// durable across execution-history cleanup (manual exec included).
+    Once(OnceLiteral),
+    /// The bare string `once_per_version`: succeed once *per manifest
+    /// version*. Backend successes survive execution-history cleanup;
+    /// manual exec counts, and returning to a previously successful version
+    /// stays suppressed. A version with no success re-arms the PC. per_pc
+    /// only (`Schedule::validate` rejects it on `per_target`).
+    OncePerVersion(OncePerVersionLiteral),
+    /// Re-arm after the humantime interval, e.g. `{ every: 6h }`.
+    Every(EverySpec),
+}
+
+/// Single-variant enum so serde accepts exactly the string `once`
+/// (a free-form `String` would swallow typos like `onec`).
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OnceLiteral {
+    Once,
+}
+
+/// Single-variant enum so serde accepts exactly the string
+/// `once_per_version` (mirrors [`OnceLiteral`]'s typo-catching). The
+/// distinct literal — rather than a bool field on `once` — keeps the
+/// ergonomic bare-string surface (`per_pc: once_per_version`).
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OncePerVersionLiteral {
+    OncePerVersion,
+}
+
+/// `{ every: <humantime> }`. Standalone struct (not an inline
+/// struct variant). `{ evry: 6h }` still fails to parse (the
+/// required `every` key is missing), and the create boundaries
+/// reject the unknown `evry` via [`crate::strict`] with its path —
+/// while agents reading a future writer's extra fields tolerate
+/// them (#492).
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, PartialEq, Eq)]
+pub struct EverySpec {
+    /// Humantime interval (`10m`, `6h`, `1d`...). Parsed lazily —
+    /// [`Schedule::validate`] rejects garbage at create time.
+    pub every: String,
+}
+
+impl PerPolicy {
+    /// The cooldown this policy lowers to: `once` = `None`
+    /// (permanent skip), `every` = the interval.
+    fn cooldown(&self) -> Option<String> {
+        match self {
+            // Both `once` shapes lower to "no time-based re-arm". The
+            // version-aware re-arm for `once_per_version` is not a
+            // cooldown — it is the version filter the scheduler applies
+            // to the completion set, so the cooldown stays None here.
+            PerPolicy::Once(_) | PerPolicy::OncePerVersion(_) => None,
+            PerPolicy::Every(EverySpec { every }) => Some(every.clone()),
+        }
+    }
+}
+
+impl std::fmt::Display for When {
+    /// Operator-facing one-liner (`per_pc once` / `per_pc every 6h`
+    /// / `at 09:00 [mon-fri]` / `at 2026-06-10 09:00`) for log
+    /// lines, audit payloads and the API's `ScheduleSummary`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let policy = |p: &PerPolicy| match p {
+            PerPolicy::Once(_) => "once".to_string(),
+            PerPolicy::OncePerVersion(_) => "once_per_version".to_string(),
+            PerPolicy::Every(EverySpec { every }) => format!("every {every}"),
+        };
+        match self {
+            When::PerPc(p) => write!(f, "per_pc {}", policy(p)),
+            When::PerTarget(p) => write!(f, "per_target {}", policy(p)),
+            When::Calendar(c) if c.days.is_empty() => write!(f, "at {}", c.at),
+            When::Calendar(c) => write!(f, "at {} [{}]", c.at, c.days.join(",")),
+            When::On(triggers) => {
+                let names: Vec<&str> = triggers.iter().map(|t| t.as_str()).collect();
+                write!(f, "on [{}]", names.join(","))
+            }
+        }
+    }
+}
+
+impl OnTrigger {
+    /// Lowercase wire/display label (matches the serde `snake_case`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OnTrigger::Startup => "startup",
+            OnTrigger::Logon => "logon",
+            OnTrigger::Lock => "lock",
+            OnTrigger::Unlock => "unlock",
+            OnTrigger::NetworkChange => "network_change",
+        }
+    }
+}
+
+/// Optional validity window for a [`Schedule`] (#418 decision G).
+/// Half-open `[from, until)`; either bound may be omitted. Bounds
+/// are `YYYY-MM-DD` (= that day's 00:00 in the schedule's `tz`) or
+/// full RFC3339 (offset is honored as-is, `tz` ignored). Kept as
+/// strings so the JSON Schema the SPA editor consumes stays two
+/// plain string fields, mirroring `jitter` / `starting_deadline`.
+///
+/// #418 Phase 2: bounds are evaluated in the schedule's top-level
+/// `tz` (was UTC-only in Phase 1) so `tz: local` makes both the
+/// calendar `at` AND the `active` window local — one consistent
+/// timezone per schedule.
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq)]
+pub struct Active {
+    /// Dormant before this instant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Dormant from this instant on (exclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+}
+
+impl Active {
+    /// `skip_serializing_if` helper — an empty window means "always
+    /// active" and is omitted from the wire format entirely.
+    pub fn is_empty(&self) -> bool {
+        self.from.is_none() && self.until.is_none()
+    }
+
+    /// Parse one bound: RFC3339 first (offset honored, `tz`
+    /// ignored), then bare `YYYY-MM-DD` (00:00 in `tz`).
+    pub fn parse_bound(s: &str, tz: ScheduleTz) -> Result<chrono::DateTime<chrono::Utc>, String> {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Ok(dt.with_timezone(&chrono::Utc));
+        }
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            let midnight = d.and_hms_opt(0, 0, 0).expect("00:00:00 is always valid");
+            return tz.naive_to_utc(midnight).ok_or_else(|| {
+                format!("active: bound '{s}' falls in a DST gap for the schedule's tz")
+            });
+        }
+        Err(format!(
+            "active: unparseable bound '{s}' (want YYYY-MM-DD or RFC3339)"
+        ))
+    }
+
+    /// Is `now` inside the window? Unparseable bounds are treated
+    /// as absent here (fail-open) — [`Schedule::validate`] is the
+    /// place that rejects them loudly; this runs on every tick and
+    /// must never panic on a stale KV blob.
+    pub fn contains(&self, now: chrono::DateTime<chrono::Utc>, tz: ScheduleTz) -> bool {
+        let bound = |s: &Option<String>| s.as_deref().and_then(|s| Self::parse_bound(s, tz).ok());
+        if bound(&self.from).is_some_and(|from| now < from) {
+            return false;
+        }
+        if bound(&self.until).is_some_and(|until| now >= until) {
+            return false;
+        }
+        true
+    }
+}
+
+/// Host-environment gate (#418 `constraints.require`). Fire only when
+/// the target host is in the required state. Sensed **in-process by the
+/// agent** (Win32), so it is `runs_on: agent` only — the backend cannot
+/// read a target host's power/idle state ([`Schedule::validate`]
+/// rejects it on `runs_on: backend`, symmetric with `when: { on }`).
+///
+/// Evaluated at fire time as a skip-this-tick gate (NOT in
+/// [`Constraints::allows`], which stays pure for `preview`): a reconcile
+/// cadence re-checks every minute (so it effectively defers until the
+/// state is met — the intended pairing); a `calendar` fire that lands
+/// while the state is unmet is simply missed, same as `window`. It is
+/// therefore a *runtime* gate and does not appear in `preview`.
+///
+/// Off Windows only `cpu_below` can be sensed. On macOS / Linux any other
+/// set gate cannot be evaluated, so the agent fails closed: the job does
+/// not run, no per-pc completion is recorded (it still runs once the gate
+/// is supported), and one WARN + one synthetic skipped result (exit 122,
+/// naming the gate) is published per schedule / job version.
+// No `Eq`: `cpu_below: Option<f64>` is only `PartialEq` (f64 is not Eq).
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Default, PartialEq)]
+pub struct Require {
+    /// Fire only while on **AC power** (skip on battery). Reads
+    /// `GetSystemPowerStatus`; an unknown/unreadable status is treated
+    /// as not-on-AC (fail-closed — a restrictive gate must not fire
+    /// when it can't confirm the condition). `false` (default) = no
+    /// power requirement. Windows only (fail-closed skip elsewhere).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ac_power: bool,
+    /// Fire only when the active console session has had **no keyboard /
+    /// mouse input for at least this long** (humantime, e.g. `"10m"`) —
+    /// "don't run while the user is actively working". Input-based
+    /// (simpler than Task Scheduler's CPU/disk-aware idle). A
+    /// headless / disconnected console (no interactive user) trivially
+    /// satisfies it. `None` (default) = no idle requirement. Parsed
+    /// lazily; [`Schedule::validate`] rejects garbage at create time.
+    /// Windows only (fail-closed skip elsewhere).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<String>,
+    /// Fire only when the **whole-machine CPU usage is below this
+    /// percent** (0–100; e.g. `20.0` = "system CPU < 20%") — "don't run
+    /// while the box is busy". Reuses the agent's `host_perf` system CPU%
+    /// sample (`sysinfo` mean over cores), so the reading is up to one
+    /// `host_perf` cadence old (default 60s) — fine as a "generally
+    /// busy?" proxy, and more accurate than a fresh one-shot read (CPU%
+    /// needs two samples). An unavailable sample (host_perf not warmed
+    /// up yet, or stale) is treated as "not below" (fail-closed — a
+    /// restrictive gate must not fire when it can't confirm). `None`
+    /// (default) = no CPU requirement. [`Schedule::validate`] rejects an
+    /// out-of-range value at create time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_below: Option<f64>,
+    /// Fire only when the host has **internet connectivity** (Windows
+    /// `GetNetworkConnectivityHint` reports InternetAccess) — "don't run
+    /// until online" for jobs that download / phone home. A captive
+    /// portal (ConstrainedInternetAccess), LAN-only (LocalAccess), or
+    /// unknown/unreadable state is treated as offline (fail-closed) — a
+    /// portal would just fail a download, so we hold the run. For VPN /
+    /// SASE / app-specific conditions, use a custom script gate (separate
+    /// slice). `false` (default) = no network requirement. Windows only
+    /// (fail-closed skip elsewhere).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
+}
+
+impl Require {
+    /// `skip_serializing_if` helper for an embedded empty `require`.
+    pub fn is_empty(&self) -> bool {
+        !self.ac_power && self.idle.is_none() && self.cpu_below.is_none() && !self.network
+    }
+
+    /// Parsed minimum-idle duration (`None` = no idle requirement, or an
+    /// unparseable value — `validate` rejects the latter at create time).
+    pub fn min_idle(&self) -> Option<std::time::Duration> {
+        self.idle
+            .as_deref()
+            .and_then(|s| humantime::parse_duration(s.trim()).ok())
+    }
+
+    /// First unparseable field for create-time rejection (mirrors
+    /// [`Constraints::bad_skip_date`]).
+    pub fn bad_idle(&self) -> Option<String> {
+        self.idle.as_deref().and_then(|s| {
+            humantime::parse_duration(s.trim())
+                .err()
+                .map(|e| format!("constraints.require.idle: invalid duration '{s}': {e}"))
+        })
+    }
+}
+
+/// Host-environment state sensed by the agent, fed to [`require_met`].
+/// A named struct (not positional args) so the growing set of sensed
+/// signals — several of them `bool` — can't be transposed at a call
+/// site. The Win32 sensing lives in `kanade-agent::env_gate`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EnvState {
+    /// Is the host on AC power (`false` if on battery or unreadable).
+    pub ac_online: bool,
+    /// How long the console has been idle (`None` = couldn't determine).
+    pub idle: Option<std::time::Duration>,
+    /// Whole-machine CPU usage 0–100 (`None` = no sample yet).
+    pub cpu_pct: Option<f64>,
+    /// Does the host have internet connectivity (`false` if offline /
+    /// LAN-only / unreadable).
+    pub network_up: bool,
+}
+
+/// Pure env-gate decision (#418 `constraints.require`). The Win32
+/// sensing lives in the agent (`kanade-agent::env_gate`); this is the
+/// testable core, fed the already-sensed [`EnvState`]. Deliberately a
+/// free fn (not folded into [`Constraints::allows`]) so `allows` stays
+/// pure and `preview` never evaluates a runtime gate. Each set
+/// requirement is a restrictive AND: any unmet (or unknown) gate skips.
+pub fn require_met(req: &Require, env: &EnvState) -> bool {
+    if req.ac_power && !env.ac_online {
+        return false;
+    }
+    if let Some(min) = req.min_idle() {
+        match env.idle {
+            Some(d) if d >= min => {}
+            _ => return false,
+        }
+    }
+    if let Some(max) = req.cpu_below {
+        match env.cpu_pct {
+            Some(p) if p < max => {}
+            _ => return false,
+        }
+    }
+    !req.network || env.network_up
+}
+
+/// [`Active`] decides *over what date range* a schedule is live,
+/// `Constraints` decides *when, within an active period,* a fire is
+/// allowed: `window` (a maintenance time-of-day window),
+/// `max_concurrent` (a fleet-wide running-instance cap), `skip_dates`
+/// (holiday exclusion) and `require` (host-environment gates, agent-only
+/// — see [`Require`]).
+// No `Eq`: contains `require: Option<Require>` which holds an f64.
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Default, PartialEq)]
+pub struct Constraints {
+    /// `"HH:MM-HH:MM"` wall-clock window (evaluated in the schedule's
+    /// `tz`). Fires outside it are skipped — mainly for reconcile
+    /// cadences ("patrol every 6h, but only fire overnight") and
+    /// daytime change-freezes. `start > end` crosses midnight
+    /// (`"22:00-05:00"` = 22:00 through 05:00 next morning). Parsed
+    /// lazily; [`Schedule::validate`] rejects garbage at create time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// Fleet-wide cap on how many instances of this schedule's job may
+    /// run **at the same time** (#418 "同時実行ハード上限"). The
+    /// backend scheduler counts the job's still-in-flight runs
+    /// (`execution_results.finished_at IS NULL`) each tick and only
+    /// dispatches to as many remaining pcs as there are free slots —
+    /// a rolling window that refills as runs complete. Useful for
+    /// disk/CPU/network-heavy jobs you don't want hammering the whole
+    /// fleet at once.
+    ///
+    /// **Backend-only** (it needs a central counter): combining it
+    /// with `runs_on: agent` is rejected by [`Schedule::validate`]
+    /// (#418 decision E — "中央上限には中央が要る"). Most meaningful
+    /// for `per_pc` reconcile cadences, where the poll re-ticks and
+    /// refills slots. `None` (default) = no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
+    /// Calendar dates the schedule must **not** fire on — holidays,
+    /// blackout days, one-off freeze dates (#418 "祝日除外"). Each is
+    /// `YYYY-MM-DD`, evaluated as a wall-clock date in the schedule's
+    /// `tz`. Applies to every `when` shape (a reconcile cadence skips
+    /// the whole day; a calendar fire landing on the date is
+    /// suppressed) and is honored by both the live scheduler and
+    /// `preview`, since both gate on [`Constraints::allows`]. Empty
+    /// (default) = no skips. Operator-supplied: there is no built-in
+    /// holiday calendar — list the dates you care about. Parsed lazily;
+    /// [`Schedule::validate`] rejects a malformed date at create time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip_dates: Vec<String>,
+    /// Host-environment gate (#418): fire only when the target host is
+    /// in the required state (on AC power, idle). Agent-sensed at fire
+    /// time, `runs_on: agent` only. See [`Require`]. `None` (default) =
+    /// no environment requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require: Option<Require>,
+}
+
+impl Constraints {
+    /// `skip_serializing_if` helper — empty constraints are omitted
+    /// from the wire format entirely.
+    pub fn is_empty(&self) -> bool {
+        self.window.is_none()
+            && self.max_concurrent.is_none()
+            && self.skip_dates.is_empty()
+            && self.require.as_ref().is_none_or(Require::is_empty)
+    }
+
+    /// The first unparseable `skip_dates` entry, if any — the
+    /// scheduler logs it at register time so a fail-closed
+    /// (never-firing) schedule from a hand-edited KV blob is
+    /// diagnosable, mirroring [`Schedule::bad_window`].
+    pub fn bad_skip_date(&self) -> Option<String> {
+        self.skip_dates.iter().find_map(|s| {
+            chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                .err()
+                .map(|e| format!("constraints.skip_dates: invalid date '{s}': {e}"))
+        })
+    }
+
+    /// Parse `"HH:MM-HH:MM"` into `(start, end)`. Equal bounds are an
+    /// error (a zero-width or all-day window is ambiguous — write no
+    /// window for "always").
+    pub fn parse_window(s: &str) -> Result<(chrono::NaiveTime, chrono::NaiveTime), String> {
+        let (a, b) = s
+            .split_once('-')
+            .ok_or_else(|| format!("constraints.window: '{s}' must be 'HH:MM-HH:MM'"))?;
+        let parse = |part: &str| {
+            chrono::NaiveTime::parse_from_str(part.trim(), "%H:%M")
+                .map_err(|e| format!("constraints.window: invalid time '{}': {e}", part.trim()))
+        };
+        let (start, end) = (parse(a)?, parse(b)?);
+        if start == end {
+            return Err(format!(
+                "constraints.window: start and end are equal ('{s}'); omit window for 'always'"
+            ));
+        }
+        Ok((start, end))
+    }
+
+    /// Is a fire allowed at `now` (evaluated in `tz`)? No window =
+    /// always allowed. Half-open `[start, end)`; `start > end`
+    /// crosses midnight.
+    ///
+    /// **Fail-closed** on an unparseable window (returns `false`,
+    /// gemini #452 review): a window is a *restrictive* constraint
+    /// (change-freeze / overnight-only), so a corrupt one must NOT
+    /// silently allow fires during the restricted hours. Bad windows
+    /// are rejected at create time by [`Schedule::validate`]; this
+    /// only bites a hand-edited KV blob, where blocking is the safe
+    /// direction. The scheduler warns at register time
+    /// ([`Schedule::bad_window`]) so a stuck schedule is diagnosable.
+    /// The tick path never panics regardless.
+    pub fn allows(&self, now: chrono::DateTime<chrono::Utc>, tz: ScheduleTz) -> bool {
+        // #418 holiday / blackout dates: never fire on a listed wall
+        // date (in `tz`). Checked before the window since a skipped day
+        // overrides any within-window allowance. Fail-closed on a
+        // corrupt entry (same posture as `window`): a skip date is a
+        // *restrictive* constraint, so a garbled one must not silently
+        // re-enable fires — it blocks until fixed (`validate` rejects it
+        // at create time; `bad_skip_date` lets the scheduler warn).
+        if !self.skip_dates.is_empty() {
+            let today = tz.wall_date(now);
+            let blocked = self.skip_dates.iter().any(|s| {
+                match chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d") {
+                    Ok(d) => d == today,
+                    Err(_) => true, // corrupt entry → fail-closed (block)
+                }
+            });
+            if blocked {
+                return false;
+            }
+        }
+        match self.window.as_deref() {
+            // No window → always allowed.
+            None => true,
+            // Window set: membership, or fail-closed if unparseable
+            // (`window_contains` returns None for a corrupt window).
+            Some(_) => self.window_contains(tz.wall_time(now)).unwrap_or(false),
+        }
+    }
+
+    /// Membership of a wall-clock time-of-day in the window. `None`
+    /// when there is no window or it's unparseable (callers decide
+    /// the failure direction). `start > end` crosses midnight.
+    fn window_contains(&self, t: chrono::NaiveTime) -> Option<bool> {
+        let (start, end) = Self::parse_window(self.window.as_deref()?).ok()?;
+        Some(if start <= end {
+            start <= t && t < end
+        } else {
+            t >= start || t < end
+        })
+    }
+}
+
+/// What to do when a fire's script fails (#418 Phase 4 — the "高"
+/// retry/backoff gap). Where [`Constraints`] gates *whether* a fire
+/// happens, `OnFailure` decides what happens *after* one ran and
+/// came back bad. Only `retry` so far; future `notify` / `disable`
+/// would join the same namespace.
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq)]
+pub struct OnFailure {
+    /// Re-run the script in-process when it exits non-zero (or times
+    /// out), up to a cap, with a fixed backoff between attempts.
+    /// `None` (default) = no retry: a failed run is published as-is
+    /// and (for reconcile cadences) simply re-fires on the next poll
+    /// tick. See [`Retry`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<Retry>,
+}
+
+impl OnFailure {
+    /// `skip_serializing_if` helper — an empty policy is omitted from
+    /// the wire format entirely.
+    pub fn is_empty(&self) -> bool {
+        self.retry.is_none()
+    }
+
+    /// Lower the operator-facing `retry` (humantime backoff) onto the
+    /// engine vocabulary the agent's executor runs on (backoff in
+    /// whole seconds). Single seam shared by the backend command
+    /// builder and the agent's local scheduler so the two stamp the
+    /// same [`crate::wire::RetrySpec`] onto every Command. Returns
+    /// `None` when there is no retry policy or the backoff is
+    /// unparseable (validate() rejects the latter at create time;
+    /// this stays fail-safe = "no retry" for a hand-edited KV blob
+    /// rather than panicking on the fire path).
+    pub fn lowered_retry(&self) -> Option<crate::wire::RetrySpec> {
+        let r = self.retry.as_ref()?;
+        let backoff_secs = humantime::parse_duration(&r.backoff).ok()?.as_secs();
+        Some(crate::wire::RetrySpec {
+            max: r.max,
+            backoff_secs,
+        })
+    }
+}
+
+/// Fixed-backoff retry policy (#418 Phase 4). `max` is the number of
+/// *additional* attempts after the first run (so `max: 3` = up to 4
+/// total executions); `backoff` is the humantime delay slept between
+/// attempts. The retry happens fire-side (inside `kanade fire` /
+/// `handle_command`) on every OS for the PoC — the Windows-native
+/// "restart on failure" Task Scheduler path is deferred to the
+/// native-delegation phase (#418 decision H).
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, PartialEq, Eq)]
+pub struct Retry {
+    /// Max additional attempts after the first failure. Bounded
+    /// `1..=10` by [`Schedule::validate`] — a typo'd `max: 1000`
+    /// with a short backoff would otherwise pin a flapping script in
+    /// a tight loop for the whole window.
+    pub max: u32,
+    /// Humantime delay slept between attempts (`"10m"`, `"30s"`).
+    pub backoff: String,
+}
+
+/// Fleet-wide change-freeze (#418 Phase 5 — the "メンテナンス窓 /
+/// 変更凍結" gap's global half). Where [`Constraints::window`] is a
+/// *per-schedule* time-of-day gate, a `Freeze` is a *single, fleet-
+/// global* "stop all automated change" switch the operator flips
+/// during an incident or a year-end change-freeze. It lives in its
+/// own KV singleton ([`crate::kv::KEY_FREEZE`]); when present and
+/// active, both the backend scheduler and every agent's local
+/// scheduler skip *every* fire.
+///
+/// Shapes:
+/// * `{}` (no bounds) — frozen indefinitely until the operator
+///   clears it (incident "big red button").
+/// * `{ from, until }` — frozen only within `[from, until)`,
+///   evaluated in `tz` (planned change-freeze; auto-thaws).
+///
+/// The KV key being *absent* means "not frozen" — so clearing the
+/// freeze is a KV delete, and `is_active` only ever runs on a freeze
+/// the operator actually set.
+#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq)]
+pub struct Freeze {
+    /// Frozen from this instant (RFC3339 or bare `YYYY-MM-DD` in
+    /// `tz`). `None` ⇒ frozen from the beginning of time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Thawed from this instant on, exclusive. `None` ⇒ frozen with
+    /// no scheduled end (manual clear required).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// Operator-supplied note surfaced on the freeze-skip log and the
+    /// SPA banner ("year-end change freeze", "INC-1234"). Advisory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Timezone the bare-date bounds are evaluated in (RFC3339 bounds
+    /// carry their own offset). Defaults to host-local like a
+    /// schedule's `tz`.
+    #[serde(default)]
+    pub tz: ScheduleTz,
+}
+
+impl Freeze {
+    /// Is the fleet frozen at `now`? An empty window (`from`/`until`
+    /// both absent) is frozen unconditionally; otherwise membership of
+    /// `[from, until)` in `tz`. Half-open like [`Active::contains`],
+    /// but **fails CLOSED** on an unparseable bound — a freeze is a
+    /// safety switch, so a corrupt window (only reachable via a
+    /// hand-edited KV blob; `validate` rejects it at set time) must
+    /// mean "frozen", not "fire normally" (coderabbit #472). This is
+    /// the one deliberate divergence from `active`'s fail-OPEN
+    /// behaviour, where an unparseable bound dormant-skips a schedule.
+    pub fn is_active(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        // Parse a bound; an unparseable one short-circuits the whole
+        // check to `true` (frozen) via the closure's `None` sentinel
+        // handled below.
+        let bound = |s: &Option<String>| -> Result<Option<chrono::DateTime<chrono::Utc>>, ()> {
+            match s.as_deref() {
+                None => Ok(None),
+                Some(raw) => Active::parse_bound(raw, self.tz).map(Some).map_err(|_| ()),
+            }
+        };
+        let (from, until) = match (bound(&self.from), bound(&self.until)) {
+            (Ok(f), Ok(u)) => (f, u),
+            // Any corrupt bound → fail closed (frozen).
+            _ => return true,
+        };
+        if from.is_some_and(|f| now < f) {
+            return false;
+        }
+        if until.is_some_and(|u| now >= u) {
+            return false;
+        }
+        true
+    }
+
+    /// Reject unparseable bounds / `from >= until` at set time (the
+    /// API + CLI counterpart to [`Schedule::validate`]).
+    pub fn validate(&self) -> Result<(), String> {
+        let from = self
+            .from
+            .as_deref()
+            .map(|s| Active::parse_bound(s, self.tz))
+            .transpose()
+            .map_err(|e| e.replace("active:", "freeze:"))?;
+        let until = self
+            .until
+            .as_deref()
+            .map(|s| Active::parse_bound(s, self.tz))
+            .transpose()
+            .map_err(|e| e.replace("active:", "freeze:"))?;
+        if let (Some(f), Some(u)) = (from, until) {
+            if f >= u {
+                return Err(format!(
+                    "freeze.from ({}) must be strictly before freeze.until ({})",
+                    self.from.as_deref().unwrap_or_default(),
+                    self.until.as_deref().unwrap_or_default(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The system-generated poll cadence every reconcile-shaped `when`
+/// lowers to. Operators never write this: the real inter-run
+/// spacing is the `every` cooldown; this only bounds "how soon do
+/// we notice somebody is due" (#418 decision B took the poll
+/// period away from the operator).
+pub const POLL_CRON: &str = "0 * * * * *";
+
+/// What a [`When`] lowers to — the exact (cron, mode, cooldown)
+/// trio the pre-#418 engine ran on. Keeping the engine vocabulary
+/// unchanged is what lets Phase 1 swap the operator surface without
+/// touching the tick / dedup machinery.
+pub struct Lowered {
+    /// Cron handed to `tokio-cron-scheduler` — [`POLL_CRON`] for
+    /// reconcile shapes, a 6/7-field cron for calendar shapes.
+    pub cron: String,
+    /// Dedup semantics for `decide_fire`.
+    pub mode: ExecMode,
+    /// Humantime re-arm interval (`None` = succeed once, skip
+    /// forever).
+    pub cooldown: Option<String>,
+    /// Timezone to evaluate `cron` in (#418 Phase 2). The scheduler
+    /// passes this to `Job::new_async_tz`. Reconcile shapes carry
+    /// the schedule's tz too even though POLL_CRON is tz-agnostic,
+    /// so the same value drives the `active`-window check.
+    pub tz: ScheduleTz,
+}
+
+impl Schedule {
+    /// The error message if this schedule's `constraints.window` is
+    /// set but unparseable, else `None`. The scheduler logs this at
+    /// register time so a fail-closed (never-firing) schedule from a
+    /// hand-edited KV blob is diagnosable (gemini #452 review).
+    pub fn bad_window(&self) -> Option<String> {
+        let w = self.constraints.window.as_deref()?;
+        Constraints::parse_window(w).err()
+    }
+
+    /// True when this is a `calendar` schedule whose fire time can
+    /// never fall inside its `constraints.window` — the cron fires,
+    /// the window check rejects it, and (firing only at that
+    /// time-of-day) it effectively never runs. An easy misconfig to
+    /// set up by accident; the scheduler warns at register time
+    /// (claude #452 review). Reconcile shapes poll every minute, so
+    /// they always catch the window opening and aren't affected.
+    pub fn calendar_outside_window(&self) -> bool {
+        let When::Calendar(c) = &self.when else {
+            return false;
+        };
+        let Some(t) = c.fire_time() else {
+            return false;
+        };
+        matches!(self.constraints.window_contains(t), Some(false))
+    }
+
+    /// Up to `count` future instants this schedule will fire, as
+    /// absolute UTC, strictly after `now` — the dry-run / preview
+    /// surface (#418 "ドライラン / プレビュー"). Only **calendar**
+    /// schedules have discrete fire times; reconcile shapes
+    /// (`per_pc`/`per_target`) poll every minute gated by cooldown, so
+    /// they return an empty vec and the caller describes the cadence
+    /// instead. Occurrences outside the `active.{from,until}` window or
+    /// the `constraints.window` are **skipped**, so the list reflects
+    /// when the schedule will ACTUALLY run, not the raw cron ticks.
+    /// Evaluated in the schedule's `tz`, exactly like the scheduler's
+    /// `Job::new_async_tz`, and with the same croner config the
+    /// scheduler / [`Schedule::validate`] use, so a preview can never
+    /// disagree with a real fire. A schedule that can never fire (a
+    /// calendar time wholly outside its window, a past one-shot,
+    /// `enabled: false` is *not* considered here — callers gate on
+    /// `enabled` separately) yields an empty vec.
+    pub fn preview_fires(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        count: usize,
+    ) -> Vec<chrono::DateTime<chrono::Utc>> {
+        use croner::parser::{CronParser, Seconds};
+        if !matches!(self.when, When::Calendar(_)) {
+            return Vec::new();
+        }
+        // Same lowering + croner config as `next_calendar_fire` and the
+        // live scheduler, so a preview can never disagree with a real
+        // fire. `preview_fires` adds the N-occurrence walk and the
+        // active / window filtering on top of that single seam.
+        let lowered = self.lowered();
+        let Ok(cron) = CronParser::builder()
+            .seconds(Seconds::Required)
+            .dom_and_dow(true)
+            .build()
+            .parse(&lowered.cron)
+        else {
+            return Vec::new();
+        };
+        let accept = |utc: chrono::DateTime<chrono::Utc>| {
+            self.active.contains(utc, self.tz) && self.constraints.allows(utc, self.tz)
+        };
+        match self.tz {
+            ScheduleTz::Utc => Self::next_occurrences(&cron, now, count, accept),
+            ScheduleTz::Local => {
+                Self::next_occurrences(&cron, now.with_timezone(&chrono::Local), count, accept)
+            }
+        }
+    }
+
+    /// Walk croner forward from `after` collecting up to `count`
+    /// accepted occurrences (converted to UTC). Generic over the tz the
+    /// cron is evaluated in so `preview_fires` can run it in either
+    /// `Utc` or `Local` without duplicating the loop.
+    fn next_occurrences<Tz>(
+        cron: &croner::Cron,
+        after: chrono::DateTime<Tz>,
+        count: usize,
+        accept: impl Fn(chrono::DateTime<chrono::Utc>) -> bool,
+    ) -> Vec<chrono::DateTime<chrono::Utc>>
+    where
+        Tz: chrono::TimeZone,
+    {
+        // Bound the scan so an `active`/window dead-end (every future
+        // tick rejected) can't spin forever: ~4096 raw ticks covers
+        // >10y of a daily calendar while staying instant for croner.
+        const SCAN_CAP: usize = 4096;
+        let mut out = Vec::with_capacity(count.min(SCAN_CAP));
+        let mut cursor = after;
+        let mut scanned = 0usize;
+        while out.len() < count && scanned < SCAN_CAP {
+            scanned += 1;
+            let Ok(next) = cron.find_next_occurrence(&cursor, false) else {
+                break;
+            };
+            let utc = next.with_timezone(&chrono::Utc);
+            if accept(utc) {
+                out.push(utc);
+            }
+            // `find_next_occurrence(.., inclusive = false)` already
+            // advances strictly past `cursor`, so handing it `next`
+            // verbatim gets the following occurrence — no manual +1s
+            // nudge (and `DateTime<Tz>` is `Copy`, so no clone).
+            cursor = next;
+        }
+        out
+    }
+
+    /// Lower the operator-facing `when` onto the engine vocabulary.
+    /// Single seam shared by the backend scheduler and the agent's
+    /// local scheduler so the two can never drift.
+    pub fn lowered(&self) -> Lowered {
+        let tz = self.tz;
+        match &self.when {
+            When::PerPc(p) => Lowered {
+                cron: POLL_CRON.into(),
+                // `once_per_version` fires only versions without a recorded
+                // success in the backend's durable per-version ledger.
+                // Plain `once` / `every` stay version-blind.
+                mode: match p {
+                    PerPolicy::OncePerVersion(_) => ExecMode::OncePerPcVersion,
+                    PerPolicy::Once(_) | PerPolicy::Every(_) => ExecMode::OncePerPc,
+                },
+                cooldown: p.cooldown(),
+                tz,
+            },
+            When::PerTarget(p) => Lowered {
+                cron: POLL_CRON.into(),
+                mode: ExecMode::OncePerTarget,
+                cooldown: p.cooldown(),
+                tz,
+            },
+            // `to_cron` only fails on a malformed `at` (rejected by
+            // validate() at create time). For a hand-edited KV blob
+            // that slipped past, emit a deliberately-invalid cron so
+            // register()'s Job::new_async_tz fails → warn+skip,
+            // rather than firing at the wrong time.
+            When::Calendar(c) => Lowered {
+                cron: c
+                    .to_cron()
+                    .unwrap_or_else(|_| "# invalid calendar at".into()),
+                mode: ExecMode::EveryTick,
+                cooldown: None,
+                tz,
+            },
+            // Event triggers have no cron — the agent fires them from an
+            // OS event source. The `# event-trigger` cron is never
+            // registered (the scheduler branches on `is_event()` first),
+            // but keep it deliberately-invalid as a belt-and-suspenders
+            // so a stray registration would fail rather than misfire.
+            When::On(_) => Lowered {
+                cron: "# event-trigger (no cron)".into(),
+                mode: ExecMode::Event,
+                cooldown: None,
+                tz,
+            },
+        }
+    }
+
+    /// True when this schedule fires from an OS event (`when: { on }`)
+    /// rather than a clock — the agent skips `tokio-cron` registration
+    /// for these and drives them from boot / session-change instead.
+    pub fn is_event(&self) -> bool {
+        matches!(self.when, When::On(_))
+    }
+
+    /// The OS event triggers this schedule listens for, or `&[]` when it
+    /// is not an event schedule.
+    pub fn event_triggers(&self) -> &[OnTrigger] {
+        match &self.when {
+            When::On(t) => t,
+            _ => &[],
+        }
+    }
+
+    /// The next absolute (UTC) time this schedule fires, or `None` when
+    /// it has no discrete upcoming fire to preview.
+    ///
+    /// Used by the KLP `maintenance.list` preview ("what's about to
+    /// happen on my PC", SPEC §2.1). Returns `None` for:
+    ///
+    /// - reconcile shapes (`per_pc` / `per_target`) — they lower to the
+    ///   every-minute [`POLL_CRON`] and re-converge state continuously,
+    ///   so "next fire" is always ~60s away and means nothing to a user
+    ///   previewing upcoming maintenance;
+    /// - a calendar schedule whose lowered cron won't parse (a
+    ///   hand-edited KV blob that slipped past [`Schedule::validate`]);
+    /// - a cron with no future occurrence.
+    ///
+    /// The wall-clock fire is evaluated in the schedule's own `tz`
+    /// (matching the live tick's `Job::new_async_tz`) then normalised
+    /// to UTC for the wire. `inclusive = false`: strictly the *next*
+    /// fire after `now`, never one matching the current instant.
+    pub fn next_calendar_fire(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        if !matches!(self.when, When::Calendar(_)) {
+            return None;
+        }
+        let lowered = self.lowered();
+        // Same parser configuration tokio-cron-scheduler 0.15 uses
+        // internally, so this can never compute a fire the live
+        // scheduler wouldn't (seconds required, DOM-and-DOW honored).
+        let cron = croner::parser::CronParser::builder()
+            .seconds(croner::parser::Seconds::Required)
+            .dom_and_dow(true)
+            .build()
+            .parse(&lowered.cron)
+            .ok()?;
+        match lowered.tz {
+            ScheduleTz::Utc => cron.find_next_occurrence(&now, false).ok(),
+            ScheduleTz::Local => {
+                let now_local = now.with_timezone(&chrono::Local);
+                cron.find_next_occurrence(&now_local, false)
+                    .ok()
+                    .map(|t| t.with_timezone(&chrono::Utc))
+            }
+        }
+    }
+
+    /// Cross-field semantic checks that don't fit pure serde derive
+    /// — the [`Manifest::validate`] counterpart (#418 decision F;
+    /// pre-Phase-1 a broken schedule was accepted at create time
+    /// and silently warn-skipped at tick time). Run at every create
+    /// site: `kanade schedule create` (client-side) and
+    /// `POST /api/schedules`. The job_id-exists check lives in the
+    /// API handler instead — it needs the JOBS KV.
+    pub fn validate(&self) -> Result<(), String> {
+        for pc in &self.plan.target.pcs {
+            crate::subject::validate_pc_id(pc)?;
+        }
+        if matches!(self.runs_on, RunsOn::Agent) && matches!(self.when, When::PerTarget(_)) {
+            return Err(
+                "when.per_target needs fleet-wide completion data and is backend-only; \
+                 it cannot be combined with runs_on: agent (each agent self-schedules, \
+                 so per-target dedup would be deduping across a target of 1)"
+                    .into(),
+            );
+        }
+        // `once_per_version` is a per_pc-only shape: it re-arms an
+        // individual pc when the manifest version it succeeded at is no
+        // longer current. "One delegate per version" for a whole target
+        // has no clear meaning, so reject it rather than silently
+        // lowering to plain per_target (version-blind).
+        if matches!(self.when, When::PerTarget(PerPolicy::OncePerVersion(_))) {
+            return Err(
+                "when.per_target: once_per_version is not supported — once_per_version \
+                 re-arms per pc per manifest version, which only makes sense for per_pc. \
+                 Use `per_pc: once_per_version`."
+                    .into(),
+            );
+        }
+        // `once_per_version` keys its dedup on the backend's
+        // durable per-version completion ledger. A runs_on: agent schedule
+        // self-schedules from the agent's local completion map, which has
+        // no per-version record, so it is backend-only (symmetric with
+        // per_target). Reject it rather than silently degrade to
+        // version-blind kitting-once on the agent.
+        if matches!(self.runs_on, RunsOn::Agent)
+            && matches!(self.when, When::PerPc(PerPolicy::OncePerVersion(_)))
+        {
+            return Err(
+                "when.per_pc: once_per_version keys its dedup on the backend's per-version \
+                 completion history and is backend-only; it cannot be combined with \
+                 runs_on: agent (the agent self-schedules with no per-version record). \
+                 Use runs_on: backend."
+                    .into(),
+            );
+        }
+        // #418 event triggers: the agent owns the OS event source
+        // (boot / session-change), so `when: { on }` is agent-only and
+        // needs at least one trigger.
+        if let When::On(triggers) = &self.when {
+            if !matches!(self.runs_on, RunsOn::Agent) {
+                return Err(
+                    "when.on (OS event trigger) is fired by the agent's own event \
+                     source, so it requires runs_on: agent"
+                        .into(),
+                );
+            }
+            if triggers.is_empty() {
+                return Err(
+                    "when.on must list at least one trigger (e.g. [startup, logon])".into(),
+                );
+            }
+        }
+        if let Some(cd) = self.lowered().cooldown.as_deref() {
+            humantime::parse_duration(cd)
+                .map_err(|e| format!("when.every: invalid duration '{cd}': {e}"))?;
+        }
+        if let When::Calendar(c) = &self.when {
+            // Lower the calendar form to its cron (catches a bad `at`
+            // and the date+days conflict), then validate that cron
+            // with the same parser configuration tokio-cron-scheduler
+            // 0.15 uses internally (croner, seconds required,
+            // DOM-and-DOW both honored, year optional) — create-time
+            // validation can never accept what register() rejects.
+            let cron = c.to_cron()?;
+            croner::parser::CronParser::builder()
+                .seconds(croner::parser::Seconds::Required)
+                .dom_and_dow(true)
+                .build()
+                .parse(&cron)
+                .map_err(|e| format!("when.at lowered to invalid cron '{cron}': {e}"))?;
+        }
+        // The other humantime strings on the schedule (claude #419
+        // review): runtime degrades gracefully on both (bad jitter →
+        // silent no-op, bad starting_deadline → warn + skipped tick),
+        // but "rejected at create time" should cover every field the
+        // operator can typo, not just `when`.
+        if let Some(j) = &self.plan.jitter {
+            humantime::parse_duration(j)
+                .map_err(|e| format!("jitter: invalid duration '{j}': {e}"))?;
+        }
+        if let Some(sd) = &self.starting_deadline {
+            humantime::parse_duration(sd)
+                .map_err(|e| format!("starting_deadline: invalid duration '{sd}': {e}"))?;
+        }
+        // #917: the plan side got almost no create-time checks, so
+        // several never-fires / fails-every-tick shapes were accepted
+        // and only surfaced at dispatch time — or never:
+        //
+        // (1) a target that dispatches nothing. A runs_on: agent
+        // schedule matches each agent against `target` (rollout waves
+        // are backend-published and never reach that path), so an
+        // unspecified target silently never fires; a runs_on: backend
+        // one warn-fails every tick at the exec boundary, which
+        // rejects the same shape with the same message.
+        let has_waves = self
+            .plan
+            .rollout
+            .as_ref()
+            .is_some_and(|r| !r.waves.is_empty());
+        if matches!(self.runs_on, RunsOn::Agent) {
+            if !self.plan.target.is_specified() {
+                return Err(
+                    "target must specify at least one of `all` / `groups` / `pcs` — a \
+                     runs_on: agent schedule matches each agent against `target`, so an \
+                     unspecified target never fires anywhere"
+                        .into(),
+                );
+            }
+            if self.plan.rollout.is_some() {
+                return Err(
+                    "rollout waves are published by the backend and are ignored by \
+                     runs_on: agent schedules (each agent self-schedules from `target`); \
+                     drop `rollout:` or use runs_on: backend"
+                        .into(),
+                );
+            }
+        } else if !has_waves && !self.plan.target.is_specified() {
+            return Err(
+                "target must specify at least one of `all` / `groups` / `pcs` \
+                 (or set `rollout.waves`) — the exec boundary rejects an \
+                 unspecified target, so the schedule would fail every tick"
+                    .into(),
+            );
+        }
+        // (2) rollout waves were never validated: a blank group or an
+        // unparseable delay failed at EVERY fire (the CLI doesn't even
+        // expose waves, so the failure was always deferred to dispatch)
+        // and an empty list dispatched nothing. (3) A wave delayed to
+        // or past starting_deadline is dead on arrival: the deadline is
+        // stamped once at tick time and the Command is serialised
+        // before the wave sleep, so agents receive it already expired
+        // (a synthetic exit-125 skip on every fire).
+        if let Some(rollout) = &self.plan.rollout {
+            if rollout.waves.is_empty() {
+                return Err(
+                    "rollout.waves must list at least one wave; omit `rollout:` for a \
+                     one-shot fan-out of `target`"
+                        .into(),
+                );
+            }
+            let deadline = self
+                .starting_deadline
+                .as_deref()
+                .and_then(|sd| humantime::parse_duration(sd).ok());
+            for (i, wave) in rollout.waves.iter().enumerate() {
+                if wave.group.trim().is_empty() {
+                    return Err(format!("rollout.waves[{i}].group must not be blank"));
+                }
+                let delay = humantime::parse_duration(&wave.delay).map_err(|e| {
+                    format!(
+                        "rollout.waves[{i}].delay: invalid duration '{}': {e}",
+                        wave.delay
+                    )
+                })?;
+                if let Some(deadline) = deadline
+                    && delay >= deadline
+                {
+                    return Err(format!(
+                        "rollout.waves[{i}].delay ('{}') must be shorter than \
+                         starting_deadline ('{}'): the deadline is stamped at tick time, \
+                         so this wave's Commands would already be expired when published \
+                         (skipped by every agent, every fire)",
+                        wave.delay,
+                        self.starting_deadline.as_deref().unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+        // (4) deadline_at is machine-stamped: the scheduler overwrites
+        // it from `tick + starting_deadline` on every fire, so an
+        // operator-set value is silently discarded — reject it and
+        // point at the knob that does what they meant. (Ad-hoc POST
+        // /api/exec bodies are a different write path and may still
+        // carry it.)
+        if self.plan.deadline_at.is_some() {
+            return Err(
+                "deadline_at is computed by the scheduler (tick time + starting_deadline) \
+                 and overwritten on every fire — set `starting_deadline` instead"
+                    .into(),
+            );
+        }
+        let from = self
+            .active
+            .from
+            .as_deref()
+            .map(|s| Active::parse_bound(s, self.tz))
+            .transpose()?;
+        let until = self
+            .active
+            .until
+            .as_deref()
+            .map(|s| Active::parse_bound(s, self.tz))
+            .transpose()?;
+        if let (Some(f), Some(u)) = (from, until) {
+            if f >= u {
+                return Err(format!(
+                    "active.from ({}) must be strictly before active.until ({})",
+                    self.active.from.as_deref().unwrap_or_default(),
+                    self.active.until.as_deref().unwrap_or_default(),
+                ));
+            }
+        }
+        // #418 Phase 3: a bad maintenance window is rejected at create
+        // time (parse_window also catches equal bounds).
+        if let Some(w) = self.constraints.window.as_deref() {
+            Constraints::parse_window(w)?;
+        }
+        // #418 holiday exclusion: reject a malformed skip date at create
+        // time so the fail-closed `allows` path only ever bites a
+        // hand-edited KV blob, not a fresh `kanade schedule create`.
+        if let Some(err) = self.constraints.bad_skip_date() {
+            return Err(err);
+        }
+        // #418: constraints.max_concurrent is a central running-instance
+        // cap, so it needs the backend's counter — reject it on
+        // runs_on: agent (decision E), and reject a meaningless 0.
+        if let Some(mc) = self.constraints.max_concurrent {
+            // Check the structural incompatibility (agent has no central
+            // counter) before the value range, so a `max_concurrent: 0`
+            // + `runs_on: agent` combo reports the more fundamental
+            // problem first (claude #542).
+            if matches!(self.runs_on, RunsOn::Agent) {
+                return Err(
+                    "constraints.max_concurrent needs a central counter and is backend-only; \
+                     it cannot be combined with runs_on: agent (each agent self-schedules, \
+                     so there is no fleet-wide count to cap against)"
+                        .into(),
+                );
+            }
+            if mc == 0 {
+                return Err(
+                    "constraints.max_concurrent must be >= 1 (0 would never fire; \
+                     omit it for no cap)"
+                        .into(),
+                );
+            }
+        }
+        // #418: constraints.require (host-state env gates: ac_power /
+        // idle / cpu_below / network) is sensed in-process by the agent,
+        // so it needs runs_on: agent — the backend can't read a target
+        // host's power / idle / cpu / connectivity state. Symmetric with
+        // `when: { on }` (also agent-only); inverse of max_concurrent
+        // (backend-only).
+        if let Some(req) = &self.constraints.require {
+            if !req.is_empty() && matches!(self.runs_on, RunsOn::Backend) {
+                return Err(
+                    "constraints.require (host-state env gates: ac_power / idle / cpu_below / \
+                     network) is sensed in-process by the agent and needs runs_on: agent; the \
+                     backend cannot read a target host's power / idle / cpu / connectivity state"
+                        .into(),
+                );
+            }
+            // Reject a malformed idle duration at create time so the
+            // fail-closed runtime path only ever bites a hand-edited
+            // KV blob (mirror skip_dates / on_failure.retry).
+            if let Some(err) = req.bad_idle() {
+                return Err(err);
+            }
+            // cpu_below is a percent — reject out-of-range so a typo
+            // can't make a schedule that never (>=100 is always-busy?
+            // no — <0 never matches) or trivially fires.
+            if let Some(c) = req.cpu_below
+                && !(c > 0.0 && c <= 100.0)
+            {
+                return Err(format!(
+                    "constraints.require.cpu_below must be in (0, 100] percent (got {c}); \
+                     omit it for no CPU requirement"
+                ));
+            }
+        }
+        // #418 Phase 4: a bad on_failure.retry is rejected at create
+        // time — backoff must be valid humantime, and max is bounded
+        // so a typo can't pin a flapping script in a tight loop.
+        if let Some(r) = &self.on_failure.retry {
+            let backoff = humantime::parse_duration(&r.backoff).map_err(|e| {
+                format!(
+                    "on_failure.retry.backoff: invalid duration '{}': {e}",
+                    r.backoff
+                )
+            })?;
+            // The wire form lowers backoff to whole seconds, so a
+            // sub-second value would silently become a 0s no-wait
+            // (coderabbit #466). Reject it rather than honour a backoff
+            // the operator can't actually get.
+            if backoff.as_secs() < 1 {
+                return Err(format!(
+                    "on_failure.retry.backoff must be >= 1s (got '{}'); sub-second backoffs \
+                     round to 0 on the wire",
+                    r.backoff
+                ));
+            }
+            if !(1..=10).contains(&r.max) {
+                return Err(format!(
+                    "on_failure.retry.max must be 1..=10 (got {}); it counts additional \
+                     attempts after the first run",
+                    r.max
+                ));
+            }
+        }
+        // A blank / whitespace-only tag renders an empty filter chip on
+        // the Schedules page — reject it at create time, mirroring the
+        // Manifest::validate tag guard.
+        for tag in &self.tags {
+            if tag.trim().is_empty() {
+                return Err("tags must not contain empty entries".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shared `serde(default)` for `bool` fields that default to `true`
+/// (e.g. `CheckHint::fleet` / `CheckHint::health`). Generic name so it
+/// doesn't read as "fleet" when reused for `health`.
+fn default_true() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8162,1772 +9930,4 @@ inventory:
              Refresh with: UPDATE_SCHEMAS=1 cargo test -p kanade-shared schema_files_are_current"
         );
     }
-}
-
-/// Periodic schedule (spec §2.4.3). v0.18.0 carries the fanout plan
-/// (target + optional rollout + optional jitter) inline; the
-/// referenced job (`job_id` → [`BUCKET_JOBS`]) supplies only the
-/// script body. Two schedules of the same job can target different
-/// groups on different cadences without copying the manifest.
-///
-/// #418 Phase 1: the cadence is the single [`When`] field. The old
-/// `cron` × `mode` × `cooldown` × `auto_disable_when_done` quartet
-/// is gone (no back-compat — pre-Phase-1 KV blobs fail to parse and
-/// are warn-skipped; re-`schedule create` to upgrade them). The
-/// engine underneath is unchanged: [`Schedule::lowered`] maps `when`
-/// onto the same (cron, ExecMode, cooldown) trio the scheduler and
-/// `decide_fire` always ran on.
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone)]
-pub struct Schedule {
-    pub id: String,
-    /// When to fire — a reconcile cadence (`per_pc` / `per_target`)
-    /// or a calendar time trigger (`at` / `days`). See [`When`].
-    ///
-    /// `singleton_map`: serde_yaml 0.9 renders externally-tagged
-    /// enums as `!per_pc` YAML tags by default; this keeps the
-    /// operator-facing map shape (`when: { per_pc: once }`). JSON
-    /// output is identical either way, and the schemars schema
-    /// (external tagging = oneOf of single-key objects) already
-    /// matches the singleton-map wire shape.
-    #[serde(with = "serde_yaml::with::singleton_map")]
-    #[schemars(with = "When")]
-    pub when: When,
-    /// Key into [`crate::kv::BUCKET_JOBS`]. Must equal a registered
-    /// Manifest's `id`.
-    pub job_id: String,
-    /// Who + how-to-phase + when-to-stagger. The Manifest doesn't
-    /// carry these any more — same job + different fanout = different
-    /// schedule.
-    #[serde(flatten)]
-    pub plan: FanoutPlan,
-    /// Optional validity window. Outside `[from, until)` the
-    /// schedule is dormant — still registered, still visible, but
-    /// every tick is skipped (deleted ≠ dormant: a campaign that
-    /// ended stays inspectable and can be re-armed by editing the
-    /// window). Checked at tick time on both the backend scheduler
-    /// and the agent's local scheduler.
-    #[serde(default, skip_serializing_if = "Active::is_empty")]
-    pub active: Active,
-    /// #418 operational constraints gating *when within an active
-    /// period* a fire may happen: a maintenance `window`, a fleet
-    /// `max_concurrent` cap, and `skip_dates` (holiday exclusion). The
-    /// wall-clock ones are evaluated in the schedule's `tz`; future
-    /// `require` (env gates) lands in the same namespace. Checked at
-    /// tick time on both schedulers (and surfaced by `preview`).
-    #[serde(default, skip_serializing_if = "Constraints::is_empty")]
-    pub constraints: Constraints,
-    /// #418 Phase 4: what to do after a fire's script comes back
-    /// failed. Currently just `retry` (fixed-backoff in-process
-    /// re-run); future `notify` / `disable` join the same namespace.
-    /// Applied fire-side in `handle_command` (the retry policy is
-    /// lowered onto every Command this schedule produces), so it
-    /// covers both `runs_on` locations.
-    #[serde(default, skip_serializing_if = "OnFailure::is_empty")]
-    pub on_failure: OnFailure,
-    /// #418 Phase 2: the timezone this schedule's wall-clock fields
-    /// are evaluated in — both the calendar `at` firing time AND the
-    /// `active.{from,until}` window bounds. `local` (default) = the
-    /// running host's TZ (the agent's for `runs_on: agent`, the
-    /// backend server's otherwise); `utc` for TZ-independent
-    /// schedules. Reconcile shapes (`per_pc`/`per_target`) ignore it
-    /// for firing (poll cron runs every minute regardless) but still
-    /// honor it for the `active` window.
-    #[serde(default)]
-    pub tz: ScheduleTz,
-    /// v0.22: optional humantime window after a cron tick during
-    /// which the Command is still considered "live". The scheduler
-    /// computes `tick_at + starting_deadline` and stamps it onto
-    /// each Command as `deadline_at`; agents skip Commands they
-    /// receive after that absolute time. `None` (default) = no
-    /// deadline, meaning a Command queued in the broker / stream
-    /// during agent downtime runs whenever the agent reconnects —
-    /// good for kitting / inventory / cleanup. Set this for
-    /// time-of-day notifications, lunch reminders, etc., where
-    /// "fire 3 hours late" would be wrong.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub starting_deadline: Option<String>,
-    /// v0.23: where does the cron tick happen? `Backend` (default,
-    /// historical) = backend's scheduler fires Commands via NATS;
-    /// agents passively receive. `Agent` = each targeted agent runs
-    /// its own internal cron and fires locally, so the schedule
-    /// keeps ticking even when the broker is unreachable (laptop on
-    /// the train, broker maintenance window, full WAN outage). The
-    /// two locations are mutually exclusive — when `Agent`, the
-    /// backend scheduler stays out and just keeps the definition in
-    /// KV for agents to read.
-    #[serde(default)]
-    pub runs_on: RunsOn,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Free-form operator taxonomy for the Schedules page — the
-    /// schedule-side mirror of `Manifest.tags` (added in #640; a plain
-    /// code ref rather than an intra-doc link, since that field isn't
-    /// on this branch until #640 merges). Purely a SPA-side
-    /// organisational aid (search / filter chips alongside the
-    /// id-prefix grouping); the scheduler never reads it, so any
-    /// string is allowed and it carries no firing semantics. A
-    /// schedule's own tags are independent of its job's: the same job
-    /// may back a `weekly` maintenance schedule and a `canary` rollout
-    /// schedule. Empty by default and `skip_serializing_if`-elided per
-    /// the #492 gradual-upgrade wire rule.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-    /// GitOps provenance (#695) — see [`RepoOrigin`]. Stamped by
-    /// `kanade schedule create` when the source YAML lives inside a Git
-    /// work tree, so the SPA renders the schedule read-only and points
-    /// edits back at the repo (SPEC design principle #3: 設定駆動 YAML +
-    /// Git), parity with a job's [`Manifest::origin`]. `None` for
-    /// SPA-born schedules and ones applied from outside any repo. Purely
-    /// informational — the scheduler never reads it. New field ⇒ #492
-    /// wire rule (`default` + `skip_serializing_if`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<RepoOrigin>,
-}
-
-impl Schedule {
-    /// Every valid top-level key on a Schedule YAML/JSON document —
-    /// this struct's own fields PLUS the fields of the
-    /// `#[serde(flatten)] plan: FanoutPlan`. The strict create
-    /// boundary needs this because serde's flatten buffering hides
-    /// unknown top-level keys from `serde_ignored`, so a typo like
-    /// `jiter:` or `enabledd:` would otherwise be silently dropped
-    /// (#924). Kept in sync with the field list by
-    /// `schedule_top_level_keys_cover_serialized_fields`.
-    pub const TOP_LEVEL_KEYS: &'static [&'static str] = &[
-        // Schedule's own fields:
-        "id",
-        "when",
-        "job_id",
-        "active",
-        "constraints",
-        "on_failure",
-        "tz",
-        "starting_deadline",
-        "runs_on",
-        "enabled",
-        "tags",
-        "origin",
-        // flattened FanoutPlan:
-        "target",
-        "rollout",
-        "jitter",
-        "deadline_at",
-    ];
-}
-
-impl crate::strict::StrictSchema for Schedule {
-    fn strict_top_level_keys() -> Option<&'static [&'static str]> {
-        Some(Self::TOP_LEVEL_KEYS)
-    }
-}
-
-/// Manifest has no `#[serde(flatten)]` field, so `serde_ignored`
-/// already catches every top-level typo — the default (`None`) is
-/// correct.
-impl crate::strict::StrictSchema for Manifest {}
-
-/// View likewise has no flattened field.
-impl crate::strict::StrictSchema for View {}
-
-/// GroupDef likewise has no flattened field.
-impl crate::strict::StrictSchema for GroupDef {}
-
-/// v0.23 — where the cron tick fires from.
-#[derive(
-    Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Default,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum RunsOn {
-    /// Backend's central scheduler ticks and publishes Commands to
-    /// NATS. Historical default, what every pre-v0.23 schedule
-    /// uses. Agent offline ⇒ Command queued in STREAM_EXEC; agent
-    /// reconnects ⇒ catch-up via [`command_replay`](crate)
-    /// (see kanade-agent's command_replay module).
-    #[default]
-    Backend,
-    /// Each targeted agent runs the cron tick locally. Survives
-    /// broker / WAN outages. Best for laptops / mobile devices that
-    /// roam off the corporate network. Agent must be online for the
-    /// initial schedule + job-catalog pull, but once cached the
-    /// agent fires the script standalone.
-    Agent,
-}
-
-/// Per-pc/per-target dedup semantics for a [`Schedule`] (v0.19).
-#[derive(
-    Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Default,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecMode {
-    /// Fire on every cron tick at the whole target. Historical
-    /// (pre-v0.19) behavior; no dedup.
-    #[default]
-    EveryTick,
-    /// Fire at each pc until that pc succeeds; then skip it until
-    /// the optional cooldown elapses (or forever if no cooldown).
-    /// Use for kitting / first-boot / per-pc compliance checks.
-    OncePerPc,
-    /// Fire at the whole target until **any** pc succeeds; then
-    /// skip the whole target until the optional cooldown elapses
-    /// (or forever if no cooldown). Use for "one delegate is
-    /// enough" tasks like license check-in.
-    OncePerTarget,
-    /// Like [`OncePerPc`](ExecMode::OncePerPc), but the "already
-    /// succeeded ⇒ skip" check is scoped to the CURRENT manifest
-    /// version: a pc whose only successful run recorded an OLDER
-    /// manifest version re-fires so the new version reaches it. Bumping
-    /// the job's YAML `version` is the redistribution trigger. Plain
-    /// `OncePerPc` (kitting) is version-blind — a pc that ever succeeded
-    /// is skipped forever; this mode re-arms per version. per_pc only —
-    /// `Schedule::validate` rejects `per_target: once_per_version`.
-    OncePerPcVersion,
-    /// #418 OS-native event trigger (`when: { on: [...] }`). There is
-    /// no cron — the agent fires it from an OS event source (boot /
-    /// session-change), not a tick — so the scheduler skips
-    /// `tokio-cron` registration for it. Each event occurrence fires
-    /// once, gated by the standard freeze / active / window /
-    /// skip_dates checks.
-    Event,
-}
-
-/// #418 Phase 1 — the single "when does this fire" axis.
-///
-/// Replaces the old `cron` + `mode` + `cooldown` trio whose
-/// interactions were implicit (cron doubled as both a real
-/// time-of-day trigger and a reconcile poll period; contradictory
-/// combinations silently no-opped). Two shapes:
-///
-/// * **reconcile** (`per_pc` / `per_target`) — desired-state: "each
-///   pc (or one delegate) should have run this within `every`".
-///   The poll period is system-generated ([`POLL_CRON`], every
-///   minute) and no longer the operator's concern.
-/// * **calendar** (`{ at, days }`) — a wall-clock time trigger
-///   (#418 Phase 2, replacing the old raw-cron escape hatch). Fires
-///   the whole target at the given time, no dedup. `at: "09:00"` +
-///   `days` repeats; `at: "2026-06-10 09:00"` (a date+time) fires
-///   exactly once. Evaluated in the schedule's top-level `tz`.
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum When {
-    /// Fire at each targeted pc: `once` (kitting — succeed once,
-    /// skip forever, forever catching brand-new / re-imaged pcs)
-    /// or `{ every: <humantime> }` (patrol — re-arm per pc after
-    /// the interval).
-    PerPc(PerPolicy),
-    /// Fire until **any** one pc of the target succeeds, then skip
-    /// the whole target (`once`) or re-arm after `every`. Needs
-    /// fleet-wide completion data, so it is backend-only —
-    /// `runs_on: agent` + `per_target` is rejected by
-    /// [`Schedule::validate`].
-    PerTarget(PerPolicy),
-    /// Calendar time trigger: `{ at: "09:00", days: [mon-fri] }`
-    /// (repeating) or `{ at: "2026-06-10 09:00" }` (one-shot). Fires
-    /// the whole target at that wall-clock time in the schedule's
-    /// `tz` — no dedup, no cooldown.
-    Calendar(CalendarSpec),
-    /// #418 OS-native event trigger: `when: { on: [startup, logon] }`.
-    /// Fires when the agent observes the listed OS event(s) rather than
-    /// on a clock — there is no cron. `runs_on: agent` only (the agent
-    /// owns the event source); [`Schedule::validate`] rejects it on
-    /// `backend` and rejects an empty list. Each event occurrence fires
-    /// once, gated by the same freeze / active / `constraints.window` /
-    /// `skip_dates` checks as the cron path. `startup` fires once per OS
-    /// boot (deduped via the host boot time); a `starting_deadline`, if
-    /// set, limits it to "agent came up within that long after boot".
-    /// Only `startup` has an event source on every OS; `logon` / `lock` /
-    /// `unlock` / `network_change` are Windows-only — on macOS / Linux
-    /// they never fire, and the agent says so once per schedule / job
-    /// version (WARN + a synthetic skipped result, exit 122) when it loads it.
-    On(Vec<OnTrigger>),
-}
-
-/// An OS event the agent can fire a schedule on (#418 `when: { on }`).
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum OnTrigger {
-    /// Once per OS boot (the agent's first run for that boot). Catches
-    /// freshly-imaged / reinstalled hosts at their next startup.
-    Startup,
-    /// On an interactive-session user logon — console, RDP, or
-    /// auto-logon (Windows `WTS_SESSION_LOGON`; Windows only). Does not fire for
-    /// service / network / batch logons (no interactive session).
-    Logon,
-    /// When the workstation is locked (Win+L / idle lock; Windows
-    /// `WTS_SESSION_LOCK`; Windows only). Use for step-away compliance / cleanup.
-    Lock,
-    /// When the workstation is unlocked — the user returns to a locked
-    /// session (Windows `WTS_SESSION_UNLOCK`; Windows only). Use to re-check
-    /// compliance / refresh state when work resumes.
-    Unlock,
-    /// When the host's network changes — IP address table change on
-    /// connect / disconnect / DHCP renew / VPN / Wi-Fi roam (Windows
-    /// `NotifyAddrChange`; Windows only). Debounced agent-side (a burst of changes
-    /// from one transition fires once after the network settles), so
-    /// use it for "re-check connectivity / re-register on network move"
-    /// rather than expecting one fire per raw adapter event.
-    ///
-    /// IPv4 only: `NotifyAddrChange` watches the IPv4 address table, so a
-    /// transition that touches only IPv6 addresses won't fire. In practice
-    /// dual-stack networks change both tables together, but a pure-IPv6
-    /// move (e.g. an IPv6-only Wi-Fi roam) is not detected.
-    NetworkChange,
-}
-
-/// Calendar time trigger (#418 Phase 2). `at` is either a time of
-/// day (`"HH:MM"`, repeating — combine with `days`) or a full
-/// date+time (`"YYYY-MM-DD HH:MM"`, a one-shot that fires once and
-/// never again). Evaluated in the schedule's top-level `tz`.
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, PartialEq, Eq)]
-pub struct CalendarSpec {
-    /// `"HH:MM"` (24h) for a repeating trigger, or
-    /// `"YYYY-MM-DD HH:MM"` (hyphen / slash / `T` separators all
-    /// accepted) for a one-shot. Parsed lazily —
-    /// [`Schedule::validate`] rejects garbage at create time.
-    pub at: String,
-    /// Day-of-week filter for a time-of-day `at`: `["mon-fri"]`,
-    /// `["mon","wed","fri"]`, … (passed verbatim to the cron DOW
-    /// field, so ranges and names both work). An **nth-weekday**
-    /// `["tue#2"]` fires only on the 2nd Tuesday of each month
-    /// ("Patch Tuesday"); the ordinal is `1..5`. A **last-weekday**
-    /// `["friL"]` fires only on the last Friday of each month (handy
-    /// for monthly maintenance). Empty = every day. Must be empty
-    /// when `at` carries a date (the date already pins the day).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub days: Vec<String>,
-}
-
-/// Parsed `CalendarSpec.at`: the wall-clock minute/hour, plus the
-/// date for a one-shot (`None` = repeating time-of-day).
-struct ParsedAt {
-    minute: u32,
-    hour: u32,
-    date: Option<chrono::NaiveDate>,
-}
-
-impl CalendarSpec {
-    /// Parse `at`: a date+time (`YYYY-MM-DD HH:MM`, hyphen / slash /
-    /// `T` separators) is a one-shot; a bare `HH:MM` is repeating.
-    fn parse_at(&self) -> Result<ParsedAt, String> {
-        use chrono::Timelike;
-        let s = self.at.trim();
-        for fmt in ["%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y/%m/%d %H:%M"] {
-            if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
-                return Ok(ParsedAt {
-                    minute: dt.minute(),
-                    hour: dt.hour(),
-                    date: Some(dt.date()),
-                });
-            }
-        }
-        if let Ok(t) = chrono::NaiveTime::parse_from_str(s, "%H:%M") {
-            return Ok(ParsedAt {
-                minute: t.minute(),
-                hour: t.hour(),
-                date: None,
-            });
-        }
-        Err(format!(
-            "when.at: unparseable '{}' (want HH:MM or YYYY-MM-DD HH:MM)",
-            self.at
-        ))
-    }
-
-    /// Pre-flight check on the `days` tokens so a bad day name gives
-    /// a `when.days:`-scoped error instead of croner's confusing
-    /// "when.at lowered to invalid cron" (claude #432 review). Each
-    /// token is a day name (`mon`..`sun`), a numeric DOW (`0`..`7`),
-    /// `*`, a `-` range of those, an **nth-weekday** like `tue#2`
-    /// (2nd Tuesday of the month — "Patch Tuesday"), or a
-    /// **last-weekday** like `friL` (last Friday of the month).
-    fn validate_days(&self) -> Result<(), String> {
-        const NAMES: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-        let is_day = |p: &str| NAMES.contains(&p) || p.parse::<u8>().is_ok_and(|n| n <= 7);
-        for tok in &self.days {
-            // Report the whole token on a malformed range like `mon-`
-            // (which would otherwise split to a cryptic empty part —
-            // claude #432 follow-up).
-            let invalid = |reason: &str| {
-                Err(format!(
-                    "when.days: invalid day token '{tok}' ({reason}; \
-                     want mon..sun, 0-7, a range like mon-fri, an nth-weekday \
-                     like tue#2, a last-weekday like friL, or *)"
-                ))
-            };
-            // #418: nth-weekday suffix (`tue#2` = 2nd Tuesday). Croner
-            // accepts `<dow>#<n>` (n = 1..5) in the DOW field, and
-            // `to_cron` passes the token through verbatim, so the
-            // engine fires only on that occurrence. It's a single
-            // weekday + ordinal — not combinable with a range.
-            if let Some((day_part, nth_part)) = tok.split_once('#') {
-                // Normalize once and use `d` consistently (gemini #547);
-                // the outer `invalid` already echoes the raw `tok`.
-                let d = day_part.trim().to_ascii_lowercase();
-                if d.contains('-') || !is_day(&d) {
-                    return invalid("the part before # must be a single weekday");
-                }
-                match nth_part.trim().parse::<u8>() {
-                    Ok(n) if (1..=5).contains(&n) => {}
-                    _ => return invalid("the # ordinal must be 1..5 (e.g. tue#2 = 2nd Tuesday)"),
-                }
-                continue;
-            }
-            // #418: last-weekday suffix (`friL` = last Friday of the
-            // month — the monthly-maintenance sibling of Patch Tuesday).
-            // Croner accepts `<dow>L` in the DOW field with verified
-            // last-<dow>-of-month semantics, and `to_cron` passes it
-            // through verbatim. A single weekday + `L` — bare `L` and
-            // ranges are rejected (croner would read bare `L` as
-            // Saturday, which is a confusing footgun).
-            if let Some(day_part) = tok.strip_suffix(['L', 'l']) {
-                // No `.trim()`: a cron DOW token can't carry internal
-                // whitespace, so `"fri L"` must be *rejected* here (its
-                // strip leaves `"fri "`, and `is_day` catches the space)
-                // rather than trimmed into a clean `"fri"` that then
-                // produces a malformed `fri L` cron downstream and a
-                // confusing croner error (gemini #560).
-                let d = day_part.to_ascii_lowercase();
-                if d.is_empty() {
-                    return invalid("`L` (last-weekday) needs a weekday before it, e.g. friL");
-                }
-                if d.contains('-') || !is_day(&d) {
-                    return invalid(
-                        "the part before L must be a single weekday (e.g. friL = last Friday)",
-                    );
-                }
-                continue;
-            }
-            for part in tok.split('-') {
-                let p = part.trim().to_ascii_lowercase();
-                if p.is_empty() {
-                    return invalid("empty range bound");
-                }
-                if p != "*" && !is_day(&p) {
-                    return invalid(&format!("'{part}' is not a day"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// For a one-shot (`at` carries a date), the absolute instant it
-    /// fires in `tz`. `None` for a repeating calendar. Used to warn
-    /// about a one-shot whose date is already in the past (it would
-    /// never fire).
-    pub fn oneshot_instant(&self, tz: ScheduleTz) -> Option<chrono::DateTime<chrono::Utc>> {
-        let p = self.parse_at().ok()?;
-        let date = p.date?;
-        let naive = date.and_hms_opt(p.hour, p.minute, 0)?;
-        tz.naive_to_utc(naive)
-    }
-
-    /// The wall-clock time-of-day this calendar fires at (`None` if
-    /// `at` is unparseable — validate() guards that). Used to detect
-    /// a calendar whose fire time can never fall inside its
-    /// `constraints.window` (claude #452 review).
-    pub fn fire_time(&self) -> Option<chrono::NaiveTime> {
-        let p = self.parse_at().ok()?;
-        chrono::NaiveTime::from_hms_opt(p.hour, p.minute, 0)
-    }
-
-    /// Lower to the cron string the scheduler engine runs. Repeating
-    /// → 6-field `0 {min} {hour} * * {dow}`; one-shot → 7-field
-    /// `0 {min} {hour} {day} {month} * {year}` (a past year never
-    /// fires — that's what makes it one-shot).
-    fn to_cron(&self) -> Result<String, String> {
-        use chrono::Datelike;
-        let ParsedAt { minute, hour, date } = self.parse_at()?;
-        match date {
-            Some(d) => {
-                if !self.days.is_empty() {
-                    return Err(
-                        "when.at with a date is a one-shot and cannot be combined with days".into(),
-                    );
-                }
-                Ok(format!(
-                    "0 {minute} {hour} {} {} * {}",
-                    d.day(),
-                    d.month(),
-                    d.year()
-                ))
-            }
-            None => {
-                let dow = if self.days.is_empty() {
-                    "*".to_string()
-                } else {
-                    self.validate_days()?;
-                    self.days.join(",")
-                };
-                Ok(format!("0 {minute} {hour} * * {dow}"))
-            }
-        }
-    }
-}
-
-/// The timezone a schedule's wall-clock fields (`when.at`,
-/// `active.{from,until}`) are evaluated in (#418 Phase 2).
-#[derive(
-    Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Default,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ScheduleTz {
-    /// The running host's local timezone — the agent's for
-    /// `runs_on: agent`, the backend server's otherwise. Default.
-    #[default]
-    Local,
-    /// UTC — for timezone-independent schedules.
-    Utc,
-}
-
-impl ScheduleTz {
-    /// Interpret a naive (zoneless) datetime as being in this tz and
-    /// convert to UTC. On a DST *fold* (the local time occurs twice
-    /// when clocks go back) we pick `.earliest()` rather than
-    /// rejecting it; `None` is reserved for a true DST *gap* (a local
-    /// time that never exists). `Utc` is fixed-offset so neither ever
-    /// happens; `Local` is whatever timezone the running host is set
-    /// to and *can* hit a gap/fold on any DST-observing host — not
-    /// just the JST we run today (gemini + claude #432 review).
-    fn naive_to_utc(self, naive: chrono::NaiveDateTime) -> Option<chrono::DateTime<chrono::Utc>> {
-        use chrono::TimeZone;
-        match self {
-            ScheduleTz::Utc => Some(chrono::DateTime::from_naive_utc_and_offset(
-                naive,
-                chrono::Utc,
-            )),
-            ScheduleTz::Local => chrono::Local
-                .from_local_datetime(&naive)
-                .earliest()
-                .map(|dt| dt.with_timezone(&chrono::Utc)),
-        }
-    }
-
-    /// The wall-clock time-of-day `now` reads as in this tz — used by
-    /// [`Constraints::allows`] to test a maintenance window
-    /// (#418 Phase 3). `Utc` is the naive UTC time; `Local` is the
-    /// running host's local time.
-    fn wall_time(self, now: chrono::DateTime<chrono::Utc>) -> chrono::NaiveTime {
-        match self {
-            ScheduleTz::Utc => now.time(),
-            ScheduleTz::Local => now.with_timezone(&chrono::Local).time(),
-        }
-    }
-
-    /// The wall-clock *date* `now` reads as in this tz — used by
-    /// [`Constraints::allows`] to test `skip_dates` (#418 holiday
-    /// exclusion). Same tz semantics as [`Self::wall_time`].
-    fn wall_date(self, now: chrono::DateTime<chrono::Utc>) -> chrono::NaiveDate {
-        match self {
-            ScheduleTz::Utc => now.date_naive(),
-            ScheduleTz::Local => now.with_timezone(&chrono::Local).date_naive(),
-        }
-    }
-
-    /// Stable lowercase wire/display label (`local` / `utc`) — matches
-    /// the serde `snake_case` representation. Used for the preview
-    /// response's `tz` field so the JSON shape isn't coupled to the
-    /// `Debug` repr (claude #578 review).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ScheduleTz::Local => "local",
-            ScheduleTz::Utc => "utc",
-        }
-    }
-}
-
-impl std::fmt::Display for ScheduleTz {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// `once` / `once_per_version` / `{ every: <humantime> }` — shared by
-/// `per_pc` / `per_target`. Untagged so the YAML stays the bare keyword
-/// or a one-key map, nothing more ceremonial. `once_per_version` is
-/// per_pc + backend only (see the variant doc and `Schedule::validate`).
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum PerPolicy {
-    /// The bare string `once`: succeed once, then skip permanently
-    /// (cooldown = infinity), version-blind. Backend per-PC successes are
-    /// durable across execution-history cleanup (manual exec included).
-    Once(OnceLiteral),
-    /// The bare string `once_per_version`: succeed once *per manifest
-    /// version*. Backend successes survive execution-history cleanup;
-    /// manual exec counts, and returning to a previously successful version
-    /// stays suppressed. A version with no success re-arms the PC. per_pc
-    /// only (`Schedule::validate` rejects it on `per_target`).
-    OncePerVersion(OncePerVersionLiteral),
-    /// Re-arm after the humantime interval, e.g. `{ every: 6h }`.
-    Every(EverySpec),
-}
-
-/// Single-variant enum so serde accepts exactly the string `once`
-/// (a free-form `String` would swallow typos like `onec`).
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OnceLiteral {
-    Once,
-}
-
-/// Single-variant enum so serde accepts exactly the string
-/// `once_per_version` (mirrors [`OnceLiteral`]'s typo-catching). The
-/// distinct literal — rather than a bool field on `once` — keeps the
-/// ergonomic bare-string surface (`per_pc: once_per_version`).
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OncePerVersionLiteral {
-    OncePerVersion,
-}
-
-/// `{ every: <humantime> }`. Standalone struct (not an inline
-/// struct variant). `{ evry: 6h }` still fails to parse (the
-/// required `every` key is missing), and the create boundaries
-/// reject the unknown `evry` via [`crate::strict`] with its path —
-/// while agents reading a future writer's extra fields tolerate
-/// them (#492).
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, PartialEq, Eq)]
-pub struct EverySpec {
-    /// Humantime interval (`10m`, `6h`, `1d`...). Parsed lazily —
-    /// [`Schedule::validate`] rejects garbage at create time.
-    pub every: String,
-}
-
-impl PerPolicy {
-    /// The cooldown this policy lowers to: `once` = `None`
-    /// (permanent skip), `every` = the interval.
-    fn cooldown(&self) -> Option<String> {
-        match self {
-            // Both `once` shapes lower to "no time-based re-arm". The
-            // version-aware re-arm for `once_per_version` is not a
-            // cooldown — it is the version filter the scheduler applies
-            // to the completion set, so the cooldown stays None here.
-            PerPolicy::Once(_) | PerPolicy::OncePerVersion(_) => None,
-            PerPolicy::Every(EverySpec { every }) => Some(every.clone()),
-        }
-    }
-}
-
-impl std::fmt::Display for When {
-    /// Operator-facing one-liner (`per_pc once` / `per_pc every 6h`
-    /// / `at 09:00 [mon-fri]` / `at 2026-06-10 09:00`) for log
-    /// lines, audit payloads and the API's `ScheduleSummary`.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let policy = |p: &PerPolicy| match p {
-            PerPolicy::Once(_) => "once".to_string(),
-            PerPolicy::OncePerVersion(_) => "once_per_version".to_string(),
-            PerPolicy::Every(EverySpec { every }) => format!("every {every}"),
-        };
-        match self {
-            When::PerPc(p) => write!(f, "per_pc {}", policy(p)),
-            When::PerTarget(p) => write!(f, "per_target {}", policy(p)),
-            When::Calendar(c) if c.days.is_empty() => write!(f, "at {}", c.at),
-            When::Calendar(c) => write!(f, "at {} [{}]", c.at, c.days.join(",")),
-            When::On(triggers) => {
-                let names: Vec<&str> = triggers.iter().map(|t| t.as_str()).collect();
-                write!(f, "on [{}]", names.join(","))
-            }
-        }
-    }
-}
-
-impl OnTrigger {
-    /// Lowercase wire/display label (matches the serde `snake_case`).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            OnTrigger::Startup => "startup",
-            OnTrigger::Logon => "logon",
-            OnTrigger::Lock => "lock",
-            OnTrigger::Unlock => "unlock",
-            OnTrigger::NetworkChange => "network_change",
-        }
-    }
-}
-
-/// Optional validity window for a [`Schedule`] (#418 decision G).
-/// Half-open `[from, until)`; either bound may be omitted. Bounds
-/// are `YYYY-MM-DD` (= that day's 00:00 in the schedule's `tz`) or
-/// full RFC3339 (offset is honored as-is, `tz` ignored). Kept as
-/// strings so the JSON Schema the SPA editor consumes stays two
-/// plain string fields, mirroring `jitter` / `starting_deadline`.
-///
-/// #418 Phase 2: bounds are evaluated in the schedule's top-level
-/// `tz` (was UTC-only in Phase 1) so `tz: local` makes both the
-/// calendar `at` AND the `active` window local — one consistent
-/// timezone per schedule.
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq)]
-pub struct Active {
-    /// Dormant before this instant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<String>,
-    /// Dormant from this instant on (exclusive).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub until: Option<String>,
-}
-
-impl Active {
-    /// `skip_serializing_if` helper — an empty window means "always
-    /// active" and is omitted from the wire format entirely.
-    pub fn is_empty(&self) -> bool {
-        self.from.is_none() && self.until.is_none()
-    }
-
-    /// Parse one bound: RFC3339 first (offset honored, `tz`
-    /// ignored), then bare `YYYY-MM-DD` (00:00 in `tz`).
-    pub fn parse_bound(s: &str, tz: ScheduleTz) -> Result<chrono::DateTime<chrono::Utc>, String> {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-            return Ok(dt.with_timezone(&chrono::Utc));
-        }
-        if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            let midnight = d.and_hms_opt(0, 0, 0).expect("00:00:00 is always valid");
-            return tz.naive_to_utc(midnight).ok_or_else(|| {
-                format!("active: bound '{s}' falls in a DST gap for the schedule's tz")
-            });
-        }
-        Err(format!(
-            "active: unparseable bound '{s}' (want YYYY-MM-DD or RFC3339)"
-        ))
-    }
-
-    /// Is `now` inside the window? Unparseable bounds are treated
-    /// as absent here (fail-open) — [`Schedule::validate`] is the
-    /// place that rejects them loudly; this runs on every tick and
-    /// must never panic on a stale KV blob.
-    pub fn contains(&self, now: chrono::DateTime<chrono::Utc>, tz: ScheduleTz) -> bool {
-        let bound = |s: &Option<String>| s.as_deref().and_then(|s| Self::parse_bound(s, tz).ok());
-        if bound(&self.from).is_some_and(|from| now < from) {
-            return false;
-        }
-        if bound(&self.until).is_some_and(|until| now >= until) {
-            return false;
-        }
-        true
-    }
-}
-
-/// Host-environment gate (#418 `constraints.require`). Fire only when
-/// the target host is in the required state. Sensed **in-process by the
-/// agent** (Win32), so it is `runs_on: agent` only — the backend cannot
-/// read a target host's power/idle state ([`Schedule::validate`]
-/// rejects it on `runs_on: backend`, symmetric with `when: { on }`).
-///
-/// Evaluated at fire time as a skip-this-tick gate (NOT in
-/// [`Constraints::allows`], which stays pure for `preview`): a reconcile
-/// cadence re-checks every minute (so it effectively defers until the
-/// state is met — the intended pairing); a `calendar` fire that lands
-/// while the state is unmet is simply missed, same as `window`. It is
-/// therefore a *runtime* gate and does not appear in `preview`.
-///
-/// Off Windows only `cpu_below` can be sensed. On macOS / Linux any other
-/// set gate cannot be evaluated, so the agent fails closed: the job does
-/// not run, no per-pc completion is recorded (it still runs once the gate
-/// is supported), and one WARN + one synthetic skipped result (exit 122,
-/// naming the gate) is published per schedule / job version.
-// No `Eq`: `cpu_below: Option<f64>` is only `PartialEq` (f64 is not Eq).
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Default, PartialEq)]
-pub struct Require {
-    /// Fire only while on **AC power** (skip on battery). Reads
-    /// `GetSystemPowerStatus`; an unknown/unreadable status is treated
-    /// as not-on-AC (fail-closed — a restrictive gate must not fire
-    /// when it can't confirm the condition). `false` (default) = no
-    /// power requirement. Windows only (fail-closed skip elsewhere).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ac_power: bool,
-    /// Fire only when the active console session has had **no keyboard /
-    /// mouse input for at least this long** (humantime, e.g. `"10m"`) —
-    /// "don't run while the user is actively working". Input-based
-    /// (simpler than Task Scheduler's CPU/disk-aware idle). A
-    /// headless / disconnected console (no interactive user) trivially
-    /// satisfies it. `None` (default) = no idle requirement. Parsed
-    /// lazily; [`Schedule::validate`] rejects garbage at create time.
-    /// Windows only (fail-closed skip elsewhere).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle: Option<String>,
-    /// Fire only when the **whole-machine CPU usage is below this
-    /// percent** (0–100; e.g. `20.0` = "system CPU < 20%") — "don't run
-    /// while the box is busy". Reuses the agent's `host_perf` system CPU%
-    /// sample (`sysinfo` mean over cores), so the reading is up to one
-    /// `host_perf` cadence old (default 60s) — fine as a "generally
-    /// busy?" proxy, and more accurate than a fresh one-shot read (CPU%
-    /// needs two samples). An unavailable sample (host_perf not warmed
-    /// up yet, or stale) is treated as "not below" (fail-closed — a
-    /// restrictive gate must not fire when it can't confirm). `None`
-    /// (default) = no CPU requirement. [`Schedule::validate`] rejects an
-    /// out-of-range value at create time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_below: Option<f64>,
-    /// Fire only when the host has **internet connectivity** (Windows
-    /// `GetNetworkConnectivityHint` reports InternetAccess) — "don't run
-    /// until online" for jobs that download / phone home. A captive
-    /// portal (ConstrainedInternetAccess), LAN-only (LocalAccess), or
-    /// unknown/unreadable state is treated as offline (fail-closed) — a
-    /// portal would just fail a download, so we hold the run. For VPN /
-    /// SASE / app-specific conditions, use a custom script gate (separate
-    /// slice). `false` (default) = no network requirement. Windows only
-    /// (fail-closed skip elsewhere).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub network: bool,
-}
-
-impl Require {
-    /// `skip_serializing_if` helper for an embedded empty `require`.
-    pub fn is_empty(&self) -> bool {
-        !self.ac_power && self.idle.is_none() && self.cpu_below.is_none() && !self.network
-    }
-
-    /// Parsed minimum-idle duration (`None` = no idle requirement, or an
-    /// unparseable value — `validate` rejects the latter at create time).
-    pub fn min_idle(&self) -> Option<std::time::Duration> {
-        self.idle
-            .as_deref()
-            .and_then(|s| humantime::parse_duration(s.trim()).ok())
-    }
-
-    /// First unparseable field for create-time rejection (mirrors
-    /// [`Constraints::bad_skip_date`]).
-    pub fn bad_idle(&self) -> Option<String> {
-        self.idle.as_deref().and_then(|s| {
-            humantime::parse_duration(s.trim())
-                .err()
-                .map(|e| format!("constraints.require.idle: invalid duration '{s}': {e}"))
-        })
-    }
-}
-
-/// Host-environment state sensed by the agent, fed to [`require_met`].
-/// A named struct (not positional args) so the growing set of sensed
-/// signals — several of them `bool` — can't be transposed at a call
-/// site. The Win32 sensing lives in `kanade-agent::env_gate`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct EnvState {
-    /// Is the host on AC power (`false` if on battery or unreadable).
-    pub ac_online: bool,
-    /// How long the console has been idle (`None` = couldn't determine).
-    pub idle: Option<std::time::Duration>,
-    /// Whole-machine CPU usage 0–100 (`None` = no sample yet).
-    pub cpu_pct: Option<f64>,
-    /// Does the host have internet connectivity (`false` if offline /
-    /// LAN-only / unreadable).
-    pub network_up: bool,
-}
-
-/// Pure env-gate decision (#418 `constraints.require`). The Win32
-/// sensing lives in the agent (`kanade-agent::env_gate`); this is the
-/// testable core, fed the already-sensed [`EnvState`]. Deliberately a
-/// free fn (not folded into [`Constraints::allows`]) so `allows` stays
-/// pure and `preview` never evaluates a runtime gate. Each set
-/// requirement is a restrictive AND: any unmet (or unknown) gate skips.
-pub fn require_met(req: &Require, env: &EnvState) -> bool {
-    if req.ac_power && !env.ac_online {
-        return false;
-    }
-    if let Some(min) = req.min_idle() {
-        match env.idle {
-            Some(d) if d >= min => {}
-            _ => return false,
-        }
-    }
-    if let Some(max) = req.cpu_below {
-        match env.cpu_pct {
-            Some(p) if p < max => {}
-            _ => return false,
-        }
-    }
-    !req.network || env.network_up
-}
-
-/// [`Active`] decides *over what date range* a schedule is live,
-/// `Constraints` decides *when, within an active period,* a fire is
-/// allowed: `window` (a maintenance time-of-day window),
-/// `max_concurrent` (a fleet-wide running-instance cap), `skip_dates`
-/// (holiday exclusion) and `require` (host-environment gates, agent-only
-/// — see [`Require`]).
-// No `Eq`: contains `require: Option<Require>` which holds an f64.
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Default, PartialEq)]
-pub struct Constraints {
-    /// `"HH:MM-HH:MM"` wall-clock window (evaluated in the schedule's
-    /// `tz`). Fires outside it are skipped — mainly for reconcile
-    /// cadences ("patrol every 6h, but only fire overnight") and
-    /// daytime change-freezes. `start > end` crosses midnight
-    /// (`"22:00-05:00"` = 22:00 through 05:00 next morning). Parsed
-    /// lazily; [`Schedule::validate`] rejects garbage at create time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window: Option<String>,
-    /// Fleet-wide cap on how many instances of this schedule's job may
-    /// run **at the same time** (#418 "同時実行ハード上限"). The
-    /// backend scheduler counts the job's still-in-flight runs
-    /// (`execution_results.finished_at IS NULL`) each tick and only
-    /// dispatches to as many remaining pcs as there are free slots —
-    /// a rolling window that refills as runs complete. Useful for
-    /// disk/CPU/network-heavy jobs you don't want hammering the whole
-    /// fleet at once.
-    ///
-    /// **Backend-only** (it needs a central counter): combining it
-    /// with `runs_on: agent` is rejected by [`Schedule::validate`]
-    /// (#418 decision E — "中央上限には中央が要る"). Most meaningful
-    /// for `per_pc` reconcile cadences, where the poll re-ticks and
-    /// refills slots. `None` (default) = no cap.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_concurrent: Option<u32>,
-    /// Calendar dates the schedule must **not** fire on — holidays,
-    /// blackout days, one-off freeze dates (#418 "祝日除外"). Each is
-    /// `YYYY-MM-DD`, evaluated as a wall-clock date in the schedule's
-    /// `tz`. Applies to every `when` shape (a reconcile cadence skips
-    /// the whole day; a calendar fire landing on the date is
-    /// suppressed) and is honored by both the live scheduler and
-    /// `preview`, since both gate on [`Constraints::allows`]. Empty
-    /// (default) = no skips. Operator-supplied: there is no built-in
-    /// holiday calendar — list the dates you care about. Parsed lazily;
-    /// [`Schedule::validate`] rejects a malformed date at create time.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skip_dates: Vec<String>,
-    /// Host-environment gate (#418): fire only when the target host is
-    /// in the required state (on AC power, idle). Agent-sensed at fire
-    /// time, `runs_on: agent` only. See [`Require`]. `None` (default) =
-    /// no environment requirement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub require: Option<Require>,
-}
-
-impl Constraints {
-    /// `skip_serializing_if` helper — empty constraints are omitted
-    /// from the wire format entirely.
-    pub fn is_empty(&self) -> bool {
-        self.window.is_none()
-            && self.max_concurrent.is_none()
-            && self.skip_dates.is_empty()
-            && self.require.as_ref().is_none_or(Require::is_empty)
-    }
-
-    /// The first unparseable `skip_dates` entry, if any — the
-    /// scheduler logs it at register time so a fail-closed
-    /// (never-firing) schedule from a hand-edited KV blob is
-    /// diagnosable, mirroring [`Schedule::bad_window`].
-    pub fn bad_skip_date(&self) -> Option<String> {
-        self.skip_dates.iter().find_map(|s| {
-            chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-                .err()
-                .map(|e| format!("constraints.skip_dates: invalid date '{s}': {e}"))
-        })
-    }
-
-    /// Parse `"HH:MM-HH:MM"` into `(start, end)`. Equal bounds are an
-    /// error (a zero-width or all-day window is ambiguous — write no
-    /// window for "always").
-    pub fn parse_window(s: &str) -> Result<(chrono::NaiveTime, chrono::NaiveTime), String> {
-        let (a, b) = s
-            .split_once('-')
-            .ok_or_else(|| format!("constraints.window: '{s}' must be 'HH:MM-HH:MM'"))?;
-        let parse = |part: &str| {
-            chrono::NaiveTime::parse_from_str(part.trim(), "%H:%M")
-                .map_err(|e| format!("constraints.window: invalid time '{}': {e}", part.trim()))
-        };
-        let (start, end) = (parse(a)?, parse(b)?);
-        if start == end {
-            return Err(format!(
-                "constraints.window: start and end are equal ('{s}'); omit window for 'always'"
-            ));
-        }
-        Ok((start, end))
-    }
-
-    /// Is a fire allowed at `now` (evaluated in `tz`)? No window =
-    /// always allowed. Half-open `[start, end)`; `start > end`
-    /// crosses midnight.
-    ///
-    /// **Fail-closed** on an unparseable window (returns `false`,
-    /// gemini #452 review): a window is a *restrictive* constraint
-    /// (change-freeze / overnight-only), so a corrupt one must NOT
-    /// silently allow fires during the restricted hours. Bad windows
-    /// are rejected at create time by [`Schedule::validate`]; this
-    /// only bites a hand-edited KV blob, where blocking is the safe
-    /// direction. The scheduler warns at register time
-    /// ([`Schedule::bad_window`]) so a stuck schedule is diagnosable.
-    /// The tick path never panics regardless.
-    pub fn allows(&self, now: chrono::DateTime<chrono::Utc>, tz: ScheduleTz) -> bool {
-        // #418 holiday / blackout dates: never fire on a listed wall
-        // date (in `tz`). Checked before the window since a skipped day
-        // overrides any within-window allowance. Fail-closed on a
-        // corrupt entry (same posture as `window`): a skip date is a
-        // *restrictive* constraint, so a garbled one must not silently
-        // re-enable fires — it blocks until fixed (`validate` rejects it
-        // at create time; `bad_skip_date` lets the scheduler warn).
-        if !self.skip_dates.is_empty() {
-            let today = tz.wall_date(now);
-            let blocked = self.skip_dates.iter().any(|s| {
-                match chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d") {
-                    Ok(d) => d == today,
-                    Err(_) => true, // corrupt entry → fail-closed (block)
-                }
-            });
-            if blocked {
-                return false;
-            }
-        }
-        match self.window.as_deref() {
-            // No window → always allowed.
-            None => true,
-            // Window set: membership, or fail-closed if unparseable
-            // (`window_contains` returns None for a corrupt window).
-            Some(_) => self.window_contains(tz.wall_time(now)).unwrap_or(false),
-        }
-    }
-
-    /// Membership of a wall-clock time-of-day in the window. `None`
-    /// when there is no window or it's unparseable (callers decide
-    /// the failure direction). `start > end` crosses midnight.
-    fn window_contains(&self, t: chrono::NaiveTime) -> Option<bool> {
-        let (start, end) = Self::parse_window(self.window.as_deref()?).ok()?;
-        Some(if start <= end {
-            start <= t && t < end
-        } else {
-            t >= start || t < end
-        })
-    }
-}
-
-/// What to do when a fire's script fails (#418 Phase 4 — the "高"
-/// retry/backoff gap). Where [`Constraints`] gates *whether* a fire
-/// happens, `OnFailure` decides what happens *after* one ran and
-/// came back bad. Only `retry` so far; future `notify` / `disable`
-/// would join the same namespace.
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq)]
-pub struct OnFailure {
-    /// Re-run the script in-process when it exits non-zero (or times
-    /// out), up to a cap, with a fixed backoff between attempts.
-    /// `None` (default) = no retry: a failed run is published as-is
-    /// and (for reconcile cadences) simply re-fires on the next poll
-    /// tick. See [`Retry`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry: Option<Retry>,
-}
-
-impl OnFailure {
-    /// `skip_serializing_if` helper — an empty policy is omitted from
-    /// the wire format entirely.
-    pub fn is_empty(&self) -> bool {
-        self.retry.is_none()
-    }
-
-    /// Lower the operator-facing `retry` (humantime backoff) onto the
-    /// engine vocabulary the agent's executor runs on (backoff in
-    /// whole seconds). Single seam shared by the backend command
-    /// builder and the agent's local scheduler so the two stamp the
-    /// same [`crate::wire::RetrySpec`] onto every Command. Returns
-    /// `None` when there is no retry policy or the backoff is
-    /// unparseable (validate() rejects the latter at create time;
-    /// this stays fail-safe = "no retry" for a hand-edited KV blob
-    /// rather than panicking on the fire path).
-    pub fn lowered_retry(&self) -> Option<crate::wire::RetrySpec> {
-        let r = self.retry.as_ref()?;
-        let backoff_secs = humantime::parse_duration(&r.backoff).ok()?.as_secs();
-        Some(crate::wire::RetrySpec {
-            max: r.max,
-            backoff_secs,
-        })
-    }
-}
-
-/// Fixed-backoff retry policy (#418 Phase 4). `max` is the number of
-/// *additional* attempts after the first run (so `max: 3` = up to 4
-/// total executions); `backoff` is the humantime delay slept between
-/// attempts. The retry happens fire-side (inside `kanade fire` /
-/// `handle_command`) on every OS for the PoC — the Windows-native
-/// "restart on failure" Task Scheduler path is deferred to the
-/// native-delegation phase (#418 decision H).
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, PartialEq, Eq)]
-pub struct Retry {
-    /// Max additional attempts after the first failure. Bounded
-    /// `1..=10` by [`Schedule::validate`] — a typo'd `max: 1000`
-    /// with a short backoff would otherwise pin a flapping script in
-    /// a tight loop for the whole window.
-    pub max: u32,
-    /// Humantime delay slept between attempts (`"10m"`, `"30s"`).
-    pub backoff: String,
-}
-
-/// Fleet-wide change-freeze (#418 Phase 5 — the "メンテナンス窓 /
-/// 変更凍結" gap's global half). Where [`Constraints::window`] is a
-/// *per-schedule* time-of-day gate, a `Freeze` is a *single, fleet-
-/// global* "stop all automated change" switch the operator flips
-/// during an incident or a year-end change-freeze. It lives in its
-/// own KV singleton ([`crate::kv::KEY_FREEZE`]); when present and
-/// active, both the backend scheduler and every agent's local
-/// scheduler skip *every* fire.
-///
-/// Shapes:
-/// * `{}` (no bounds) — frozen indefinitely until the operator
-///   clears it (incident "big red button").
-/// * `{ from, until }` — frozen only within `[from, until)`,
-///   evaluated in `tz` (planned change-freeze; auto-thaws).
-///
-/// The KV key being *absent* means "not frozen" — so clearing the
-/// freeze is a KV delete, and `is_active` only ever runs on a freeze
-/// the operator actually set.
-#[derive(Serialize, Deserialize, schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq)]
-pub struct Freeze {
-    /// Frozen from this instant (RFC3339 or bare `YYYY-MM-DD` in
-    /// `tz`). `None` ⇒ frozen from the beginning of time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<String>,
-    /// Thawed from this instant on, exclusive. `None` ⇒ frozen with
-    /// no scheduled end (manual clear required).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub until: Option<String>,
-    /// Operator-supplied note surfaced on the freeze-skip log and the
-    /// SPA banner ("year-end change freeze", "INC-1234"). Advisory.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// Timezone the bare-date bounds are evaluated in (RFC3339 bounds
-    /// carry their own offset). Defaults to host-local like a
-    /// schedule's `tz`.
-    #[serde(default)]
-    pub tz: ScheduleTz,
-}
-
-impl Freeze {
-    /// Is the fleet frozen at `now`? An empty window (`from`/`until`
-    /// both absent) is frozen unconditionally; otherwise membership of
-    /// `[from, until)` in `tz`. Half-open like [`Active::contains`],
-    /// but **fails CLOSED** on an unparseable bound — a freeze is a
-    /// safety switch, so a corrupt window (only reachable via a
-    /// hand-edited KV blob; `validate` rejects it at set time) must
-    /// mean "frozen", not "fire normally" (coderabbit #472). This is
-    /// the one deliberate divergence from `active`'s fail-OPEN
-    /// behaviour, where an unparseable bound dormant-skips a schedule.
-    pub fn is_active(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
-        // Parse a bound; an unparseable one short-circuits the whole
-        // check to `true` (frozen) via the closure's `None` sentinel
-        // handled below.
-        let bound = |s: &Option<String>| -> Result<Option<chrono::DateTime<chrono::Utc>>, ()> {
-            match s.as_deref() {
-                None => Ok(None),
-                Some(raw) => Active::parse_bound(raw, self.tz).map(Some).map_err(|_| ()),
-            }
-        };
-        let (from, until) = match (bound(&self.from), bound(&self.until)) {
-            (Ok(f), Ok(u)) => (f, u),
-            // Any corrupt bound → fail closed (frozen).
-            _ => return true,
-        };
-        if from.is_some_and(|f| now < f) {
-            return false;
-        }
-        if until.is_some_and(|u| now >= u) {
-            return false;
-        }
-        true
-    }
-
-    /// Reject unparseable bounds / `from >= until` at set time (the
-    /// API + CLI counterpart to [`Schedule::validate`]).
-    pub fn validate(&self) -> Result<(), String> {
-        let from = self
-            .from
-            .as_deref()
-            .map(|s| Active::parse_bound(s, self.tz))
-            .transpose()
-            .map_err(|e| e.replace("active:", "freeze:"))?;
-        let until = self
-            .until
-            .as_deref()
-            .map(|s| Active::parse_bound(s, self.tz))
-            .transpose()
-            .map_err(|e| e.replace("active:", "freeze:"))?;
-        if let (Some(f), Some(u)) = (from, until) {
-            if f >= u {
-                return Err(format!(
-                    "freeze.from ({}) must be strictly before freeze.until ({})",
-                    self.from.as_deref().unwrap_or_default(),
-                    self.until.as_deref().unwrap_or_default(),
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The system-generated poll cadence every reconcile-shaped `when`
-/// lowers to. Operators never write this: the real inter-run
-/// spacing is the `every` cooldown; this only bounds "how soon do
-/// we notice somebody is due" (#418 decision B took the poll
-/// period away from the operator).
-pub const POLL_CRON: &str = "0 * * * * *";
-
-/// What a [`When`] lowers to — the exact (cron, mode, cooldown)
-/// trio the pre-#418 engine ran on. Keeping the engine vocabulary
-/// unchanged is what lets Phase 1 swap the operator surface without
-/// touching the tick / dedup machinery.
-pub struct Lowered {
-    /// Cron handed to `tokio-cron-scheduler` — [`POLL_CRON`] for
-    /// reconcile shapes, a 6/7-field cron for calendar shapes.
-    pub cron: String,
-    /// Dedup semantics for `decide_fire`.
-    pub mode: ExecMode,
-    /// Humantime re-arm interval (`None` = succeed once, skip
-    /// forever).
-    pub cooldown: Option<String>,
-    /// Timezone to evaluate `cron` in (#418 Phase 2). The scheduler
-    /// passes this to `Job::new_async_tz`. Reconcile shapes carry
-    /// the schedule's tz too even though POLL_CRON is tz-agnostic,
-    /// so the same value drives the `active`-window check.
-    pub tz: ScheduleTz,
-}
-
-impl Schedule {
-    /// The error message if this schedule's `constraints.window` is
-    /// set but unparseable, else `None`. The scheduler logs this at
-    /// register time so a fail-closed (never-firing) schedule from a
-    /// hand-edited KV blob is diagnosable (gemini #452 review).
-    pub fn bad_window(&self) -> Option<String> {
-        let w = self.constraints.window.as_deref()?;
-        Constraints::parse_window(w).err()
-    }
-
-    /// True when this is a `calendar` schedule whose fire time can
-    /// never fall inside its `constraints.window` — the cron fires,
-    /// the window check rejects it, and (firing only at that
-    /// time-of-day) it effectively never runs. An easy misconfig to
-    /// set up by accident; the scheduler warns at register time
-    /// (claude #452 review). Reconcile shapes poll every minute, so
-    /// they always catch the window opening and aren't affected.
-    pub fn calendar_outside_window(&self) -> bool {
-        let When::Calendar(c) = &self.when else {
-            return false;
-        };
-        let Some(t) = c.fire_time() else {
-            return false;
-        };
-        matches!(self.constraints.window_contains(t), Some(false))
-    }
-
-    /// Up to `count` future instants this schedule will fire, as
-    /// absolute UTC, strictly after `now` — the dry-run / preview
-    /// surface (#418 "ドライラン / プレビュー"). Only **calendar**
-    /// schedules have discrete fire times; reconcile shapes
-    /// (`per_pc`/`per_target`) poll every minute gated by cooldown, so
-    /// they return an empty vec and the caller describes the cadence
-    /// instead. Occurrences outside the `active.{from,until}` window or
-    /// the `constraints.window` are **skipped**, so the list reflects
-    /// when the schedule will ACTUALLY run, not the raw cron ticks.
-    /// Evaluated in the schedule's `tz`, exactly like the scheduler's
-    /// `Job::new_async_tz`, and with the same croner config the
-    /// scheduler / [`Schedule::validate`] use, so a preview can never
-    /// disagree with a real fire. A schedule that can never fire (a
-    /// calendar time wholly outside its window, a past one-shot,
-    /// `enabled: false` is *not* considered here — callers gate on
-    /// `enabled` separately) yields an empty vec.
-    pub fn preview_fires(
-        &self,
-        now: chrono::DateTime<chrono::Utc>,
-        count: usize,
-    ) -> Vec<chrono::DateTime<chrono::Utc>> {
-        use croner::parser::{CronParser, Seconds};
-        if !matches!(self.when, When::Calendar(_)) {
-            return Vec::new();
-        }
-        // Same lowering + croner config as `next_calendar_fire` and the
-        // live scheduler, so a preview can never disagree with a real
-        // fire. `preview_fires` adds the N-occurrence walk and the
-        // active / window filtering on top of that single seam.
-        let lowered = self.lowered();
-        let Ok(cron) = CronParser::builder()
-            .seconds(Seconds::Required)
-            .dom_and_dow(true)
-            .build()
-            .parse(&lowered.cron)
-        else {
-            return Vec::new();
-        };
-        let accept = |utc: chrono::DateTime<chrono::Utc>| {
-            self.active.contains(utc, self.tz) && self.constraints.allows(utc, self.tz)
-        };
-        match self.tz {
-            ScheduleTz::Utc => Self::next_occurrences(&cron, now, count, accept),
-            ScheduleTz::Local => {
-                Self::next_occurrences(&cron, now.with_timezone(&chrono::Local), count, accept)
-            }
-        }
-    }
-
-    /// Walk croner forward from `after` collecting up to `count`
-    /// accepted occurrences (converted to UTC). Generic over the tz the
-    /// cron is evaluated in so `preview_fires` can run it in either
-    /// `Utc` or `Local` without duplicating the loop.
-    fn next_occurrences<Tz>(
-        cron: &croner::Cron,
-        after: chrono::DateTime<Tz>,
-        count: usize,
-        accept: impl Fn(chrono::DateTime<chrono::Utc>) -> bool,
-    ) -> Vec<chrono::DateTime<chrono::Utc>>
-    where
-        Tz: chrono::TimeZone,
-    {
-        // Bound the scan so an `active`/window dead-end (every future
-        // tick rejected) can't spin forever: ~4096 raw ticks covers
-        // >10y of a daily calendar while staying instant for croner.
-        const SCAN_CAP: usize = 4096;
-        let mut out = Vec::with_capacity(count.min(SCAN_CAP));
-        let mut cursor = after;
-        let mut scanned = 0usize;
-        while out.len() < count && scanned < SCAN_CAP {
-            scanned += 1;
-            let Ok(next) = cron.find_next_occurrence(&cursor, false) else {
-                break;
-            };
-            let utc = next.with_timezone(&chrono::Utc);
-            if accept(utc) {
-                out.push(utc);
-            }
-            // `find_next_occurrence(.., inclusive = false)` already
-            // advances strictly past `cursor`, so handing it `next`
-            // verbatim gets the following occurrence — no manual +1s
-            // nudge (and `DateTime<Tz>` is `Copy`, so no clone).
-            cursor = next;
-        }
-        out
-    }
-
-    /// Lower the operator-facing `when` onto the engine vocabulary.
-    /// Single seam shared by the backend scheduler and the agent's
-    /// local scheduler so the two can never drift.
-    pub fn lowered(&self) -> Lowered {
-        let tz = self.tz;
-        match &self.when {
-            When::PerPc(p) => Lowered {
-                cron: POLL_CRON.into(),
-                // `once_per_version` fires only versions without a recorded
-                // success in the backend's durable per-version ledger.
-                // Plain `once` / `every` stay version-blind.
-                mode: match p {
-                    PerPolicy::OncePerVersion(_) => ExecMode::OncePerPcVersion,
-                    PerPolicy::Once(_) | PerPolicy::Every(_) => ExecMode::OncePerPc,
-                },
-                cooldown: p.cooldown(),
-                tz,
-            },
-            When::PerTarget(p) => Lowered {
-                cron: POLL_CRON.into(),
-                mode: ExecMode::OncePerTarget,
-                cooldown: p.cooldown(),
-                tz,
-            },
-            // `to_cron` only fails on a malformed `at` (rejected by
-            // validate() at create time). For a hand-edited KV blob
-            // that slipped past, emit a deliberately-invalid cron so
-            // register()'s Job::new_async_tz fails → warn+skip,
-            // rather than firing at the wrong time.
-            When::Calendar(c) => Lowered {
-                cron: c
-                    .to_cron()
-                    .unwrap_or_else(|_| "# invalid calendar at".into()),
-                mode: ExecMode::EveryTick,
-                cooldown: None,
-                tz,
-            },
-            // Event triggers have no cron — the agent fires them from an
-            // OS event source. The `# event-trigger` cron is never
-            // registered (the scheduler branches on `is_event()` first),
-            // but keep it deliberately-invalid as a belt-and-suspenders
-            // so a stray registration would fail rather than misfire.
-            When::On(_) => Lowered {
-                cron: "# event-trigger (no cron)".into(),
-                mode: ExecMode::Event,
-                cooldown: None,
-                tz,
-            },
-        }
-    }
-
-    /// True when this schedule fires from an OS event (`when: { on }`)
-    /// rather than a clock — the agent skips `tokio-cron` registration
-    /// for these and drives them from boot / session-change instead.
-    pub fn is_event(&self) -> bool {
-        matches!(self.when, When::On(_))
-    }
-
-    /// The OS event triggers this schedule listens for, or `&[]` when it
-    /// is not an event schedule.
-    pub fn event_triggers(&self) -> &[OnTrigger] {
-        match &self.when {
-            When::On(t) => t,
-            _ => &[],
-        }
-    }
-
-    /// The next absolute (UTC) time this schedule fires, or `None` when
-    /// it has no discrete upcoming fire to preview.
-    ///
-    /// Used by the KLP `maintenance.list` preview ("what's about to
-    /// happen on my PC", SPEC §2.1). Returns `None` for:
-    ///
-    /// - reconcile shapes (`per_pc` / `per_target`) — they lower to the
-    ///   every-minute [`POLL_CRON`] and re-converge state continuously,
-    ///   so "next fire" is always ~60s away and means nothing to a user
-    ///   previewing upcoming maintenance;
-    /// - a calendar schedule whose lowered cron won't parse (a
-    ///   hand-edited KV blob that slipped past [`Schedule::validate`]);
-    /// - a cron with no future occurrence.
-    ///
-    /// The wall-clock fire is evaluated in the schedule's own `tz`
-    /// (matching the live tick's `Job::new_async_tz`) then normalised
-    /// to UTC for the wire. `inclusive = false`: strictly the *next*
-    /// fire after `now`, never one matching the current instant.
-    pub fn next_calendar_fire(
-        &self,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Option<chrono::DateTime<chrono::Utc>> {
-        if !matches!(self.when, When::Calendar(_)) {
-            return None;
-        }
-        let lowered = self.lowered();
-        // Same parser configuration tokio-cron-scheduler 0.15 uses
-        // internally, so this can never compute a fire the live
-        // scheduler wouldn't (seconds required, DOM-and-DOW honored).
-        let cron = croner::parser::CronParser::builder()
-            .seconds(croner::parser::Seconds::Required)
-            .dom_and_dow(true)
-            .build()
-            .parse(&lowered.cron)
-            .ok()?;
-        match lowered.tz {
-            ScheduleTz::Utc => cron.find_next_occurrence(&now, false).ok(),
-            ScheduleTz::Local => {
-                let now_local = now.with_timezone(&chrono::Local);
-                cron.find_next_occurrence(&now_local, false)
-                    .ok()
-                    .map(|t| t.with_timezone(&chrono::Utc))
-            }
-        }
-    }
-
-    /// Cross-field semantic checks that don't fit pure serde derive
-    /// — the [`Manifest::validate`] counterpart (#418 decision F;
-    /// pre-Phase-1 a broken schedule was accepted at create time
-    /// and silently warn-skipped at tick time). Run at every create
-    /// site: `kanade schedule create` (client-side) and
-    /// `POST /api/schedules`. The job_id-exists check lives in the
-    /// API handler instead — it needs the JOBS KV.
-    pub fn validate(&self) -> Result<(), String> {
-        for pc in &self.plan.target.pcs {
-            crate::subject::validate_pc_id(pc)?;
-        }
-        if matches!(self.runs_on, RunsOn::Agent) && matches!(self.when, When::PerTarget(_)) {
-            return Err(
-                "when.per_target needs fleet-wide completion data and is backend-only; \
-                 it cannot be combined with runs_on: agent (each agent self-schedules, \
-                 so per-target dedup would be deduping across a target of 1)"
-                    .into(),
-            );
-        }
-        // `once_per_version` is a per_pc-only shape: it re-arms an
-        // individual pc when the manifest version it succeeded at is no
-        // longer current. "One delegate per version" for a whole target
-        // has no clear meaning, so reject it rather than silently
-        // lowering to plain per_target (version-blind).
-        if matches!(self.when, When::PerTarget(PerPolicy::OncePerVersion(_))) {
-            return Err(
-                "when.per_target: once_per_version is not supported — once_per_version \
-                 re-arms per pc per manifest version, which only makes sense for per_pc. \
-                 Use `per_pc: once_per_version`."
-                    .into(),
-            );
-        }
-        // `once_per_version` keys its dedup on the backend's
-        // durable per-version completion ledger. A runs_on: agent schedule
-        // self-schedules from the agent's local completion map, which has
-        // no per-version record, so it is backend-only (symmetric with
-        // per_target). Reject it rather than silently degrade to
-        // version-blind kitting-once on the agent.
-        if matches!(self.runs_on, RunsOn::Agent)
-            && matches!(self.when, When::PerPc(PerPolicy::OncePerVersion(_)))
-        {
-            return Err(
-                "when.per_pc: once_per_version keys its dedup on the backend's per-version \
-                 completion history and is backend-only; it cannot be combined with \
-                 runs_on: agent (the agent self-schedules with no per-version record). \
-                 Use runs_on: backend."
-                    .into(),
-            );
-        }
-        // #418 event triggers: the agent owns the OS event source
-        // (boot / session-change), so `when: { on }` is agent-only and
-        // needs at least one trigger.
-        if let When::On(triggers) = &self.when {
-            if !matches!(self.runs_on, RunsOn::Agent) {
-                return Err(
-                    "when.on (OS event trigger) is fired by the agent's own event \
-                     source, so it requires runs_on: agent"
-                        .into(),
-                );
-            }
-            if triggers.is_empty() {
-                return Err(
-                    "when.on must list at least one trigger (e.g. [startup, logon])".into(),
-                );
-            }
-        }
-        if let Some(cd) = self.lowered().cooldown.as_deref() {
-            humantime::parse_duration(cd)
-                .map_err(|e| format!("when.every: invalid duration '{cd}': {e}"))?;
-        }
-        if let When::Calendar(c) = &self.when {
-            // Lower the calendar form to its cron (catches a bad `at`
-            // and the date+days conflict), then validate that cron
-            // with the same parser configuration tokio-cron-scheduler
-            // 0.15 uses internally (croner, seconds required,
-            // DOM-and-DOW both honored, year optional) — create-time
-            // validation can never accept what register() rejects.
-            let cron = c.to_cron()?;
-            croner::parser::CronParser::builder()
-                .seconds(croner::parser::Seconds::Required)
-                .dom_and_dow(true)
-                .build()
-                .parse(&cron)
-                .map_err(|e| format!("when.at lowered to invalid cron '{cron}': {e}"))?;
-        }
-        // The other humantime strings on the schedule (claude #419
-        // review): runtime degrades gracefully on both (bad jitter →
-        // silent no-op, bad starting_deadline → warn + skipped tick),
-        // but "rejected at create time" should cover every field the
-        // operator can typo, not just `when`.
-        if let Some(j) = &self.plan.jitter {
-            humantime::parse_duration(j)
-                .map_err(|e| format!("jitter: invalid duration '{j}': {e}"))?;
-        }
-        if let Some(sd) = &self.starting_deadline {
-            humantime::parse_duration(sd)
-                .map_err(|e| format!("starting_deadline: invalid duration '{sd}': {e}"))?;
-        }
-        // #917: the plan side got almost no create-time checks, so
-        // several never-fires / fails-every-tick shapes were accepted
-        // and only surfaced at dispatch time — or never:
-        //
-        // (1) a target that dispatches nothing. A runs_on: agent
-        // schedule matches each agent against `target` (rollout waves
-        // are backend-published and never reach that path), so an
-        // unspecified target silently never fires; a runs_on: backend
-        // one warn-fails every tick at the exec boundary, which
-        // rejects the same shape with the same message.
-        let has_waves = self
-            .plan
-            .rollout
-            .as_ref()
-            .is_some_and(|r| !r.waves.is_empty());
-        if matches!(self.runs_on, RunsOn::Agent) {
-            if !self.plan.target.is_specified() {
-                return Err(
-                    "target must specify at least one of `all` / `groups` / `pcs` — a \
-                     runs_on: agent schedule matches each agent against `target`, so an \
-                     unspecified target never fires anywhere"
-                        .into(),
-                );
-            }
-            if self.plan.rollout.is_some() {
-                return Err(
-                    "rollout waves are published by the backend and are ignored by \
-                     runs_on: agent schedules (each agent self-schedules from `target`); \
-                     drop `rollout:` or use runs_on: backend"
-                        .into(),
-                );
-            }
-        } else if !has_waves && !self.plan.target.is_specified() {
-            return Err(
-                "target must specify at least one of `all` / `groups` / `pcs` \
-                 (or set `rollout.waves`) — the exec boundary rejects an \
-                 unspecified target, so the schedule would fail every tick"
-                    .into(),
-            );
-        }
-        // (2) rollout waves were never validated: a blank group or an
-        // unparseable delay failed at EVERY fire (the CLI doesn't even
-        // expose waves, so the failure was always deferred to dispatch)
-        // and an empty list dispatched nothing. (3) A wave delayed to
-        // or past starting_deadline is dead on arrival: the deadline is
-        // stamped once at tick time and the Command is serialised
-        // before the wave sleep, so agents receive it already expired
-        // (a synthetic exit-125 skip on every fire).
-        if let Some(rollout) = &self.plan.rollout {
-            if rollout.waves.is_empty() {
-                return Err(
-                    "rollout.waves must list at least one wave; omit `rollout:` for a \
-                     one-shot fan-out of `target`"
-                        .into(),
-                );
-            }
-            let deadline = self
-                .starting_deadline
-                .as_deref()
-                .and_then(|sd| humantime::parse_duration(sd).ok());
-            for (i, wave) in rollout.waves.iter().enumerate() {
-                if wave.group.trim().is_empty() {
-                    return Err(format!("rollout.waves[{i}].group must not be blank"));
-                }
-                let delay = humantime::parse_duration(&wave.delay).map_err(|e| {
-                    format!(
-                        "rollout.waves[{i}].delay: invalid duration '{}': {e}",
-                        wave.delay
-                    )
-                })?;
-                if let Some(deadline) = deadline
-                    && delay >= deadline
-                {
-                    return Err(format!(
-                        "rollout.waves[{i}].delay ('{}') must be shorter than \
-                         starting_deadline ('{}'): the deadline is stamped at tick time, \
-                         so this wave's Commands would already be expired when published \
-                         (skipped by every agent, every fire)",
-                        wave.delay,
-                        self.starting_deadline.as_deref().unwrap_or_default(),
-                    ));
-                }
-            }
-        }
-        // (4) deadline_at is machine-stamped: the scheduler overwrites
-        // it from `tick + starting_deadline` on every fire, so an
-        // operator-set value is silently discarded — reject it and
-        // point at the knob that does what they meant. (Ad-hoc POST
-        // /api/exec bodies are a different write path and may still
-        // carry it.)
-        if self.plan.deadline_at.is_some() {
-            return Err(
-                "deadline_at is computed by the scheduler (tick time + starting_deadline) \
-                 and overwritten on every fire — set `starting_deadline` instead"
-                    .into(),
-            );
-        }
-        let from = self
-            .active
-            .from
-            .as_deref()
-            .map(|s| Active::parse_bound(s, self.tz))
-            .transpose()?;
-        let until = self
-            .active
-            .until
-            .as_deref()
-            .map(|s| Active::parse_bound(s, self.tz))
-            .transpose()?;
-        if let (Some(f), Some(u)) = (from, until) {
-            if f >= u {
-                return Err(format!(
-                    "active.from ({}) must be strictly before active.until ({})",
-                    self.active.from.as_deref().unwrap_or_default(),
-                    self.active.until.as_deref().unwrap_or_default(),
-                ));
-            }
-        }
-        // #418 Phase 3: a bad maintenance window is rejected at create
-        // time (parse_window also catches equal bounds).
-        if let Some(w) = self.constraints.window.as_deref() {
-            Constraints::parse_window(w)?;
-        }
-        // #418 holiday exclusion: reject a malformed skip date at create
-        // time so the fail-closed `allows` path only ever bites a
-        // hand-edited KV blob, not a fresh `kanade schedule create`.
-        if let Some(err) = self.constraints.bad_skip_date() {
-            return Err(err);
-        }
-        // #418: constraints.max_concurrent is a central running-instance
-        // cap, so it needs the backend's counter — reject it on
-        // runs_on: agent (decision E), and reject a meaningless 0.
-        if let Some(mc) = self.constraints.max_concurrent {
-            // Check the structural incompatibility (agent has no central
-            // counter) before the value range, so a `max_concurrent: 0`
-            // + `runs_on: agent` combo reports the more fundamental
-            // problem first (claude #542).
-            if matches!(self.runs_on, RunsOn::Agent) {
-                return Err(
-                    "constraints.max_concurrent needs a central counter and is backend-only; \
-                     it cannot be combined with runs_on: agent (each agent self-schedules, \
-                     so there is no fleet-wide count to cap against)"
-                        .into(),
-                );
-            }
-            if mc == 0 {
-                return Err(
-                    "constraints.max_concurrent must be >= 1 (0 would never fire; \
-                     omit it for no cap)"
-                        .into(),
-                );
-            }
-        }
-        // #418: constraints.require (host-state env gates: ac_power /
-        // idle / cpu_below / network) is sensed in-process by the agent,
-        // so it needs runs_on: agent — the backend can't read a target
-        // host's power / idle / cpu / connectivity state. Symmetric with
-        // `when: { on }` (also agent-only); inverse of max_concurrent
-        // (backend-only).
-        if let Some(req) = &self.constraints.require {
-            if !req.is_empty() && matches!(self.runs_on, RunsOn::Backend) {
-                return Err(
-                    "constraints.require (host-state env gates: ac_power / idle / cpu_below / \
-                     network) is sensed in-process by the agent and needs runs_on: agent; the \
-                     backend cannot read a target host's power / idle / cpu / connectivity state"
-                        .into(),
-                );
-            }
-            // Reject a malformed idle duration at create time so the
-            // fail-closed runtime path only ever bites a hand-edited
-            // KV blob (mirror skip_dates / on_failure.retry).
-            if let Some(err) = req.bad_idle() {
-                return Err(err);
-            }
-            // cpu_below is a percent — reject out-of-range so a typo
-            // can't make a schedule that never (>=100 is always-busy?
-            // no — <0 never matches) or trivially fires.
-            if let Some(c) = req.cpu_below
-                && !(c > 0.0 && c <= 100.0)
-            {
-                return Err(format!(
-                    "constraints.require.cpu_below must be in (0, 100] percent (got {c}); \
-                     omit it for no CPU requirement"
-                ));
-            }
-        }
-        // #418 Phase 4: a bad on_failure.retry is rejected at create
-        // time — backoff must be valid humantime, and max is bounded
-        // so a typo can't pin a flapping script in a tight loop.
-        if let Some(r) = &self.on_failure.retry {
-            let backoff = humantime::parse_duration(&r.backoff).map_err(|e| {
-                format!(
-                    "on_failure.retry.backoff: invalid duration '{}': {e}",
-                    r.backoff
-                )
-            })?;
-            // The wire form lowers backoff to whole seconds, so a
-            // sub-second value would silently become a 0s no-wait
-            // (coderabbit #466). Reject it rather than honour a backoff
-            // the operator can't actually get.
-            if backoff.as_secs() < 1 {
-                return Err(format!(
-                    "on_failure.retry.backoff must be >= 1s (got '{}'); sub-second backoffs \
-                     round to 0 on the wire",
-                    r.backoff
-                ));
-            }
-            if !(1..=10).contains(&r.max) {
-                return Err(format!(
-                    "on_failure.retry.max must be 1..=10 (got {}); it counts additional \
-                     attempts after the first run",
-                    r.max
-                ));
-            }
-        }
-        // A blank / whitespace-only tag renders an empty filter chip on
-        // the Schedules page — reject it at create time, mirroring the
-        // Manifest::validate tag guard.
-        for tag in &self.tags {
-            if tag.trim().is_empty() {
-                return Err("tags must not contain empty entries".to_string());
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Shared `serde(default)` for `bool` fields that default to `true`
-/// (e.g. `CheckHint::fleet` / `CheckHint::health`). Generic name so it
-/// doesn't read as "fleet" when reused for `health`.
-fn default_true() -> bool {
-    true
 }

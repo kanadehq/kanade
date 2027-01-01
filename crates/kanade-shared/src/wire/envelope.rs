@@ -68,6 +68,14 @@ pub const MAX_ENVELOPE_VALIDITY: Duration = Duration::from_secs(7 * 24 * 60 * 60
 /// disagreement. The same tolerance a break-glass key's window already needs.
 pub const FUTURE_SKEW_ALLOWANCE: Duration = Duration::from_secs(60 * 60);
 
+/// Largest typed envelope body, enforced by the signer and again by the Agent
+/// before any other work. A typed command carries its whole plan, job and
+/// approval evidence; 256 KiB leaves room for the signature headers and the
+/// broker framing inside the default 1 MiB `max_payload` (and for a plan at
+/// `MAX_PLAN_TARGETS`). Larger evidence is refused, never truncated, split or
+/// compressed.
+pub const MAX_TYPED_ENVELOPE_BYTES: usize = 256 * 1024;
+
 /// The command protocols this build can verify, as reported in the heartbeat.
 pub fn supported_command_protocols() -> Vec<String> {
     vec![PROTOCOL_LEGACY.to_owned(), PROTOCOL_V2.to_owned()]
@@ -144,6 +152,8 @@ pub enum EnvelopeError {
         age_ms: i128,
         max_age_ms: i128,
     },
+    /// A typed envelope over [`MAX_TYPED_ENVELOPE_BYTES`].
+    TooLarge { bytes: usize },
 }
 
 impl EnvelopeError {
@@ -199,6 +209,10 @@ impl std::fmt::Display for EnvelopeError {
                 f,
                 "signature by {kid} is {age_ms}ms old, past its {max_age_ms}ms bound"
             ),
+            EnvelopeError::TooLarge { bytes } => write!(
+                f,
+                "typed envelope of {bytes} bytes exceeds the {MAX_TYPED_ENVELOPE_BYTES}-byte limit"
+            ),
         }
     }
 }
@@ -251,7 +265,11 @@ pub fn sign_typed_envelope(
     command
         .validate()
         .map_err(|e| EnvelopeError::Malformed(e.to_string()))?;
-    sign_envelope_of(signer, target_pc_id, expires_at, command, now)
+    let (body, headers) = sign_envelope_of(signer, target_pc_id, expires_at, command, now)?;
+    if body.len() > MAX_TYPED_ENVELOPE_BYTES {
+        return Err(EnvelopeError::TooLarge { bytes: body.len() });
+    }
+    Ok((body, headers))
 }
 
 fn sign_envelope_of<C: Serialize>(
@@ -347,6 +365,10 @@ pub fn verify_typed_envelope(
     my_pc_id: &str,
     now: DateTime<Utc>,
 ) -> Result<VerifiedTypedEnvelope, EnvelopeError> {
+    // Before the signature: bounds the work an unauthenticated sender can cause.
+    if body.len() > MAX_TYPED_ENVELOPE_BYTES {
+        return Err(EnvelopeError::TooLarge { bytes: body.len() });
+    }
     let (command, start_deadline, kid) = verify_envelope_with(
         ring,
         body,
@@ -930,6 +952,53 @@ mod tests {
         let mut c: TypedCommand = typed_command();
         c.timeout_secs = 0;
         assert!(sign_typed_envelope(&s, "PC-A", t(3600), c, t(0)).is_err());
+    }
+
+    #[test]
+    fn typed_envelopes_over_the_size_limit_are_refused_on_both_sides() {
+        let s = signer();
+        let r = ring(&s, KeyPolicy::backend("b"));
+        let (c, _) = crate::deploy_evidence::tests_support::signed_parts();
+        let (body, h) = sign_typed_envelope(&s, "PC-A", t(3600), c, t(0)).unwrap();
+        assert!(body.len() < MAX_TYPED_ENVELOPE_BYTES);
+        verify_typed_envelope(&r, &body, &h, "PC-A", t(10)).unwrap();
+        // Consistent evidence that is simply too large: refused by the signer,
+        // never truncated. The job description is carried in the evidence.
+        let (big, _) = crate::deploy_evidence::tests_support::signed_parts_described(Some(
+            "x".repeat(MAX_TYPED_ENVELOPE_BYTES),
+        ));
+        assert!(matches!(
+            sign_typed_envelope(&s, "PC-A", t(3600), big, t(0)),
+            Err(EnvelopeError::TooLarge { .. })
+        ));
+        // A genuine signature over an oversized body is refused before it is
+        // parsed or verified.
+        let mut v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        v["command"]["padding"] = "x".repeat(MAX_TYPED_ENVELOPE_BYTES).into();
+        let (big, bh) = resign(&s, &v.to_string(), 0);
+        assert!(matches!(
+            verify_typed_envelope(&r, &big, &bh, "PC-A", t(10)),
+            Err(EnvelopeError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            verify_typed_envelope(&r, &big, &SigHeaders::default(), "PC-A", t(10)),
+            Err(EnvelopeError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn typed_evidence_cannot_be_swapped_under_a_genuine_signature() {
+        let s = signer();
+        let r = ring(&s, KeyPolicy::backend("b"));
+        let (c, _) = crate::deploy_evidence::tests_support::signed_parts();
+        let (body, _) = sign_typed_envelope(&s, "PC-A", t(3600), c, t(0)).unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        v["command"]["deploy_evidence"]["plan"]["expires_at"] = 1_900_000_000i64.into();
+        let (b, h) = resign(&s, &v.to_string(), 0);
+        assert!(matches!(
+            verify_typed_envelope(&r, &b, &h, "PC-A", t(10)),
+            Err(EnvelopeError::Malformed(_))
+        ));
     }
 
     #[test]

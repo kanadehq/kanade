@@ -525,17 +525,17 @@ pub(in crate::api) mod tests {
     use axum::http::Request;
     use kanade_shared::agent_metadata::fixtures::{elf_x86_64, macho_arm64, meta, pe_x86_64};
     use kanade_shared::kv::OBJECT_APP_PACKAGES;
-    use std::process::Stdio;
-    use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tower::ServiceExt;
+
+    use crate::api::test_broker::TestBroker;
 
     pub(in crate::api) struct App {
         pub(in crate::api) router: Router,
         pub(in crate::api) pool: sqlx::SqlitePool,
         pub(in crate::api) js: async_nats::jetstream::Context,
-        _server: tokio::process::Child,
-        _storage: tempfile::TempDir,
+        pub(in crate::api) nats: async_nats::Client,
+        _broker: TestBroker,
     }
 
     pub(in crate::api) fn mint(sub: &str) -> String {
@@ -556,31 +556,15 @@ pub(in crate::api) mod tests {
     }
 
     pub(in crate::api) async fn app() -> App {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .map(|addr| addr.port())
-            .expect("pick port");
-        let storage = tempfile::TempDir::new().expect("storage tempdir");
-        let server = tokio::process::Command::new("nats-server")
-            .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string(), "-sd"])
-            .arg(storage.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn nats-server (is it in PATH?)");
-        let url = format!("nats://127.0.0.1:{port}");
-        let mut client = None;
-        for _ in 0..50 {
-            match async_nats::connect(&url).await {
-                Ok(c) => {
-                    client = Some(c);
-                    break;
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
-        }
-        let nats = client.expect("nats-server did not come up in 5s");
+        app_with_publisher_trust(None).await
+    }
+
+    pub(in crate::api) async fn app_with_publisher_trust(
+        app_artifact_publisher_trust: Option<
+            std::sync::Arc<kanade_shared::publisher_trust::PublisherTrustStore>,
+        >,
+    ) -> App {
+        let (nats, broker) = TestBroker::start().await;
         let js = async_nats::jetstream::new(nats.clone());
         for bucket in [OBJECT_AGENT_RELEASES, OBJECT_APP_PACKAGES] {
             js.create_object_store(async_nats::jetstream::object_store::Config {
@@ -608,7 +592,7 @@ pub(in crate::api) mod tests {
                 nats.clone(),
                 None,
             )),
-            nats,
+            nats: nats.clone(),
             jetstream: js.clone(),
             explode_spec_cache: Default::default(),
             sql_view_cache: crate::api::view_sql::new_cache(),
@@ -617,6 +601,7 @@ pub(in crate::api) mod tests {
             public_url: None,
             nats_url: String::new(),
             login_throttle: Default::default(),
+            app_artifact_publisher_trust,
         };
         let router = crate::api::router(state).layer(axum::middleware::from_fn_with_state(
             pool.clone(),
@@ -626,8 +611,8 @@ pub(in crate::api) mod tests {
             router,
             pool,
             js,
-            _server: server,
-            _storage: storage,
+            nats,
+            _broker: broker,
         }
     }
 

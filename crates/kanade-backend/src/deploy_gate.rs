@@ -1,12 +1,9 @@
 //! Backend wiring of the shared deployment gate (`kanade_shared::deploy_plan`).
 //!
-//! The decision logic is pure and lives in the shared crate; this module only
-//! gathers what it needs from the database — the stored plan, the per-target
-//! capability evidence, the backend's signing identity — and maps a refusal to
-//! an HTTP status. Every backend boundary that could deliver a typed job (the
-//! direct exec endpoint and the scheduler, which both pass through
-//! `exec_manifest`) calls [`refuse_typed`], and so does nothing else: there is
-//! one policy.
+//! This module supplies the shared gate with the stored plan, current target
+//! evidence, backend signing identity and committed artifact admission result,
+//! and maps a refusal to an HTTP status. Direct exec requests and scheduler
+//! fires both reach [`refuse_typed`] through `exec_manifest`.
 //!
 //! The gate ends in a handler-unavailable barrier, so [`refuse_typed`] returns
 //! an error for every input in production. It deliberately has no success
@@ -21,10 +18,10 @@ use kanade_shared::manifest::{FanoutPlan, Manifest};
 use kanade_shared::wire::DeployCapabilities;
 use sqlx::{Row, SqlitePool};
 
-use crate::api::deploy_plans::{self, LoadError};
+use crate::api::deploy_plans::{self, ArtifactCatalog, LoadError};
 
 /// HTTP status for a refusal. Authorization failures are 403, state conflicts
-/// 409, everything else a 422 (the request is understood but not deliverable).
+/// 409, artifact store outages 503, everything else 422.
 pub fn status_of(r: &DeployRefusal) -> StatusCode {
     match r {
         DeployRefusal::NotAuthorized | DeployRefusal::NoDelegatedAuthorization(_) => {
@@ -33,6 +30,7 @@ pub fn status_of(r: &DeployRefusal) -> StatusCode {
         DeployRefusal::Revoked | DeployRefusal::Replay(_) | DeployRefusal::AmbiguousState(_) => {
             StatusCode::CONFLICT
         }
+        DeployRefusal::ArtifactStoreUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::UNPROCESSABLE_ENTITY,
     }
 }
@@ -103,52 +101,95 @@ pub async fn load_target_facts(
     Ok(out)
 }
 
-/// Run the shared gate for a typed job at a backend dispatch boundary and
-/// return the refusal. `signer` is `kid:fingerprint` of the backend's current
-/// command-signing key.
-pub async fn refuse_typed(
+async fn current_facts(
     pool: &SqlitePool,
-    signer: Option<&str>,
     manifest: &Manifest,
-    plan: &FanoutPlan,
-    actor: &DispatchActor,
-    now: i64,
-) -> DeployRefusal {
+    scope: &RequestedScope,
+) -> Result<(Option<PlanRecord>, Vec<TargetFacts>), DeployRefusal> {
     let record: Option<PlanRecord> = match manifest.deploy_authorization.as_ref() {
         Some(r) => match deploy_plans::load_record(pool, &r.plan_id).await {
             Ok(rec) => Some(rec),
             Err(LoadError::Missing) => None,
-            Err(LoadError::Corrupt(m)) => return DeployRefusal::PlanIntegrity(m),
+            Err(LoadError::Corrupt(m)) => return Err(DeployRefusal::PlanIntegrity(m)),
             Err(LoadError::Storage) => {
-                return DeployRefusal::PlanIntegrity("plan storage unavailable".into());
+                return Err(DeployRefusal::PlanIntegrity(
+                    "plan storage unavailable".into(),
+                ));
             }
         },
         None => None,
     };
+    let facts = load_target_facts(pool, &scope.pcs)
+        .await
+        .map_err(|_| DeployRefusal::PlanIntegrity("agent evidence storage unavailable".into()))?;
+    Ok((record, facts))
+}
+
+/// Check the committed publication only for an otherwise eligible job. The
+/// check observes historical publication evidence, not current publisher trust.
+pub async fn refuse_typed(
+    pool: &SqlitePool,
+    catalog: &ArtifactCatalog,
+    signer: Option<&str>,
+    manifest: &Manifest,
+    plan: &FanoutPlan,
+    actor: &DispatchActor,
+    clock: impl Fn() -> i64,
+) -> DeployRefusal {
     let scope = scope_of(plan);
-    let facts = match load_target_facts(pool, &scope.pcs).await {
-        Ok(f) => f,
-        Err(_) => {
-            return DeployRefusal::PlanIntegrity("agent evidence storage unavailable".into());
-        }
+    let (record, facts) = match current_facts(pool, manifest, &scope).await {
+        Ok(current) => current,
+        Err(r) => return r,
     };
-    let input = GateInput {
+    let pre = GateInput {
         manifest,
         plan: record.as_ref(),
         actor,
         scope: &scope,
         targets: &facts,
         signer,
-        now,
+        now: clock(),
     };
-    match kanade_shared::deploy_plan::dispatch(&input) {
+    if let Err(r) = kanade_shared::deploy_plan::evaluate(&pre) {
+        return r;
+    }
+    let content = &record.as_ref().expect("evaluated plan exists").content;
+    let remaining = content.expires_at.saturating_sub(clock());
+    if remaining <= 0 {
+        return DeployRefusal::Expired;
+    }
+    let admission = deploy_plans::admit_within_validity(
+        catalog,
+        &content.artifact,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        remaining,
+    )
+    .await
+    .map_err(|(status, message)| match status {
+        StatusCode::SERVICE_UNAVAILABLE => DeployRefusal::ArtifactStoreUnavailable(message),
+        _ => DeployRefusal::ArtifactBinding(message),
+    });
+
+    // Lookup latency can invalidate approval, replay state or heartbeat
+    // evidence. These refusals take precedence even if the lookup failed.
+    let (latest, facts) = match current_facts(pool, manifest, &scope).await {
+        Ok(current) => current,
+        Err(r) => return r,
+    };
+    let post = GateInput {
+        plan: latest.as_ref(),
+        targets: &facts,
+        now: clock(),
+        ..pre
+    };
+    match kanade_shared::deploy_plan::dispatch(&post, admission) {
         Ok(_) => DeployRefusal::HandlerUnavailable,
         Err(r) => r,
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::deploy_plans::test_support::*;
     use crate::api::deploy_plans::{ApprovePlan, approve_plan, create_plan, revoke_plan};
@@ -158,7 +199,7 @@ mod tests {
         DeployHandler, Heartbeat, OPERATION_DEPLOY_BACKEND, PROTOCOL_V2, TYPED_DEPLOY_CONTRACT_V1,
     };
 
-    const SIGNER: &str = "backend-1:abcd";
+    pub(crate) const SIGNER: &str = "backend-1:abcd";
 
     fn now() -> i64 {
         chrono::Utc::now().timestamp()
@@ -202,17 +243,17 @@ mod tests {
             .unwrap();
     }
 
-    fn supporting() -> Option<DeployCapabilities> {
+    pub(crate) fn supporting() -> Option<DeployCapabilities> {
         Some(DeployCapabilities::from_handlers(&[handler()]))
     }
 
-    async fn all_report(pool: &sqlx::SqlitePool, caps: Option<DeployCapabilities>) {
+    pub(crate) async fn all_report(pool: &sqlx::SqlitePool, caps: Option<DeployCapabilities>) {
         for pc in ["PC-a", "pc-A"] {
             project(pool, &beat(pc, caps.clone())).await;
         }
     }
 
-    fn operator_actor() -> DispatchActor {
+    pub(crate) fn operator_actor() -> DispatchActor {
         DispatchActor::Operator(Principal {
             subject: "carol".into(),
             operator: true,
@@ -220,7 +261,7 @@ mod tests {
         })
     }
 
-    fn fan(pcs: &[&str]) -> FanoutPlan {
+    pub(crate) fn fan(pcs: &[&str]) -> FanoutPlan {
         serde_json::from_value(serde_json::json!({"target": {"pcs": pcs}})).unwrap()
     }
 
@@ -253,7 +294,7 @@ mod tests {
         plan: &FanoutPlan,
         actor: &DispatchActor,
     ) -> DeployRefusal {
-        refuse_typed(pool, Some(SIGNER), m, plan, actor, now()).await
+        refuse_typed(pool, &catalog(), Some(SIGNER), m, plan, actor, now).await
     }
 
     fn preflight(r: DeployRefusal) -> PreflightFailure {
@@ -284,6 +325,104 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!((state.as_str(), rev), ("approved", 1));
+    }
+
+    #[tokio::test]
+    async fn gate_preserves_preflight_and_expiry_precedence_over_store_failure() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let pool = pool().await;
+        let job = approved(&pool).await;
+        let plan = fan(&["PC-a", "pc-A"]);
+        let actor = operator_actor();
+        let catalog = catalog();
+        catalog.fail(identity().app_package_key().unwrap(), "catalog offline");
+
+        let evaluate = || refuse_typed(&pool, &catalog, Some(SIGNER), &job, &plan, &actor, now);
+        assert_eq!(
+            preflight(evaluate().await),
+            PreflightFailure::CapabilitiesUnknown
+        );
+        assert_eq!(catalog.lookup_count(), 0);
+
+        all_report(&pool, supporting()).await;
+        let refusal = evaluate().await;
+        assert!(
+            matches!(&refusal, DeployRefusal::ArtifactStoreUnavailable(s) if s.contains("catalog offline"))
+        );
+        assert_eq!(status_of(&refusal), StatusCode::SERVICE_UNAVAILABLE);
+
+        let expires = deploy_plans::load_record(&pool, "plan-1")
+            .await
+            .unwrap()
+            .content
+            .expires_at;
+        catalog.reset_lookups();
+        let gate_clock = std::cell::Cell::new(now());
+        let refusal = refuse_typed(&pool, &catalog, Some(SIGNER), &job, &plan, &actor, || {
+            gate_clock.replace(expires)
+        })
+        .await;
+        assert_eq!(refusal, DeployRefusal::Expired);
+        assert_eq!(catalog.lookup_count(), 0);
+
+        let clock = Arc::new(AtomicI64::new(now()));
+        let lookup_clock = Arc::clone(&clock);
+        catalog.set_on_lookup(move |_| {
+            lookup_clock.store(expires, Ordering::SeqCst);
+            async {}
+        });
+        let refusal = refuse_typed(&pool, &catalog, Some(SIGNER), &job, &plan, &actor, || {
+            clock.load(Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(refusal, DeployRefusal::Expired);
+    }
+
+    #[tokio::test]
+    async fn gate_reloads_target_and_approval_after_artifact_lookup() {
+        let pool = pool().await;
+        let job = approved(&pool).await;
+        let plan = fan(&["PC-a", "pc-A"]);
+        let actor = operator_actor();
+        let catalog = catalog();
+        all_report(&pool, supporting()).await;
+        let evaluate = || refuse_typed(&pool, &catalog, Some(SIGNER), &job, &plan, &actor, now);
+        let publication = committed_info();
+        catalog.remove(&publication.name);
+        let refusal = evaluate().await;
+        assert!(
+            matches!(&refusal, DeployRefusal::ArtifactBinding(message) if message.contains("not published"))
+        );
+        assert_eq!(status_of(&refusal), StatusCode::UNPROCESSABLE_ENTITY);
+
+        catalog.insert(publication);
+        let db = pool.clone();
+        catalog.set_on_lookup(move |_| {
+            let db = db.clone();
+            async move {
+                let empty = DeployCapabilities::from_handlers(&[]);
+                project(&db, &beat("PC-a", Some(empty))).await;
+            }
+        });
+        assert_eq!(
+            preflight(evaluate().await),
+            PreflightFailure::CapabilitiesEmpty
+        );
+
+        all_report(&pool, supporting()).await;
+        catalog.remove(&identity().app_package_key().unwrap());
+        let db = pool.clone();
+        catalog.set_on_lookup(move |_| {
+            let db = db.clone();
+            async move {
+                revoke_plan(&db, "plan-1", "carol", None, now())
+                    .await
+                    .unwrap();
+            }
+        });
+        assert_eq!(evaluate().await, DeployRefusal::Revoked);
     }
 
     #[tokio::test]
@@ -507,7 +646,7 @@ mod tests {
         }
         // The backend itself cannot sign.
         project(&pool, &beat("PC-a", supporting())).await;
-        let r = refuse_typed(&pool, None, &job, &plan, &actor, now()).await;
+        let r = refuse_typed(&pool, &catalog(), None, &job, &plan, &actor, now).await;
         assert_eq!(preflight(r), PreflightFailure::SignerUnavailable);
         // Wrong OS family.
         let mut hb = beat("PC-a", supporting());
@@ -662,10 +801,16 @@ mod tests {
             .unwrap();
 
         // Expired: the clock moves past expires_at.
-        let r = refuse_typed(&pool, Some(SIGNER), &job, &plan, &actor, n + 7200).await;
+        let r = refuse_typed(&pool, &catalog, Some(SIGNER), &job, &plan, &actor, || {
+            n + 7200
+        })
+        .await;
         assert_eq!(r, DeployRefusal::Expired);
         // Not yet valid.
-        let r = refuse_typed(&pool, Some(SIGNER), &job, &plan, &actor, n - 3600).await;
+        let r = refuse_typed(&pool, &catalog, Some(SIGNER), &job, &plan, &actor, || {
+            n - 3600
+        })
+        .await;
         assert_eq!(r, DeployRefusal::NotYetValid);
 
         // Revoked.

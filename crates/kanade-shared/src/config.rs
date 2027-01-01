@@ -9,6 +9,47 @@ use serde::{Deserialize, Serialize};
 pub struct AgentConfig {
     pub agent: AgentSection,
     pub log: LogSection,
+    #[serde(
+        default = "default_delivery_section",
+        deserialize_with = "deserialize_delivery_section"
+    )]
+    pub publisher_trust_sync: DeliverySection,
+    /// Local opt-in for receiving approved admin CLI deployments (#1725).
+    /// Absent, malformed or `enabled = false` all leave it off.
+    #[serde(
+        default = "default_typed_deploy_section",
+        deserialize_with = "deserialize_typed_deploy_section"
+    )]
+    pub typed_deploy: TypedDeploySetting,
+}
+
+/// `[typed_deploy]` in `agent.toml`. Only an explicit boolean `enabled = true`
+/// turns it on; the trust store is the one `[publisher_trust_sync]` names.
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TypedDeploySection {
+    pub enabled: bool,
+}
+
+/// Malformed typed deployment settings disable it, not the daemon.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("invalid typed deployment settings: expected only a boolean enabled")]
+pub struct TypedDeployConfigError;
+
+pub type TypedDeploySetting = Result<TypedDeploySection, TypedDeployConfigError>;
+
+fn default_typed_deploy_section() -> TypedDeploySetting {
+    Ok(TypedDeploySection::default())
+}
+
+fn deserialize_typed_deploy_section<'de, D>(deserializer: D) -> Result<TypedDeploySetting, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Discard decoder diagnostics: they can quote config contents.
+    Ok(toml::Value::deserialize(deserializer)?
+        .try_into()
+        .map_err(|_| TypedDeployConfigError))
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -49,6 +90,41 @@ pub struct BackendConfig {
     pub nats: NatsSection,
     pub db: DbSection,
     pub log: LogSection,
+    #[serde(
+        default = "default_delivery_section",
+        deserialize_with = "deserialize_delivery_section"
+    )]
+    pub publisher_trust_mirror: DeliverySection,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct PublisherTrustDeliverySection {
+    pub enabled: bool,
+    pub store_dir: Option<PathBuf>,
+}
+
+/// Malformed delivery settings disable delivery, not the daemon.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error(
+    "invalid publisher trust delivery settings: expected only boolean enabled and string store_dir"
+)]
+pub struct PublisherTrustDeliveryConfigError;
+
+type DeliverySection = Result<PublisherTrustDeliverySection, PublisherTrustDeliveryConfigError>;
+
+fn default_delivery_section() -> DeliverySection {
+    Ok(PublisherTrustDeliverySection::default())
+}
+
+fn deserialize_delivery_section<'de, D>(deserializer: D) -> Result<DeliverySection, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Discard decoder diagnostics: they can quote config contents.
+    Ok(toml::Value::deserialize(deserializer)?
+        .try_into()
+        .map_err(|_| PublisherTrustDeliveryConfigError))
 }
 
 /// Non-secret SMTP connection settings. Lives here (rather than in `wire`)
@@ -215,6 +291,69 @@ pub fn load_backend_config(path: &Path) -> Result<BackendConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BACKEND_CONFIG: &str = r#"
+        [server]
+        bind = "localhost:8080"
+        [nats]
+        url = "nats://localhost"
+        [db]
+        sqlite_path = "backend.db"
+        [log]
+        path = "logs"
+        level = "info"
+    "#;
+
+    #[test]
+    fn publisher_trust_mirror_requires_explicit_opt_in() {
+        for (section, enabled, dir) in [
+            ("", false, None),
+            (
+                "[publisher_trust_mirror]\nstore_dir = '/example/trust'",
+                false,
+                Some("/example/trust"),
+            ),
+            ("[publisher_trust_mirror]\nenabled = true", true, None),
+            (
+                "[publisher_trust_mirror]\nenabled = true\nstore_dir = '/example/trust'",
+                true,
+                Some("/example/trust"),
+            ),
+        ] {
+            let config: BackendConfig =
+                toml::from_str(&format!("{BACKEND_CONFIG}\n{section}")).unwrap();
+            let mirror = config.publisher_trust_mirror.unwrap();
+            assert_eq!(mirror.enabled, enabled);
+            assert_eq!(mirror.store_dir.as_deref(), dir.map(Path::new));
+        }
+    }
+
+    #[test]
+    fn malformed_mirror_does_not_prevent_backend_config_decode() {
+        let assert_isolated = |config: BackendConfig| {
+            assert_eq!(config.nats.url, "nats://localhost");
+            assert_eq!(config.db.sqlite_path, "backend.db");
+            assert_eq!(config.log.level, "info");
+            let error = config.publisher_trust_mirror.unwrap_err();
+            assert!(!format!("{error:?}: {error}").contains("private_data"));
+        };
+        let input = format!("publisher_trust_mirror = 'private_data'\n{BACKEND_CONFIG}");
+        assert_isolated(toml::from_str(&input).unwrap());
+
+        for fields in [
+            "enabled = 'private_data'",
+            "enabled = false\nstore_dir = 7",
+            "enabled = false\nstore_dir = ['private_data']",
+            "enabled = true\nstore_dir = { private_data = true }",
+            "enabled = false\nprivate_data = 'secret'",
+            "enabled = true\nprivate_data = 'secret'",
+        ] {
+            let input = format!("{BACKEND_CONFIG}\n[publisher_trust_mirror]\n{fields}");
+            // Exercise the same TOML-value decode used by load_backend_config.
+            let parsed: toml::Value = toml::from_str(&input).unwrap();
+            assert_isolated(parsed.try_into().unwrap());
+        }
+    }
 
     fn nats(url: &str, monitor: Option<&str>) -> NatsSection {
         NatsSection {

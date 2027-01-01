@@ -1,14 +1,14 @@
-//! Integrity-only immutable app artifacts. Object Store wire compatibility is
-//! isolated here: one conditional ObjectInfo publication commits the bytes and
-//! identity together. No signature, alias, or deployment admission is implied.
+//! Immutable app artifacts. One conditional ObjectInfo publication commits
+//! the bytes, identity and optional verified manifest together.
 use async_nats::jetstream::{
-    Context,
+    Context, ErrorCode,
+    context::PublishErrorKind,
     object_store::{ObjectInfo, ObjectStore},
 };
 use axum::{
     Json,
     body::Body,
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path, State, multipart::Field},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -18,9 +18,13 @@ use kanade_shared::{
     artifact::{ArtifactIdentity, ArtifactIntegrity, ArtifactSha256},
     deploy_plan::PlanArtifact,
     kv::OBJECT_APP_PACKAGES,
+    package_admission::{AdmissionError, authorize_manifest},
+    package_manifest::{TrustedPublisherKey, verify_offline},
+    publisher_trust::{AuthorizedPublisher, PublisherTrustStore, TrustError},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::io::StreamReader;
 
@@ -28,8 +32,13 @@ use super::AppState;
 use crate::audit::{self, Caller};
 
 type Error = (StatusCode, String);
-const RECORD: &str = "kanade.artifact.v1";
+const RECORD: &str = kanade_shared::deployment_artifacts::RECORD;
+const COMMIT_ATTEMPT: &str = "kanade.artifact.commit-attempt";
+const ATTEMPTS: [&str; 2] = ["1", "2"];
 const ENABLE: &str = "KANADE_APP_ARTIFACT_PUBLICATION";
+pub(crate) use kanade_shared::publisher_trust::artifact_publisher_trust_dir as publisher_trust_dir;
+const MANIFEST_LIMIT: usize = 8192;
+
 mod inventory;
 pub(crate) use inventory::observe;
 
@@ -38,6 +47,144 @@ pub(crate) use inventory::observe;
 pub struct Publication {
     pub identity: ArtifactIdentity,
     pub integrity: ArtifactIntegrity,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "SignedPublication::deserialize_present"
+    )]
+    signed: Option<SignedPublication>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadMetadata {
+    identity: ArtifactIdentity,
+    integrity: ArtifactIntegrity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedPublication {
+    manifest: String,
+    manifest_sha256: ArtifactSha256,
+    publisher_key_id: String,
+    publisher_key: String,
+}
+
+impl SignedPublication {
+    fn deserialize_present<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        // Omission is the legacy format; an explicit null is not a publication.
+        Self::deserialize(deserializer).map(Some)
+    }
+
+    fn verify_record(&self, publication: &Publication) -> Result<(), Error> {
+        let manifest = self.manifest.as_bytes();
+        if manifest.len() > MANIFEST_LIMIT || ArtifactSha256::of(manifest) != self.manifest_sha256 {
+            return Err(internal("artifact manifest digest mismatch"));
+        }
+        let key = TrustedPublisherKey::from_trust_json(self.publisher_key.as_bytes())
+            .map_err(internal)?;
+        if key.key_id().as_str() != self.publisher_key_id {
+            return Err(internal("artifact publisher key mismatch"));
+        }
+        verify_offline(
+            manifest,
+            &key,
+            &publication.identity,
+            &publication.integrity,
+        )
+        .map_err(internal)?;
+        Ok(())
+    }
+}
+
+impl Publication {
+    fn public_metadata(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        struct Metadata<'a> {
+            identity: &'a ArtifactIdentity,
+            integrity: &'a ArtifactIntegrity,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            signed: Option<SignatureMetadata<'a>>,
+        }
+        #[derive(Serialize)]
+        struct SignatureMetadata<'a> {
+            manifest_sha256: ArtifactSha256,
+            publisher_key_id: &'a str,
+        }
+        Metadata {
+            identity: &self.identity,
+            integrity: &self.integrity,
+            signed: self.signed.as_ref().map(|signed| SignatureMetadata {
+                manifest_sha256: signed.manifest_sha256,
+                publisher_key_id: &signed.publisher_key_id,
+            }),
+        }
+    }
+
+    async fn reauthorize(
+        &self,
+        trust: Option<&Arc<PublisherTrustStore>>,
+    ) -> Result<Option<AuthorizedPublisher>, Error> {
+        let Some(signed) = &self.signed else {
+            return Ok(None);
+        };
+        authorize_upload(
+            trust,
+            signed.manifest.as_bytes().to_vec(),
+            &self.identity,
+            &self.integrity,
+        )
+        .await
+        .map(|(_, publisher)| Some(publisher))
+    }
+}
+
+async fn authorize_upload(
+    trust: Option<&Arc<PublisherTrustStore>>,
+    manifest: Vec<u8>,
+    identity: &ArtifactIdentity,
+    integrity: &ArtifactIntegrity,
+) -> Result<(Vec<u8>, AuthorizedPublisher), Error> {
+    let trust =
+        Arc::clone(trust.ok_or_else(|| internal("artifact publisher trust is not configured"))?);
+    let (identity, integrity) = (identity.clone(), integrity.clone());
+    tokio::task::spawn_blocking(move || {
+        let (_, publisher) = authorize_manifest(&trust, &manifest, &identity, &integrity)?;
+        Ok((manifest, publisher))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| match error {
+        AdmissionError::Trust(
+            error @ (TrustError::UnknownPublisher
+            | TrustError::PublisherRevoked
+            | TrustError::PublisherOutsideWindow),
+        ) => (StatusCode::FORBIDDEN, error.to_string()),
+        AdmissionError::Trust(error) => {
+            tracing::warn!(%error, "artifact publisher trust unavailable");
+            internal("artifact publisher trust unavailable")
+        }
+        error => invalid(error),
+    })
+}
+
+async fn signed_publication(
+    trust: Option<&Arc<PublisherTrustStore>>,
+    metadata: &UploadMetadata,
+    manifest: Vec<u8>,
+) -> Result<SignedPublication, Error> {
+    let (manifest, publisher) =
+        authorize_upload(trust, manifest, &metadata.identity, &metadata.integrity).await?;
+    let key = publisher.key();
+    Ok(SignedPublication {
+        manifest_sha256: ArtifactSha256::of(&manifest),
+        manifest: String::from_utf8(manifest).map_err(invalid)?,
+        publisher_key_id: key.key_id().as_str().to_owned(),
+        publisher_key: String::from_utf8(key.to_trust_json()).map_err(internal)?,
+    })
 }
 
 fn internal(e: impl std::fmt::Display) -> Error {
@@ -56,16 +203,48 @@ fn subject(key: &str) -> String {
 /// Shared by publication lookup/commit, passive inventory classification, and
 /// deployment plan admission so the committed predicate cannot drift.
 pub(crate) fn committed_publication(info: &ObjectInfo) -> Result<Publication, Error> {
-    let publication: Publication = serde_json::from_str(
-        info.metadata
-            .get(RECORD)
-            .ok_or_else(|| internal("artifact record missing"))?,
-    )
-    .map_err(internal)?;
+    check_publication(info).map_err(|e| match e {
+        RecordError::Metadata(error) | RecordError::Signed(error) => error,
+    })
+}
+
+enum RecordError {
+    Metadata(Error),
+    Signed(Error),
+}
+
+fn check_publication(info: &ObjectInfo) -> Result<Publication, RecordError> {
+    let record = info
+        .metadata
+        .get(RECORD)
+        .ok_or_else(|| RecordError::Metadata(internal("artifact record missing")))?;
+    let publication: Publication = serde_json::from_str(record).map_err(|error| {
+        // Only on decode failure: distinguish a malformed signed field (including
+        // explicit null) from a malformed outer publication, without exposing it.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope {
+            #[serde(rename = "identity")]
+            _identity: ArtifactIdentity,
+            #[serde(rename = "integrity")]
+            _integrity: ArtifactIntegrity,
+            #[serde(rename = "signed")]
+            _signed: serde::de::IgnoredAny,
+        }
+        if serde_json::from_str::<Envelope>(record).is_ok() {
+            RecordError::Signed(internal(error))
+        } else {
+            RecordError::Metadata(internal(error))
+        }
+    })?;
     if info.deleted
         || info.nuid.is_empty()
         || info.bucket != OBJECT_APP_PACKAGES
-        || publication.identity.app_package_key().map_err(internal)? != info.name
+        || publication
+            .identity
+            .app_package_key()
+            .map_err(|e| RecordError::Metadata(internal(e)))?
+            != info.name
         || info.size as u64 != publication.integrity.size_bytes
         || info.digest.as_deref()
             != Some(
@@ -77,7 +256,14 @@ pub(crate) fn committed_publication(info: &ObjectInfo) -> Result<Publication, Er
             )
         || info.options.as_ref().is_some_and(|o| o.link.is_some())
     {
-        return Err(internal("artifact metadata integrity mismatch"));
+        return Err(RecordError::Metadata(internal(
+            "artifact metadata integrity mismatch",
+        )));
+    }
+    if let Some(signed) = &publication.signed {
+        signed
+            .verify_record(&publication)
+            .map_err(RecordError::Signed)?;
     }
     Ok(publication)
 }
@@ -85,9 +271,7 @@ pub(crate) fn committed_publication(info: &ObjectInfo) -> Result<Publication, Er
 /// Why a deployment plan's referenced artifact could not be admitted against
 /// a committed publication in `OBJECT_APP_PACKAGES`.
 ///
-/// This checks publication presence, metadata consistency, `identity`, and
-/// `integrity` (`sha256` and `size_bytes`) only. `manifest_sha256` is not
-/// checked here because signed publication is not yet implemented (#1722/#1723).
+/// A verified committed signature is historical evidence, not current trust.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum PlanArtifactAdmissionError {
     #[error("referenced artifact is not published in the artifact store")]
@@ -100,15 +284,20 @@ pub(crate) enum PlanArtifactAdmissionError {
         "referenced artifact integrity (sha256 or size) does not match the committed publication"
     )]
     IntegrityMismatch,
+    #[error("referenced artifact publication has no signed manifest")]
+    Unsigned,
+    #[error("referenced artifact manifest digest does not match the committed signed manifest")]
+    ManifestMismatch,
+    #[error("referenced artifact signed publication record is inconsistent")]
+    InconsistentSignedRecord,
 }
 
 /// Pure admission check binding a [`PlanArtifact`] to an observed
 /// [`ObjectInfo`] from `OBJECT_APP_PACKAGES`.
 ///
 /// Verifies committed publication presence, metadata consistency, `identity`,
-/// and `integrity` (`sha256` and `size_bytes`). Does not check
-/// `manifest_sha256` (signed publication is not implemented yet) and grants no
-/// execution or delivery authority.
+/// `integrity` (`sha256` and `size_bytes`), and the exact signed manifest
+/// digest. Grants no execution or delivery authority.
 pub(crate) fn admit_plan_artifact(
     expected: &PlanArtifact,
     observed: Option<&ObjectInfo>,
@@ -118,13 +307,23 @@ pub(crate) fn admit_plan_artifact(
         .app_package_key()
         .map_err(|_| PlanArtifactAdmissionError::IdentityMismatch)?;
     let info = observed.ok_or(PlanArtifactAdmissionError::Missing)?;
-    let publication =
-        committed_publication(info).map_err(|_| PlanArtifactAdmissionError::Inconsistent)?;
+    let publication = check_publication(info).map_err(|error| match error {
+        RecordError::Metadata(_) => PlanArtifactAdmissionError::Inconsistent,
+        RecordError::Signed(_) => PlanArtifactAdmissionError::InconsistentSignedRecord,
+    })?;
     if publication.identity != expected.identity || info.name != expected_key {
         return Err(PlanArtifactAdmissionError::IdentityMismatch);
     }
     if publication.integrity != expected.integrity {
         return Err(PlanArtifactAdmissionError::IntegrityMismatch);
+    }
+    let signed = publication
+        .signed
+        .as_ref()
+        .ok_or(PlanArtifactAdmissionError::Unsigned)?;
+    // verify_record already hashed the stored manifest bytes from this ObjectInfo.
+    if signed.manifest_sha256 != expected.manifest_sha256 {
+        return Err(PlanArtifactAdmissionError::ManifestMismatch);
     }
     Ok(publication)
 }
@@ -269,9 +468,15 @@ async fn forget_stage(js: &Context, stage: &str) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CreateError {
+    TooLarge,
+    Uncertain,
+}
+
 // 保存の条件付き確定と照会を分離し、不明な応答を障害注入できるようにする。
 trait Backing: Sync {
-    fn create(&self, info: &ObjectInfo) -> impl Future<Output = Result<(), Error>> + Send;
+    fn create(&self, info: &ObjectInfo) -> impl Future<Output = Result<(), CreateError>> + Send;
     fn read_info(
         &self,
         key: &str,
@@ -286,20 +491,31 @@ struct NatsBacking<'a> {
 }
 
 impl Backing for NatsBacking<'_> {
-    async fn create(&self, info: &ObjectInfo) -> Result<(), Error> {
+    async fn create(&self, info: &ObjectInfo) -> Result<(), CreateError> {
+        use std::error::Error as _;
+
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
-        self.js
-            .publish_with_headers(
-                subject(&info.name),
-                headers,
-                serde_json::to_vec(info).map_err(internal)?.into(),
-            )
+        let payload = serde_json::to_vec(info).map_err(|_| CreateError::Uncertain)?;
+        let ack = self
+            .js
+            .publish_with_headers(subject(&info.name), headers, payload.into())
             .await
-            .map_err(internal)?
-            .await
-            .map_err(internal)?;
-        Ok(())
+            .map_err(|error| match error.kind() {
+                PublishErrorKind::MaxPayloadExceeded => CreateError::TooLarge,
+                _ => CreateError::Uncertain,
+            })?;
+        ack.await.map(|_| ()).map_err(|error| {
+            match error
+                .source()
+                .and_then(|source| source.downcast_ref::<async_nats::jetstream::Error>())
+            {
+                Some(error) if error.error_code() == ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM => {
+                    CreateError::TooLarge
+                }
+                _ => CreateError::Uncertain,
+            }
+        })
     }
 
     async fn read_info(&self, key: &str) -> Result<Option<ObjectInfo>, Error> {
@@ -320,8 +536,10 @@ impl Backing for NatsBacking<'_> {
     }
 }
 
-fn matching(info: &ObjectInfo, publication: &Publication) -> Result<Publication, Error> {
-    let accepted = committed_publication(info)?;
+fn matching_publication(
+    accepted: Publication,
+    publication: &Publication,
+) -> Result<Publication, Error> {
     if accepted != *publication {
         return Err((
             StatusCode::CONFLICT,
@@ -340,7 +558,7 @@ async fn verify_existing(
     let Some(info) = backing.read_info(&key).await? else {
         return Ok(None);
     };
-    let accepted = matching(&info, publication)?;
+    let accepted = matching_publication(committed_publication(&info)?, publication)?;
     verify(reader, &publication.integrity).await?;
     Ok(Some(accepted))
 }
@@ -350,28 +568,85 @@ async fn commit_backed(
     stage: &str,
     mut info: ObjectInfo,
     publication: &Publication,
-) -> Result<Publication, Error> {
+    trust: Option<&Arc<PublisherTrustStore>>,
+) -> Result<(Publication, Option<AuthorizedPublisher>), Error> {
     info.name = publication.identity.app_package_key().map_err(invalid)?;
     info.metadata.insert(
         RECORD.into(),
         serde_json::to_string(publication).map_err(internal)?,
     );
-    for _ in 0..2 {
-        if backing.create(&info).await.is_ok() {
-            backing.forget(stage).await;
-            return Ok(publication.clone());
+    // Signed authorizations for sends that could have committed without an ACK.
+    let mut pending = [None, None];
+    for (attempt, marker) in ATTEMPTS.into_iter().enumerate() {
+        if publication.signed.is_some() {
+            info.metadata.insert(COMMIT_ATTEMPT.into(), marker.into());
         }
-        // 応答喪失と競合を照会で解決する。未確定なら同じ内容で一度だけ再試行する。
-        // 照会失敗や継続的不明では、遅れて確定する可能性があるため bytes を残す。
-        if let Some(existing) = backing.read_info(&info.name).await? {
-            // 不正なレコードは参照を信用できないため回収しない。
-            committed_publication(&existing)?;
-            if existing.nuid == info.nuid {
-                backing.forget(stage).await;
-            } else {
-                backing.discard(stage).await;
+        let publisher = match publication.reauthorize(trust).await {
+            Ok(publisher) => publisher,
+            Err(error) => {
+                // After sending a CAS, even an empty lookup cannot rule out
+                // a delayed commit. Never delete possibly committed chunks.
+                if attempt == 0 {
+                    backing.discard(stage).await;
+                }
+                return Err(error);
             }
-            return matching(&existing, publication);
+        };
+        let rejected_without_pending_send = match backing.create(&info).await {
+            Ok(()) => {
+                backing.forget(stage).await;
+                return Ok((publication.clone(), publisher));
+            }
+            Err(CreateError::TooLarge) => attempt == 0,
+            Err(CreateError::Uncertain) => {
+                pending[attempt] = publisher;
+                false
+            }
+        };
+        // A size rejection can precede the CAS check. Look for a concurrent
+        // winner before deciding the response, even on the first send.
+        let existing = match backing.read_info(&info.name).await {
+            // A failed lookup cannot make a definitively rejected first send
+            // reference our staging. Fall through to cleanup and 413.
+            Err(_) if rejected_without_pending_send => None,
+            result => result?,
+        };
+        if let Some(existing) = existing {
+            if existing.name != info.name {
+                return Err(internal(
+                    "artifact metadata does not match the requested key",
+                ));
+            }
+            let accepted = committed_publication(&existing)?;
+            if existing.nuid == info.nuid {
+                let accepted = matching_publication(accepted, publication)?;
+                let publisher = if publication.signed.is_some() {
+                    let winner = existing
+                        .metadata
+                        .get(COMMIT_ATTEMPT)
+                        .and_then(|marker| ATTEMPTS.iter().position(|&attempt| attempt == marker))
+                        .and_then(|index| pending[index].take())
+                        .ok_or_else(|| {
+                            internal("artifact commit authorization unknown; staging retained")
+                        })?;
+                    Some(winner)
+                } else {
+                    None
+                };
+                backing.forget(stage).await;
+                return Ok((accepted, publisher));
+            }
+            backing.discard(stage).await;
+            let accepted = matching_publication(accepted, publication)?;
+            return Ok((accepted, publication.reauthorize(trust).await?));
+        }
+        // An empty lookup does not rule out a prior uncertain send.
+        if rejected_without_pending_send {
+            backing.discard(stage).await;
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "artifact commit metadata exceeds the broker message size limit".into(),
+            ));
         }
     }
     Err(internal(
@@ -379,6 +654,7 @@ async fn commit_backed(
     ))
 }
 
+#[cfg(test)]
 async fn commit(
     js: &Context,
     store: &ObjectStore,
@@ -386,13 +662,15 @@ async fn commit(
     info: ObjectInfo,
     publication: &Publication,
 ) -> Result<Publication, Error> {
-    commit_backed(&NatsBacking { js, store }, stage, info, publication).await
+    commit_backed(&NatsBacking { js, store }, stage, info, publication, None)
+        .await
+        .map(|(accepted, _)| accepted)
 }
 
 // The parser permits only one live field at a time. Returning from this
 // function releases the metadata field before publication asks for the file.
-async fn read_publication(multipart: &mut Multipart) -> Result<Publication, Error> {
-    let mut metadata = multipart
+async fn read_metadata(multipart: &mut Multipart) -> Result<UploadMetadata, Error> {
+    let metadata = multipart
         .next_field()
         .await
         .map_err(invalid)?
@@ -400,42 +678,65 @@ async fn read_publication(multipart: &mut Multipart) -> Result<Publication, Erro
     if metadata.name() != Some("metadata") {
         return Err(invalid("metadata must precede file"));
     }
+    let bytes = read_field(metadata, "metadata", 4096).await?;
+    serde_json::from_slice(&bytes).map_err(invalid)
+}
+
+async fn read_field(mut field: Field<'_>, name: &str, limit: usize) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = metadata.chunk().await.map_err(invalid)? {
-        if bytes.len() + chunk.len() > 4096 {
-            return Err(invalid("metadata exceeds 4096 bytes"));
+    while let Some(chunk) = field.chunk().await.map_err(invalid)? {
+        if chunk.len() > limit - bytes.len() {
+            return Err(invalid(format!("{name} exceeds {limit} bytes")));
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).map_err(invalid)
+    Ok(bytes)
 }
 
 pub async fn publish(
     State(state): State<AppState>,
     caller: Caller,
     mut multipart: Multipart,
-) -> Result<Json<Publication>, Error> {
+) -> Result<Response, Error> {
     if std::env::var(ENABLE).as_deref() != Ok("backend-exclusive") {
         return Err(internal(
             "identity publication disabled; backend-exclusive broker authorization must be provisioned first",
         ));
     }
     let store = store(&state.jetstream).await?;
-    let publication = read_publication(&mut multipart).await?;
-    let key = publication.identity.app_package_key().map_err(invalid)?;
-    if publication.integrity.size_bytes == 0
-        || publication.integrity.size_bytes > super::APP_PACKAGE_BODY_LIMIT as u64
+    let metadata = read_metadata(&mut multipart).await?;
+    let key = metadata.identity.app_package_key().map_err(invalid)?;
+    if metadata.integrity.size_bytes == 0
+        || metadata.integrity.size_bytes > super::APP_PACKAGE_BODY_LIMIT as u64
     {
         return Err(invalid("artifact size outside upload limit"));
     }
-    let field = multipart
+    let trust = state.app_artifact_publisher_trust.as_ref();
+    let mut field = multipart
         .next_field()
         .await
         .map_err(invalid)?
         .ok_or_else(|| invalid("missing file"))?;
+    let signed = if field.name() == Some("manifest") {
+        let bytes = read_field(field, "manifest", MANIFEST_LIMIT).await?;
+        let signed = signed_publication(trust, &metadata, bytes).await?;
+        field = multipart
+            .next_field()
+            .await
+            .map_err(invalid)?
+            .ok_or_else(|| invalid("missing file"))?;
+        Some(signed)
+    } else {
+        None
+    };
     if field.name() != Some("file") {
-        return Err(invalid("expected file after metadata"));
+        return Err(invalid("expected metadata, optional manifest, then file"));
     }
+    let publication = Publication {
+        identity: metadata.identity,
+        integrity: metadata.integrity,
+        signed,
+    };
     let backing = NatsBacking {
         js: &state.jetstream,
         store: &store,
@@ -485,20 +786,28 @@ pub async fn publish(
             .err()
             .unwrap_or_else(|| invalid("unexpected extra multipart field")));
     }
-    let accepted = match staged {
-        Some(info) => commit(&state.jetstream, &store, &stage, info, &publication).await?,
-        None => existing.expect("既存成果物の本文検証済み"),
+    let (accepted, publisher) = match staged {
+        Some(info) => commit_backed(&backing, &stage, info, &publication, trust).await?,
+        None => (
+            existing.expect("既存成果物の本文検証済み"),
+            publication.reauthorize(trust).await?,
+        ),
     };
+    let mut metadata = serde_json::to_value(accepted.public_metadata()).map_err(internal)?;
+    if let Some(publisher) = publisher {
+        metadata["trust_set_id"] = publisher.trust_set_id().into();
+        metadata["trust_sequence"] = publisher.trust_sequence().into();
+    }
     audit::record(
         &state.nats,
         "operator",
         "app_artifact_publish",
         Some(&key),
         Some(&caller),
-        serde_json::to_value(&accepted).map_err(internal)?,
+        metadata,
     )
     .await;
-    Ok(Json(accepted))
+    Ok(Json(accepted.public_metadata()).into_response())
 }
 fn key(path: (String, String, String)) -> Result<String, Error> {
     let raw = format!("{}/{}/{}", path.0, path.1, path.2);
@@ -507,7 +816,10 @@ fn key(path: (String, String, String)) -> Result<String, Error> {
         .app_package_key()
         .map_err(invalid)
 }
-async fn lookup(state: &AppState, key: &str) -> Result<(ObjectStore, Publication), Error> {
+async fn lookup(
+    state: &AppState,
+    key: &str,
+) -> Result<(ObjectStore, ObjectInfo, Publication), Error> {
     let store = state
         .jetstream
         .get_object_store(OBJECT_APP_PACKAGES)
@@ -520,29 +832,60 @@ async fn lookup(state: &AppState, key: &str) -> Result<(ObjectStore, Publication
             internal(e)
         }
     })?;
+    if info.name != key {
+        return Err(internal(
+            "artifact metadata does not match the requested key",
+        ));
+    }
     let publication = committed_publication(&info)?;
-    Ok((store, publication))
+    Ok((store, info, publication))
 }
 pub async fn metadata(
     State(state): State<AppState>,
     Path(path): Path<(String, String, String)>,
-) -> Result<Json<Publication>, Error> {
-    Ok(Json(lookup(&state, &key(path)?).await?.1))
+) -> Result<Response, Error> {
+    let (_, _, publication) = lookup(&state, &key(path)?).await?;
+    Ok(Json(publication.public_metadata()).into_response())
 }
+
+pub async fn manifest(
+    State(state): State<AppState>,
+    Path(path): Path<(String, String, String)>,
+) -> Result<Response, Error> {
+    let (_, _, publication) = lookup(&state, &key(path)?).await?;
+    let signed = publication.signed.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "artifact has no signed manifest".into(),
+        )
+    })?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        signed.manifest,
+    )
+        .into_response())
+}
+
 pub async fn download(
     State(state): State<AppState>,
     Path(path): Path<(String, String, String)>,
 ) -> Result<Response, Error> {
     let key = key(path)?;
-    let (store, publication) = lookup(&state, &key).await?;
+    let (store, info, publication) = lookup(&state, &key).await?;
     // Fail before sending HTTP success on corruption. Re-open for bounded-memory
     // streaming; async-nats also verifies the digest while consuming that read.
     let mut check = store.get(&key).await.map_err(internal)?;
+    if check.info() != &info {
+        return Err(internal("artifact metadata changed"));
+    }
     verify(&mut check, &publication.integrity)
         .await
         .map_err(|e| internal(e.1))?;
     let object = store.get(&key).await.map_err(internal)?;
-    if committed_publication(object.info())? != publication {
+    if object.info() != &info {
         return Err(internal("artifact metadata changed"));
     }
     Ok((
@@ -556,17 +899,62 @@ pub async fn download(
 }
 
 #[cfg(test)]
+pub(crate) fn signed_plan_fixture(
+    identity: ArtifactIdentity,
+    integrity: ArtifactIntegrity,
+    nuid: &str,
+) -> (PlanArtifact, ObjectInfo) {
+    use kanade_shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest};
+
+    let signer = PublisherSigningKey::from_seed([8; 32]);
+    let key = signer.trusted_key();
+    let claims = ManifestClaims::new(
+        identity.clone(),
+        "com.kanade.package".into(),
+        "14".into(),
+        vec![],
+        integrity.clone(),
+    )
+    .unwrap();
+    let manifest = sign_manifest(claims, &signer).to_canonical_bytes();
+    let manifest_sha256 = ArtifactSha256::of(&manifest);
+    let publication = Publication {
+        identity,
+        integrity,
+        signed: Some(SignedPublication {
+            manifest: String::from_utf8(manifest).unwrap(),
+            manifest_sha256,
+            publisher_key_id: key.key_id().as_str().into(),
+            publisher_key: String::from_utf8(key.to_trust_json()).unwrap(),
+        }),
+    };
+    let info = tests::fake_info(&publication, nuid);
+    (
+        PlanArtifact {
+            identity: publication.identity,
+            integrity: publication.integrity,
+            manifest_sha256,
+        },
+        info,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::agent_releases::tests as fixture;
     use super::*;
     use axum::http::{Method, Request};
     use tower::ServiceExt;
 
+    mod deploy_binding;
+    mod signed;
+
     fn publication(package: &str, bytes: &[u8]) -> Publication {
         Publication {
             identity: ArtifactIdentity::from_app_package_key(&format!("cli/1.2.3/{package}"))
                 .unwrap(),
             integrity: ArtifactIntegrity::of(bytes),
+            signed: None,
         }
     }
     async fn stage(js: &Context, publication: &Publication, bytes: &[u8]) -> (String, ObjectInfo) {
@@ -632,6 +1020,7 @@ mod tests {
     struct FakeState {
         committed: Option<ObjectInfo>,
         unapplied: usize,
+        too_large_at: Option<usize>,
         lose_ack: bool,
         fail_lookup: bool,
         creates: usize,
@@ -644,6 +1033,7 @@ mod tests {
             Self(std::sync::Mutex::new(FakeState {
                 committed: None,
                 unapplied,
+                too_large_at: None,
                 lose_ack,
                 fail_lookup: false,
                 creates: 0,
@@ -654,19 +1044,22 @@ mod tests {
     }
 
     impl Backing for FakeBacking {
-        async fn create(&self, info: &ObjectInfo) -> Result<(), Error> {
+        async fn create(&self, info: &ObjectInfo) -> Result<(), CreateError> {
             let mut state = self.0.lock().unwrap();
             state.creates += 1;
+            if state.too_large_at == Some(state.creates) {
+                return Err(CreateError::TooLarge);
+            }
             if state.unapplied > 0 {
                 state.unapplied -= 1;
-                return Err(internal("injected unapplied commit"));
+                return Err(CreateError::Uncertain);
             }
             if state.committed.is_some() {
-                return Err(internal("CAS conflict"));
+                return Err(CreateError::Uncertain);
             }
             state.committed = Some(info.clone());
             if state.lose_ack {
-                return Err(internal("injected lost acknowledgement"));
+                return Err(CreateError::Uncertain);
             }
             Ok(())
         }
@@ -687,7 +1080,7 @@ mod tests {
         }
     }
 
-    fn fake_info(p: &Publication, nuid: &str) -> ObjectInfo {
+    pub(super) fn fake_info(p: &Publication, nuid: &str) -> ObjectInfo {
         serde_json::from_value(serde_json::json!({
             "name": p.identity.app_package_key().unwrap(),
             "bucket": OBJECT_APP_PACKAGES,
@@ -700,14 +1093,58 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn plan_admission_requires_the_exact_consistent_signed_manifest() {
+        use PlanArtifactAdmissionError::{InconsistentSignedRecord, ManifestMismatch, Unsigned};
+
+        let unsigned = publication("linux-x86_64-musl.tar_gz", b"package");
+        let (mut plan, mut info) = signed_plan_fixture(
+            unsigned.identity.clone(),
+            unsigned.integrity.clone(),
+            "test",
+        );
+        let admitted = admit_plan_artifact(&plan, Some(&info)).unwrap();
+        plan.manifest_sha256 = ArtifactSha256::of(b"different manifest");
+        assert_eq!(
+            admit_plan_artifact(&plan, Some(&info)),
+            Err(ManifestMismatch)
+        );
+        let unsigned_info = fake_info(&unsigned, "legacy");
+        assert_eq!(committed_publication(&unsigned_info).unwrap(), unsigned);
+        assert_eq!(
+            admit_plan_artifact(&plan, Some(&unsigned_info)),
+            Err(Unsigned)
+        );
+
+        let mut record = serde_json::to_value(admitted).unwrap();
+        record["signed"]["manifest_sha256"] = serde_json::to_value(plan.manifest_sha256).unwrap();
+        for signed in [record["signed"].clone(), serde_json::Value::Null] {
+            record["signed"] = signed;
+            info.metadata.insert(RECORD.into(), record.to_string());
+            assert_eq!(
+                admit_plan_artifact(&plan, Some(&info)),
+                Err(InconsistentSignedRecord)
+            );
+        }
+
+        // A malformed outer record must not be mistaken for a signed-only fault.
+        record["integrity"] = serde_json::Value::Null;
+        info.metadata.insert(RECORD.into(), record.to_string());
+        assert_eq!(
+            admit_plan_artifact(&plan, Some(&info)),
+            Err(PlanArtifactAdmissionError::Inconsistent)
+        );
+    }
+
     #[tokio::test]
     async fn lost_ack_applied_reconciles_without_deleting_committed_chunks() {
         let backing = FakeBacking::new(0, true);
         let p = publication("linux-x86_64-musl.tar_gz", b"payload");
         assert_eq!(
-            commit_backed(&backing, "stage", fake_info(&p, "ours"), &p)
+            commit_backed(&backing, "stage", fake_info(&p, "ours"), &p, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             p
         );
         let state = backing.0.lock().unwrap();
@@ -725,9 +1162,10 @@ mod tests {
         let backing = FakeBacking::new(1, false);
         let p = publication("linux-x86_64-musl.tar_gz", b"payload");
         assert_eq!(
-            commit_backed(&backing, "stage", fake_info(&p, "ours"), &p)
+            commit_backed(&backing, "stage", fake_info(&p, "ours"), &p, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             p
         );
         let state = backing.0.lock().unwrap();
@@ -743,7 +1181,7 @@ mod tests {
         let p = publication("linux-x86_64-musl.tar_gz", b"payload");
         let info = fake_info(&p, "ours");
         assert_eq!(
-            commit_backed(&backing, "stage", info.clone(), &p)
+            commit_backed(&backing, "stage", info.clone(), &p, None)
                 .await
                 .unwrap_err()
                 .0,
@@ -755,7 +1193,40 @@ mod tests {
             assert!(state.committed.is_none());
             assert!(state.stage_metadata && state.chunks);
         }
-        assert_eq!(commit_backed(&backing, "stage", info, &p).await.unwrap(), p);
+        assert_eq!(
+            commit_backed(&backing, "stage", info, &p, None)
+                .await
+                .unwrap()
+                .0,
+            p
+        );
+    }
+
+    #[tokio::test]
+    async fn size_rejection_reclaims_staging_only_without_an_uncertain_send() {
+        for (unapplied, fail_lookup, expected) in [
+            (0, false, StatusCode::PAYLOAD_TOO_LARGE),
+            (0, true, StatusCode::PAYLOAD_TOO_LARGE),
+            (1, false, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let backing = FakeBacking::new(unapplied, false);
+            {
+                let mut state = backing.0.lock().unwrap();
+                state.too_large_at = Some(unapplied + 1);
+                state.fail_lookup = fail_lookup;
+            }
+            let p = publication("linux-x86_64-musl.tar_gz", b"payload");
+            let error = commit_backed(&backing, "stage", fake_info(&p, "ours"), &p, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, expected);
+            assert_eq!(error.1.contains("retry"), unapplied > 0);
+            let state = backing.0.lock().unwrap();
+            assert_eq!(state.creates, unapplied + 1);
+            assert!(state.committed.is_none());
+            assert_eq!(state.stage_metadata, unapplied > 0);
+            assert_eq!(state.chunks, unapplied > 0);
+        }
     }
 
     #[tokio::test]
@@ -765,7 +1236,7 @@ mod tests {
         let p = publication("linux-x86_64-musl.tar_gz", b"payload");
         let info = fake_info(&p, "ours");
         assert!(
-            commit_backed(&backing, "stage", info.clone(), &p)
+            commit_backed(&backing, "stage", info.clone(), &p, None)
                 .await
                 .is_err()
         );
@@ -775,21 +1246,37 @@ mod tests {
             assert!(state.committed.is_some());
             state.fail_lookup = false;
         }
-        assert_eq!(commit_backed(&backing, "stage", info, &p).await.unwrap(), p);
+        assert_eq!(
+            commit_backed(&backing, "stage", info, &p, None)
+                .await
+                .unwrap()
+                .0,
+            p
+        );
         assert!(backing.0.lock().unwrap().chunks);
     }
 
     #[tokio::test]
     async fn competing_record_cleans_only_loser_for_identical_and_conflicting_publications() {
         let ours = publication("linux-x86_64-musl.tar_gz", b"ours");
-        for bytes in [b"ours".as_slice(), b"theirs"] {
+        for (bytes, too_large_at) in [
+            (b"ours".as_slice(), None),
+            (b"theirs".as_slice(), None),
+            (b"ours".as_slice(), Some(1)),
+            (b"theirs".as_slice(), Some(1)),
+        ] {
             let theirs = publication("linux-x86_64-musl.tar_gz", bytes);
             let backing = FakeBacking::new(0, false);
             let winner = fake_info(&theirs, "theirs");
-            backing.0.lock().unwrap().committed = Some(winner.clone());
-            let result = commit_backed(&backing, "stage", fake_info(&ours, "ours"), &ours).await;
+            {
+                let mut state = backing.0.lock().unwrap();
+                state.committed = Some(winner.clone());
+                state.too_large_at = too_large_at;
+            }
+            let result =
+                commit_backed(&backing, "stage", fake_info(&ours, "ours"), &ours, None).await;
             if theirs == ours {
-                assert_eq!(result.unwrap(), ours);
+                assert_eq!(result.unwrap().0, ours);
             } else {
                 assert_eq!(result.unwrap_err().0, StatusCode::CONFLICT);
             }
@@ -797,6 +1284,81 @@ mod tests {
             assert!(!state.stage_metadata && !state.chunks);
             assert_eq!(state.committed.as_ref().unwrap(), &winner);
         }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_retains_staging_if_lookup_returns_a_different_key() {
+        let p = publication("linux-x86_64-musl.tar_gz", b"payload");
+        let other = publication("linux-aarch64-musl.tar_gz", b"payload");
+        let backing = FakeBacking::new(0, false);
+        backing.0.lock().unwrap().committed = Some(fake_info(&other, "theirs"));
+
+        let error = commit_backed(&backing, "stage", fake_info(&p, "ours"), &p, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        let state = backing.0.lock().unwrap();
+        assert!(state.stage_metadata && state.chunks);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires nats-server in PATH"]
+    async fn client_max_payload_rejection_reclaims_staged_chunks() {
+        let app = fixture::app().await;
+        let p = publication("linux-x86_64-musl.tar_gz", b"payload");
+        let (name, mut info) = stage(&app.js, &p, b"payload").await;
+        let store = store(&app.js).await.unwrap();
+        // Exceed the negotiated limit only in the canonical message, after staging.
+        info.description = Some("x".repeat(app.nats.max_payload()));
+
+        let error = commit(&app.js, &store, &name, info, &p).await.unwrap_err();
+        assert_eq!(error.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(store.info(&name).await.unwrap().deleted);
+        let key = p.identity.app_package_key().unwrap();
+        assert!(read_object_info(&app.js, &key).await.unwrap().is_none());
+        let mut stream = app
+            .js
+            .get_stream(format!("OBJ_{OBJECT_APP_PACKAGES}"))
+            .await
+            .unwrap();
+        // Only the staging tombstone remains.
+        assert_eq!(stream.info().await.unwrap().state.messages, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires nats-server in PATH"]
+    async fn client_ack_backpressure_retains_staged_chunks_for_retry() {
+        let app = fixture::app().await;
+        let p = publication("linux-x86_64-musl.tar_gz", b"payload");
+        let (name, info) = stage(&app.js, &p, b"payload").await;
+        let store = store(&app.js).await.unwrap();
+        let js = async_nats::jetstream::ContextBuilder::new()
+            .max_ack_inflight(1)
+            .backpressure_on_inflight(false)
+            .build(app.nats.clone());
+        // The unconsumed ack owns the sole publish permit, regardless of
+        // when the broker replies.
+        let ack = js
+            .publish(
+                format!("$O.{OBJECT_APP_PACKAGES}.C.backpressure-probe"),
+                b"probe".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        let error = commit(&js, &store, &name, info.clone(), &p)
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        verify(&mut store.get(&name).await.unwrap(), &p.integrity)
+            .await
+            .unwrap();
+        let key = p.identity.app_package_key().unwrap();
+        assert!(read_object_info(&app.js, &key).await.unwrap().is_none());
+
+        ack.await.unwrap();
+        commit(&js, &store, &name, info, &p).await.unwrap();
+        let mut object = store.get(&key).await.unwrap();
+        verify(&mut object, &p.integrity).await.unwrap();
     }
 
     #[tokio::test]
@@ -902,7 +1464,9 @@ mod tests {
             .body(Body::from(body))
             .unwrap();
         let mut multipart = Multipart::from_request(request, &()).await.unwrap();
-        assert_eq!(read_publication(&mut multipart).await.unwrap(), publication);
+        let metadata = read_metadata(&mut multipart).await.unwrap();
+        assert_eq!(metadata.identity, publication.identity);
+        assert_eq!(metadata.integrity, publication.integrity);
         let file = multipart.next_field().await.unwrap().unwrap();
         assert_eq!(file.name(), Some("file"));
         assert_eq!(file.bytes().await.unwrap().as_ref(), b"payload");

@@ -14,13 +14,19 @@
 //!
 //! ```text
 //! cargo build -p kanade-backend -p kanade-agent -p kanade
-//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored
+//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3:: --skip publisher_trust_agent::windows:: --skip typed_deploy_production::
 //! ```
+//!
+//! `publisher_trust_agent::windows::` needs an elevated Windows shell, local
+//! NTFS and the `kanade` CLI; `magi-e2e.py --windows-publisher-trust` runs it.
 //!
 //! Locally it skips cleanly when `nats-server` or a binary is absent. Under CI
 //! (`CI` set) a missing prerequisite is a failure, not a skip, and the broker
 //! version must equal `NATS_SERVER_VERSION` when that is set — a gate that
 //! skips is not a gate.
+//! The publisher trust ACL test also requires installer-rendered fixtures in
+//! CI (`KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES`); its local template fallback
+//! exercises broker permissions, not installer rendering.
 //!
 //! What runs, and what each part is evidence of:
 //!
@@ -63,6 +69,29 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "nats_role_conformance/publisher_trust_gate3.rs"]
+mod gate3;
+#[path = "nats_role_conformance/publisher_trust_agent.rs"]
+mod publisher_trust_agent;
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[path = "nats_role_conformance/typed_deploy_agent.rs"]
+mod typed_deploy;
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[path = "nats_role_conformance/typed_deploy_production.rs"]
+mod typed_deploy_production;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
@@ -145,7 +174,8 @@ fn backend_exe() -> PathBuf {
 }
 
 fn agent_exe() -> PathBuf {
-    env!("CARGO_BIN_EXE_kanade-agent").into()
+    std::env::var_os("KANADE_GATE3_AGENT_BIN")
+        .map_or_else(|| env!("CARGO_BIN_EXE_kanade-agent").into(), PathBuf::from)
 }
 
 /// `false` means "skip this test". Panics under CI.
@@ -747,11 +777,12 @@ struct Violation {
 
 impl Broker {
     async fn start(auth: Auth) -> Self {
+        Self::start_with_users_conf(auth, USERS_CONF).await
+    }
+
+    async fn start_with_users_conf(auth: Auth, users_conf: &str) -> Self {
         let dir = TempDir::new().expect("broker tempdir");
-        // The checked-in file is copied byte for byte: `include` resolves
-        // relative to the main config, so the test exercises exactly the
-        // bytes an operator would deploy.
-        std::fs::write(dir.path().join("nats-server.users.conf"), USERS_CONF).expect("users conf");
+        std::fs::write(dir.path().join("nats-server.users.conf"), users_conf).expect("users conf");
         let sentinel = Sentinel::new("[nats-server]", Output::File(dir.path().join("nats.log")));
         let mut b = Self {
             sentinel,
@@ -1242,8 +1273,11 @@ struct Fleet {
 
 impl Fleet {
     async fn new(auth: Auth, with_token: bool, dial_url: Option<String>) -> Self {
+        Self::with_broker(Broker::start(auth).await, with_token, dial_url)
+    }
+
+    fn with_broker(broker: Broker, with_token: bool, dial_url: Option<String>) -> Self {
         let active = ActiveGuard::enter();
-        let broker = Broker::start(auth).await;
         let dial_url = dial_url.unwrap_or_else(|| broker.url());
         Self {
             broker,
@@ -1282,11 +1316,11 @@ impl Fleet {
         self.agent_dir.path().join("data")
     }
 
-    async fn start_backend(&mut self) {
+    fn backend_command(&self, extra_config: &str) -> Command {
         let dir = self.backend_dir.path();
         let toml = format!(
             "[server]\nbind = '127.0.0.1:{}'\n\n[nats]\nurl = '{}'\nmonitor_url = 'http://127.0.0.1:{}'\n\n\
-             [db]\nsqlite_path = '{}'\n\n[log]\npath = '{}'\nlevel = 'info'\nkeep_days = 0\n",
+             [db]\nsqlite_path = '{}'\n\n[log]\npath = '{}'\nlevel = 'info'\nkeep_days = 0\n{extra_config}",
             self.http_port,
             self.dial_url,
             self.broker.http_port,
@@ -1304,6 +1338,14 @@ impl Fleet {
             .env("KANADE_AUTH_DISABLE", "1")
             .env("RUST_LOG", "info");
         creds_env(&mut cmd, Role::Backend, self.with_token);
+        cmd
+    }
+
+    async fn start_backend(&mut self) {
+        self.start_backend_command(self.backend_command("")).await;
+    }
+
+    async fn start_backend_command(&mut self, cmd: Command) {
         let spawned = Instant::now();
         self.backend = Some(Proc::spawn(cmd, "[backend]"));
         let port = self.http_port;
@@ -2452,6 +2494,551 @@ impl Op {
     }
 }
 
+const TRUST_INFO: &str = "$JS.API.STREAM.INFO.KV_publisher_trust";
+const TRUST_GET: &str = "$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.current";
+const TRUST_KEY: &str = "$KV.publisher_trust.current";
+
+fn trust_sync_users_conf() -> String {
+    const MARKER: &str = "# PUBLISHER_TRUST_SYNC: ";
+    let grants: Vec<_> = USERS_CONF
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(MARKER))
+        .collect();
+    assert_eq!(
+        grants,
+        [format!("\"{TRUST_INFO}\""), format!("\"{TRUST_GET}\"")]
+    );
+    USERS_CONF.replace(MARKER, "")
+}
+
+async fn trust_stream_writer(broker: &Broker) -> RoleClient {
+    use kanade_shared::publisher_trust_broker::{MAX_MESSAGE_BYTES, STREAM};
+
+    assert_eq!(broker.monitor("/varz").await["version"], "2.14.3");
+    let writer = RoleClient::open_fast(&broker.url(), Role::Backend).await;
+    writer
+        .js
+        .create_stream(jetstream::stream::Config {
+            name: STREAM.to_owned(),
+            subjects: vec![TRUST_KEY.to_owned()],
+            allow_direct: true,
+            storage: jetstream::stream::StorageType::File,
+            discard: jetstream::stream::DiscardPolicy::New,
+            max_messages_per_subject: 1,
+            max_message_size: MAX_MESSAGE_BYTES,
+            max_bytes: 256 * 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    writer
+}
+
+// Use a fresh event-callback mark even for operations with identical subjects
+// (e.g. PUT, DEL and PURGE). Only the broker's precise violation is evidence.
+async fn trust_denial(
+    broker: &Broker,
+    c: &RoleClient,
+    op: Op,
+    body: &'static [u8],
+    kv_operation: Option<&str>,
+) {
+    let mark = c.errors.lock().unwrap().len();
+    let mut subscription = None;
+    match op {
+        Op::Subscribe(s) => subscription = Some(c.client.subscribe(s).await.unwrap()),
+        Op::Request(s) => {
+            c.client
+                .publish_with_reply(s, c.client.new_inbox(), Bytes::from_static(body))
+                .await
+                .unwrap();
+        }
+        Op::Publish(s) => {
+            let mut headers = async_nats::HeaderMap::new();
+            if let Some(operation) = kv_operation {
+                headers.insert("KV-Operation", operation);
+            }
+            c.client
+                .publish_with_headers(s, headers, Bytes::from_static(body))
+                .await
+                .unwrap();
+        }
+    }
+    c.client.flush().await.unwrap();
+    wait_until(
+        Waiter::new(
+            &VIOLATION_ARRIVAL,
+            op.subject(),
+            vec![broker.sentinel.clone()],
+        ),
+        || async {
+            c.violated_since(mark, op.kind(), op.subject())
+                .then_some(())
+                .ok_or_else(|| {
+                    format!(
+                        "expected {op:?} violation; got {:?}",
+                        c.violations_since(mark)
+                    )
+                })
+        },
+    )
+    .await;
+    drop(subscription);
+}
+
+// Compare active config against the shipped default, including every role's
+// permissions. Windows embeds the hashes; Unix supplies them at broker startup.
+fn active_users_conf(conf: &str) -> Vec<&str> {
+    conf.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            if line.starts_with("password: ") {
+                "password:"
+            } else {
+                line
+            }
+        })
+        .collect()
+}
+
+fn assert_trust_acl_delta(name: &str, enabled: bool, conf: &str, default: &[&str]) {
+    assert_agent_grant_delta(name, enabled, conf, default, &[TRUST_INFO, TRUST_GET]);
+}
+
+/// The active config equals the shipped default except for exactly `grants`
+/// in the Agent publish allow list, each present once when `enabled`.
+fn assert_agent_grant_delta(
+    name: &str,
+    enabled: bool,
+    conf: &str,
+    default: &[&str],
+    grants: &[&str],
+) {
+    let mut active = active_users_conf(conf);
+    let agent_publish = active
+        .windows(5)
+        .position(|lines| {
+            lines
+                == [
+                    r#"user: "agent""#,
+                    "password:",
+                    "permissions: {",
+                    "publish: {",
+                    "allow: [",
+                ]
+        })
+        .expect("Agent publish allow list")
+        + 5;
+    let end = agent_publish
+        + active[agent_publish..]
+            .iter()
+            .position(|line| *line == "]")
+            .expect("end of Agent publish allow list");
+    let mut found = vec![0; grants.len()];
+    let mut index = 0;
+    active.retain(|line| {
+        let in_agent_publish = (agent_publish..end).contains(&index);
+        index += 1;
+        if !in_agent_publish {
+            return true;
+        }
+        let quoted = line
+            .strip_prefix('"')
+            .and_then(|line| line.strip_suffix('"'));
+        match grants.iter().position(|grant| Some(*grant) == quoted) {
+            Some(i) => found[i] += 1,
+            None => return true,
+        }
+        false
+    });
+    assert_eq!(
+        found,
+        vec![usize::from(enabled); grants.len()],
+        "{name}: exact Agent read grants"
+    );
+    assert_eq!(active, default, "{name}: other config must stay unchanged");
+}
+
+#[tokio::test]
+#[ignore = "requires pinned nats-server 2.14.3 in PATH"]
+async fn publisher_trust_acl_is_an_exact_two_grant_opt_in() {
+    use kanade_shared::publisher_trust_broker::STREAM;
+
+    const FIXTURES_ENV: &str = "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES";
+    let fixtures = if let Some(path) = std::env::var_os(FIXTURES_ENV) {
+        let dir = PathBuf::from(path);
+        assert!(dir.is_absolute(), "{FIXTURES_ENV} must be an absolute path");
+        [
+            ("default", false),
+            ("enabled", true),
+            ("redeployed", true),
+            ("disabled", false),
+        ]
+        .into_iter()
+        .map(|(name, enabled)| {
+            let path = dir.join(format!("{name}.conf"));
+            let conf = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!("cannot read installer fixture {}: {e}", path.display())
+            });
+            (name, enabled, conf)
+        })
+        .collect()
+    } else {
+        assert!(!in_ci(), "{FIXTURES_ENV} is required in CI");
+        eprintln!("no installer fixtures supplied; testing the template only");
+        vec![
+            ("template default", false, USERS_CONF.to_owned()),
+            ("template opt-in", true, trust_sync_users_conf()),
+        ]
+    };
+    let default = active_users_conf(USERS_CONF);
+    for (name, enabled, conf) in fixtures {
+        eprintln!("checking publisher trust ACL: {name}");
+        assert_trust_acl_delta(name, enabled, &conf, &default);
+        let b = Broker::start_with_users_conf(Auth::Users, &conf).await;
+        let backend = trust_stream_writer(&b).await;
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
+        let ack = backend
+            .js
+            .publish_with_headers(TRUST_KEY, headers, Bytes::from_static(b"fixture"))
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(ack.stream, STREAM);
+        assert_eq!(ack.sequence, 1);
+        let agent = RoleClient::open_fast(&b.url(), Role::Agent).await;
+        let glass = RoleClient::open_fast(&b.url(), Role::Breakglass).await;
+        backend
+            .js
+            .create_key_value(kv::Config {
+                bucket: "jobs".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        guarded(
+            &OPERATION,
+            "existing Agent jobs stream-info grant",
+            vec![b.sentinel.clone()],
+            agent.js.get_key_value("jobs"),
+        )
+        .await
+        .expect("Agent must retain its normal jobs read grant");
+        trust_denial(&b, &agent, Op::Publish("commands.all"), b"", None).await;
+        for (c, can_read) in [(&agent, enabled), (&glass, false)] {
+            if can_read {
+                let mark = c.errors.lock().unwrap().len();
+                use kanade_shared::publisher_trust_broker::{StreamEpoch, read_current};
+
+                let (info, current) = guarded(
+                    &OPERATION,
+                    "exact INFO and current GET",
+                    vec![b.sentinel.clone()],
+                    read_current(&c.client, &mut StreamEpoch::default()),
+                )
+                .await
+                .expect("Agent must read through the production reader");
+                assert_eq!(info.config.name, STREAM);
+                let current = current.expect("backend's CAS must be visible");
+                assert_eq!(current.revision, ack.sequence);
+                assert_eq!(current.payload(), b"fixture");
+                assert!(c.violations_since(mark).is_empty());
+            } else {
+                for s in [TRUST_INFO, TRUST_GET] {
+                    trust_denial(&b, c, Op::Request(s), b"", None).await;
+                }
+            }
+            for (s, body) in [
+                (
+                    "$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.other",
+                    &b""[..],
+                ),
+                (
+                    "$JS.API.DIRECT.GET.KV_publisher_trust",
+                    &br#"{"last_by_subj":"$KV.publisher_trust.current"}"#[..],
+                ),
+                (
+                    "$JS.API.DIRECT.GET.KV_publisher_trust",
+                    &br#"{"seq":1}"#[..],
+                ),
+                (
+                    "$JS.API.STREAM.MSG.GET.KV_publisher_trust",
+                    &br#"{"seq":1}"#[..],
+                ),
+                ("$JS.API.CONSUMER.CREATE.KV_publisher_trust", &b"{}"[..]),
+                (
+                    "$JS.API.CONSUMER.CREATE.KV_publisher_trust.watch",
+                    &b"{}"[..],
+                ),
+                ("$JS.API.STREAM.CREATE.KV_publisher_trust", &b"{}"[..]),
+                ("$JS.API.STREAM.UPDATE.KV_publisher_trust", &b"{}"[..]),
+                ("$JS.API.STREAM.DELETE.KV_publisher_trust", &b""[..]),
+                (
+                    "$JS.API.STREAM.MSG.DELETE.KV_publisher_trust",
+                    &br#"{"seq":1}"#[..],
+                ),
+                ("$JS.API.STREAM.PURGE.KV_publisher_trust", &b"{}"[..]),
+            ] {
+                trust_denial(&b, c, Op::Request(s), body, None).await;
+            }
+            trust_denial(&b, c, Op::Subscribe("$KV.publisher_trust.>"), b"", None).await;
+            trust_denial(&b, c, Op::Subscribe(TRUST_KEY), b"", None).await;
+            for operation in [None, Some("DEL"), Some("PURGE")] {
+                trust_denial(&b, c, Op::Publish(TRUST_KEY), b"", operation).await;
+            }
+        }
+    }
+}
+
+const DELIVERY_GET: &str = "$JS.API.DIRECT.GET.OBJ_deployment_artifacts";
+const DELIVERY_KEY: &str = "cli/1.0.0/linux-x86_64-musl.tar_gz";
+
+/// #1725: Agents read the dedicated deployment artifact store with exactly
+/// one direct GET grant, behind its own opt-in. Every other access to that
+/// store, and any read of the committed store, stays denied.
+#[tokio::test]
+#[ignore = "requires pinned nats-server 2.14.3 in PATH"]
+async fn deployment_artifact_acl_is_an_exact_one_grant_opt_in() {
+    use kanade_shared::deployment_artifacts::{read_chunk, read_info};
+
+    const FIXTURES_ENV: &str = "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES";
+    const MARKER: &str = "# DEPLOYMENT_ARTIFACTS: ";
+    let fixtures = if let Some(path) = std::env::var_os(FIXTURES_ENV) {
+        let dir = PathBuf::from(path);
+        assert!(dir.is_absolute(), "{FIXTURES_ENV} must be an absolute path");
+        [
+            ("default", false),
+            ("enabled", true),
+            ("redeployed", true),
+            ("disabled", false),
+        ]
+        .into_iter()
+        .map(|(name, enabled)| {
+            let path = dir.join(format!("deployment-{name}.conf"));
+            let conf = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!("cannot read installer fixture {}: {e}", path.display())
+            });
+            (name, enabled, conf)
+        })
+        .collect()
+    } else {
+        assert!(!in_ci(), "{FIXTURES_ENV} is required in CI");
+        eprintln!("no installer fixtures supplied; testing the template only");
+        let grants: Vec<_> = USERS_CONF
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(MARKER))
+            .collect();
+        assert_eq!(grants, [format!("\"{DELIVERY_GET}\"")]);
+        vec![
+            ("template default", false, USERS_CONF.to_owned()),
+            ("template opt-in", true, USERS_CONF.replace(MARKER, "")),
+        ]
+    };
+    let default = active_users_conf(USERS_CONF);
+    let archive: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
+    for (name, enabled, conf) in fixtures {
+        eprintln!("checking deployment artifact ACL: {name}");
+        assert_agent_grant_delta(name, enabled, &conf, &default, &[DELIVERY_GET]);
+        let b = Broker::start_with_users_conf(Auth::Users, &conf).await;
+        assert_eq!(b.monitor("/varz").await["version"], "2.14.3");
+        let backend = RoleClient::open_fast(&b.url(), Role::Backend).await;
+        for bucket in ["deployment_artifacts", "app_packages"] {
+            backend
+                .js
+                .create_object_store(object_store::Config {
+                    bucket: bucket.into(),
+                    storage: jetstream::stream::StorageType::File,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .put(DELIVERY_KEY, &mut &archive[..])
+                .await
+                .unwrap();
+        }
+        let agent = RoleClient::open_fast(&b.url(), Role::Agent).await;
+        let glass = RoleClient::open_fast(&b.url(), Role::Breakglass).await;
+        backend
+            .js
+            .create_key_value(kv::Config {
+                bucket: "jobs".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        guarded(
+            &OPERATION,
+            "existing Agent jobs stream-info grant",
+            vec![b.sentinel.clone()],
+            agent.js.get_key_value("jobs"),
+        )
+        .await
+        .expect("Agent must retain its normal jobs read grant");
+        for (c, can_read) in [(&agent, enabled), (&glass, false)] {
+            if can_read {
+                let mark = c.errors.lock().unwrap().len();
+                // The production reader: ObjectInfo by last subject, then
+                // every chunk by sequence.
+                let info = read_info(&c.client, DELIVERY_KEY)
+                    .await
+                    .unwrap()
+                    .expect("delivered ObjectInfo");
+                let mut bytes = Vec::new();
+                let mut next = 1;
+                for _ in 0..info.chunks {
+                    let (seq, message) = read_chunk(&c.client, &info.nuid, next)
+                        .await
+                        .unwrap()
+                        .expect("chunk");
+                    bytes.extend_from_slice(&message.payload);
+                    next = seq + 1;
+                }
+                assert!(info.chunks > 1);
+                assert_eq!(bytes, archive);
+                assert!(c.violations_since(mark).is_empty());
+            } else {
+                trust_denial(
+                    &b,
+                    c,
+                    Op::Request(DELIVERY_GET),
+                    br#"{"last_by_subj":"$O.deployment_artifacts.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg=="}"#,
+                    None,
+                )
+                .await;
+            }
+            for (s, body) in [
+                // The subject form, stream state, consumers and management.
+                (
+                    "$JS.API.DIRECT.GET.OBJ_deployment_artifacts.$O.deployment_artifacts.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg==",
+                    &b""[..],
+                ),
+                ("$JS.API.STREAM.INFO.OBJ_deployment_artifacts", &b""[..]),
+                (
+                    "$JS.API.STREAM.MSG.GET.OBJ_deployment_artifacts",
+                    &br#"{"seq":1}"#[..],
+                ),
+                (
+                    "$JS.API.CONSUMER.CREATE.OBJ_deployment_artifacts",
+                    &b"{}"[..],
+                ),
+                (
+                    "$JS.API.CONSUMER.CREATE.OBJ_deployment_artifacts.reader",
+                    &b"{}"[..],
+                ),
+                (
+                    "$JS.API.CONSUMER.DURABLE.CREATE.OBJ_deployment_artifacts.reader",
+                    &b"{}"[..],
+                ),
+                (
+                    "$JS.API.CONSUMER.INFO.OBJ_deployment_artifacts.reader",
+                    &b""[..],
+                ),
+                ("$JS.API.CONSUMER.LIST.OBJ_deployment_artifacts", &b"{}"[..]),
+                (
+                    "$JS.API.CONSUMER.DELETE.OBJ_deployment_artifacts.reader",
+                    &b""[..],
+                ),
+                ("$JS.API.STREAM.CREATE.OBJ_deployment_artifacts", &b"{}"[..]),
+                ("$JS.API.STREAM.UPDATE.OBJ_deployment_artifacts", &b"{}"[..]),
+                ("$JS.API.STREAM.DELETE.OBJ_deployment_artifacts", &b""[..]),
+                ("$JS.API.STREAM.PURGE.OBJ_deployment_artifacts", &b"{}"[..]),
+                (
+                    "$JS.API.STREAM.MSG.DELETE.OBJ_deployment_artifacts",
+                    &br#"{"seq":1}"#[..],
+                ),
+                // The committed store, by every read route.
+                ("$JS.API.DIRECT.GET.OBJ_app_packages", &br#"{"seq":1}"#[..]),
+                ("$JS.API.STREAM.INFO.OBJ_app_packages", &b""[..]),
+                (
+                    "$JS.API.STREAM.MSG.GET.OBJ_app_packages",
+                    &br#"{"seq":1}"#[..],
+                ),
+                ("$JS.API.CONSUMER.CREATE.OBJ_app_packages", &b"{}"[..]),
+                (
+                    "$JS.API.DIRECT.GET.OBJ_app_packages.$O.app_packages.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg==",
+                    &b""[..],
+                ),
+                // ...and by every write and management route.
+                ("$JS.API.STREAM.UPDATE.OBJ_app_packages", &b"{}"[..]),
+                ("$JS.API.STREAM.DELETE.OBJ_app_packages", &b""[..]),
+                ("$JS.API.STREAM.PURGE.OBJ_app_packages", &b"{}"[..]),
+                (
+                    "$JS.API.STREAM.MSG.DELETE.OBJ_app_packages",
+                    &br#"{"seq":1}"#[..],
+                ),
+            ] {
+                trust_denial(&b, c, Op::Request(s), body, None).await;
+            }
+            // Writes and deletes of objects (a delete is a purge-marked
+            // ObjectInfo publish), and reads by subscription.
+            for s in [
+                "$O.deployment_artifacts.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg==",
+                "$O.deployment_artifacts.C.forged",
+                "$O.app_packages.M.Y2xpLzEuMC4wL2xpbnV4LXg4Nl82NC1tdXNsLnRhcl9neg==",
+                "$O.app_packages.C.forged",
+            ] {
+                for operation in [None, Some("PURGE")] {
+                    trust_denial(&b, c, Op::Publish(s), b"{}", operation).await;
+                }
+            }
+            for s in ["$O.deployment_artifacts.>", "$O.app_packages.>"] {
+                trust_denial(&b, c, Op::Subscribe(s), b"", None).await;
+            }
+        }
+        // Neither store changed: every chunk plus one ObjectInfo each.
+        for name in ["OBJ_deployment_artifacts", "OBJ_app_packages"] {
+            let mut stream = backend.js.get_stream(name).await.unwrap();
+            let state = stream.info().await.unwrap().state.clone();
+            assert_eq!(
+                state.messages,
+                (archive.len() as u64).div_ceil(128 * 1024) + 1,
+                "{name}"
+            );
+        }
+        let delivered = read_info(&backend.client, DELIVERY_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, first) = read_chunk(&backend.client, &delivered.nuid, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.payload.len(), 128 * 1024);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires pinned nats-server 2.14.3 in PATH"]
+async fn publisher_trust_user_connection_cannot_fall_back_to_shared_token() {
+    use kanade_shared::nats_client::connect_role_user_once_for_test;
+
+    let broker = Broker::start(Auth::Token).await;
+    assert_eq!(broker.monitor("/varz").await["version"], "2.14.3");
+    let url = broker.url();
+    // The token really does work for normal migration traffic on this broker.
+    let normal = RoleClient::open_with(&url, Role::Agent, None, true).await;
+    normal.client.flush().await.unwrap();
+    for creds in [
+        NatsCredentials::new(Some(TOKEN.to_owned()), None),
+        Role::Agent.credentials(true),
+    ] {
+        let result = guarded(
+            &OPERATION,
+            "publisher trust connection must refuse token-only broker",
+            vec![broker.sentinel.clone()],
+            connect_role_user_once_for_test(NatsRole::Agent, &url, creds, |_| {
+                std::future::ready(())
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+    }
+}
+
 /// `(role, op, expectation)` — one row per claim the block makes. The reason
 /// for each sits in the conf next to the grant.
 fn expectations() -> Vec<(Role, Op, Expect)> {
@@ -2969,42 +3556,71 @@ async fn denied_operations_are_denied_per_role() {
 #[cfg(unix)]
 struct Proxy {
     port: u16,
-    conns: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    state: Arc<Mutex<ProxyState>>,
     accept: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ProxyState {
+    blocked: bool,
+    conns: Vec<tokio::task::AbortHandle>,
 }
 
 #[cfg(unix)]
 impl Proxy {
     async fn start(target: u16) -> Self {
+        Self::start_with(target, |mut inbound, mut out| async move {
+            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+        })
+        .await
+    }
+
+    async fn start_with<F, Fut>(target: u16, relay: F) -> Self
+    where
+        F: Fn(tokio::net::TcpStream, tokio::net::TcpStream) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("proxy bind");
         let port = l.local_addr().unwrap().port();
-        let conns: Arc<Mutex<Vec<tokio::task::AbortHandle>>> = Arc::default();
-        let reg = conns.clone();
+        let state = Arc::new(Mutex::new(ProxyState::default()));
+        let reg = state.clone();
         let accept = tokio::spawn(async move {
             loop {
-                let Ok((mut inbound, _)) = l.accept().await else {
+                let Ok((inbound, _)) = l.accept().await else {
                     return;
                 };
+                let mut state = reg.lock().unwrap();
+                if state.blocked {
+                    continue;
+                }
+                state.conns.retain(|conn| !conn.is_finished());
+                let relay = relay.clone();
                 let h = tokio::spawn(async move {
-                    if let Ok(mut out) = tokio::net::TcpStream::connect(("127.0.0.1", target)).await
-                    {
-                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                    if let Ok(out) = tokio::net::TcpStream::connect(("127.0.0.1", target)).await {
+                        relay(inbound, out).await;
                     }
                 });
-                reg.lock().unwrap().push(h.abort_handle());
+                state.conns.push(h.abort_handle());
             }
         });
         Self {
             port,
-            conns,
+            state,
             accept,
         }
     }
 
     fn cut(&self) {
-        for h in self.conns.lock().unwrap().drain(..) {
+        self.disconnect(false);
+    }
+
+    fn disconnect(&self, blocked: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.blocked = blocked;
+        for h in state.conns.drain(..) {
             h.abort();
         }
     }

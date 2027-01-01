@@ -59,15 +59,14 @@
 //! sets the clock *and* the files. The directory must be admin-owned,
 //! private and not backed up to or synced from untrusted storage.
 //!
-//! Delivery is out of scope here: any channel may carry a signed state to
-//! [`PublisherTrustStore::apply`], because authenticity comes only from the
-//! pinned root. No management transport is wired to it yet.
+//! The local delivery operations use the same pin and writer lock as the
+//! administrative CLI, but require an existing baseline and check durability
+//! before reporting success. No management transport is wired here.
 //!
-//! Storage is supported only on Unix. Other platforms (including Windows)
-//! reject provisioning and existing storage before reading or writing trust
-//! records: ownership/ACL validation, interprocess locking and durable atomic
-//! replacement have not been implemented there. Unconfigured agents continue
-//! operating, but cannot admit packages.
+//! The generic path-based store remains Unix-only. Windows callers must
+//! explicitly choose the protected NTFS delivery store or the isolated
+//! Windows CLI installer store. The Agent's opt-in read-only synchronizer
+//! uses the delivery store; the Backend mirror does not support Windows.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -82,6 +81,12 @@ use crate::package_manifest::{
     ManifestError, PublisherKeyId, PublisherSigningKey, TrustedPublisherKey, decode_b64_exact,
 };
 
+#[cfg(unix)]
+mod publication;
+
+#[cfg(windows)]
+mod windows_store;
+
 pub const STATE_VERSION: &str = "1.0";
 /// Prefix of every byte string signed or verified as a trust state.
 pub const STATE_SIGNING_DOMAIN: &[u8] = b"kanade/package-trust-state/ed25519/v1\0";
@@ -94,12 +99,24 @@ pub const MAX_VALIDITY_SECS: u64 = 90 * 24 * 60 * 60;
 pub const CLOCK_TOLERANCE_SECS: u64 = 5 * 60;
 /// The high-water mark is persisted when the clock is this far past it.
 pub const HIGH_WATER_PERSIST_SECS: u64 = 60 * 60;
+/// Maximum size of a signed state passed across the delivery boundary.
+pub const MAX_DELIVERY_STATE_BYTES: usize = 64 * 1024;
 const MAX_PUBLISHERS: usize = 16;
 const MAX_REVOKED: usize = 256;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const RECORD_SCHEMA: u32 = 1;
 const ROOT_FILE: &str = "root.json";
 const STATE_FILE: &str = "state.json";
+
+const ARTIFACT_TRUST_DIR_ENV: &str = "KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR";
+
+/// Artifact API trust directory setting. An empty value is equivalent to unset;
+/// callers validate any nonempty path at their storage boundary.
+pub fn artifact_publisher_trust_dir() -> Option<PathBuf> {
+    std::env::var_os(ARTIFACT_TRUST_DIR_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TrustError {
@@ -501,6 +518,17 @@ impl VerifiedTrustState {
     pub fn claims(&self) -> &TrustStateClaims {
         &self.claims
     }
+    /// Canonical signed state, including its trailing newline.
+    pub fn canonical_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Compare verified states under the same pin without treating expiry as
+    /// permission to ignore the predecessor's rollback and revocation floors.
+    pub fn check_successor(&self, candidate: &Self) -> Result<ApplyOutcome, TrustError> {
+        check_successor(Some(self), candidate)
+    }
+
     /// SHA-256 (lowercase hex) of the canonical state bytes.
     pub fn digest_hex(&self) -> String {
         Sha256::digest(&self.bytes)
@@ -512,8 +540,18 @@ impl VerifiedTrustState {
     /// Is `key_id` allowed to sign at `now`? Fresh, active, unrevoked, inside
     /// its own window.
     pub fn authorize(&self, key_id: &str, now: u64) -> Result<AuthorizedPublisher, TrustError> {
+        self.authorize_with_floor(key_id, now, now)
+    }
+
+    fn authorize_with_floor(
+        &self,
+        key_id: &str,
+        now: u64,
+        expiry_floor: u64,
+    ) -> Result<AuthorizedPublisher, TrustError> {
         let c = &self.claims;
-        if now >= c.not_after {
+        let expiry_now = now.max(expiry_floor);
+        if expiry_now >= c.not_after {
             return Err(TrustError::Expired);
         }
         if now + CLOCK_TOLERANCE_SECS < c.issued_at {
@@ -527,7 +565,7 @@ impl VerifiedTrustState {
             .iter()
             .find(|p| p.key.key_id().as_str() == key_id)
             .ok_or(TrustError::UnknownPublisher)?;
-        if now < entry.not_before || now >= entry.not_after {
+        if now < entry.not_before || expiry_now >= entry.not_after {
             return Err(TrustError::PublisherOutsideWindow);
         }
         Ok(AuthorizedPublisher {
@@ -647,6 +685,20 @@ fn check_successor(
     Ok(ApplyOutcome::Advanced)
 }
 
+fn check_state_time(
+    state: &VerifiedTrustState,
+    wall: u64,
+    high_water: u64,
+) -> Result<(), TrustError> {
+    if wall.max(high_water) >= state.claims.not_after {
+        return Err(TrustError::Expired);
+    }
+    if state.claims.issued_at > wall.saturating_add(CLOCK_TOLERANCE_SECS) {
+        return Err(TrustError::NotYetValid("state issued in the future".into()));
+    }
+    Ok(())
+}
+
 // ----------------------------------------------------------------- clock
 
 /// Source of wall and monotonic time; injectable so clock faults are testable.
@@ -687,6 +739,23 @@ impl WallClock for SystemClock {
 
 // ----------------------------------------------------------------- store
 
+/// Publisher trust for one acquisition, with time anchored before transfer.
+pub struct AcquisitionTrust<'a> {
+    store: &'a PublisherTrustStore,
+    wall: u64,
+    mono: Duration,
+}
+
+impl<'a> AcquisitionTrust<'a> {
+    pub fn store(&self) -> &'a PublisherTrustStore {
+        self.store
+    }
+
+    pub fn authorize(&self, key_id: &str) -> Result<AuthorizedPublisher, TrustError> {
+        self.store.authorize_checked(key_id, Some(self))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -721,12 +790,49 @@ pub struct StateSummary {
     pub revoked: Vec<String>,
 }
 
+/// A verified, durable state at the instant of the publication snapshot.
+/// Only `canonical_bytes` belong in the delivery payload.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrustPublicationSnapshot {
+    pub canonical_bytes: Vec<u8>,
+    pub root_key_id: PublisherKeyId,
+    pub trust_set_id: String,
+    pub sequence: u64,
+    pub not_after: u64,
+    pub digest: String,
+}
+
+/// Decision and public identity of the state confirmed durable under the
+/// synchronization writer lock. No broker-provided metadata is used.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SynchronizationCommit {
+    pub outcome: ApplyOutcome,
+    pub root_key_id: PublisherKeyId,
+    pub trust_set_id: String,
+    pub sequence: u64,
+    pub not_after: u64,
+    pub digest: String,
+}
+
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(any(test, all(unix, feature = "test-util")))]
+thread_local! {
+    static INTERRUPT_STORAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 thread_local! {
     static UNSUPPORTED_STORAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static INTERRUPT_STORAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    #[cfg(unix)]
+    static BEFORE_DELIVERY_FLOCK: std::cell::RefCell<Option<Arc<std::sync::Barrier>>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(unix)]
+    static AFTER_DIRECTORY_SYNC: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    #[cfg(unix)]
+    static AFTER_TEMP_SYNC: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Directory-backed managed publisher trust. Holds no secrets; every call
@@ -741,8 +847,12 @@ pub struct PublisherTrustStore {
 
 enum StoreStorage {
     Platform(PathBuf),
+    #[cfg(unix)]
+    Publication(Box<publication::Source>),
     #[cfg(windows)]
     WindowsCli(Box<dyn WindowsCliTrustStorage>),
+    #[cfg(windows)]
+    WindowsDelivery(Box<windows_store::Store>),
 }
 
 /// Internal storage boundary for the isolated Windows native CLI installer.
@@ -756,19 +866,39 @@ pub trait WindowsCliTrustStorage: Send + Sync {
 }
 
 impl StoreStorage {
+    #[cfg(any(unix, windows))]
+    fn publication_only() -> TrustError {
+        TrustError::Broken("publication source only supports publication snapshots".into())
+    }
+
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, TrustError> {
         match self {
             Self::Platform(dir) => read_private(&dir.join(name)),
+            #[cfg(unix)]
+            Self::Publication(_) => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsCli(store) => store.read(name, MAX_FILE_BYTES),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) if store.publication() => Err(Self::publication_only()),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) => store
+                .open_record(name)?
+                .map(|mut file| read_private_bytes(&mut file))
+                .transpose(),
         }
     }
 
     fn exists(&self, name: &str) -> Result<bool, TrustError> {
         match self {
             Self::Platform(dir) => Ok(dir.join(name).exists()),
+            #[cfg(unix)]
+            Self::Publication(_) => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsCli(_) => Ok(self.read(name)?.is_some()),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) if store.publication() => Err(Self::publication_only()),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) => Ok(store.open_record(name)?.is_some()),
         }
     }
 
@@ -780,8 +910,14 @@ impl StoreStorage {
                 }
                 lock_directory(dir).map(Some)
             }
+            #[cfg(unix)]
+            Self::Publication(_) => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsCli(_) => Ok(None),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) if store.publication() => Err(Self::publication_only()),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) => store.lock(provision).map(Some),
         }
     }
 
@@ -789,8 +925,128 @@ impl StoreStorage {
         match self {
             Self::Platform(dir) if replace => write_atomic(&dir.join(name), bytes),
             Self::Platform(dir) => write_new(&dir.join(name), bytes),
+            #[cfg(unix)]
+            Self::Publication(_) => Err(Self::publication_only()),
             #[cfg(windows)]
             Self::WindowsCli(store) => store.persist(name, bytes, replace),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) if store.publication() => Err(Self::publication_only()),
+            #[cfg(windows)]
+            Self::WindowsDelivery(store) => store.persist(name, bytes, replace, || Ok(())),
+        }
+    }
+}
+
+enum DeliveryDirectory<'a> {
+    Legacy(&'a Path),
+    #[cfg(unix)]
+    Verified(&'a publication::Source),
+    #[cfg(windows)]
+    Windows(&'a windows_store::Store),
+}
+
+impl DeliveryDirectory<'_> {
+    fn contains(&self, name: &str) -> Result<bool, TrustError> {
+        match self {
+            Self::Legacy(dir) => match std::fs::symlink_metadata(dir.join(name)) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(storage("stat", e)),
+            },
+            #[cfg(unix)]
+            Self::Verified(source) => source.contains(name),
+            #[cfg(windows)]
+            Self::Windows(store) => Ok(store.open_record(name)?.is_some()),
+        }
+    }
+
+    fn lock(&self) -> Result<std::fs::File, TrustError> {
+        match self {
+            Self::Legacy(dir) => lock_directory(dir),
+            #[cfg(unix)]
+            Self::Verified(source) => source.lock(),
+            #[cfg(windows)]
+            Self::Windows(store) => store.lock(false),
+        }
+    }
+
+    fn open(&self, name: &str) -> Result<Option<std::fs::File>, TrustError> {
+        match self {
+            Self::Legacy(dir) => open_private(&dir.join(name)),
+            #[cfg(unix)]
+            Self::Verified(source) => source.open_record(name),
+            #[cfg(windows)]
+            Self::Windows(store) => store.open_record(name),
+        }
+    }
+
+    fn persist(&self, state: &VerifiedTrustState, high_water: u64) -> Result<(), TrustError> {
+        let bytes = PublisherTrustStore::record_bytes(state, high_water);
+        match self {
+            Self::Legacy(dir) => write_atomic(&dir.join(STATE_FILE), &bytes),
+            #[cfg(unix)]
+            Self::Verified(source) => source.replace_state(&bytes),
+            #[cfg(windows)]
+            Self::Windows(store) => store.persist(STATE_FILE, &bytes, true, || Ok(())),
+        }
+    }
+
+    fn persist_successor(
+        &self,
+        state: &VerifiedTrustState,
+        baseline: &VerifiedTrustState,
+        high_water: u64,
+        checked_now: impl Fn() -> Result<u64, TrustError>,
+    ) -> Result<(), TrustError> {
+        let mut expired_at = None;
+        let mut check = || {
+            let now = checked_now()?;
+            let freshness = check_state_time(state, now, high_water);
+            if freshness == Err(TrustError::Expired) {
+                expired_at = Some(now);
+            }
+            freshness
+        };
+        let bytes = PublisherTrustStore::record_bytes(state, high_water);
+        let result = match self {
+            Self::Legacy(dir) => {
+                let path = dir.join(STATE_FILE);
+                write_atomic_checked(&path, &bytes, || {
+                    sync_dir(&path)?;
+                    check()
+                })
+            }
+            #[cfg(unix)]
+            Self::Verified(_) => return Err(StoreStorage::publication_only()),
+            #[cfg(windows)]
+            Self::Windows(store) => store.persist(STATE_FILE, &bytes, true, check),
+        };
+        if let Some(now) = expired_at {
+            // The successor was never installed. Checkpoint the actual observation
+            // on the baseline, even if both records expired during staging.
+            self.persist(baseline, now)?;
+        }
+        result
+    }
+
+    fn sync_record(
+        &self,
+        file: &std::fs::File,
+        state: &VerifiedTrustState,
+        high_water: u64,
+    ) -> Result<(), TrustError> {
+        let sync_file = || file.sync_all().map_err(|e| storage("sync state file", e));
+        #[cfg(not(windows))]
+        let _ = (state, high_water);
+        match self {
+            Self::Legacy(dir) => sync_file().and_then(|()| sync_dir(&dir.join(STATE_FILE))),
+            #[cfg(windows)]
+            // The volume flush includes the data of the verified state file.
+            Self::Windows(store) => {
+                store.flush_state(file, &PublisherTrustStore::record_bytes(state, high_water))
+            }
+            #[cfg(unix)]
+            Self::Verified(source) => sync_file().and_then(|()| source.sync_dir()),
         }
     }
 }
@@ -800,12 +1056,101 @@ impl PublisherTrustStore {
         Self::with_storage(StoreStorage::Platform(dir.into()), clock)
     }
 
+    /// Open an existing, protected Unix source for the Backend mirror.
+    /// The optional artifact authorization store must be separately verifiable.
+    /// Neither directory may change identity during the lifetime of this store;
+    /// an intentional replacement requires an explicit new open.
+    #[cfg(unix)]
+    pub fn open_for_publication(
+        dir: PathBuf,
+        artifact_dir: Option<PathBuf>,
+        clock: Arc<dyn WallClock>,
+    ) -> Result<Self, TrustError> {
+        require_supported_storage()?;
+        let source = publication::Source::open(dir, artifact_dir)?;
+        Ok(Self::with_storage(
+            StoreStorage::Publication(Box::new(source)),
+            clock,
+        ))
+    }
+
     #[cfg(windows)]
     pub fn for_windows_cli(
         storage: Box<dyn WindowsCliTrustStorage>,
         clock: Arc<dyn WallClock>,
     ) -> Self {
         Self::with_storage(StoreStorage::WindowsCli(storage), clock)
+    }
+
+    /// Select the shared Windows delivery store for local administration,
+    /// authorization or synchronization. `None` resolves the ProgramData known
+    /// folder; only `provision_root` can create storage.
+    #[cfg(windows)]
+    pub fn open_windows_delivery(
+        dir: Option<PathBuf>,
+        clock: Arc<dyn WallClock>,
+    ) -> Result<Self, TrustError> {
+        Ok(Self::with_storage(
+            StoreStorage::WindowsDelivery(Box::new(windows_store::Store::new(dir)?)),
+            clock,
+        ))
+    }
+
+    /// [`Self::open_windows_delivery`] for the long-lived Agent synchronizer.
+    /// Once `stop` returns true, a writer-lock wait is abandoned and a commit
+    /// that has not reached rename is not started or continued; both return
+    /// `Storage`. A rename already performed is still flushed. Within this
+    /// store instance, a visible record is volume-flushed again only when its
+    /// NTFS file ID or verified content differs from the last flushed one.
+    #[cfg(windows)]
+    pub fn open_windows_delivery_with_stop(
+        dir: PathBuf,
+        clock: Arc<dyn WallClock>,
+        stop: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Self, TrustError> {
+        Ok(Self::with_storage(
+            StoreStorage::WindowsDelivery(Box::new(
+                windows_store::Store::new(Some(dir))?.with_stop(stop),
+            )),
+            clock,
+        ))
+    }
+
+    /// Open an existing Windows delivery store as the Backend publication
+    /// source. Nothing is created or repaired, and the store refuses every
+    /// operation except [`Self::publication_snapshot_with_pin`]. The optional
+    /// artifact authorization directory must exist; before the first
+    /// snapshot, after each writer-lock acquisition and whenever the store is
+    /// opened again, the delivery directory is proven separate from it and
+    /// from the installer area by handle identity as well as by name. `stop`
+    /// behaves as in [`Self::open_windows_delivery_with_stop`], including the
+    /// rule that an unchanged record already flushed by this instance is not
+    /// volume-flushed again.
+    #[cfg(windows)]
+    pub fn open_windows_publication(
+        dir: PathBuf,
+        artifact_dir: Option<PathBuf>,
+        clock: Arc<dyn WallClock>,
+        stop: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Self, TrustError> {
+        Ok(Self::with_storage(
+            StoreStorage::WindowsDelivery(Box::new(
+                windows_store::Store::new(Some(dir))?
+                    .with_stop(stop)
+                    .for_publication(artifact_dir),
+            )),
+            clock,
+        ))
+    }
+
+    /// Successful NTFS volume flushes performed by this Windows delivery
+    /// store instance; zero for every other storage.
+    #[cfg(windows)]
+    pub fn delivery_volume_flushes(&self) -> u64 {
+        match &self.storage {
+            StoreStorage::WindowsDelivery(store) => store.volume_flushes(),
+            _ => 0,
+        }
     }
 
     fn with_storage(storage: StoreStorage, clock: Arc<dyn WallClock>) -> Self {
@@ -825,12 +1170,14 @@ impl PublisherTrustStore {
 
     /// Wall time, or an error when it cannot be relied on.
     fn checked_now(&self, high_water: u64) -> Result<u64, TrustError> {
+        self.checked_clock(high_water).map(|(wall, _, _)| wall)
+    }
+
+    /// Validated wall time, its store-open projection, and the monotonic sample.
+    fn checked_clock(&self, high_water: u64) -> Result<(u64, u64, Duration), TrustError> {
         let wall = self.clock.unix_now();
-        let elapsed = self
-            .clock
-            .monotonic()
-            .saturating_sub(self.base_mono)
-            .as_secs();
+        let mono = self.clock.monotonic();
+        let elapsed = mono.saturating_sub(self.base_mono).as_secs();
         let expected = self.base_wall.saturating_add(elapsed);
         if wall.abs_diff(expected) > CLOCK_TOLERANCE_SECS {
             return Err(TrustError::ClockUncertain(
@@ -845,7 +1192,7 @@ impl PublisherTrustStore {
         if wall == 0 {
             return Err(TrustError::ClockUncertain("wall clock unavailable".into()));
         }
-        Ok(wall)
+        Ok((wall, expected, mono))
     }
 
     /// Administrator step: pin the trust root. Never replaces a different
@@ -857,6 +1204,10 @@ impl PublisherTrustStore {
         if self.storage.exists(ROOT_FILE)? {
             let existing = self.load_root()?;
             return if existing == root {
+                #[cfg(windows)]
+                if let StoreStorage::WindowsDelivery(store) = &self.storage {
+                    store.flush()?;
+                }
                 Ok(root)
             } else {
                 Err(TrustError::RootAlreadyPinned)
@@ -875,17 +1226,25 @@ impl PublisherTrustStore {
     pub fn load_root(&self) -> Result<TrustRoot, TrustError> {
         match self.storage.read(ROOT_FILE)? {
             None => Err(TrustError::NoRoot),
-            Some(b) => TrustRoot::from_root_json(&b)
-                .map_err(|e| TrustError::Broken(format!("pinned root: {e}"))),
+            Some(b) => Self::parse_pin(&b),
         }
+    }
+
+    fn parse_pin(bytes: &[u8]) -> Result<TrustRoot, TrustError> {
+        TrustRoot::from_root_json(bytes)
+            .map_err(|e| TrustError::Broken(format!("pinned root: {e}")))
     }
 
     fn load(&self, root: &TrustRoot) -> Result<Option<Loaded>, TrustError> {
         let Some(bytes) = self.storage.read(STATE_FILE)? else {
             return Ok(None);
         };
+        Self::verify_record(&bytes, root).map(Some)
+    }
+
+    fn verify_record(bytes: &[u8], root: &TrustRoot) -> Result<Loaded, TrustError> {
         let broken = |e: &dyn std::fmt::Display| TrustError::Broken(format!("state record: {e}"));
-        let rec: Record = serde_json::from_slice(&bytes).map_err(|e| broken(&e))?;
+        let rec: Record = serde_json::from_slice(bytes).map_err(|e| broken(&e))?;
         if rec.schema != RECORD_SCHEMA {
             return Err(broken(&"unsupported record schema"));
         }
@@ -893,13 +1252,13 @@ impl PublisherTrustStore {
             .decode(&rec.state)
             .map_err(|_| broken(&"state is not base64"))?;
         let state = verify_trust_state(&state_bytes, root).map_err(|e| broken(&e))?;
-        Ok(Some(Loaded {
+        Ok(Loaded {
             state,
             high_water: rec.high_water,
-        }))
+        })
     }
 
-    fn persist(&self, state: &VerifiedTrustState, high_water: u64) -> Result<(), TrustError> {
+    fn record_bytes(state: &VerifiedTrustState, high_water: u64) -> Vec<u8> {
         let rec = Record {
             schema: RECORD_SCHEMA,
             high_water,
@@ -907,7 +1266,12 @@ impl PublisherTrustStore {
         };
         let mut out = serde_json::to_vec(&rec).expect("record serializes");
         out.push(b'\n');
-        self.storage.persist(STATE_FILE, &out, true)
+        out
+    }
+
+    fn persist(&self, state: &VerifiedTrustState, high_water: u64) -> Result<(), TrustError> {
+        self.storage
+            .persist(STATE_FILE, &Self::record_bytes(state, high_water), true)
     }
 
     /// Verify (against the pinned root only) and persist a candidate state.
@@ -926,34 +1290,298 @@ impl PublisherTrustStore {
         }
         let hw = current.as_ref().map_or(0, |l| l.high_water);
         let now = self.checked_now(hw)?;
-        if now >= new.claims.not_after {
-            return Err(TrustError::Expired);
-        }
-        if new.claims.issued_at > now + CLOCK_TOLERANCE_SECS {
-            return Err(TrustError::NotYetValid("state issued in the future".into()));
-        }
+        // Legacy CLI expiry uses wall time, not the persisted high-water mark.
+        check_state_time(&new, now, 0)?;
         self.persist(&new, hw.max(now).max(new.claims.issued_at))?;
         Ok(outcome)
+    }
+
+    fn delivery_dir(&self, publication: bool) -> Result<DeliveryDirectory<'_>, TrustError> {
+        #[cfg(windows)]
+        if let StoreStorage::WindowsDelivery(store) = &self.storage {
+            return match (publication, store.publication()) {
+                (true, true) | (false, false) => Ok(DeliveryDirectory::Windows(store)),
+                (true, false) => Err(unsupported_storage()),
+                (false, true) => Err(StoreStorage::publication_only()),
+            };
+        }
+        require_supported_storage()?;
+        #[cfg(not(unix))]
+        let _ = publication;
+        match &self.storage {
+            StoreStorage::Platform(dir) => Ok(DeliveryDirectory::Legacy(dir)),
+            #[cfg(unix)]
+            StoreStorage::Publication(source) if publication => {
+                source.recheck()?;
+                Ok(DeliveryDirectory::Verified(source))
+            }
+            #[cfg(unix)]
+            StoreStorage::Publication(_) => Err(StoreStorage::publication_only()),
+            #[cfg(windows)]
+            StoreStorage::WindowsCli(_) | StoreStorage::WindowsDelivery(_) => {
+                Err(unsupported_storage())
+            }
+        }
+    }
+
+    fn with_delivery_record<T>(
+        dir: &DeliveryDirectory<'_>,
+        use_record: impl FnOnce(TrustRoot, Loaded, std::fs::File) -> Result<T, TrustError>,
+    ) -> Result<T, TrustError> {
+        // A missing pin or baseline must not create even a lock file.
+        for (name, missing) in [
+            (ROOT_FILE, TrustError::NoRoot),
+            (STATE_FILE, TrustError::NoState),
+        ] {
+            if !dir.contains(name)? {
+                return Err(missing);
+            }
+        }
+        #[cfg(all(test, unix))]
+        if let Some(barrier) = BEFORE_DELIVERY_FLOCK.with(|hook| hook.take()) {
+            barrier.wait();
+        }
+        // The per-directory flock also serializes separate opens in this
+        // process. Do not hold the CLI/admission mutex across delivery I/O.
+        let _process_lock = dir.lock()?;
+        let (root, loaded, file) = Self::read_delivery_record(dir)?;
+        use_record(root, loaded, file)
+    }
+
+    fn read_delivery_record(
+        dir: &DeliveryDirectory<'_>,
+    ) -> Result<(TrustRoot, Loaded, std::fs::File), TrustError> {
+        let mut pin = dir.open(ROOT_FILE)?.ok_or(TrustError::NoRoot)?;
+        let root = Self::parse_pin(&read_private_bytes(&mut pin)?)?;
+        let mut file = dir.open(STATE_FILE)?.ok_or(TrustError::NoState)?;
+        let loaded = Self::verify_record(&read_private_bytes(&mut file)?, &root)?;
+        Ok((root, loaded, file))
+    }
+
+    fn check_delivery_time_after_sync(
+        &self,
+        dir: &DeliveryDirectory<'_>,
+        state: &VerifiedTrustState,
+        high_water: u64,
+    ) -> Result<(), TrustError> {
+        let now = self.checked_now(high_water)?;
+        if now >= state.claims.not_after && high_water < state.claims.not_after {
+            dir.persist(state, now)?;
+        }
+        check_state_time(state, now, high_water)
+    }
+
+    fn sync_visible_delivery_record(
+        &self,
+        file: std::fs::File,
+        dir: &DeliveryDirectory<'_>,
+        state: &VerifiedTrustState,
+        high_water: u64,
+    ) -> Result<(), TrustError> {
+        // A visible record, including an expiry checkpoint, may be
+        // left over from a rename whose directory sync failed.
+        dir.sync_record(&file, state, high_water)?;
+        drop(file);
+        self.check_delivery_time_after_sync(dir, state, high_water)
+    }
+
+    /// Take a fresh snapshot for publication using a long-lived publication
+    /// store (`open_for_publication` on Unix, `open_windows_publication` on
+    /// Windows). The mirror must use a
+    /// separate store from artifact publication: the mirror records expiry
+    /// even when no artifact is being authorized. The writer lock is
+    /// released before the caller can send the snapshot.
+    pub fn publication_snapshot(&self) -> Result<TrustPublicationSnapshot, TrustError> {
+        self.publication_snapshot_with_pin()
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Take a durable publication snapshot and return the exact local pin
+    /// used to verify it, from the same writer-lock scope.
+    pub fn publication_snapshot_with_pin(
+        &self,
+    ) -> Result<(TrustPublicationSnapshot, TrustRoot), TrustError> {
+        let dir = self.delivery_dir(true)?;
+        Self::with_delivery_record(&dir, |root, loaded, file| {
+            let Loaded { state, high_water } = loaded;
+            let now = self.checked_now(high_water)?;
+            let expired = match check_state_time(&state, now, high_water) {
+                Ok(()) => false,
+                Err(TrustError::Expired) => true,
+                Err(e) => return Err(e),
+            };
+            if now.saturating_sub(high_water) >= HIGH_WATER_PERSIST_SECS
+                || (expired && high_water < state.claims.not_after)
+            {
+                dir.persist(&state, now)?;
+                self.check_delivery_time_after_sync(&dir, &state, now)?;
+            } else {
+                self.sync_visible_delivery_record(file, &dir, &state, high_water)?;
+            }
+            let digest = state.digest_hex();
+            Ok((
+                TrustPublicationSnapshot {
+                    canonical_bytes: state.bytes,
+                    root_key_id: root.key_id().clone(),
+                    trust_set_id: state.claims.trust_set_id,
+                    sequence: state.claims.sequence,
+                    not_after: state.claims.not_after,
+                    digest,
+                },
+                root,
+            ))
+        })
+    }
+
+    /// Check local eligibility before requesting broker data. This only reads
+    /// the protected pin and signed baseline: no lock file, checkpoint or
+    /// directory is created. Expiry alone does not invalidate a rollback
+    /// floor. This observation is not authority to commit a later response.
+    pub fn synchronization_ready(&self) -> Result<(), TrustError> {
+        let dir = self.delivery_dir(false)?;
+        let (_, loaded, _) = Self::read_delivery_record(&dir)?;
+        // A Windows writer lock is provisioned with the pin and never
+        // recreated, so a missing or unsafe one refuses the fetch as well.
+        #[cfg(windows)]
+        if let DeliveryDirectory::Windows(store) = &dir {
+            store.check_lock()?;
+        }
+        let now = self.checked_now(loaded.high_water)?;
+        match check_state_time(&loaded.state, now, loaded.high_water) {
+            Ok(()) | Err(TrustError::Expired) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Apply a received state to a pre-provisioned delivery store. A valid but
+    /// expired baseline still protects against rollback. On a storage error
+    /// after rename the new value may be visible but is not confirmed durable.
+    /// An identical value that is already expired without a checkpoint is
+    /// rejected without writing one. Otherwise, identical retries sync the
+    /// visible record without rewriting it and recheck the clock under the
+    /// writer lock. An existing expiry checkpoint must be confirmed durable
+    /// before returning `Expired`; sync failures return `Storage`. A successor
+    /// is checked after staging syncs, immediately before rename. An expiry
+    /// observed there is checkpointed on the still-current baseline. Rename
+    /// installs a fresh decision; the final storage sync confirms durability,
+    /// not continued freshness. The root pin is never replaced.
+    pub fn apply_synchronized(
+        &self,
+        state_bytes: &[u8],
+    ) -> Result<SynchronizationCommit, TrustError> {
+        let dir = self.delivery_dir(false)?;
+        if state_bytes.len() > MAX_DELIVERY_STATE_BYTES {
+            return Err(TrustError::Malformed("delivery state too large".into()));
+        }
+        Self::with_delivery_record(&dir, |root, loaded, file| {
+            let new = verify_trust_state(state_bytes, &root)?;
+            let outcome = loaded.state.check_successor(&new)?;
+            let now = self.checked_now(loaded.high_water)?;
+            match check_state_time(&new, now, loaded.high_water) {
+                Err(TrustError::Expired)
+                    if outcome == ApplyOutcome::Unchanged
+                        && loaded.high_water >= new.claims.not_after => {}
+                result => result?,
+            }
+            match outcome {
+                ApplyOutcome::Advanced => {
+                    // The retained baseline read handle must not block NTFS replacement.
+                    drop(file);
+                    let high_water = loaded.high_water.max(now).max(new.claims.issued_at);
+                    dir.persist_successor(&new, &loaded.state, high_water, || {
+                        self.checked_now(high_water)
+                    })?;
+                    // Windows reports a successor only after reopening and
+                    // reverifying the installed record under the same lock.
+                    #[cfg(windows)]
+                    if let DeliveryDirectory::Windows(_) = &dir {
+                        let (_, installed, _) = Self::read_delivery_record(&dir)?;
+                        if installed.state.bytes != new.bytes {
+                            return Err(TrustError::Storage(
+                                "installed delivery record does not read back as the successor"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+                ApplyOutcome::Unchanged => {
+                    self.sync_visible_delivery_record(
+                        file,
+                        &dir,
+                        &loaded.state,
+                        loaded.high_water,
+                    )?;
+                }
+            }
+            Ok(SynchronizationCommit {
+                outcome,
+                root_key_id: root.key_id().clone(),
+                digest: new.digest_hex(),
+                trust_set_id: new.claims.trust_set_id,
+                sequence: new.claims.sequence,
+                not_after: new.claims.not_after,
+            })
+        })
     }
 
     /// Is `key_id` (the claim of a manifest, not a trusted fact) authorised
     /// to publish right now? Fails closed on every uncertainty.
     pub fn authorize(&self, key_id: &str) -> Result<AuthorizedPublisher, TrustError> {
+        self.authorize_checked(key_id, None)
+    }
+
+    /// Sample the clock before fetching. This does not read or write trust
+    /// storage; authorization must still use the state current at handoff.
+    pub fn begin_acquisition(&self) -> Result<AcquisitionTrust<'_>, TrustError> {
+        let (wall, _, mono) = self.checked_clock(0)?;
+        Ok(AcquisitionTrust {
+            store: self,
+            wall,
+            mono,
+        })
+    }
+
+    fn authorize_checked(
+        &self,
+        key_id: &str,
+        acquisition: Option<&AcquisitionTrust<'_>>,
+    ) -> Result<AuthorizedPublisher, TrustError> {
+        let decide = |loaded: &Loaded, now, expected, mono: Duration| {
+            let floor = if let Some(start) = acquisition {
+                let elapsed = mono.checked_sub(start.mono).ok_or_else(|| {
+                    TrustError::ClockUncertain(
+                        "monotonic clock moved behind acquisition start".into(),
+                    )
+                })?;
+                // The wall clock may already have drifted since the store
+                // opened. Neither projection may be undone by a rewind.
+                loaded
+                    .high_water
+                    .max(expected)
+                    .max(start.wall.saturating_add(elapsed.as_secs()))
+            } else {
+                now
+            };
+            loaded.state.authorize_with_floor(key_id, now, floor)
+        };
         let root = self.load_root()?;
         let loaded = self.load(&root)?.ok_or(TrustError::NoState)?;
-        let now = self.checked_now(loaded.high_water)?;
+        let (now, expected, mono) = self.checked_clock(loaded.high_water)?;
         if now >= loaded.high_water.saturating_add(HIGH_WATER_PERSIST_SECS) {
             let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let _process_lock = self.storage.lock(false)?;
             // Re-read under the lock so a concurrent apply is not clobbered.
             let again = self.load(&root)?.ok_or(TrustError::NoState)?;
+            let (now, expected, mono) = self.checked_clock(again.high_water)?;
             if now > again.high_water {
                 self.persist(&again.state, now).map_err(|e| {
                     TrustError::ClockUncertain(format!("high-water mark not persisted: {e}"))
                 })?;
             }
+            // A state applied while taking the lock may have revoked this key.
+            return decide(&again, now, expected, mono);
         }
-        loaded.state.authorize(key_id, now)
+        decide(&loaded, now, expected, mono)
     }
 
     pub fn status(&self) -> TrustStatus {
@@ -1014,7 +1642,7 @@ impl PublisherTrustStore {
         };
         let health = match self.checked_now(loaded.high_water) {
             Err(_) => "clock-uncertain",
-            Ok(now) if now >= c.not_after => "expired",
+            Ok(now) if now.max(loaded.high_water) >= c.not_after => "expired",
             Ok(_) => "ok",
         };
         TrustStatus {
@@ -1038,6 +1666,20 @@ fn no_extended_acl(path: &Path) -> Result<(), TrustError> {
     use std::os::unix::ffi::OsStrExt;
     unsafe extern "C" {
         fn acl_get_file(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
+    }
+    let name =
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| storage("ACL path", e))?;
+    // SAFETY: NUL-terminated path and platform ACL_TYPE_EXTENDED.
+    let acl = unsafe { acl_get_file(name.as_ptr(), 0x100) };
+    check_macos_acl(acl, || std::fs::symlink_metadata(path).is_ok())
+}
+
+#[cfg(target_os = "macos")]
+fn check_macos_acl(
+    acl: *mut libc::c_void,
+    exists: impl FnOnce() -> bool,
+) -> Result<(), TrustError> {
+    unsafe extern "C" {
         fn acl_get_entry(
             acl: *mut libc::c_void,
             entry_id: libc::c_int,
@@ -1045,16 +1687,10 @@ fn no_extended_acl(path: &Path) -> Result<(), TrustError> {
         ) -> libc::c_int;
         fn acl_free(object: *mut libc::c_void) -> libc::c_int;
     }
-    let path =
-        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| storage("ACL path", e))?;
-    // SAFETY: NUL-terminated path, platform ACL_TYPE_EXTENDED; owned ACL freed below.
-    let acl = unsafe { acl_get_file(path.as_ptr(), 0x100) };
     if acl.is_null() {
         let error = std::io::Error::last_os_error();
         // Darwin filesec reports ENOENT when an existing inode has no ACL property.
-        if error.raw_os_error() == Some(libc::ENOENT)
-            && std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path.to_bytes())).is_ok()
-        {
+        if error.raw_os_error() == Some(libc::ENOENT) && exists() {
             return Ok(());
         }
         return Err(storage("inspect ACL", error));
@@ -1082,7 +1718,7 @@ fn no_extended_acl(path: &Path) -> Result<(), TrustError> {
 }
 
 fn storage_checkpoint(stage: u8) -> Result<(), TrustError> {
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-util")))]
     if INTERRUPT_STORAGE.with(|c| c.get() == stage) {
         return Err(TrustError::Storage(format!(
             "simulated storage interruption at stage {stage}"
@@ -1110,46 +1746,56 @@ fn check_private_metadata(md: &std::fs::Metadata, dir: bool) -> Result<(), Trust
     Ok(())
 }
 
+#[cfg(unix)]
+fn check_absolute_dir(dir: &Path) -> Result<(), TrustError> {
+    if !dir.is_absolute()
+        || dir.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(TrustError::Broken(
+            "trust directory must be absolute without relative components".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_ancestor_metadata(md: &std::fs::Metadata) -> Result<(), TrustError> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    // Sticky shared directories protect owned children against replacement.
+    if !md.is_dir()
+        || (md.uid() != 0 && md.uid() != uid)
+        || (md.mode() & 0o022 != 0 && md.mode() & 0o1000 == 0)
+    {
+        return Err(TrustError::Broken("unsafe trust directory ancestor".into()));
+    }
+    Ok(())
+}
+
 fn check_trust_directory(dir: &Path) -> Result<(), TrustError> {
     check_private(dir, true)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if !dir.is_absolute()
-            || dir.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::CurDir
-                )
-            })
-        {
-            return Err(TrustError::Broken(
-                "trust directory must be absolute without relative components".into(),
-            ));
-        }
-        // SAFETY: geteuid has no arguments and cannot fail.
-        let uid = unsafe { libc::geteuid() };
+        check_absolute_dir(dir)?;
         for parent in dir.ancestors().skip(1) {
             no_extended_acl(parent)?;
             let md = std::fs::symlink_metadata(parent).map_err(|e| storage("stat ancestor", e))?;
-            // Sticky shared directories protect owned children against replacement.
-            if !md.is_dir()
-                || md.file_type().is_symlink()
-                || (md.uid() != 0 && md.uid() != uid)
-                || (md.mode() & 0o022 != 0 && md.mode() & 0o1000 == 0)
-            {
-                return Err(TrustError::Broken("unsafe trust directory ancestor".into()));
-            }
+            check_ancestor_metadata(&md)?;
         }
     }
     Ok(())
 }
 
-/// The descriptor owns the advisory lock until drop. All state writers use it,
-/// including admission's high-water update; the existing Mutex covers threads.
+/// The descriptor owns the advisory lock until drop. Separate opens of the
+/// same lock file contend even within one process. All Unix writers use it.
 #[cfg(unix)]
 fn lock_directory(dir: &Path) -> Result<std::fs::File, TrustError> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     check_trust_directory(dir)?;
     let path = dir.join("write.lock");
@@ -1167,8 +1813,58 @@ fn lock_directory(dir: &Path) -> Result<std::fs::File, TrustError> {
         &file.metadata().map_err(|e| storage("fstat lock", e))?,
         false,
     )?;
+    flock(file, libc::LOCK_EX)
+}
+
+#[cfg(all(unix, feature = "test-util"))]
+pub fn hold_trust_store_lock_for_test(dir: &Path) -> Result<std::fs::File, TrustError> {
+    lock_directory(dir)
+}
+
+/// Whether the effective token of this process is in the enabled built-in
+/// Administrators group (an elevated administrator, or SYSTEM). Protected
+/// delivery storage needs it to open the volume for flushing.
+#[cfg(windows)]
+pub fn windows_process_is_elevated() -> Result<bool, TrustError> {
+    windows_store::elevated()
+}
+
+/// Windows: `Some("commit")` when a stop hook refused to start or continue a
+/// commit or a new volume flush, `Some("lock_wait")` when it abandoned a
+/// writer-lock wait, otherwise `None`.
+#[cfg(windows)]
+pub fn windows_stop_stage(error: &TrustError) -> Option<&'static str> {
+    windows_store::stop_stage(error)
+}
+
+/// Hold the writer lock of an existing Windows delivery store until drop.
+#[cfg(all(windows, feature = "test-util"))]
+pub fn hold_trust_store_lock_for_test(dir: &Path) -> Result<std::fs::File, TrustError> {
+    windows_store::Store::new(Some(dir.to_owned()))?.lock(false)
+}
+
+/// Fail directory sync on the calling thread for the duration of `operation`.
+#[cfg(all(unix, feature = "test-util"))]
+pub fn with_trust_directory_sync_failure_for_test<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a std::cell::Cell<u8>, u8);
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    INTERRUPT_STORAGE.with(|checkpoint| {
+        let _restore = Restore(checkpoint, checkpoint.replace(2));
+        operation()
+    })
+}
+
+#[cfg(unix)]
+fn flock(file: std::fs::File, operation: libc::c_int) -> Result<std::fs::File, TrustError> {
+    use std::os::fd::AsRawFd;
     // SAFETY: file owns a valid descriptor; closing it releases the lock.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
         return Err(storage(
             "lock trust directory",
             std::io::Error::last_os_error(),
@@ -1240,8 +1936,8 @@ fn check_private(path: &Path, dir: bool) -> Result<(), TrustError> {
     Ok(())
 }
 
-/// `Ok(None)` when absent; a bounded read of a private regular file.
-fn read_private(path: &Path) -> Result<Option<Vec<u8>>, TrustError> {
+/// `Ok(None)` when absent; open a private regular file for bounded reads.
+fn open_private(path: &Path) -> Result<Option<std::fs::File>, TrustError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1251,7 +1947,6 @@ fn read_private(path: &Path) -> Result<Option<Vec<u8>>, TrustError> {
         check_trust_directory(parent)?;
     }
     check_private(path, false)?;
-    let mut buf = Vec::new();
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -1261,21 +1956,36 @@ fn read_private(path: &Path) -> Result<Option<Vec<u8>>, TrustError> {
     }
     let file = opts.open(path).map_err(|e| storage("open", e))?;
     check_private_metadata(&file.metadata().map_err(|e| storage("fstat", e))?, false)?;
+    Ok(Some(file))
+}
+
+fn read_private_bytes(file: &mut std::fs::File) -> Result<Vec<u8>, TrustError> {
+    let mut buf = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| storage("read", e))?;
     if buf.len() as u64 > MAX_FILE_BYTES {
         return Err(TrustError::Broken("file too large".into()));
     }
-    Ok(Some(buf))
+    Ok(buf)
 }
 
-fn temp_path(path: &Path) -> Result<PathBuf, TrustError> {
+fn read_private(path: &Path) -> Result<Option<Vec<u8>>, TrustError> {
+    open_private(path)?
+        .map(|mut file| read_private_bytes(&mut file))
+        .transpose()
+}
+
+fn temp_name(name: &str) -> Result<String, TrustError> {
     let mut r = [0u8; 8];
     getrandom::fill(&mut r).map_err(|e| storage("random", e))?;
     let suffix: String = r.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!(".{name}.{suffix}.tmp"))
+}
+
+fn temp_path(path: &Path) -> Result<PathBuf, TrustError> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("x");
-    Ok(path.with_file_name(format!(".{name}.{suffix}.tmp")))
+    Ok(path.with_file_name(temp_name(name)?))
 }
 
 fn write_tmp(tmp: &Path, bytes: &[u8]) -> Result<(), TrustError> {
@@ -1293,12 +2003,21 @@ fn write_tmp(tmp: &Path, bytes: &[u8]) -> Result<(), TrustError> {
     })
 }
 
+#[cfg(unix)]
+fn sync_directory_with(sync: impl FnOnce() -> std::io::Result<()>) -> Result<(), TrustError> {
+    storage_checkpoint(2)?;
+    sync().map_err(|e| storage("sync directory", e))?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_DIRECTORY_SYNC.with(|hook| hook.take()) {
+        hook();
+    }
+    Ok(())
+}
+
 fn sync_dir(path: &Path) -> Result<(), TrustError> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        std::fs::File::open(parent)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| storage("sync directory", e))?;
+        sync_directory_with(|| std::fs::File::open(parent)?.sync_all())?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -1307,14 +2026,27 @@ fn sync_dir(path: &Path) -> Result<(), TrustError> {
 
 /// tmp → fsync → rename over `path` → fsync dir. Old or new, never partial.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), TrustError> {
+    write_atomic_checked(path, bytes, || Ok(()))
+}
+
+fn write_atomic_checked(
+    path: &Path,
+    bytes: &[u8],
+    before_rename: impl FnOnce() -> Result<(), TrustError>,
+) -> Result<(), TrustError> {
     let tmp = temp_path(path)?;
     write_tmp(&tmp, bytes)?;
     storage_checkpoint(1)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    #[cfg(all(test, unix))]
+    if let Some(hook) = AFTER_TEMP_SYNC.with(|hook| hook.take()) {
+        hook();
+    }
+    let replaced = before_rename()
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| storage("replace file", e)));
+    if let Err(e) = replaced {
         let _ = std::fs::remove_file(&tmp);
-        storage("replace file", e)
-    })?;
-    storage_checkpoint(2)?;
+        return Err(e);
+    }
     sync_dir(path)
 }
 
@@ -1434,6 +2166,15 @@ mod tests {
                 .unwrap();
             s
         }
+        #[cfg(unix)]
+        fn mirror(&self, artifact_dir: Option<PathBuf>) -> PublisherTrustStore {
+            PublisherTrustStore::open_for_publication(
+                self.path.clone(),
+                artifact_dir,
+                self.clock.clone(),
+            )
+            .unwrap()
+        }
         fn sign(&self, c: &TrustStateClaims) -> Vec<u8> {
             sign_trust_state(c, &self.root)
         }
@@ -1496,6 +2237,25 @@ mod tests {
     }
 
     #[test]
+    fn acquisition_floor_never_revives_an_expired_key_or_activates_a_future_one() {
+        let signer = PublisherSigningKey::from_seed([1; 32]);
+        let publisher = PublisherSigningKey::from_seed([2; 32]);
+        let c = claims(1, T0, vec![entry(&publisher, T0 + 1, T0 + DAY)], &[]);
+        let state = verify_trust_state(
+            &sign_trust_state(&c, &signer),
+            &TrustRoot::from_signing_key(&signer),
+        )
+        .unwrap();
+        let id = kid(&publisher);
+        for (wall, floor) in [(T0 + DAY - 1, T0 + DAY), (T0, T0 + 1)] {
+            assert_eq!(
+                state.authorize_with_floor(&id, wall, floor).unwrap_err(),
+                TrustError::PublisherOutsideWindow
+            );
+        }
+    }
+
+    #[test]
     fn malformed_and_invalid_state_signatures_without_storage() {
         let signer = PublisherSigningKey::from_seed([1; 32]);
         let root = TrustRoot::from_signing_key(&signer);
@@ -1539,6 +2299,9 @@ mod tests {
         let state = env.sign(&claims(1, T0, vec![], &[]));
         let expected = unsupported_storage();
         assert_eq!(store.provision_root(&root).unwrap_err(), expected);
+        assert_eq!(store.synchronization_ready().unwrap_err(), expected);
+        assert_eq!(store.publication_snapshot().unwrap_err(), expected);
+        assert_eq!(store.apply_synchronized(&state).unwrap_err(), expected);
         assert!(!env.path.exists(), "refusal must not create storage");
         // Even an externally created store with a valid root cannot be trusted.
         std::fs::create_dir(&env.path).unwrap();
@@ -1546,6 +2309,9 @@ mod tests {
         std::fs::write(env.path.join(STATE_FILE), &state).unwrap();
         assert_eq!(store.load_root().unwrap_err(), expected);
         assert_eq!(store.apply(&state).unwrap_err(), expected);
+        assert_eq!(store.synchronization_ready().unwrap_err(), expected);
+        assert_eq!(store.publication_snapshot().unwrap_err(), expected);
+        assert_eq!(store.apply_synchronized(&state).unwrap_err(), expected);
         assert_eq!(store.authorize(&kid(&random_key())).unwrap_err(), expected);
         assert_eq!(store.status().health, "broken");
         assert_eq!(lock_directory(&env.path).unwrap_err(), expected);
@@ -1562,6 +2328,16 @@ mod tests {
         let p = random_key();
         let state = env.sign(&claims(1, T0, vec![entry(&p, T0 - DAY, T0 + DAY)], &[]));
         assert_eq!(s.apply(&state).unwrap_err(), TrustError::NoRoot);
+        #[cfg(unix)]
+        {
+            assert_eq!(s.synchronization_ready(), Err(TrustError::NoRoot));
+            assert_eq!(s.publication_snapshot().unwrap_err(), TrustError::NoRoot);
+            assert_eq!(
+                s.apply_synchronized(&state).unwrap_err(),
+                TrustError::NoRoot
+            );
+            assert!(!env.path.exists());
+        }
         assert_eq!(s.authorize(&kid(&p)).unwrap_err(), TrustError::NoRoot);
         assert_eq!(s.status().health, "no-root");
         assert!(!env.path.join(ROOT_FILE).exists());
@@ -1577,6 +2353,1008 @@ mod tests {
             TrustError::NoState
         );
         assert_eq!(s.status().health, "no-state");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronization_ready_reads_an_expired_floor_without_checkpoint_or_lock_creation() {
+        use std::os::unix::fs::MetadataExt;
+
+        let env = Env::new();
+        let s = env.provisioned();
+        s.apply(&env.sign(&claims(1, T0, vec![], &[]))).unwrap();
+        let lock = env.path.join("write.lock");
+        std::fs::remove_file(&lock).unwrap();
+        let record = env.path.join(STATE_FILE);
+        let bytes = std::fs::read(&record).unwrap();
+        let inode = std::fs::metadata(&record).unwrap().ino();
+        env.clock.advance(30 * DAY);
+        s.synchronization_ready().unwrap();
+        // The probe is not an authorization or durability checkpoint.
+        assert_eq!(std::fs::read(&record).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&record).unwrap().ino(), inode);
+        assert!(!lock.exists());
+
+        // A well-formed pin that no longer authenticates the local floor is
+        // not enough to start a fetch, even when the record itself parses.
+        let foreign = TrustRoot::from_signing_key(&random_key());
+        std::fs::write(env.path.join(ROOT_FILE), foreign.to_root_json()).unwrap();
+        assert!(matches!(
+            s.synchronization_ready(),
+            Err(TrustError::Broken(_))
+        ));
+        assert!(!lock.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delivery_requires_a_baseline_but_legacy_apply_can_install_it() {
+        let env = Env::new();
+        let s = env.provisioned();
+        let pin = std::fs::read(env.path.join(ROOT_FILE)).unwrap();
+        let lock = env.path.join("write.lock");
+        std::fs::remove_file(&lock).unwrap();
+        let baseline = env.sign(&claims(1, T0, vec![], &[]));
+        assert_eq!(s.synchronization_ready(), Err(TrustError::NoState));
+        assert_eq!(s.publication_snapshot().unwrap_err(), TrustError::NoState);
+        assert_eq!(
+            env.mirror(None)
+                .publication_snapshot_with_pin()
+                .unwrap_err(),
+            TrustError::NoState
+        );
+        assert_eq!(
+            s.apply_synchronized(&baseline).unwrap_err(),
+            TrustError::NoState
+        );
+        assert!(!env.path.join(STATE_FILE).exists());
+        assert!(!lock.exists());
+        assert_eq!(std::fs::read(env.path.join(ROOT_FILE)).unwrap(), pin);
+        assert_eq!(
+            s.apply(baseline.strip_suffix(b"\n").unwrap()).unwrap(),
+            ApplyOutcome::Advanced
+        );
+        let snapshot = s.publication_snapshot().unwrap();
+        let root = TrustRoot::from_signing_key(&env.root);
+        assert_eq!(snapshot.root_key_id, *root.key_id());
+        assert_eq!(snapshot.trust_set_id, "fleet");
+        assert_eq!(snapshot.sequence, 1);
+        assert_eq!(snapshot.not_after, T0 + 30 * DAY);
+        assert_eq!(
+            snapshot.digest,
+            verify_trust_state(&baseline, &root).unwrap().digest_hex()
+        );
+        assert_eq!(snapshot.canonical_bytes, baseline);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_source_rejects_aliases_before_creating_a_lock() {
+        let env = Env::new();
+        env.provisioned()
+            .apply(&env.sign(&claims(1, T0, vec![], &[])))
+            .unwrap();
+        let lock = env.path.join("write.lock");
+        std::fs::remove_file(&lock).unwrap();
+
+        let symlink = env.path.with_file_name("artifact-alias");
+        std::os::unix::fs::symlink(&env.path, &symlink).unwrap();
+        let missing = env.path.with_file_name("missing-artifact");
+        for alias in [env.path.clone(), env.path.join("."), symlink, missing] {
+            assert!(
+                PublisherTrustStore::open_for_publication(
+                    env.path.clone(),
+                    Some(alias),
+                    env.clock.clone(),
+                )
+                .is_err()
+            );
+            assert!(
+                !lock.exists(),
+                "unverified separation must not create a lock"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_source_requires_explicit_reopen_after_replacement() {
+        let env = Env::new();
+        let admin = env.provisioned();
+        admin.apply(&env.sign(&claims(1, T0, vec![], &[]))).unwrap();
+        let mirror = env.mirror(None);
+
+        let original = env.path.with_file_name("original");
+        std::fs::rename(&env.path, &original).unwrap();
+        let successor = env.sign(&claims(2, T0, vec![], &[]));
+        env.provisioned().apply(&successor).unwrap();
+        for dir in [&original, &env.path] {
+            std::fs::remove_file(dir.join("write.lock")).unwrap();
+        }
+
+        assert!(matches!(
+            mirror.publication_snapshot_with_pin(),
+            Err(TrustError::Broken(_))
+        ));
+        for dir in [&original, &env.path] {
+            assert!(!dir.join("write.lock").exists());
+        }
+        let (snapshot, _) = env.mirror(None).publication_snapshot_with_pin().unwrap();
+        assert_eq!(snapshot.canonical_bytes, successor);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_source_rechecks_artifact_identity_before_creating_a_lock() {
+        let env = Env::new();
+        env.provisioned()
+            .apply(&env.sign(&claims(1, T0, vec![], &[])))
+            .unwrap();
+        let artifact = Env::new();
+        artifact.provisioned();
+        let mirror = env.mirror(Some(artifact.path.clone()));
+        let lock = env.path.join("write.lock");
+        std::fs::remove_file(&lock).unwrap();
+
+        let previous = artifact.path.with_file_name("old-artifact");
+        std::fs::rename(&artifact.path, &previous).unwrap();
+        artifact.provisioned();
+        assert!(matches!(
+            mirror.publication_snapshot_with_pin(),
+            Err(TrustError::Broken(_))
+        ));
+        assert!(!lock.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_source_rechecks_artifact_after_acquiring_flock() {
+        for alias in [false, true] {
+            let delivery = Env::new();
+            let artifact = Env::new();
+            let state = |env: &Env| {
+                env.sign(
+                    &TrustStateClaims::new("fleet".into(), 1, T0, T0 + 1, vec![], vec![]).unwrap(),
+                )
+            };
+            for env in [&delivery, &artifact] {
+                env.provisioned().apply(&state(env)).unwrap();
+            }
+            let delivery_state = delivery.path.join(STATE_FILE);
+            let delivery_before = std::fs::read(&delivery_state).unwrap();
+            let artifact_before = std::fs::read(artifact.path.join(STATE_FILE)).unwrap();
+            let previous = artifact.path.with_file_name("old-artifact");
+            let mirror = delivery.mirror(Some(artifact.path.clone()));
+            delivery.clock.advance(1);
+
+            let dir = mirror.delivery_dir(true).unwrap();
+            std::fs::rename(&artifact.path, &previous).unwrap();
+            if alias {
+                std::os::unix::fs::symlink(&delivery.path, &artifact.path).unwrap();
+                assert_eq!(artifact.path.canonicalize().unwrap(), delivery.path);
+            }
+
+            let result: Result<(), _> =
+                PublisherTrustStore::with_delivery_record(&dir, |_, _, _| {
+                    panic!("separation must be rechecked before using the local record");
+                });
+            assert!(
+                matches!(result, Err(TrustError::Storage(_))),
+                "artifact path changed before locking (alias={alias}): {result:?}"
+            );
+            assert_eq!(std::fs::read(delivery_state).unwrap(), delivery_before);
+            assert_eq!(
+                std::fs::read(previous.join(STATE_FILE)).unwrap(),
+                artifact_before
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_source_checkpoints_expiry_without_mutating_artifact_storage() {
+        let env = Env::new();
+        let artifact = env.path.with_file_name("artifact");
+        let expiry = T0 + HIGH_WATER_PERSIST_SECS / 2;
+        let state = env
+            .sign(&TrustStateClaims::new("fleet".into(), 1, T0, expiry, vec![], vec![]).unwrap());
+        env.provisioned().apply(&state).unwrap();
+        let artifact_store = PublisherTrustStore::open(&artifact, env.clock.clone());
+        artifact_store
+            .provision_root(&TrustRoot::from_signing_key(&env.root).to_root_json())
+            .unwrap();
+        artifact_store.apply(&state).unwrap();
+        let artifact_record = std::fs::read(artifact.join(STATE_FILE)).unwrap();
+        let mirror = env.mirror(Some(artifact.clone()));
+
+        env.clock.advance(expiry - T0);
+        assert_eq!(
+            mirror.publication_snapshot_with_pin().unwrap_err(),
+            TrustError::Expired
+        );
+        assert_eq!(
+            std::fs::read(artifact.join(STATE_FILE)).unwrap(),
+            artifact_record
+        );
+        let record: Record =
+            serde_json::from_slice(&std::fs::read(env.path.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(record.high_water, expiry);
+        assert_eq!(STANDARD.decode(record.state).unwrap(), state);
+        env.clock.set_wall(expiry - 1);
+        assert_eq!(
+            env.mirror(Some(artifact))
+                .publication_snapshot_with_pin()
+                .unwrap_err(),
+            TrustError::Expired
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_source_checkpoint_stays_on_verified_descriptor_during_path_change() {
+        let env = Env::new();
+        let state = env
+            .sign(&TrustStateClaims::new("fleet".into(), 1, T0, T0 + 1, vec![], vec![]).unwrap());
+        env.provisioned().apply(&state).unwrap();
+        let replacement = env.path.with_file_name("replacement");
+        let replacement_store = PublisherTrustStore::open(&replacement, env.clock.clone());
+        replacement_store
+            .provision_root(&TrustRoot::from_signing_key(&env.root).to_root_json())
+            .unwrap();
+        replacement_store.apply(&state).unwrap();
+        let replacement_record = std::fs::read(replacement.join(STATE_FILE)).unwrap();
+        let mirror = env.mirror(None);
+        let clock = env.clock.clone();
+        let path = env.path.clone();
+        let original = env.path.with_file_name("old-source");
+        let original_path = original.clone();
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                std::fs::rename(&path, original_path).unwrap();
+                std::fs::rename(replacement, path).unwrap();
+                clock.advance(1);
+            })));
+        });
+
+        assert_eq!(
+            mirror.publication_snapshot_with_pin().unwrap_err(),
+            TrustError::Expired
+        );
+        assert_eq!(
+            std::fs::read(env.path.join(STATE_FILE)).unwrap(),
+            replacement_record
+        );
+        let checkpoint: Record =
+            serde_json::from_slice(&std::fs::read(original.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(checkpoint.high_water, T0 + 1);
+        assert!(mirror.publication_snapshot_with_pin().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_source_requires_durability_before_returning_snapshot_and_pin() {
+        let env = Env::new();
+        let admin = env.provisioned();
+        let baseline = env.sign(&claims(1, T0, vec![], &[]));
+        admin.apply(&baseline).unwrap();
+        let mirror = env.mirror(None);
+        let successor = env.sign(&claims(2, T0, vec![], &[]));
+        INTERRUPT_STORAGE.with(|c| c.set(2));
+        let apply = admin.apply(&successor);
+        let snapshot = mirror.publication_snapshot_with_pin();
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+        assert!(matches!(apply, Err(TrustError::Storage(_))));
+        assert!(matches!(snapshot, Err(TrustError::Storage(_))));
+
+        let (snapshot, pin) = mirror.publication_snapshot_with_pin().unwrap();
+        assert_eq!(pin, TrustRoot::from_signing_key(&env.root));
+        let current = verify_trust_state(&snapshot.canonical_bytes, &pin).unwrap();
+        let old = verify_trust_state(&baseline, &pin).unwrap();
+        assert_eq!(current.canonical_bytes(), successor);
+        assert_eq!(old.check_successor(&current), Ok(ApplyOutcome::Advanced));
+        assert!(matches!(
+            current.check_successor(&old),
+            Err(TrustError::Rollback(_))
+        ));
+        assert_eq!(snapshot.digest, current.digest_hex());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delivery_reports_an_unusable_store_path_as_a_storage_error() {
+        let env = Env::new();
+        let s = env.provisioned();
+        let baseline = env.sign(&claims(1, T0, vec![], &[]));
+        s.apply(&baseline).unwrap();
+
+        // A regular file in the directory path is ENOTDIR, not a missing pin.
+        let state_path = env.path.join(STATE_FILE);
+        let wrong_path = PublisherTrustStore::open(&state_path, env.clock.clone());
+        assert!(matches!(
+            wrong_path.publication_snapshot(),
+            Err(TrustError::Storage(_))
+        ));
+        assert!(matches!(
+            wrong_path.apply_synchronized(&baseline),
+            Err(TrustError::Storage(_))
+        ));
+        assert_eq!(s.publication_snapshot().unwrap().canonical_bytes, baseline);
+    }
+
+    #[cfg(unix)]
+    fn race_delivery<T: Send>(
+        env: &Env,
+        delivery: impl FnOnce(PublisherTrustStore) -> T + Send,
+        local_change: impl FnOnce(),
+    ) -> T {
+        let process_lock = lock_directory(&env.path).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let store = env.store();
+        std::thread::scope(|scope| {
+            let ready = barrier.clone();
+            let handle = scope.spawn(move || {
+                BEFORE_DELIVERY_FLOCK.with(|hook| hook.replace(Some(ready)));
+                delivery(store)
+            });
+            barrier.wait();
+            // Model a CLI in another process: it holds the flock but not
+            // this process's WRITE_LOCK, and uses the same atomic record write.
+            local_change();
+            drop(process_lock);
+            handle.join().unwrap()
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delivery_uses_the_local_winner_and_never_recreates_a_disappeared_baseline() {
+        let env = Env::new();
+        let s = env.provisioned();
+        let root = s.load_root().unwrap();
+        let signed = |seq| env.sign(&claims(seq, T0, vec![], &[]));
+        let advance = |seq| {
+            let new = verify_trust_state(&signed(seq), &root).unwrap();
+            s.persist(&new, T0).unwrap();
+        };
+        s.apply(&signed(1)).unwrap();
+        let snapshot = race_delivery(&env, |s| s.publication_snapshot(), || advance(2)).unwrap();
+        assert_eq!(snapshot.canonical_bytes, signed(2));
+
+        let candidate = signed(3);
+        assert!(matches!(
+            race_delivery(&env, |s| s.apply_synchronized(&candidate), || advance(4)),
+            Err(TrustError::Rollback(_))
+        ));
+        assert_eq!(s.publication_snapshot().unwrap().canonical_bytes, signed(4));
+
+        let candidate = signed(5);
+        let path = env.path.join(STATE_FILE);
+        assert_eq!(
+            race_delivery(
+                &env,
+                |s| s.apply_synchronized(&candidate),
+                || std::fs::remove_file(&path).unwrap(),
+            )
+            .unwrap_err(),
+            TrustError::NoState
+        );
+        assert!(!path.exists());
+        assert_eq!(s.load_root().unwrap(), root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_mirror_does_not_block_admission_checkpoint_on_a_separate_store() {
+        let mirror = Env::new();
+        mirror
+            .provisioned()
+            .apply(&mirror.sign(&claims(1, T0, vec![], &[])))
+            .unwrap();
+
+        let api = Env::new();
+        let admission = api.provisioned();
+        let publisher = random_key();
+        admission
+            .apply(&api.sign(&claims(1, T0, vec![entry(&publisher, T0, T0 + DAY)], &[])))
+            .unwrap();
+        api.clock.advance(HIGH_WATER_PERSIST_SECS);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut result = None;
+        std::thread::scope(|scope| {
+            race_delivery(
+                &mirror,
+                |store| store.publication_snapshot(),
+                || {
+                    scope.spawn(move || {
+                        tx.send(admission.authorize(&kid(&publisher))).unwrap();
+                    });
+                    result = Some(rx.recv_timeout(Duration::from_secs(5)));
+                },
+            )
+            .unwrap();
+        });
+        // The receive must have finished before releasing the mirror flock.
+        assert_eq!(result.unwrap().unwrap().unwrap().trust_sequence(), 1);
+        let bytes = std::fs::read(api.path.join(STATE_FILE)).unwrap();
+        let saved: Record = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved.high_water, T0 + HIGH_WATER_PERSIST_SECS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronization_rejects_invalid_input_and_can_replace_an_expired_baseline() {
+        let env = Env::new();
+        let s = env.provisioned();
+        let revoked = random_key();
+        let baseline = env.sign(&claims(1, T0, vec![], &[&revoked]));
+        s.apply(&baseline).unwrap();
+        env.clock.advance(30 * DAY);
+        let now = env.clock.unix_now();
+        let state_path = env.path.join(STATE_FILE);
+        let record = std::fs::read(&state_path).unwrap();
+        let pin_path = env.path.join(ROOT_FILE);
+        let pin = std::fs::read(&pin_path).unwrap();
+        let successor = claims(2, now, vec![], &[&revoked]);
+        let forged = sign_trust_state(&successor, &random_key());
+        let unrevoke = env.sign(&claims(2, now, vec![], &[]));
+        let future = env.sign(&claims(
+            2,
+            now + CLOCK_TOLERANCE_SECS + 1,
+            vec![],
+            &[&revoked],
+        ));
+        assert!(matches!(
+            s.apply_synchronized(b""),
+            Err(TrustError::Malformed(_))
+        ));
+        assert_eq!(
+            s.apply_synchronized(&vec![b' '; MAX_DELIVERY_STATE_BYTES + 1])
+                .unwrap_err(),
+            TrustError::Malformed("delivery state too large".into())
+        );
+        assert_eq!(
+            s.apply_synchronized(&forged).unwrap_err(),
+            TrustError::RootMismatch
+        );
+        assert!(matches!(
+            s.apply_synchronized(&unrevoke),
+            Err(TrustError::Conflict(_))
+        ));
+        assert!(matches!(
+            s.apply_synchronized(&future),
+            Err(TrustError::NotYetValid(_))
+        ));
+        INTERRUPT_STORAGE.with(|c| c.set(2));
+        let retry = s.apply_synchronized(&baseline);
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+        assert_eq!(retry.unwrap_err(), TrustError::Expired);
+        assert_eq!(std::fs::read(&state_path).unwrap(), record);
+        assert_eq!(std::fs::read(&pin_path).unwrap(), pin);
+
+        let successor = env.sign(&successor);
+        let commit = s.apply_synchronized(&successor).unwrap();
+        let root = TrustRoot::from_signing_key(&env.root);
+        assert_eq!(commit.outcome, ApplyOutcome::Advanced);
+        assert_eq!(commit.root_key_id, *root.key_id());
+        assert_eq!(commit.trust_set_id, "fleet");
+        assert_eq!(commit.sequence, 2);
+        assert_eq!(commit.not_after, now + 30 * DAY);
+        assert_eq!(
+            commit.digest,
+            verify_trust_state(&successor, &root).unwrap().digest_hex()
+        );
+        assert_eq!(s.publication_snapshot().unwrap().canonical_bytes, successor);
+        assert_eq!(std::fs::read(pin_path).unwrap(), pin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delivery_reconciles_a_visible_but_unconfirmed_rename_after_restart() {
+        use std::os::unix::fs::MetadataExt;
+
+        let env = Env::new();
+        let s = env.provisioned();
+        let old = env.sign(&claims(1, T0, vec![], &[]));
+        let new = env.sign(&claims(2, T0, vec![], &[]));
+        s.apply(&old).unwrap();
+        INTERRUPT_STORAGE.with(|c| c.set(2));
+        let staging = s.apply_synchronized(&new);
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+        assert!(matches!(staging, Err(TrustError::Storage(_))));
+        assert_eq!(s.status().state.unwrap().sequence, 1);
+
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(|| INTERRUPT_STORAGE.with(|c| c.set(2)))));
+        });
+        assert!(matches!(
+            s.apply_synchronized(&new),
+            Err(TrustError::Storage(_))
+        ));
+        drop(s);
+
+        let state_path = env.path.join(STATE_FILE);
+        let visible = std::fs::read(&state_path).unwrap();
+        let inode = std::fs::metadata(&state_path).unwrap().ino();
+        let restarted = env.store();
+        assert_eq!(restarted.status().state.unwrap().sequence, 2);
+        // The legacy CLI returns unchanged without trying to sync. Delivery
+        // must not report success until the visible value is synced.
+        assert_eq!(restarted.apply(&new).unwrap(), ApplyOutcome::Unchanged);
+        assert!(matches!(
+            restarted.apply_synchronized(&new),
+            Err(TrustError::Storage(_))
+        ));
+        assert!(matches!(
+            restarted.publication_snapshot(),
+            Err(TrustError::Storage(_))
+        ));
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+        assert_eq!(
+            restarted.apply_synchronized(&new).unwrap().outcome,
+            ApplyOutcome::Unchanged
+        );
+        assert_eq!(
+            restarted.publication_snapshot().unwrap().canonical_bytes,
+            new
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), visible);
+        assert_eq!(std::fs::metadata(&state_path).unwrap().ino(), inode);
+        assert!(matches!(
+            restarted.apply_synchronized(&old),
+            Err(TrustError::Rollback(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronized_advance_checkpoints_actual_expiry_before_rename() {
+        for hook in [&AFTER_TEMP_SYNC, &AFTER_DIRECTORY_SYNC] {
+            let env = Env::new();
+            let s = env.provisioned();
+            let publisher = random_key();
+            let baseline = env.sign(
+                &TrustStateClaims::new(
+                    "fleet".into(),
+                    1,
+                    T0,
+                    T0 + 2,
+                    vec![entry(&publisher, T0, T0 + 2)],
+                    vec![],
+                )
+                .unwrap(),
+            );
+            s.apply(&baseline).unwrap();
+            let new = env.sign(
+                &TrustStateClaims::new("fleet".into(), 2, T0, T0 + 1, vec![], vec![]).unwrap(),
+            );
+            let clock = env.clock.clone();
+            hook.with(|slot| slot.set(Some(Box::new(move || clock.advance(3)))));
+            assert_eq!(s.apply_synchronized(&new).unwrap_err(), TrustError::Expired);
+            drop(s);
+
+            let reopened = PublisherTrustStore::open(&env.path, TestClock::new(T0 + 1));
+            let status = reopened.status();
+            assert_eq!(status.state.unwrap().sequence, 1);
+            assert_eq!(status.health, "expired");
+            assert_eq!(
+                reopened.apply_synchronized(&baseline).unwrap_err(),
+                TrustError::Expired
+            );
+            assert_eq!(
+                reopened.publication_snapshot().unwrap_err(),
+                TrustError::Expired
+            );
+            reopened.authorize(&kid(&publisher)).unwrap();
+            let bytes = std::fs::read(env.path.join(STATE_FILE)).unwrap();
+            let saved: Record = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(saved.high_water, T0 + 3);
+            assert_eq!(STANDARD.decode(saved.state).unwrap(), baseline);
+            assert_eq!(std::fs::read_dir(&env.path).unwrap().count(), 3);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronized_expiry_preserves_baseline_if_checkpoint_storage_fails() {
+        for checkpoint in [1, 2] {
+            let env = Env::new();
+            let s = env.provisioned();
+            let baseline = env.sign(&claims(1, T0, vec![], &[]));
+            s.apply(&baseline).unwrap();
+            let new = env.sign(
+                &TrustStateClaims::new("fleet".into(), 2, T0, T0 + 1, vec![], vec![]).unwrap(),
+            );
+            let clock = env.clock.clone();
+            AFTER_DIRECTORY_SYNC.with(|hook| {
+                hook.set(Some(Box::new(move || {
+                    clock.advance(1);
+                    INTERRUPT_STORAGE.with(|c| c.set(checkpoint));
+                })));
+            });
+            let result = s.apply_synchronized(&new);
+            INTERRUPT_STORAGE.with(|c| c.set(0));
+            assert!(matches!(result, Err(TrustError::Storage(_))));
+            drop(s);
+
+            let reopened = env.store();
+            assert_eq!(
+                reopened.publication_snapshot().unwrap().canonical_bytes,
+                baseline
+            );
+            assert_eq!(
+                reopened.apply_synchronized(&new).unwrap_err(),
+                TrustError::Expired
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronized_advance_does_not_undo_a_fresh_rename_after_final_sync() {
+        let env = Env::new();
+        let s = env.provisioned();
+        s.apply(&env.sign(&claims(1, T0, vec![], &[]))).unwrap();
+        let new = env
+            .sign(&TrustStateClaims::new("fleet".into(), 2, T0, T0 + 1, vec![], vec![]).unwrap());
+        let clock = env.clock.clone();
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                AFTER_DIRECTORY_SYNC.with(|hook| {
+                    hook.set(Some(Box::new(move || clock.advance(1))));
+                });
+            })));
+        });
+
+        assert_eq!(
+            s.apply_synchronized(&new).unwrap().outcome,
+            ApplyOutcome::Advanced
+        );
+        drop(s);
+        let reopened = env.store();
+        let status = reopened.status();
+        assert_eq!(status.state.unwrap().sequence, 2);
+        assert_eq!(status.health, "expired");
+        assert_eq!(
+            reopened.publication_snapshot().unwrap_err(),
+            TrustError::Expired
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronized_retry_records_expiry_reached_during_reconciliation() {
+        use std::os::unix::fs::MetadataExt;
+
+        let env = Env::new();
+        let s = env.provisioned();
+        let old = env.sign(&claims(1, T0, vec![], &[]));
+        let expiry = T0 + 2;
+        let new = env
+            .sign(&TrustStateClaims::new("fleet".into(), 2, T0, expiry, vec![], vec![]).unwrap());
+        s.apply(&old).unwrap();
+        let pin_path = env.path.join(ROOT_FILE);
+        let pin = std::fs::read(&pin_path).unwrap();
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(|| INTERRUPT_STORAGE.with(|c| c.set(2)))));
+        });
+        let apply = s.apply_synchronized(&new);
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+        assert!(matches!(apply, Err(TrustError::Storage(_))));
+        assert_eq!(s.status().state.unwrap().sequence, 2);
+
+        env.clock.advance(1);
+        let clock = env.clock.clone();
+        AFTER_DIRECTORY_SYNC.with(|hook| hook.set(Some(Box::new(move || clock.advance(1)))));
+        assert_eq!(s.apply_synchronized(&new).unwrap_err(), TrustError::Expired);
+        drop(s);
+
+        let state_path = env.path.join(STATE_FILE);
+        let record = std::fs::read(&state_path).unwrap();
+        let saved: Record = serde_json::from_slice(&record).unwrap();
+        assert_eq!(saved.high_water, expiry);
+        assert_eq!(STANDARD.decode(saved.state).unwrap(), new);
+        assert_eq!(std::fs::read(&pin_path).unwrap(), pin);
+        let inode = std::fs::metadata(&state_path).unwrap().ino();
+
+        let restarted = PublisherTrustStore::open(&env.path, TestClock::new(expiry - 1));
+        assert_eq!(restarted.status().state.unwrap().sequence, 2);
+        assert_eq!(
+            restarted.apply_synchronized(&new).unwrap_err(),
+            TrustError::Expired
+        );
+        assert_eq!(
+            restarted.publication_snapshot().unwrap_err(),
+            TrustError::Expired
+        );
+        assert!(matches!(
+            restarted.apply_synchronized(&old),
+            Err(TrustError::Rollback(_))
+        ));
+        assert_eq!(std::fs::read(&state_path).unwrap(), record);
+        assert_eq!(std::fs::metadata(&state_path).unwrap().ino(), inode);
+
+        let successor = env.sign(&claims(3, expiry - 1, vec![], &[]));
+        assert_eq!(
+            restarted.apply_synchronized(&successor).unwrap().outcome,
+            ApplyOutcome::Advanced
+        );
+        assert_eq!(
+            restarted.publication_snapshot().unwrap().canonical_bytes,
+            successor
+        );
+        assert_eq!(std::fs::read(pin_path).unwrap(), pin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronized_retry_confirms_visible_expiry_checkpoint_durability() {
+        use std::os::unix::fs::MetadataExt;
+
+        let env = Env::new();
+        let s = env.provisioned();
+        let old = env.sign(&claims(1, T0, vec![], &[]));
+        let expiry = T0 + 2;
+        let state = env
+            .sign(&TrustStateClaims::new("fleet".into(), 2, T0, expiry, vec![], vec![]).unwrap());
+        s.apply(&old).unwrap();
+        s.apply_synchronized(&state).unwrap();
+        let state_path = env.path.join(STATE_FILE);
+        let pin_path = env.path.join(ROOT_FILE);
+        let pin = std::fs::read(&pin_path).unwrap();
+        let pin_inode = std::fs::metadata(&pin_path).unwrap().ino();
+
+        env.clock.advance(1);
+        let clock = env.clock.clone();
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                clock.advance(1);
+                INTERRUPT_STORAGE.with(|c| c.set(2));
+            })));
+        });
+        let first = s.apply_synchronized(&state);
+        AFTER_DIRECTORY_SYNC.with(|hook| hook.take());
+        let visible = std::fs::read(&state_path);
+        let metadata = std::fs::metadata(&state_path);
+        let still_unconfirmed = s.apply_synchronized(&state);
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+
+        assert!(matches!(first, Err(TrustError::Storage(_))), "{first:?}");
+        let visible = visible.unwrap();
+        let saved: Record = serde_json::from_slice(&visible).unwrap();
+        assert_eq!(saved.high_water, expiry);
+        assert_eq!(STANDARD.decode(saved.state).unwrap(), state);
+        let inode = metadata.unwrap().ino();
+        assert!(
+            matches!(still_unconfirmed, Err(TrustError::Storage(_))),
+            "{still_unconfirmed:?}"
+        );
+
+        // The hook is consumed only after the parent directory sync succeeds.
+        AFTER_DIRECTORY_SYNC.with(|hook| hook.set(Some(Box::new(|| {}))));
+        let retry = s.apply_synchronized(&state);
+        let synced = AFTER_DIRECTORY_SYNC.with(|hook| hook.take().is_none());
+        assert!(synced);
+        assert_eq!(retry.unwrap_err(), TrustError::Expired);
+        assert_eq!(std::fs::read(&state_path).unwrap(), visible);
+        assert_eq!(std::fs::metadata(&state_path).unwrap().ino(), inode);
+        assert_eq!(std::fs::read(&pin_path).unwrap(), pin);
+        assert_eq!(std::fs::metadata(&pin_path).unwrap().ino(), pin_inode);
+
+        let clock = env.clock.clone();
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                clock.set_wall(expiry + CLOCK_TOLERANCE_SECS + 1);
+            })));
+        });
+        let retry = s.apply_synchronized(&state);
+        AFTER_DIRECTORY_SYNC.with(|hook| hook.take());
+        assert!(matches!(retry, Err(TrustError::ClockUncertain(_))));
+        drop(s);
+
+        let restarted = PublisherTrustStore::open(&env.path, TestClock::new(expiry - 1));
+        assert_eq!(
+            restarted.apply_synchronized(&state).unwrap_err(),
+            TrustError::Expired
+        );
+        assert!(matches!(
+            restarted.apply_synchronized(&old),
+            Err(TrustError::Rollback(_))
+        ));
+        assert_eq!(std::fs::read(&state_path).unwrap(), visible);
+        assert_eq!(std::fs::metadata(&state_path).unwrap().ino(), inode);
+        let successor = env.sign(&claims(3, expiry - 1, vec![], &[]));
+        assert_eq!(
+            restarted.apply_synchronized(&successor).unwrap().outcome,
+            ApplyOutcome::Advanced
+        );
+        assert_eq!(std::fs::read(&pin_path).unwrap(), pin);
+        assert_eq!(std::fs::metadata(&pin_path).unwrap().ino(), pin_inode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronized_retry_refuses_clock_uncertainty_observed_after_sync() {
+        use std::os::unix::fs::MetadataExt;
+
+        let env = Env::new();
+        let s = env.provisioned();
+        let claims = claims(1, T0, vec![], &[]);
+        let state = env.sign(&claims);
+        s.apply(&state).unwrap();
+        let path = env.path.join(STATE_FILE);
+        let record = std::fs::read(&path).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        let clock = env.clock.clone();
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(move || clock.set_wall(claims.not_after))));
+        });
+
+        assert!(matches!(
+            s.apply_synchronized(&state),
+            Err(TrustError::ClockUncertain(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), record);
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_records_expiry_crossed_during_either_durability_path() {
+        for elapsed in [HIGH_WATER_PERSIST_SECS - 2, HIGH_WATER_PERSIST_SECS] {
+            let env = Env::new();
+            let s = env.provisioned();
+            let expiry = T0 + elapsed + 1;
+            let claims =
+                TrustStateClaims::new("fleet".into(), 1, T0, expiry, vec![], vec![]).unwrap();
+            let state = env.sign(&claims);
+            if elapsed < HIGH_WATER_PERSIST_SECS {
+                // Reconcile a record left visible by a failed directory sync.
+                INTERRUPT_STORAGE.with(|c| c.set(2));
+                let result = s.apply(&state);
+                INTERRUPT_STORAGE.with(|c| c.set(0));
+                assert!(matches!(result, Err(TrustError::Storage(_))));
+            } else {
+                s.apply(&state).unwrap();
+            }
+            env.clock.advance(elapsed);
+            let clock = env.clock.clone();
+            AFTER_DIRECTORY_SYNC.with(|hook| hook.set(Some(Box::new(move || clock.advance(2)))));
+
+            assert_eq!(s.publication_snapshot().unwrap_err(), TrustError::Expired);
+            let bytes = std::fs::read(env.path.join(STATE_FILE)).unwrap();
+            let saved: Record = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(saved.high_water, expiry + 1);
+            assert_eq!(STANDARD.decode(saved.state).unwrap(), state);
+            let restarted = PublisherTrustStore::open(&env.path, TestClock::new(expiry - 1));
+            assert_eq!(
+                restarted.publication_snapshot().unwrap_err(),
+                TrustError::Expired
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_refuses_future_state_even_when_high_water_does_not() {
+        let env = Env::new();
+        let s = env.provisioned();
+        let issued_at = T0 + CLOCK_TOLERANCE_SECS + 1;
+        let state = env.sign(&claims(1, issued_at, vec![], &[]));
+        let verified = verify_trust_state(&state, &s.load_root().unwrap()).unwrap();
+        // The signed issue time must be checked even if the unsigned local
+        // clock record is inconsistent with it.
+        s.persist(&verified, T0).unwrap();
+        let path = env.path.join(STATE_FILE);
+        let record = std::fs::read(&path).unwrap();
+
+        assert!(matches!(
+            s.publication_snapshot(),
+            Err(TrustError::NotYetValid(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), record);
+        env.clock.advance(1);
+        assert_eq!(s.publication_snapshot().unwrap().canonical_bytes, state);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_refuses_clock_uncertainty_observed_after_sync() {
+        let env = Env::new();
+        let s = env.provisioned();
+        s.apply(&env.sign(&claims(1, T0, vec![], &[]))).unwrap();
+        let clock = env.clock.clone();
+        AFTER_DIRECTORY_SYNC.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                clock.set_wall(T0 - CLOCK_TOLERANCE_SECS - 1);
+            })));
+        });
+        assert!(matches!(
+            s.publication_snapshot(),
+            Err(TrustError::ClockUncertain(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_persists_periodic_and_expiry_observations_and_refuses_clock_regression() {
+        let env = Env::new();
+        let s = env.provisioned();
+        let publisher = random_key();
+        let expiry = T0 + HIGH_WATER_PERSIST_SECS + 1800;
+        let state = env.sign(
+            &TrustStateClaims::new(
+                "fleet".into(),
+                1,
+                T0,
+                expiry,
+                vec![entry(&publisher, T0, expiry)],
+                vec![],
+            )
+            .unwrap(),
+        );
+        s.apply(&state).unwrap();
+        let record = || {
+            serde_json::from_slice::<Record>(&std::fs::read(env.path.join(STATE_FILE)).unwrap())
+                .unwrap()
+        };
+        env.clock.advance(HIGH_WATER_PERSIST_SECS - 1);
+        s.publication_snapshot().unwrap();
+        assert_eq!(record().high_water, T0);
+        env.clock.advance(1);
+        INTERRUPT_STORAGE.with(|c| c.set(1));
+        assert!(matches!(
+            s.publication_snapshot(),
+            Err(TrustError::Storage(_))
+        ));
+        assert_eq!(record().high_water, T0);
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+        s.publication_snapshot().unwrap();
+        assert_eq!(record().high_water, T0 + HIGH_WATER_PERSIST_SECS);
+
+        env.clock.advance(1800);
+        INTERRUPT_STORAGE.with(|c| c.set(2));
+        assert!(matches!(
+            s.publication_snapshot(),
+            Err(TrustError::Storage(_))
+        ));
+        assert_eq!(record().high_water, expiry);
+        assert_eq!(STANDARD.decode(record().state).unwrap(), state);
+        let near =
+            PublisherTrustStore::open(&env.path, TestClock::new(expiry - CLOCK_TOLERANCE_SECS));
+        assert!(matches!(
+            near.publication_snapshot(),
+            Err(TrustError::Storage(_))
+        ));
+        INTERRUPT_STORAGE.with(|c| c.set(0));
+        assert_eq!(
+            near.publication_snapshot().unwrap_err(),
+            TrustError::Expired
+        );
+        assert_eq!(
+            near.apply_synchronized(&state).unwrap_err(),
+            TrustError::Expired
+        );
+        assert_eq!(
+            near.begin_acquisition()
+                .unwrap()
+                .authorize(&kid(&publisher))
+                .unwrap_err(),
+            TrustError::Expired
+        );
+        // Legacy authorization still uses wall time inside the tolerance.
+        near.authorize(&kid(&publisher)).unwrap();
+
+        let far =
+            PublisherTrustStore::open(&env.path, TestClock::new(expiry - CLOCK_TOLERANCE_SECS - 1));
+        assert!(matches!(
+            far.publication_snapshot(),
+            Err(TrustError::ClockUncertain(_))
+        ));
+        assert!(matches!(
+            far.apply_synchronized(&state),
+            Err(TrustError::ClockUncertain(_))
+        ));
     }
 
     #[cfg(unix)]
@@ -2112,6 +3890,19 @@ mod tests {
                 TrustError::Broken(_)
             ));
             assert!(matches!(s.apply(&st).unwrap_err(), TrustError::Broken(_)));
+            assert!(matches!(
+                s.synchronization_ready(),
+                Err(TrustError::Broken(_))
+            ));
+            assert!(matches!(
+                s.apply_synchronized(&st),
+                Err(TrustError::Broken(_))
+            ));
+            assert!(matches!(
+                s.publication_snapshot(),
+                Err(TrustError::Broken(_))
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
             assert_eq!(s.status().health, "broken");
         }
         // A record whose embedded state is signed by another root is rejected.

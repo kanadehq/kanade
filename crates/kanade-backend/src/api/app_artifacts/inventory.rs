@@ -161,6 +161,7 @@ mod tests {
             identity: ArtifactIdentity::from_app_package_key("cli/1.2.3/linux-x86_64-musl.tar_gz")
                 .unwrap(),
             integrity: ArtifactIntegrity::of(b"payload"),
+            signed: None,
         };
         let info = serde_json::from_value(serde_json::json!({
             "name": p.identity.app_package_key().unwrap(),
@@ -224,6 +225,49 @@ mod tests {
             );
         }
         assert_eq!(kind(&good), Kind::Committed);
+    }
+
+    #[test]
+    fn signed_publication_is_committed_but_tampered_manifest_remains_inconsistent() {
+        use kanade_shared::{
+            artifact::ArtifactSha256,
+            package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest},
+        };
+
+        let (mut info, mut publication) = object();
+        let signer = PublisherSigningKey::from_seed([8; 32]);
+        let key = signer.trusted_key();
+        let claims = ManifestClaims::new(
+            publication.identity.clone(),
+            "cli.test".into(),
+            "14".into(),
+            vec![],
+            publication.integrity.clone(),
+        )
+        .unwrap();
+        let manifest =
+            String::from_utf8(sign_manifest(claims, &signer).to_canonical_bytes()).unwrap();
+        let signed = publication.signed.insert(super::super::SignedPublication {
+            manifest_sha256: ArtifactSha256::of(manifest.as_bytes()),
+            manifest,
+            publisher_key_id: key.key_id().as_str().into(),
+            publisher_key: String::from_utf8(key.to_trust_json()).unwrap(),
+        });
+        let mut tampered = signed.clone();
+        tampered.manifest = tampered.manifest.replace("cli.test", "cli.other");
+        tampered.manifest_sha256 = ArtifactSha256::of(tampered.manifest.as_bytes());
+        info.metadata
+            .insert(RECORD.into(), serde_json::to_string(&publication).unwrap());
+        let mut bad = info.clone();
+        publication.signed = Some(tampered);
+        bad.metadata
+            .insert(RECORD.into(), serde_json::to_string(&publication).unwrap());
+
+        assert_eq!(kind(&info), Kind::Committed);
+        let result = classify([&bad], []);
+        assert_eq!(result.committed, 0);
+        assert_eq!(result.inconsistent, [&bad.name]);
+        assert_eq!(result.retained_nuids, BTreeSet::from([bad.nuid.as_str()]));
     }
 
     #[test]

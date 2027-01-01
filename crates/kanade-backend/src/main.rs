@@ -6,12 +6,14 @@ mod cleanup;
 mod command_publisher;
 mod controller;
 mod deploy_gate;
+mod deployment_artifacts;
 mod http_error;
 mod login_throttle;
 mod mail;
 mod mfa;
 mod passkey;
 mod projector;
+mod publisher_trust_mirror;
 mod scheduler;
 mod shutdown;
 mod support_unlock_config;
@@ -167,6 +169,9 @@ enum Command {
     /// re-deriving the path with a divergent default that silently
     /// misses a templated / non-default (e.g. `E:\…`) location.
     ResolveDbPath,
+    /// Initialize the publisher trust current value in a pristine, admin-created stream.
+    /// On Windows, run it from an elevated administrator prompt.
+    PublisherTrustInit,
     /// #582 Phase 4: exit non-zero if `version` is quarantined by the
     /// boot sentinel (it crash-looped on a prior boot and was rolled
     /// back). The backend deploy script calls this BEFORE swapping a
@@ -243,6 +248,9 @@ fn main() -> Result<()> {
     if let Some(cmd) = &cli.command {
         return match cmd {
             Command::ResolveDbPath => print_resolved_db_path(cli.config.as_deref()),
+            Command::PublisherTrustInit => {
+                publisher_trust_mirror::initialize(cli.config.as_deref())
+            }
             Command::CheckQuarantine { version } => check_quarantine(version),
             Command::ArmForSwap {
                 new_version,
@@ -308,7 +316,10 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("build tokio runtime")?;
-    runtime.block_on(run_backend(shutdown::console_signal()))
+    let result = runtime.block_on(run_backend(shutdown::console_signal()));
+    #[cfg(windows)]
+    shutdown::drop_runtime(runtime);
+    result
 }
 
 /// `resolve-db-path` subcommand: load the config exactly as the running
@@ -1263,6 +1274,10 @@ async fn run_backend_inner(
         "starting kanade-backend",
     );
 
+    let artifact_trust_dir = api::app_artifacts::publisher_trust_dir();
+    resources.publisher_trust_mirror =
+        publisher_trust_mirror::start(cfg, artifact_trust_dir.as_deref());
+
     // SQLite open + migrate. Ensure the parent directory exists so
     // `create_if_missing(true)` actually has a folder to drop the file
     // into when `db.sqlite_path` points at a fresh install-layout
@@ -1734,6 +1749,24 @@ async fn run_backend_inner(
         });
     }
 
+    // #1725: copy approved deployment artifacts into the Agent-readable
+    // delivery store. Off unless explicitly enabled. Invalid settings leave
+    // delivery off and say why; an unavailable broker or an unsafe store is
+    // retried in the background until the worker can start.
+    match deployment_artifacts::settings_from_env() {
+        Ok(None) => {}
+        Ok(Some(settings)) => resources.spawn(deployment_artifacts::start_and_run(
+            jetstream.clone(),
+            cfg.nats.url.clone(),
+            pool.clone(),
+            settings,
+        )),
+        Err(e) => error!(
+            error = %format!("{e:#}"),
+            "deployment artifact delivery not started"
+        ),
+    }
+
     let passkeys = Default::default();
     let app_state = api::AppState {
         passkeys,
@@ -1753,6 +1786,11 @@ async fn run_backend_inner(
         public_url: cfg.server.public_url.clone(),
         nats_url: cfg.nats.url.clone(),
         login_throttle: std::sync::Arc::new(login_throttle::LoginThrottle::default()),
+        app_artifact_publisher_trust: artifact_trust_dir.map(|dir| {
+            std::sync::Arc::new(
+                kanade_shared::publisher_trust::PublisherTrustStore::open_system(dir),
+            )
+        }),
     };
 
     // Scheduler runs alongside the projectors; if it can't init (no

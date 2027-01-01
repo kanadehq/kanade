@@ -1,0 +1,43 @@
+name: Offline Windows admin CLI acceptance
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows-cli-offline-acceptance.yml
+      - crates/kanade-agent/src/native_install/windows_cli/tests.rs
+      - crates/kanade-agent/src/native_install/windows_cli/tests/acceptance.rs
+      - scripts/ci/cli_acceptance_release.py
+      - scripts/ci/windows_cli_acceptance.py
+      - scripts/ci/windows_cli_acceptance_pins.json
+      - scripts/ci/release_archive.py
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    name: Offline CLI lifecycle (Windows x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch locked dependencies for offline Cargo
+        run: cargo fetch --locked
+      - name: Exercise unmodified official ZIPs under test-only trust
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_ID: ${{ job.check_run_id }}
+        run: |
+          python scripts/ci/windows_cli_acceptance.py run-installer --disposable-runner --download `
+            --cache-dir "$env:RUNNER_TEMP/kanade-release-cache" `
+            --evidence-dir "$env:RUNNER_TEMP/cli-evidence" --job-id "$env:JOB_ID"
+      - name: Upload acceptance evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-cli-acceptance-x86_64-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cli-evidence/
+          if-no-files-found: error

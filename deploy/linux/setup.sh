@@ -110,6 +110,63 @@ case "$auth_mode" in
 	users|token) ;;
 	*) echo "KANADE_NATS_AUTH_MODE / ${auth_mode_file} must be 'users' or 'token' — nothing was changed" >&2; exit 1 ;;
 esac
+# Each optional Agent read grant is an explicit administrator choice: the
+# variable, then the private record an earlier run wrote, then disabled.
+# resolve_acl PREFIX VAR FILE LABEL CAPITALIZED-LABEL GRANT... sets
+# PREFIX_input, PREFIX_recorded and PREFIX (the effective value).
+resolve_acl() {
+	local prefix="$1" var="$2" file="$3" label="$4" upper="$5" input recorded="" value effective
+	shift 5
+	input="${!var-}"
+	if [ -e "$file" ] || [ -L "$file" ]; then
+		if [ -L "$file" ] || [ ! -f "$file" ] || [ ! -O "$file" ] ||
+			[ "$(stat -c %a "$file" 2>/dev/null || stat -f %Lp "$file")" != 600 ]; then
+			echo "Unsafe $label ACL record: $file — nothing was changed" >&2
+			exit 1
+		fi
+		for value in enabled disabled; do
+			if cmp -s "$file" <(printf '%s\n' "$value"); then recorded="$value"; break; fi
+		done
+		[ -n "$recorded" ] || { echo "Invalid or unreadable $label ACL record: $file" >&2; exit 1; }
+	fi
+	if [ "${!var+x}" ]; then
+		case "$input" in
+			enabled|disabled) ;;
+			*) echo "$var must be 'enabled' or 'disabled' — nothing was changed" >&2; exit 1 ;;
+		esac
+	fi
+	effective="${input:-${recorded:-disabled}}"
+	# The installed file can block migration, but cannot authorize enabling.
+	if [ -z "$input" ] && [ -z "$recorded" ] &&
+		{ [ -e /etc/kanade/nats-server.users.conf ] || [ -L /etc/kanade/nats-server.users.conf ]; }; then
+		if ! awk -v grants="$(IFS='|'; printf '%s' "$*")" '
+			BEGIN { n = split(grants, g, "|"); for (i = 1; i <= n; i++) want[g[i]] = 1 }
+			{ sub(/^[ \t]+/, ""); sub(/[, \t\r]+$/, "") }
+			($0 in want) { found = 1 }
+			END { if (found) exit 3 }
+		' /etc/kanade/nats-server.users.conf; then
+			echo "Unrecorded $label ACL or unreadable users config; inspect it and specify $var=enabled or disabled explicitly" >&2
+			exit 1
+		fi
+	fi
+	if [ "$auth_mode" = token ] && [ "$effective" = enabled ]; then
+		echo "$upper ACL requires users mode; specify $var=disabled to switch to token" >&2
+		exit 1
+	fi
+	printf -v "${prefix}_input" '%s' "$input"
+	printf -v "${prefix}_recorded" '%s' "$recorded"
+	printf -v "$prefix" '%s' "$effective"
+}
+trust_acl_file=/etc/kanade/nats-publisher-trust-sync
+trust_info='"$JS.API.STREAM.INFO.KV_publisher_trust"'
+trust_get='"$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.current"'
+resolve_acl trust_acl KANADE_NATS_PUBLISHER_TRUST_SYNC "$trust_acl_file" \
+	"publisher trust" "Publisher trust" "$trust_info" "$trust_get"
+# Read-only Agent access to the dedicated deployment artifact store (#1725).
+delivery_acl_file=/etc/kanade/nats-deployment-artifacts
+delivery_get='"$JS.API.DIRECT.GET.OBJ_deployment_artifacts"'
+resolve_acl delivery_acl KANADE_NATS_DEPLOYMENT_ARTIFACTS "$delivery_acl_file" \
+	"deployment artifact" "Deployment artifact" "$delivery_get"
 # The format nats-server treats as a hash is `$2a$` only; `$2b$` / `$2y$` would
 # be read as a plaintext password equal to the hash text. Quotes, backslashes
 # and line breaks are outside the character set, so nothing needs escaping.
@@ -144,10 +201,63 @@ for f in bin/kanade-backend bin/nats-server bin/caddy \
 	[ -e "$bundle/$f" ] || { echo "bundle is missing $f — rebuild it with bundle.sh" >&2; exit 1; }
 done
 
-if [ "$auth_mode" = users ] && [ ! -e "$bundle/etc/nats-server.users.conf" ]; then
-	echo "bundle is missing etc/nats-server.users.conf — rebuild it with bundle.sh" >&2
-	exit 1
+# >>> nats-auth-stage
+env_stage=""
+conf_stage=""
+trap '[ -z "$env_stage" ] || rm -f "$env_stage"; [ -z "$conf_stage" ] || rm -rf "$conf_stage"' EXIT
+if [ "$auth_mode" = users ]; then
+	conf_stage="$(umask 077; mktemp -d)"
+	awk -v inc='include "nats-server.users.conf"' '
+		/^authorization[ \t]*\{/ { n++; if (n == 1) { skipping = 1 } }
+		skipping { if ($0 ~ /^\}[ \t\r]*$/) { print inc; skipping = 0 } next }
+		{ print }
+		END { if (n != 1 || skipping) exit 3 }
+	' "$bundle/etc/nats-server.conf" > "$conf_stage/nats-server.conf" \
+		|| { echo "etc/nats-server.conf has no single authorization block to replace — nothing was changed" >&2; exit 1; }
+	awk -v info="$trust_info" -v get="$trust_get" -v enabled="$trust_acl" \
+		-v dget="$delivery_get" -v delivery="$delivery_acl" '
+		{ line = $0; sub(/\r$/, "", line) }
+		line ~ /^      user:/ { agent = (line == "      user: \"agent\""); publish = allow = 0 }
+		line == "        publish: {" { publish = agent }
+		line == "          allow: [" { allow = publish }
+		line == "          ]" { allow = 0 }
+		line == "        }" { publish = allow = 0 }
+		index(line, "# PUBLISHER_TRUST_SYNC:") ||
+			line ~ /^[ \t]*"\$JS\.API\.(STREAM\.INFO|DIRECT\.GET)\.KV_publisher_trust[." ]/ {
+			if (!allow) bad = 1
+			if (line == "            # PUBLISHER_TRUST_SYNC: " info) infos++
+			else if (line == "            # PUBLISHER_TRUST_SYNC: " get) gets++
+			else bad = 1
+			if (enabled == "enabled") sub(/# PUBLISHER_TRUST_SYNC: /, "")
+		}
+		index(line, "# DEPLOYMENT_ARTIFACTS:") || index(line, "OBJ_deployment_artifacts\"") {
+			if (!allow) dbad = 1
+			if (line == "            # DEPLOYMENT_ARTIFACTS: " dget) dgets++
+			else dbad = 1
+			if (delivery == "enabled") sub(/# DEPLOYMENT_ARTIFACTS: /, "")
+		}
+		{ print }
+		END {
+			if (bad || infos != 1 || gets != 1) exit 3
+			if (dbad || dgets != 1) exit 4
+		}
+	' "$bundle/etc/nats-server.users.conf" > "$conf_stage/nats-server.users.conf" || {
+		if [ "$?" -eq 4 ]; then
+			echo "Expected one exact, commented deployment artifact grant in the Agent publish allow list — nothing was changed" >&2
+		else
+			echo "Expected two exact, commented publisher trust grants in the Agent publish allow list — nothing was changed" >&2
+		fi
+		exit 1
+	}
+	# Parse before installing anything, without emitting potentially sensitive errors.
+	(
+		export KANADE_NATS_AGENT_PASSWORD_HASH="\"$nats_hash_AGENT\""
+		export KANADE_NATS_BACKEND_PASSWORD_HASH="\"$nats_hash_BACKEND\""
+		export KANADE_NATS_BREAKGLASS_PASSWORD_HASH="\"$nats_hash_BREAKGLASS\""
+		"$bundle/bin/nats-server" -t -c "$conf_stage/nats-server.conf"
+	) >/dev/null 2>&1 || { echo "nats-server rejected the users configuration — nothing was changed" >&2; exit 1; }
 fi
+# <<< nats-auth-stage
 
 echo "==> Creating users and directories"
 id -u kanade >/dev/null 2>&1 || useradd --system --home /var/lib/kanade --shell /usr/sbin/nologin kanade
@@ -225,9 +335,6 @@ fi
 # and must never carry a backend credential. Any earlier pair is dropped and
 # the new one appended in one rename, so both halves change together.
 # >>> backend-env
-env_stage=""
-conf_stage=""
-trap '[ -z "$env_stage" ] || rm -f "$env_stage"; [ -z "$conf_stage" ] || rm -rf "$conf_stage"' EXIT
 if [ -n "$nats_user" ]; then
 	env_stage="$(umask 077; mktemp /etc/kanade/.kanade-env.XXXXXX)"
 	{
@@ -247,19 +354,22 @@ echo "==> NATS config + Caddyfile + systemd units (from bundle)"
 # >>> nats-auth-install
 # The recorded mode, not the script, decides which broker config is installed,
 # so a re-run no longer puts the token configuration back over a users one.
+record_acl() { # FILE VALUE: private (0600, root) record of an explicit choice
+	env_stage="$(mktemp "$(dirname "$1")/.$(basename "$1").XXXXXX")"
+	printf '%s\n' "$2" > "$env_stage"
+	mv -f "$env_stage" "$1"
+	env_stage=""
+}
+
+# Record revocation before replacing either config so an interrupted disable
+# cannot restore the grants on the next redeploy.
+if [ "$trust_acl_input" = disabled ]; then
+	record_acl "$trust_acl_file" "$trust_acl"
+fi
+if [ "$delivery_acl_input" = disabled ]; then
+	record_acl "$delivery_acl_file" "$delivery_acl"
+fi
 if [ "$auth_mode" = users ]; then
-	# The shipped token config with its `authorization` block (a line starting
-	# `authorization {` up to the first line that is a bare `}`) replaced by an
-	# include of the users template; every other line is copied unchanged.
-	conf_stage="$(umask 077; mktemp -d /etc/kanade/.nats-conf.XXXXXX)"
-	awk -v inc='include "nats-server.users.conf"' '
-		/^authorization[ \t]*\{/ { n++; if (n == 1) { skipping = 1 } }
-		skipping { if ($0 ~ /^\}[ \t\r]*$/) { print inc; skipping = 0 } next }
-		{ print }
-		END { if (n != 1 || skipping) exit 3 }
-	' "$bundle/etc/nats-server.conf" > "$conf_stage/nats-server.conf" \
-		|| { echo "etc/nats-server.conf has no single authorization block to replace — nothing was changed" >&2; exit 1; }
-	cp "$bundle/etc/nats-server.users.conf" "$conf_stage/nats-server.users.conf"
 	# The broker's env file: every line but the old hashes is kept (the token
 	# above all), the three hashes are appended, mode 0600, in one rename.
 	# Double quotes inside single quotes: nats-server parses an environment
@@ -272,14 +382,6 @@ if [ "$auth_mode" = users ]; then
 		printf "KANADE_NATS_BACKEND_PASSWORD_HASH='\"%s\"'\n" "$nats_hash_BACKEND"
 		printf "KANADE_NATS_BREAKGLASS_PASSWORD_HASH='\"%s\"'\n" "$nats_hash_BREAKGLASS"
 	} > "$env_stage"
-	# Let the real broker parse the candidate before anything is replaced; its
-	# output is not shown because a parse error can quote the offending line.
-	(
-		export KANADE_NATS_AGENT_PASSWORD_HASH="\"$nats_hash_AGENT\""
-		export KANADE_NATS_BACKEND_PASSWORD_HASH="\"$nats_hash_BACKEND\""
-		export KANADE_NATS_BREAKGLASS_PASSWORD_HASH="\"$nats_hash_BREAKGLASS\""
-		/usr/local/bin/nats-server -t -c "$conf_stage/nats-server.conf"
-	) >/dev/null 2>&1 || { echo "nats-server rejected the users configuration — nothing was changed" >&2; exit 1; }
 	chown kanade:kanade "$env_stage"
 	chmod 0600 "$env_stage"
 	mv -f "$env_stage" /etc/kanade/nats.env
@@ -317,6 +419,12 @@ if [ -n "$auth_mode_set" ] && [ "$auth_mode_set" != "$recorded_mode" ]; then
 	mv -f "$auth_mode_file.tmp" "$auth_mode_file"
 	[ "$auth_mode" = "${recorded_mode:-token}" ] || auth_switched=1
 fi
+if [ "$trust_acl_input" = enabled ]; then
+	record_acl "$trust_acl_file" "$trust_acl"
+fi
+if [ "$delivery_acl_input" = enabled ]; then
+	record_acl "$delivery_acl_file" "$delivery_acl"
+fi
 # <<< nats-auth-install
 sed "s|__KANADE_DOMAIN__|${KANADE_DOMAIN}|g" "$bundle/etc/Caddyfile" > /etc/caddy/Caddyfile
 # The secret-generation block above set `umask 077`, which persists and would
@@ -347,4 +455,11 @@ if [ "$auth_switched" -eq 1 ]; then
 	echo "    NATS auth mode is now '${auth_mode}'. A running broker keeps its old configuration"
 	echo "    until you restart it:  sudo systemctl restart nats-server"
 	echo "    (every client must already hold a matching credential — the switch is atomic)"
+fi
+if [ -n "$trust_acl_input" ] || [ "$trust_acl" = enabled ]; then
+	echo "    Publisher trust Agent read ACL: ${trust_acl}. Apply on a running broker: sudo systemctl restart nats-server"
+fi
+if [ -n "$delivery_acl_input" ] || [ "$delivery_acl" = enabled ]; then
+	echo "    Deployment artifact Agent read ACL: ${delivery_acl}. Every Agent can read every delivered artifact."
+	echo "    Apply on a running broker: sudo systemctl restart nats-server"
 fi

@@ -1,17 +1,15 @@
-# Identity-addressed app artifacts (stage 1b)
+# Identity-addressed app artifacts
 
-This API stores integrity-checked bytes using `kanade_shared::artifact` identities
-and canonical keys in the existing `app_packages` Object Store. It does **not**
-authenticate a publisher, verify a package's embedded identity, or admit an artifact
-for deployment. All identity fields and version are explicit declarations. No host
-platform inference, legacy-key promotion, or PE version fallback is performed.
-Publisher trust provisioning, alias snapshots, CI producer
-transition, and deploy plan/apply/status remain unimplemented. An offline signed
-manifest contract and CLI exist (SPEC §2.13.4.3, stage 2a) but are **not** integrated
-into this API: it neither stores nor returns signed manifests, and signing must
-never be added as mutable metadata beside the immutable record. Binding a signature
-into the committed metadata and idempotency comparison is a separate, narrowly
-scoped integration.
+This API stores integrity-checked bytes under canonical identities in the
+existing `app_packages` Object Store. A signed publication additionally requires
+a currently authorized publisher to sign the exact identity, size, and digest
+(see SPEC §2.13.4.3). Neither publication nor readback authorizes deployment.
+The API does not infer host platform, inspect embedded package identity, or
+promote legacy records.
+
+Agents never read this store. Approved artifacts reach them through the
+dedicated, opt-in `deployment_artifacts` store; see
+[deployment artifact delivery](deployment-artifact-delivery.md).
 
 ## Authorization and enabling publication
 
@@ -45,6 +43,14 @@ stream unchanged. A full bucket rejects new uploads instead of dropping stored
 artifacts, including those pinned by pending or approved deployment plans. This
 cannot stop a broker administrator or an out-of-band stream update.
 
+To admit signed uploads, also set `KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR` at
+backend startup to an absolute, protected local directory with the pinned root
+and applied root-signed state from the existing `kanade app trust-store-*`
+commands (see [the trust contract](package-manifest.md)). Use the backend service
+identity for that store. Missing, expired, corrupt, or unsupported storage fails
+closed for signed uploads; the generic path-based store is unavailable on
+Windows. This API does not deliver trust or change the unsigned path.
+
 ## Producers and consumers
 
 - `kanade app publish-artifact` publishes by explicit identity.
@@ -58,12 +64,13 @@ cannot stop a broker administrator or an out-of-band stream update.
 
 ## HTTP contract
 
-`POST /api/app-artifacts` accepts multipart with exactly two fields in order:
+`POST /api/app-artifacts` accepts multipart in this order:
 
 1. `metadata`: JSON, at most 4096 bytes, containing exactly `identity` and
    `integrity` as below. Shared validators reject unknown fields, unsupported
    combinations, noncanonical versions/digests, and agent app-package identities.
-2. `file`: raw bytes (filename has no identity meaning). Nonempty, within the
+2. Optional `manifest`: exact bytes of the signed v1 manifest, at most 8192 bytes.
+3. `file`: raw bytes (filename has no identity meaning). Nonempty, within the
    existing app-package body limit, with the declared size and SHA-256.
 
 ```json
@@ -86,19 +93,29 @@ curl --fail-with-body -H "Authorization: Bearer $TOKEN" \
   "$BACKEND/api/app-artifacts/cli/1.2.3/linux-aarch64-musl.tar_gz" -o retrieved.tar.gz
 ```
 
-Success returns 200 with the accepted metadata. Repeating the same identity and
-integrity is idempotent **after consuming and validating the new body**.
-既存レコードが一致する場合も受信本文のサイズと SHA-256 を検証するが、
-追加のステージング保存や Object Store 書込みは行わない。
-Different
-bytes/accepted metadata for an existing identity return 409; mismatched declared
-size/digest or malformed multipart return 400. Storage/verification failures return
-503. Unknown identity keys return 404. No force overwrite or delete API exists;
-POST/PUT/DELETE to an individual identity return 405.
+Success returns 200 with the accepted metadata, plus
+`signed: {manifest_sha256, publisher_key_id}` for a signed record. Send
+`-F manifest=@package.manifest.json` between the metadata and file fields to
+submit a signed upload; the existing CLI publication command remains unsigned.
+Exact replay requires the same body, metadata, and manifest presence and raw bytes
+(including the optional newline). It verifies the body and reauthorizes the signed
+request without another Object Store write. A conflicting valid publication
+returns 409. Malformed multipart, invalid signatures, or size/digest mismatches
+return 400. A revoked, unknown, or out-of-window publisher returns 403. Unusable
+trust or storage returns 503. If the broker definitively rejects the commit
+message as oversized, the backend still checks for a concurrent winner. If the
+lookup finds no winner or fails, and no earlier send remains unresolved, the API
+returns 413. Do not retry unchanged unless the broker's message-size limit has
+been corrected. No force overwrite or delete API exists.
 
 `GET /api/app-artifacts/{role}/{version}/{package}/metadata` reads the committed
-record directly, validates the canonical key, identity, Object Store digest, size,
-and non-link/nondeleted metadata. It does not read package bytes or claim trust.
+record directly. All reads check canonical identity, Object Store digest, size,
+and non-link/nondeleted metadata and, for signed records, reverify the stored
+manifest digest, signature, and binding to that record. `GET` at the same
+artifact path with `/manifest` returns the exact committed manifest as JSON.
+An absent artifact or an unsigned record's `/manifest` returns 404.
+Metadata and manifest reads do not read package bytes or authorize the publisher
+against current trust; they report historical publication evidence.
 `GET /api/app-artifacts/{role}/{version}/{package}` additionally performs a bounded
 memory full read-back verification before streaming a second read. Corruption
 fails before HTTP success; the streamed read verifies size/digest too, with a 30-second per-chunk inactivity timeout.
@@ -113,20 +130,35 @@ The backend compares Object Store's streamed size/digest with the declaration an
 reads the staged bytes back through a SHA-256/size verifier. It then publishes one
 standard Object Store `ObjectInfo`, embedding the accepted metadata in
 `metadata["kanade.artifact.v1"]`, to the canonical metadata subject using
-`Nats-Expected-Last-Subject-Sequence: 0`. That single acknowledged message is the
-only discovery/commit point. Its nuid references only that upload's chunks.
+`Nats-Expected-Last-Subject-Sequence: 0`. The first accepted message is the
+only discovery/commit point, even if its acknowledgement is lost. Its nuid
+references only that upload's chunks.
+For signed uploads the record includes the original manifest, its digest, and
+the public key used to verify it. Authorization and signature checks run before
+staging and again before each CAS send. Trust updates are not atomic with
+JetStream: a revocation cannot undo a CAS already sent. After a lost
+acknowledgement, a lookup that confirms the same upload and publication recovers
+success. For signed records, the audit uses the authorization of the attempt
+identified by the committed record, not the retry's authorization. If that
+attempt cannot be identified, the API returns 503 and retains staging and chunks.
+A matching record committed by a different upload still requires current
+authorization.
 Standard Object Store get/list and the metadata projector remain compatible.
 Readers cannot discover an unfinished upload through the identity API.
 
 Concurrent losers reconcile against the winning record: identical publications
 succeed and conflicting publications fail. Only a loser's known unreferenced
 chunks are deleted. Success purges only the private staging metadata, never its
-now-committed chunks. A lost/uncertain commit acknowledgement triggers direct
-reconciliation; unresolved outcomes retain staging/chunks and return an error.
-照会で未確定と分かった場合、同じ ObjectInfo の条件付き確定を一度だけ再試行する。
-応答喪失が続く場合や照会に失敗した場合はステージングと chunks を保持して 503 を返す。
-Retry the entire request with the same metadata/bytes: a committed result becomes
-an idempotent success. Validation failures clean up staged objects best effort.
+now-committed chunks. A lost or uncertain commit acknowledgement triggers a
+lookup. If no commit is visible after an uncertain send, the backend retries the
+conditional write once with the same publication and chunks. A definitive
+message-size rejection with no earlier unresolved send allows best-effort cleanup
+of unreferenced staging and chunks, even if the winner lookup fails. If an
+earlier send remains unresolved, neither a size rejection on the retry nor an
+empty or failed lookup proves the first send failed. Unresolved outcomes retain
+staging and chunks and return 503. Retry the entire request with the same metadata
+and bytes: a committed result becomes an idempotent success after reauthorization.
+Validation failures clean up staged objects best effort.
 Cancellation/crash during upload can leave chunks without metadata; cancellation
 at commit can leave staging metadata sharing chunks with a committed object.
 
@@ -144,11 +176,25 @@ overwrites and legacy download/list/delete semantics are preserved. Other backen
 Object Store APIs operate on different buckets. Agent release/rollout keys,
 fleet scripts, bootstrap flows, and shell jobs are unchanged.
 
-Typed deployment plan persistence exists separately; artifact reference tracking
-and publication integration are absent. Consequently **all** new-namespace
-mutation/deletion is disabled, including replacement of an existing identity.
-This is conservative retention, not implemented referenced-plan GC protection.
-No signed publisher metadata or additional metadata update interface is accepted.
+Deployment plan registration, approval, and the backend execution gate each
+check a single committed ObjectInfo. Its identity, artifact SHA-256 and byte
+count must match the plan. The record must also carry a valid signed manifest
+whose exact committed bytes (including any final newline) hash to the plan's
+`manifest_sha256`. An unsigned record, an inconsistent signed record, and a
+valid record with a different manifest digest produce distinct refusals:
+HTTP 422 at registration or the gate, 409 at approval. A store lookup failure
+returns 503. A match is historical evidence about the signed publication, not
+current publisher authorization, verification of the package bytes at execution,
+or permission to deliver. Current trust requires Agent-side package admission;
+even a matching plan still stops at the handler-unavailable barrier.
+
+Unsigned publications remain readable. Existing plans that reference them can
+still be listed, read, and revoked, but cannot be approved or dispatched, even
+if previously approved. Neither plan content nor publications are rewritten.
+Publish a signed artifact under a new identity and create a new plan instead.
+**All** new-namespace mutation/deletion remains disabled, including replacing an
+existing identity or adding a signature after publication. This is conservative
+retention, not reference-aware GC.
 
 ## Passive inventory (stage 1c)
 
@@ -162,8 +208,8 @@ The report distinguishes consistent committed metadata, inconsistent records,
 legacy names, staging names and unknown names; it reports duplicate declared
 identities, shared nuids and stored plan reference problems separately as
 `Missing`, `IntegrityMismatch` or `Inconsistent`.
-Expired and revoked plans are included. The signed manifest digest cannot be
-checked by this integrity-only store.
+Expired and revoked plans are included. The observer does not enforce the plan's
+expected manifest digest or inspect the package bytes.
 
 The observation may be partial or stale during replay, watch errors, concurrent
 writes or manual stream purges. Metadata consistency is not byte verification;
@@ -174,5 +220,5 @@ No deletion eligibility, garbage collection, legacy promotion or new mutation
 path is introduced. Existing legacy behavior and publication constraints remain.
 
 Issue #1722 remains open: CI producer and CLI consumer migration, verified legacy
-Windows alias snapshots, signed publication, reference-aware garbage collection,
+Windows alias snapshots, reference-aware garbage collection,
 retirement of legacy writes and full acceptance testing remain outside this slice.

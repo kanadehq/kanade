@@ -336,8 +336,8 @@ it up.
 ### CI workflow
 
 `.github/workflows/ci.yml` is also kata-managed. The source lives
-in `yukimemi/pj-rust/.github/workflows/ci.yml.template` (the
-`.template` suffix keeps GitHub Actions from running the source
+in `yukimemi/pj-rust/.github/workflows/ci.yml.tera` (the
+`.tera` suffix keeps GitHub Actions from running the source
 itself in pj-rust); each Rust project receives the rendered
 `ci.yml` via `kata apply`. Action versions are bumped centrally
 by Renovate at `yukimemi/pj-rust` and propagate down on the next
@@ -345,6 +345,13 @@ apply, so don't bump them locally — Renovate is configured
 (via the kata-distributed `renovate.json`) to ignore
 `.github/workflows/ci.yml` and `.github/workflows/release.yml`
 in each PJ to avoid the bump→clobber loop.
+
+To install OS-specific build dependencies in CI, commit a composite action
+at `.github/actions/setup-build-deps/action.yml` (exact `.yml` path).
+Keep per-OS setup in that action, not in the kata-managed workflow.
+Jobs that compile, check, or test with Cargo run it after checkout and
+toolchain setup, before Cargo runs. Without the file, CI skips the step;
+no extra configuration is needed.
 
 ### Releasing: version bump PR + auto-tag
 
@@ -799,6 +806,44 @@ Widening either allow list is a licensing decision, not a build fix.
   credentials and peer addresses must not enter this history. Keep its API
   admin-only and its expiry active even when monitoring polls fail.
 
+## Windows publisher trust Agent sync
+
+- The Windows Agent reuses `publisher_trust_sync` against the protected NTFS
+  store (`PublisherTrustStore::open_windows_delivery_with_stop`). Never let it
+  create or repair the store or pin, and never add a broker grant for it.
+- An SCM stop reaches `run_agent` through `service::stop_requested`, which
+  joins the worker before returning; the worker abandons the writer-lock wait
+  (25 ms poll, `windows_store::INTERVAL`) and any commit before rename. The
+  service waits for that join only after `service::draining()` announced it,
+  for at most `DRAIN_BUDGET` (3 seconds) of `STOP_BUDGET` (5 seconds) in
+  `crates/kanade-agent/src/service.rs`; without it (sync disabled, a stop
+  during startup) `run_agent` is cancelled at once and the runtime teardown
+  keeps the whole budget.
+- Unchanged polls skip the volume flush only for a record this store instance
+  already flushed (same volume serial, NTFS file ID and record digest). Clear
+  that confirmation before any state rename attempt and after any flush
+  failure; restore it only when a failed attempt left the same file installed.
+- The Agent's test config needs `keep_days` above 1: tracing-appender prunes
+  to `keep_days - 1` files at startup, so 1 deletes the current log.
+- The elevated cases (`publisher_trust_agent::windows::`) run only through
+  `magi-e2e.py --windows-publisher-trust`; the generic conformance step skips them.
+
+## Windows publisher trust Backend mirror
+
+- The Windows Backend runs the shared `publisher_trust_mirror` worker; only the
+  store differs (`PublisherTrustStore::open_windows_publication`). Never let it
+  create or repair the store, pin or `write.lock`, and never add a broker grant.
+- Separation from `KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR` and the installer
+  area is proven by name and by handle identity (`check_identity` in
+  `windows_store.rs`) before the first snapshot, after the lock and on reopen.
+- The stop drain `MIRROR_DRAIN_BUDGET` (3 seconds, `shutdown.rs`) runs
+  concurrently with the SQLite close inside `CLOSE_TIMEOUT` (25 seconds), so it
+  adds nothing to the SCM wait hint or the 30-second `backend.ps1` wait. Keep it
+  concurrent; a sequential join would need every copy above re-checked.
+- Its elevated cases (`publisher_trust_mirror::windows::` and the Backend cases in
+  `publisher_trust_agent::windows::`) run only through
+  `magi-e2e.py --windows-publisher-trust`, which also builds the release Backend.
+
 ## Local magi verification (`magi.toml`)
 
 broker identity producer は Go 1.27.2 を使用する。ローカルの
@@ -883,6 +928,28 @@ mise を使わない環境では、子プロセスまで Python 3.11 以上が�
 - The QEMU gate proves startup/version on the minimum Linux CPU, not every runtime
   feature or Windows/ARM compatibility. Keep native CI coverage for those targets.
 
+## Deployment artifact delivery store (#1725)
+
+- `OBJ_deployment_artifacts` is created only by the opt-in Backend worker
+  (`crates/kanade-backend/src/deployment_artifacts.rs`,
+  `KANADE_DEPLOYMENT_ARTIFACT_DELIVERY=enabled` plus
+  `KANADE_DEPLOYMENT_ARTIFACT_MAX_BYTES`), never by `bootstrap`. It carries
+  only copies of committed artifacts that approved, unexpired plans of the
+  roles in `kanade_shared::deployment_artifacts::ROLES` reference. The copy is
+  transport, not authority; the Agent re-verifies everything through #1820.
+  The SQLite ledger (`deployment_artifacts` table) assumes one Backend writer.
+- The single Agent grant `"$JS.API.DIRECT.GET.OBJ_deployment_artifacts"` exists
+  in `configs/nats-server.users.conf` (marker `# DEPLOYMENT_ARTIFACTS: `),
+  `DIRECT_GET` in `kanade_shared::deployment_artifacts`, `delivery_get` in
+  `deploy/linux/setup.sh`, `$DeliveryGet` in `scripts/deploy/nats.ps1`, and
+  `DELIVERY_GET` in `crates/kanade-agent/tests/nats_role_conformance.rs`.
+  Change them together. Never widen it to consumers, stream info or the
+  committed store: every Agent shares the role and could then read them all.
+- The opt-in records are `/etc/kanade/nats-deployment-artifacts` and
+  `HKLM\SOFTWARE\Kanade\Nats\DeploymentArtifacts`, separate from the
+  publisher trust records. Installer-rendered fixtures are
+  `deployment-*.conf` in `KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES`.
+
 ## Concurrent NATS test brokers
 
 - The disposable TCP/monitor fixtures in
@@ -895,3 +962,45 @@ mise を使わない環境では、子プロセスまで Python 3.11 以上が�
   active config reload that changes its HTTPPort option from `-1` to that number.
   The initial process retains its random options on reload; replacement processes
   use the saved concrete ports. Keep both reload and restart scenarios covered.
+
+## Agent typed deployment intake (#1724 / #1725)
+
+- `crates/kanade-agent/src/typed_deploy.rs` is the only daemon path into the
+  Unix admin CLI installer. It is off unless `[typed_deploy] enabled = true`
+  and `[publisher_trust_sync] store_dir` is absolute; with it off, every
+  typed envelope must keep taking the existing refusal path, recording,
+  fetching and reporting nothing. Keep the Backend dispatch barrier and
+  `deploy_handlers::END_TO_END_DEPLOY_READY = false` untouched here.
+- Authority is the Backend command signature over self-contained evidence
+  (`kanade_shared::deploy_evidence`). The Agent re-digests the plan and job
+  and checks only what it can observe (`verify_signed_evidence`); never feed
+  invented principal, scope or other hosts' facts into `deploy_plan::evaluate`.
+- The installer works in the fixed production roots for a **root** Agent only
+  (`native_install/production.rs`: `/usr/local/bin`, Linux
+  `/var/lib/kanade-agent/deploy/cli` and `/run/kanade/deploy.lock`, macOS
+  `/Library/Application Support/Kanade/deploy` and
+  `/var/run/kanade/deploy.lock`). No path comes from a command, an environment
+  variable, a config key or the plan. Only `typed_deploy::worker` can build the
+  `ProductionGrant` that `Installer::for_production` takes; the offline entry
+  points (`Installer::new`, `new_linux`, `for_host`) keep refusing production
+  roots. A directory Kanade does not own is refused with a fixed reason, never
+  repaired. Locks are taken `deploy.lock` then `cli.install.lock` under one
+  deadline, and `FileLock` unlocks explicitly on drop (a child forked on another
+  thread otherwise keeps the `flock` alive until its `exec`); do not rely on
+  `O_CLOEXEC` alone. `/run/kanade` is shared with the KLP socket directory, so
+  it is accepted at 0755, not 0700.
+- Three debug-build-only overrides exist for disposable end-to-end tests:
+  `KANADE_TEST_TYPED_DEPLOY_ROOT` (`typed_deploy::test_root`),
+  `KANADE_TEST_TYPED_DEPLOY_HOLD` (`typed_deploy::test_hold`, holds the terminal
+  outcome back until a path exists) and
+  `KANADE_TEST_COMMAND_KEYRING` (`command_verify::test_keyring_file`).
+  Release builds compile all three to `None`; keep it that way. The names are also
+  spelled in `tests/nats_role_conformance/typed_deploy_agent.rs` and
+  `docs/deployment-artifact-delivery.md`.
+- The typed ledger record omits `command` so an older Agent holds it as
+  unreadable; shell records must stay byte-identical. The plan claim lives in
+  `admission/typed-plans/`. The Accepted report is
+  `<request_id>.accepted.json`, exit `EXIT_TYPED_ACCEPTED` (120), under
+  `typed_accepted_result_id`; only `installed_verified` exits 0.
+- A `Launching` typed record is never re-run: `Installer::resolve` reads the
+  outcome back from the journal and the live pair under the installer lock.

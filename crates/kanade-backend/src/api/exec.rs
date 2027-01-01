@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{FromRef, Path, State};
 use axum::http::StatusCode;
 use base64::Engine as _;
 use kanade_shared::kv::{BUCKET_SCRIPT_CURRENT, OBJECT_SCRIPTS};
@@ -83,11 +83,12 @@ pub async fn exec_manifest(
             .map(|(k, fp)| format!("{k}:{fp}"));
         let refusal = crate::deploy_gate::refuse_typed(
             &s.pool,
+            &super::deploy_plans::ArtifactCatalog::from_ref(s),
             signer.as_deref(),
             &manifest,
             &plan,
             &dispatch_actor,
-            chrono::Utc::now().timestamp(),
+            || chrono::Utc::now().timestamp(),
         )
         .await;
         return Err((crate::deploy_gate::status_of(&refusal), refusal.to_string()));
@@ -742,7 +743,6 @@ mod tests {
 /// ```
 #[cfg(test)]
 mod typed_gate_e2e {
-    use std::process::Stdio;
     use std::time::Duration;
 
     use axum::body::Body;
@@ -752,6 +752,7 @@ mod typed_gate_e2e {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::api::test_broker::TestBroker;
 
     const SHELL_JOB: &str =
         "id: shell-job\nversion: 1.0.0\nexecute:\n  shell: sh\n  script: echo hi\n  timeout: 30s\n";
@@ -772,40 +773,11 @@ mod typed_gate_e2e {
     struct App {
         router: axum::Router,
         state: AppState,
-        _server: tokio::process::Child,
-        _storage: tempfile::TempDir,
+        _broker: TestBroker,
     }
 
     async fn app() -> App {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .map(|addr| addr.port())
-            .expect("pick port");
-        let storage = tempfile::TempDir::new().expect("storage tempdir");
-        let server = tokio::process::Command::new("nats-server")
-            .arg("-js")
-            .args(["-a", "127.0.0.1"])
-            .arg("-p")
-            .arg(port.to_string())
-            .arg("-sd")
-            .arg(storage.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn nats-server (is it in PATH?)");
-        let url = format!("nats://127.0.0.1:{port}");
-        let mut client = None;
-        for _ in 0..50 {
-            match async_nats::connect(&url).await {
-                Ok(c) => {
-                    client = Some(c);
-                    break;
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
-        }
-        let nats = client.expect("nats-server did not come up in 5s");
+        let (nats, broker) = TestBroker::start().await;
         let js = async_nats::jetstream::new(nats.clone());
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
@@ -841,6 +813,7 @@ mod typed_gate_e2e {
             public_url: None,
             nats_url: String::new(),
             login_throttle: Default::default(),
+            app_artifact_publisher_trust: None,
         };
         let router = crate::api::router(state.clone()).layer(axum::middleware::from_fn_with_state(
             pool,
@@ -849,8 +822,7 @@ mod typed_gate_e2e {
         App {
             router,
             state,
-            _server: server,
-            _storage: storage,
+            _broker: broker,
         }
     }
 
@@ -968,7 +940,29 @@ mod typed_gate_e2e {
 
         // A registered, approved, still-valid plan for two case-distinct agents.
         plans::seed_agents(&pool).await;
-        let catalog = plans::catalog();
+        let info = plans::committed_info();
+        let store = app
+            .state
+            .jetstream
+            .create_object_store(async_nats::jetstream::object_store::Config {
+                bucket: info.bucket,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut bytes = plans::ARTIFACT_BYTES;
+        store
+            .put(
+                async_nats::jetstream::object_store::ObjectMetadata {
+                    name: info.name,
+                    metadata: info.metadata,
+                    ..Default::default()
+                },
+                &mut bytes,
+            )
+            .await
+            .unwrap();
+        let catalog = crate::api::deploy_plans::ArtifactCatalog::from_ref(&app.state);
         let req = plans::create_request(plans::request("plan-1", &["PC-a", "pc-A"], now));
         let view = create_plan(&pool, &catalog, "alice", &req, now)
             .await

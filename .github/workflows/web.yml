@@ -60,6 +60,18 @@ jobs:
         # release.yml builds the SPA but only on a tag.
         run: bun run build
 
+  installer-windows:
+    name: PowerShell installer one-liner
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: crates/kanade-backend/web
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun test src/pages/AgentInstall.test.ts
+
   component:
     name: playwright ct
     runs-on: ubuntu-latest

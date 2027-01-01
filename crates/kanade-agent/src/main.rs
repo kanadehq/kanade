@@ -23,6 +23,8 @@ mod output_cap;
 mod ping;
 mod process;
 mod process_perf;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod publisher_trust_sync;
 mod release_metadata;
 mod self_update;
 
@@ -46,6 +48,7 @@ mod outbox_retry;
 mod script_cache;
 mod staleness;
 mod startup_event;
+mod typed_deploy;
 mod winlog;
 
 #[cfg(target_os = "windows")]
@@ -118,6 +121,14 @@ struct Cli {
     /// kanade_shared::default_paths::config_dir).
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Internal: update just the installed broker URL from a provisioned
+    /// agent.toml and exit, without starting the agent.
+    #[arg(long = kanade_shared::agent_metadata::INSTALL_BROKER_FROM_FLAG, hide = true, requires = "config")]
+    install_broker_from: Option<PathBuf>,
+
+    #[arg(long = kanade_shared::agent_metadata::CHECK_INSTALL_BROKER_FLAG, hide = true, requires = "install_broker_from")]
+    check_install_broker: bool,
 
     /// Check installed config and authenticate to NATS, then exit without
     /// starting the agent. Does not prove backend registration.
@@ -212,7 +223,17 @@ fn main() -> Result<()> {
     // rollback attempt counter in the shared data dir) and must NOT attach to
     // the SCM — so branch out before either. It reads its own argv only.
     let cli = Cli::parse();
-    // Installer diagnostic: no boot sentinel, SCM, tracing, or agent state.
+    // Installer-only operations never touch the boot sentinel, SCM, tracing, or agent state.
+    if let Some(source) = &cli.install_broker_from {
+        let config = cli.config.as_deref().expect("clap requires --config");
+        if let Err(error) =
+            native_install::install_broker::update(config, source, cli.check_install_broker)
+        {
+            eprintln!("install broker update failed: {error}");
+            std::process::exit(3);
+        }
+        return Ok(());
+    }
     if cli.check_connection {
         std::process::exit(run_connection_check(&cli));
     }
@@ -634,7 +655,9 @@ fn run_session_agent() -> Result<()> {
 /// A one-shot installer check with fixed local diagnostics. Never print raw
 /// config/connection errors: they can contain broker URLs or credentials.
 fn run_connection_check(cli: &Cli) -> i32 {
-    use kanade_shared::nats_client::{ConnectionCheckError, NatsRole, check_connection};
+    use kanade_shared::nats_client::{
+        ConnectionCheckDiagnostic, NatsRole, check_connection_diagnostic,
+    };
 
     let config = (|| {
         let path =
@@ -650,35 +673,42 @@ fn run_connection_check(cli: &Cli) -> i32 {
             .build()
         {
             Ok(runtime) => {
-                let result =
-                    runtime.block_on(check_connection(NatsRole::Agent, &config.agent.nats_url));
+                let result = runtime.block_on(check_connection_diagnostic(
+                    NatsRole::Agent,
+                    &config.agent.nats_url,
+                ));
                 // A timed-out DNS lookup may still occupy a blocking worker;
                 // don't let runtime teardown extend the diagnostic's bound.
                 runtime.shutdown_background();
                 result
             }
-            Err(_) => Err(ConnectionCheckError::Configuration),
+            Err(_) => Err(ConnectionCheckDiagnostic::CredentialConfiguration),
         },
-        Err(_) => Err(ConnectionCheckError::Configuration),
+        Err(_) => {
+            return connection_check_failed(3, "configuration_error", "invalid_agent_config");
+        }
     };
     match result {
         Ok(()) => {
             println!("connection check succeeded");
             0
         }
-        Err(ConnectionCheckError::Configuration) => {
-            eprintln!("connection check failed: configuration_error");
-            3
-        }
-        Err(ConnectionCheckError::Authentication) => {
-            eprintln!("connection check failed: authentication_failed");
-            4
-        }
-        Err(ConnectionCheckError::Unreachable) => {
-            eprintln!("connection check failed: connection_failed");
-            5
+        Err(error) => {
+            let (code, status) = match error {
+                ConnectionCheckDiagnostic::InvalidBrokerAddress
+                | ConnectionCheckDiagnostic::CredentialConfiguration => (3, "configuration_error"),
+                ConnectionCheckDiagnostic::Authentication => (4, "authentication_failed"),
+                ConnectionCheckDiagnostic::Unreachable(_) => (5, "connection_failed"),
+            };
+            connection_check_failed(code, status, error.diagnostic())
         }
     }
+}
+
+fn connection_check_failed(code: i32, status: &str, diagnostic: &str) -> i32 {
+    eprintln!("connection check failed: {status}");
+    eprintln!("install-diagnostic: {diagnostic}");
+    code
 }
 
 /// Run the agent's tokio main loop. Called either from console
@@ -725,7 +755,6 @@ pub(crate) async fn run_agent() -> Result<()> {
 
     info!(
         pc_id = %cfg.agent.id,
-        nats_url = %cfg.agent.nats_url,
         version = AGENT_VERSION,
         log_path = %cfg.log.path,
         log_keep_days = cfg.log.keep_days,
@@ -1039,8 +1068,12 @@ pub(crate) async fn run_agent() -> Result<()> {
             pending = recovery.pending.len(),
             unknown_outcome = recovery.unknown_reported,
             requeued = recovery.requeued,
+            typed = recovery.typed.len(),
             "admission ledger recovered",
         );
+        // Before any intake path starts, so a typed command is never seen
+        // with the gate half-installed.
+        start_typed_deploy(&cfg, &client, &pc_id, &verifier, recovery.typed);
         tokio::spawn(command_intake::run_recovered(
             recovery.pending,
             client.clone(),
@@ -1168,6 +1201,18 @@ pub(crate) async fn run_agent() -> Result<()> {
         check_sink.clone(),
     );
 
+    let sync_dir = publisher_trust_sync_dir(&cfg);
+    // On Windows an SCM stop is observed below, before the service cancels
+    // this future: the worker is told to stop and joined, so it starts no new
+    // cycle or commit, abandons a writer-lock wait or an unrenamed commit, and
+    // lets a rename that already happened finish its volume flush.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let trust_sync = sync_dir.map(|dir| {
+        publisher_trust_sync::spawn(cfg.agent.nats_url.clone(), dir, staleness_tracker.clone())
+    });
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let _ = sync_dir;
+
     let loops = async {
         tokio::join!(
             commands::command_loop(
@@ -1197,17 +1242,34 @@ pub(crate) async fn run_agent() -> Result<()> {
     // everything else keeps the pre-KLP-on-Unix behaviour below.
     #[cfg(unix)]
     {
-        tokio::select! {
-            _ = loops => {}
-            _ = shutdown_signal() => {
-                info!("shutdown signal received; stopping");
-                drop(klp_server);
-                return Ok(());
-            }
+        let stopping = tokio::select! {
+            _ = loops => false,
+            _ = shutdown_signal() => true,
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(worker) = trust_sync {
+            worker.shutdown().await;
+        }
+        if stopping {
+            info!("shutdown signal received; stopping");
+            drop(klp_server);
+            return Ok(());
         }
     }
-    #[cfg(not(unix))]
-    loops.await;
+    #[cfg(windows)]
+    {
+        let stopping = tokio::select! {
+            _ = loops => false,
+            _ = service::stop_requested() => true,
+        };
+        if let Some(worker) = trust_sync {
+            service::draining();
+            worker.shutdown().await;
+        }
+        if stopping {
+            return Ok(());
+        }
+    }
 
     // The command subscriptions only end when the NATS client itself is gone
     // — e.g. a panic in async-nats' connection task (#1187's missing rustls
@@ -1215,12 +1277,174 @@ pub(crate) async fn run_agent() -> Result<()> {
     // can never receive another command, so this is a failure, not a clean
     // stop: it must exit NON-zero for launchd (`KeepAlive.SuccessfulExit =
     // false`), systemd (`Restart=on-failure`) and the SCM recovery actions to
-    // bring it back. A deliberate stop never reaches here — the Windows
-    // service path cancels this future on SCM stop, and on Unix a
-    // SIGTERM/SIGINT returns cleanly above.
+    // bring it back. A deliberate stop never reaches here — an SCM stop and a
+    // Unix SIGTERM/SIGINT both return cleanly above.
     anyhow::bail!(
         "command subscriptions ended — NATS client closed; exiting for a supervised restart"
     )
+}
+
+/// `[typed_deploy]` (#1725): off unless explicitly enabled on a supported
+/// host with a trust store and an installer root; see `typed_deploy`.
+fn start_typed_deploy(
+    cfg: &kanade_shared::config::AgentConfig,
+    client: &async_nats::Client,
+    pc_id: &str,
+    verifier: &std::sync::Arc<command_verify::Verifier>,
+    recovered: Vec<admission_ledger::RecoveredTyped>,
+) {
+    let settings = typed_deploy::settings(cfg);
+    #[cfg(unix)]
+    if let Some(settings) = settings {
+        typed_deploy::start(
+            settings,
+            client.clone(),
+            pc_id.to_owned(),
+            verifier.clone(),
+            &default_paths::data_dir(),
+            recovered,
+        );
+        return;
+    }
+    let _ = (settings, client, pc_id, verifier);
+    typed_deploy::settle_disabled(recovered);
+}
+
+const PUBLISHER_TRUST_SYNC_SUPPORTED: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows"
+));
+
+fn publisher_trust_sync_dir(cfg: &kanade_shared::config::AgentConfig) -> Option<PathBuf> {
+    match publisher_trust_sync_store(&cfg.publisher_trust_sync, PUBLISHER_TRUST_SYNC_SUPPORTED) {
+        Ok(dir) => dir,
+        Err(reason) => {
+            tracing::warn!(reason, "publisher trust sync disabled");
+            None
+        }
+    }
+}
+
+/// `Ok(None)` is the silent default; `Err` names why an opt-in is refused.
+/// Nothing here touches the store: the worker checks the pin and baseline.
+fn publisher_trust_sync_store(
+    section: &Result<
+        kanade_shared::config::PublisherTrustDeliverySection,
+        kanade_shared::config::PublisherTrustDeliveryConfigError,
+    >,
+    supported: bool,
+) -> Result<Option<PathBuf>, &'static str> {
+    let Ok(section) = section else {
+        return Err("invalid_settings");
+    };
+    if !section.enabled {
+        return Ok(None);
+    }
+    if !supported {
+        return Err("unsupported_platform");
+    }
+    match &section.store_dir {
+        Some(dir) if dir.is_absolute() => Ok(Some(dir.clone())),
+        _ => Err("absolute_path_required"),
+    }
+}
+
+#[cfg(test)]
+mod publisher_trust_sync_startup_tests {
+    use super::*;
+    use kanade_shared::config::{PublisherTrustDeliveryConfigError, PublisherTrustDeliverySection};
+
+    #[test]
+    fn eligibility_is_decided_before_any_store_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let absolute = temp.path().join("unprovisioned");
+        let section =
+            |enabled, store_dir: Option<&Path>| -> Result<_, PublisherTrustDeliveryConfigError> {
+                Ok(PublisherTrustDeliverySection {
+                    enabled,
+                    store_dir: store_dir.map(Path::to_path_buf),
+                })
+            };
+        let mut cases = vec![
+            (section(false, None), true, Ok(None)),
+            (section(false, Some(&absolute)), true, Ok(None)),
+            (section(false, Some(&absolute)), false, Ok(None)),
+            (
+                Err(PublisherTrustDeliveryConfigError),
+                true,
+                Err("invalid_settings"),
+            ),
+            (section(true, None), true, Err("absolute_path_required")),
+            (
+                section(true, Some(Path::new("relative"))),
+                true,
+                Err("absolute_path_required"),
+            ),
+            (
+                section(true, Some(&absolute)),
+                false,
+                Err("unsupported_platform"),
+            ),
+            (
+                section(true, Some(&absolute)),
+                true,
+                Ok(Some(absolute.clone())),
+            ),
+        ];
+        if cfg!(windows) {
+            // Drive-relative and root-relative forms depend on process state.
+            for path in [r"\trust", r"C:trust"] {
+                cases.push((
+                    section(true, Some(Path::new(path))),
+                    true,
+                    Err("absolute_path_required"),
+                ));
+            }
+        }
+        for (settings, supported, expected) in cases {
+            assert_eq!(publisher_trust_sync_store(&settings, supported), expected);
+        }
+        assert!(!absolute.exists());
+    }
+
+    #[test]
+    fn only_explicit_supported_absolute_store_starts_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("unprovisioned");
+        let cfg = temp.path().join("agent.toml");
+        for (fields, eligible) in [
+            (String::new(), false),
+            (
+                format!("enabled = false\nstore_dir = '{}'", path.display()),
+                false,
+            ),
+            (format!("store_dir = '{}'", path.display()), false),
+            ("enabled = true".into(), false),
+            ("enabled = true\nstore_dir = 'relative'".into(), false),
+            ("enabled = 'invalid'".into(), false),
+            (
+                format!("enabled = true\nstore_dir = '{}'", path.display()),
+                PUBLISHER_TRUST_SYNC_SUPPORTED,
+            ),
+        ] {
+            let section = if fields.is_empty() {
+                fields
+            } else {
+                format!("[publisher_trust_sync]\n{fields}\n")
+            };
+            std::fs::write(
+                &cfg,
+                format!(
+                    "[agent]\nid = 'test'\nnats_url = 'nats://localhost'\n[log]\npath = 'test.log'\nlevel = 'info'\n{section}"
+                ),
+            )
+            .unwrap();
+            let config = load_agent_config(&cfg).unwrap();
+            assert_eq!(publisher_trust_sync_dir(&config).is_some(), eligible);
+            assert!(!path.exists());
+        }
+    }
 }
 
 /// Resolves on SIGTERM or SIGINT.

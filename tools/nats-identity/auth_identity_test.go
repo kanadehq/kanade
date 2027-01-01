@@ -16,7 +16,10 @@ import (
 	"time"
 )
 
-func proofFor(t *testing.T, s *Server, id uint64) *AuthIdentity {
+// lookupProof reads one Connz snapshot. It reports false only when the
+// snapshot is valid and the connection is not listed; every other defect is
+// fatal immediately.
+func lookupProof(t *testing.T, s *Server, id uint64) (*AuthIdentity, bool) {
 	t.Helper()
 	z, err := s.Connz(&ConnzOptions{Username: true})
 	if err != nil {
@@ -30,11 +33,37 @@ func proofFor(t *testing.T, s *Server, id uint64) *AuthIdentity {
 			if c.Start.Before(s.start) || (c.Type != "nats" && c.Type != "websocket") || c.AuthIdentity.Version != 2 {
 				t.Fatal("connection binding missing")
 			}
-			return &c.AuthIdentity
+			return &c.AuthIdentity, true
 		}
 	}
-	t.Fatal("connection missing")
-	return nil
+	return nil, false
+}
+
+func proofFor(t *testing.T, s *Server, id uint64) *AuthIdentity {
+	t.Helper()
+	a, ok := lookupProof(t, s, id)
+	if !ok {
+		t.Fatalf("connection missing: cid %d", id)
+	}
+	return a
+}
+
+// waitProof is for a client that has only read INFO. createClientEx sends
+// INFO before it adds the client to s.clients, which Connz reads, so the
+// connection may not be listed yet. The auth timer starts after registration,
+// so waiting does not consume the client's authentication deadline.
+func waitProof(t *testing.T, s *Server, id uint64) *AuthIdentity {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if a, ok := lookupProof(t, s, id); ok {
+			return a
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("connection missing: cid %d", id)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func TestAuthIdentityCanonicalAndPending(t *testing.T) {
@@ -46,12 +75,17 @@ func TestAuthIdentityCanonicalAndPending(t *testing.T) {
 	}
 	defer socket.Close()
 	r := bufio.NewReader(socket)
-	line, _ := r.ReadString('\n')
+	line, err := r.ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "INFO ") {
+		t.Fatal("INFO missing")
+	}
 	var info struct {
 		ID uint64 `json:"client_id"`
 	}
-	json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "INFO "))), &info)
-	if a := proofFor(t, s, info.ID); a.State != "pending" || a.PublicUser != "" {
+	if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "INFO "))), &info); err != nil || info.ID == 0 {
+		t.Fatal("INFO client id missing")
+	}
+	if a := waitProof(t, s, info.ID); a.State != "pending" || a.PublicUser != "" {
 		t.Fatal("pre-CONNECT acquired identity")
 	}
 	fmt.Fprint(socket, "CONNECT {\"verbose\":false,\"user\":\"agent\",\"pass\":\"fixture-password\",\"nkey\":\"backend\"}\r\nPING\r\n")
