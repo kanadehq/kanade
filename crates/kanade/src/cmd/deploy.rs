@@ -47,6 +47,9 @@ pub enum DeploySub {
     Plan(PlanArgs),
     /// Show a stored plan: digest verification, approval, validity, recorded
     /// consumption, and any dispatch status reported by the backend.
+    ///
+    /// Exit zero means the plan passed integrity checks, not that deployment
+    /// succeeded. Automation should inspect `dispatch.status` in `--json`.
     Status(StatusArgs),
     /// Not available yet: always fails before any request is made.
     Apply(ApplyArgs),

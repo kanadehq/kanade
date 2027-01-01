@@ -151,6 +151,11 @@ impl KeyPolicy {
             audit_every_use: true,
         }
     }
+
+    /// Audited keys are for emergency shell commands, not for approving deployments.
+    pub fn allows_typed_commands(&self) -> bool {
+        !self.audit_every_use
+    }
 }
 
 /// The public keys an agent trusts, keyed by `kid`.
@@ -195,9 +200,14 @@ impl KeyRing {
     /// present, just wrong. Carrying the fingerprint makes that state visible
     /// from the fleet view instead of only on the host.
     pub fn kid_fingerprints(&self) -> impl Iterator<Item = String> {
+        self.kid_fingerprints_with_policy().map(|(entry, _)| entry)
+    }
+
+    /// The same entries paired with the policy of the fingerprinted key.
+    pub fn kid_fingerprints_with_policy(&self) -> impl Iterator<Item = (String, &KeyPolicy)> {
         self.keys
             .iter()
-            .map(|(kid, (key, _))| format!("{kid}:{}", fingerprint(key)))
+            .map(|(kid, (key, policy))| (format!("{kid}:{}", fingerprint(key)), policy))
     }
 }
 

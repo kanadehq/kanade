@@ -91,7 +91,9 @@ struct Host {
 
 impl Host {
     fn claim() -> Self {
-        assert!(!cfg!(debug_assertions), "this test needs a release Agent");
+        if cfg!(debug_assertions) {
+            panic!("this test needs a release Agent");
+        }
         assert_eq!(
             std::env::var("KANADE_E2E_DISPOSABLE_HOST").as_deref(),
             Ok("github-hosted"),
@@ -381,7 +383,9 @@ mod api {
                     if view["pc_id"] == pc
                         && view["last_heartbeat"].is_string()
                         && (!require_trusted_evidence
-                            || view["deploy_capabilities_received_at"].is_number())
+                            || view["deploy_capabilities"]["handlers"]
+                                .as_array()
+                                .is_some_and(|handlers| !handlers.is_empty()))
                     {
                         return Ok(());
                     }

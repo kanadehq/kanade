@@ -190,11 +190,15 @@ pub(crate) async fn heartbeat_loop(
                 let perf = refresh_self_perf(&mut sys, is_first_tick);
                 is_first_tick = false;
                 let (last_logon_user, last_logon_display_name) = last_logon();
-                let (command_keys, enforcing) = verifier.refresh_and_report();
+                let keys = verifier.refresh_and_report();
                 let deploy_ready = !stopping
                     && identity.is_some()
                     && client.connection_state() == State::Connected
                     && readiness.borrow_and_update().ready();
+                let mut capabilities = crate::deploy_handlers::capabilities(
+                    deploy_ready && !keys.typed_command_keys.is_empty(),
+                );
+                capabilities.typed_command_keys = Some(keys.typed_command_keys);
                 let hb = Heartbeat {
                     agent_arch: Some(std::env::consts::ARCH.into()),
                     remote_viewing: Some(crate::remote_viewing_available()),
@@ -220,16 +224,13 @@ pub(crate) async fn heartbeat_loop(
                     // until the agent restarted. See `refresh_and_report`; this
                     // interval is what bounds revocation latency.
                     //
-                    // One call for both because they are one observation: read
-                    // separately, a reload landing in between could pair a
-                    // populated ring with the `enforcing: false` that an empty
-                    // one produces, and describe a machine that never existed.
-                    command_keys: Some(command_keys),
-                    enforcing: Some(enforcing),
+                    // Report shell and typed key trust from one ring snapshot.
+                    command_keys: Some(keys.command_keys),
+                    enforcing: Some(keys.enforcing),
                     command_protocols: Some(kanade_shared::wire::supported_command_protocols()),
                     // An explicit empty report withdraws support and stays
                     // distinct from an agent too old to report capabilities.
-                    deploy_capabilities: Some(crate::deploy_handlers::capabilities(deploy_ready)),
+                    deploy_capabilities: Some(capabilities),
                 };
                 let payload = match serde_json::to_vec(&hb) {
                     Ok(b) => b,

@@ -296,12 +296,14 @@ macOS arm64 の Admin CLI 向けに限り、次の条件をすべて満たす必
 
 | 場所 | 設定 |
 | --- | --- |
-| Backend | `KANADE_TYPED_DEPLOY_DISPATCH=enabled`。HTTP 認証と、上記の成果物配送設定を有効にする |
+| Backend | `KANADE_TYPED_DEPLOY_DISPATCH=enabled`。HTTP 認証、上記の成果物配送設定、有効な Backend コマンド署名鍵を設定する |
 | Backend | `KANADE_TYPED_DEPLOY_AGENT_KEYS` に、完全一致する `pc_id` をキー、32 バイトの Ed25519 公開鍵を標準 Base64 にした文字列を値とする JSON オブジェクトのファイルパスを指定する |
 | Agent | `[typed_deploy] enabled = true` とローカル publisher trust を設定し、`KANADE_TYPED_DEPLOY_IDENTITY` に 32 バイトの Ed25519 seed を標準 Base64 にしたファイルのパスを指定する。seed ファイルの読み取りは Agent に必要な最小限に制限する |
 | Broker | 上記の専用ストア読取の opt-in。dispatch のための追加 grant は不要 |
 
 Backend は対象端末の署名済み heartbeat を capability の証拠として検査する。
+対象 Agent は現在の Backend コマンド署名鍵を型付き配備に利用できる鍵として信頼する必要がある。
+監査専用（break-glass）の鍵は型付き配備には使えない。これは端末ごとのテレメトリー鍵とは別の設定である。
 Agent の heartbeat と結果は各 payload の正確なバイト列に対する別添署名を持ち、
 共有 broker role だけでは対象 `pc_id` からの報告とみなさない。
 Agent のテレメトリー鍵を交換する前に、新規 dispatch を止め、旧鍵を固定した発行済み
@@ -310,6 +312,7 @@ Agent のテレメトリー鍵を交換する前に、新規 dispatch を止め�
 未受理のコマンドは一致する鍵がないと実行されない。有効期限内に旧鍵を設定し直して
 Agent を再起動するか、旧 plan を失効させ、新しい鍵が反映された後に新しい plan を承認する。
 受理済みの実行が残っている場合は、旧鍵を設定し直して Agent を再起動し、結果を確定させる。
+受理時の鍵との対応が保存されていない古い記録は、新しい鍵で署名せず保留する。
 
 認可された operator は、承認済み plan に対して
 `POST /api/deploy-plans/{plan_id}/dispatch` に
@@ -329,6 +332,8 @@ dispatch の `202 Accepted` 応答、および `GET /api/deploy-plans/{plan_id}`
 記録がある場合の `dispatch` に、`exec_id`、全体の `status`、対象ごとの `targets` がある。
 `kanade deploy status <plan-id>`（`--json` にも対応）はこれを承認、有効期間、
 消費記録とは別に表示する。
+取得した plan が整合性検査を通れば、配備が未完了・失敗でも終了コードは 0 である。
+自動化は終了コードだけで成功とせず、`--json` の `dispatch.status` が `installed_verified` かを確認する。
 
 全体の `status` は `pending`、`running`、`installed_verified`、`failed`、
 `revoked` のいずれか。発行・受理・終端は各対象の独立した記録であり、次のように読む。

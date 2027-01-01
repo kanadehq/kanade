@@ -168,13 +168,19 @@ async fn facts(
         if let Some(key) = settings.keys.get(pc)
             && row.get::<Option<Vec<u8>>, _>("public_key").as_deref() == Some(key.as_slice())
             && let Some(raw) = row.get::<Option<String>, _>("heartbeat")
-            && let Ok(hb) = serde_json::from_str::<Heartbeat>(&raw)
+            && let Ok(mut hb) = serde_json::from_str::<Heartbeat>(&raw)
         {
+            // Only the typed-key list from this authenticated heartbeat is
+            // evidence for dispatch. Older agents reported shell trust only.
+            let keys = hb
+                .deploy_capabilities
+                .as_mut()
+                .and_then(|caps| caps.typed_command_keys.take());
             evidence = CapabilityEvidence {
                 capabilities: hb.deploy_capabilities,
                 agent_version: Some(hb.agent_version),
                 protocols: hb.command_protocols,
-                keys: hb.command_keys,
+                keys,
                 os_family: hb.os_family,
                 agent_arch: hb.agent_arch,
                 reported_at_ms: row.get("report_at"),
@@ -556,8 +562,12 @@ pub(crate) fn wake() {
 }
 
 pub(crate) async fn run(state: AppState) {
+    let signer = state.typed_dispatch.as_ref().map(|s| s.signer.as_str());
     loop {
-        if pump(&state).await.is_err() {
+        if pump(&state.pool, &state.nats, &state.nats_url, signer)
+            .await
+            .is_err()
+        {
             tracing::warn!("typed deployment outbox pass failed; retrying");
         }
         tokio::select! {
@@ -567,9 +577,13 @@ pub(crate) async fn run(state: AppState) {
     }
 }
 
-async fn pump(state: &AppState) -> anyhow::Result<()> {
+async fn pump(
+    pool: &SqlitePool,
+    nats: &async_nats::Client,
+    nats_url: &str,
+    signer: Option<&str>,
+) -> anyhow::Result<()> {
     let now = Utc::now().timestamp();
-    let signer = state.typed_dispatch.as_ref().map(|s| s.signer.as_str());
     const ENDED: &str = "published_at IS NULL AND delivery_ended IS NULL \
         AND plan_id IN (SELECT plan_id FROM deploy_dispatches \
         WHERE deadline <= ? OR (? IS NOT NULL AND signer <> ?))";
@@ -579,26 +593,24 @@ async fn pump(state: &AppState) -> anyhow::Result<()> {
     .bind(now)
     .bind(signer)
     .bind(signer)
-    .fetch_one(&state.pool)
+    .fetch_one(pool)
     .await?;
     if any_ended {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE deploy_dispatch_targets SET delivery_ended = 'delivery_unconfirmed' WHERE {ENDED}"
         )))
-        .bind(now).bind(signer).bind(signer).execute(&state.pool).await?;
+        .bind(now).bind(signer).bind(signer).execute(pool).await?;
     }
 
     // Core kill is deliberately best effort. Flushing means it reached the broker,
     // not that a subscriber saw it or that a running installer was interrupted.
     let kills: Vec<String> = sqlx::query_scalar("SELECT exec_id FROM deploy_dispatches WHERE revoked_at IS NOT NULL AND kill_sent_at IS NULL LIMIT 32")
-        .fetch_all(&state.pool).await?;
+        .fetch_all(pool).await?;
     for exec_id in kills {
         if tokio::time::timeout(Duration::from_secs(2), async {
-            state
-                .nats
-                .publish(subject::kill(&exec_id), bytes::Bytes::new())
+            nats.publish(subject::kill(&exec_id), bytes::Bytes::new())
                 .await?;
-            state.nats.flush().await?;
+            nats.flush().await?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -607,12 +619,12 @@ async fn pump(state: &AppState) -> anyhow::Result<()> {
             sqlx::query("UPDATE deploy_dispatches SET kill_sent_at = ? WHERE exec_id = ?")
                 .bind(Utc::now().timestamp())
                 .bind(exec_id)
-                .execute(&state.pool)
+                .execute(pool)
                 .await?;
         }
     }
     let Some(signer) = signer else { return Ok(()) };
-    let candidates = pending_publications(&state.pool, now, signer).await?;
+    let candidates = pending_publications(pool, now, signer).await?;
     if candidates.is_empty() {
         return Ok(());
     }
@@ -623,13 +635,13 @@ async fn pump(state: &AppState) -> anyhow::Result<()> {
         Duration::from_secs(3),
         kanade_shared::nats_client::connect_once(
             kanade_shared::nats_client::NatsRole::Backend,
-            &state.nats_url,
+            nats_url,
         ),
     )
     .await??;
     let js = async_nats::jetstream::new(link);
     for request_id in candidates {
-        publish_one(&state.pool, &js, signer, &request_id).await?;
+        publish_one(pool, &js, signer, &request_id).await?;
     }
     Ok(())
 }
@@ -806,9 +818,28 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires disposable nats-server on PATH"]
     async fn publish_retry_reuses_committed_bytes_and_stops_on_revoke_expiry_and_rotation() {
+        use std::process::Command;
+
+        use futures::StreamExt;
+
         use crate::api::{deploy_plans::ApprovePlan, test_broker::TestBroker};
-        let (nats, _broker) = TestBroker::start().await;
-        let js = async_nats::jetstream::new(nats);
+
+        const BODY: &[u8] = b"\x00stored\xffbody\n";
+        const SIGNED_HEADERS: [(&str, &str); 4] = [
+            (signing::SIG, "stored-signature"),
+            (signing::SIG_KID, "signer"),
+            (signing::SIG_ALG, "Ed25519"),
+            (signing::SIG_AT, "7"),
+        ];
+        let headers = serde_json::to_string(&SIGNED_HEADERS.map(|(_, value)| value)).unwrap();
+
+        let (nats, _broker, url) =
+            TestBroker::start_with_connector(Command::new("nats-server"), async |url| {
+                Ok(async_nats::connect(url).await?)
+            })
+            .await
+            .unwrap();
+        let js = async_nats::jetstream::new(nats.clone());
         let mut stream = js
             .create_stream(async_nats::jetstream::stream::Config {
                 name: kanade_shared::kv::STREAM_EXEC.into(),
@@ -817,10 +848,21 @@ mod tests {
             })
             .await
             .unwrap();
+        // A core subscriber sees each publish, including the duplicates that
+        // JetStream acknowledges without storing their payload and headers.
+        let command_subject = subject::commands_pc("PC-a");
+        let mut publishes = nats.subscribe(command_subject.clone()).await.unwrap();
+        nats.flush().await.unwrap();
+
         let now = Utc::now().timestamp();
-        let pool = plans::pool().await;
+        let db = tempfile::tempdir().unwrap();
+        let path = db.path().join("kanade.db");
+        let options = crate::shutdown::sqlite_options(path.to_str().unwrap()).unwrap();
+        let mut pool = SqlitePool::connect_with(options.clone()).await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        plans::seed_agents(&pool).await;
         let catalog = plans::catalog();
-        for id in ["retry", "revoke", "expire"] {
+        for id in ["retry", "revoke", "expire", "rotate"] {
             let req = plans::create_request(plans::request(id, &["PC-a"], now));
             let plan = deploy_plans::create_plan(&pool, &catalog, "author", &req, now)
                 .await
@@ -843,51 +885,142 @@ mod tests {
             deploy_plans::consume_plan_on(&mut tx, id, &digest, 1, id, now)
                 .await
                 .unwrap();
-            sqlx::query("INSERT INTO deploy_dispatches (plan_id,exec_id,approval_revision,signer,initiated_by,created_at,deadline) VALUES (?,?,1,'signer','op',?,?)")
-                .bind(id).bind(id).bind(now).bind(if id == "expire" { now } else { now + 60 })
+            sqlx::query("INSERT INTO deploy_dispatches (plan_id,exec_id,approval_revision,signer,initiated_by,created_at,deadline) VALUES (?,?,1,?,'op',?,?)")
+                .bind(id).bind(id).bind(if id == "rotate" { "previous-signer" } else { "signer" })
+                .bind(now).bind(if id == "expire" { now } else { now + 60 })
                 .execute(&mut *tx).await.unwrap();
             sqlx::query("INSERT INTO deploy_dispatch_targets (plan_id,pc_id,request_id,subject,body,headers,result_key) VALUES (?,'PC-a',?,?,?,?,zeroblob(32))")
-                .bind(id).bind(id).bind("commands.pc.PC-a").bind(id.as_bytes())
-                .bind(r#"["stored-signature","signer","Ed25519","7"]"#).execute(&mut *tx).await.unwrap();
+                .bind(id).bind(format!("{id}-request")).bind(&command_subject)
+                .bind(if id == "retry" { BODY } else { id.as_bytes() })
+                .bind(&headers).execute(&mut *tx).await.unwrap();
             tx.commit().await.unwrap();
         }
-        publish_one(&pool, &js, "changed", "retry").await.unwrap();
-        assert_eq!(stream.info().await.unwrap().state.messages, 0);
-        publish_one(&pool, &js, "signer", "retry").await.unwrap();
-        let stored = stream
-            .get_last_raw_message_by_subject("commands.pc.PC-a")
+        deploy_plans::revoke_plan(&pool, "revoke", "operator", None, now)
             .await
             .unwrap();
-        assert!(stored.payload.as_ref() == b"retry");
-        assert!(
-            stored
-                .headers
-                .get(signing::SIG)
-                .is_some_and(|v| v.as_str() == "stored-signature")
-        );
-        // Lose the local ACK, then let either kind of Agent report win the race
-        // against outbox recovery. Neither substitutes for a broker ACK.
-        for (accepted, terminal) in [(Some(now * 1000), None), (None, Some(now * 1000))] {
-            sqlx::query("UPDATE deploy_dispatch_targets SET published_at = NULL, \
-                         attempted_at = ?, accepted_at = ?, terminal_at = ? WHERE request_id = 'retry'")
-                .bind(now - 2).bind(accepted).bind(terminal).execute(&pool).await.unwrap();
-            let candidates = pending_publications(&pool, now, "signer").await.unwrap();
-            assert!(candidates.iter().any(|id| id == "retry"));
-            publish_one(&pool, &js, "signer", "retry").await.unwrap();
-            let ack: Option<i64> = sqlx::query_scalar(
-                "SELECT published_at FROM deploy_dispatch_targets WHERE request_id = 'retry'",
+        assert_eq!(stream.info().await.unwrap().state.messages, 0);
+
+        // Fail only the SQLite write after a real PubAck, leaving the broker's
+        // message and the committed attempt intact when the pool closes.
+        sqlx::query(
+            "CREATE TRIGGER interrupt_ack BEFORE UPDATE OF published_at ON deploy_dispatch_targets \
+             WHEN NEW.request_id = 'retry-request' \
+             BEGIN SELECT RAISE(ABORT, 'interrupted before recording PubAck'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Before the first pass nothing has been sent. Later passes start with
+        // a stored message but no local acknowledgement. Exercise each kind of
+        // intervening Agent report independently: neither proves a PubAck.
+        for (accepted, terminal) in [
+            (None, None),
+            (Some(now * 1000), None),
+            (None, Some(now * 1000)),
+        ] {
+            pool.close().await;
+            drop(pool);
+            pool = SqlitePool::connect_with(options.clone().create_if_missing(false))
+                .await
+                .unwrap();
+
+            let row = sqlx::query(
+                "SELECT a.exec_id, t.request_id, t.body, t.headers, t.attempted_at, t.published_at \
+                 FROM deploy_dispatch_targets t JOIN deploy_plan_applications a USING(plan_id, pc_id) \
+                 WHERE t.plan_id = 'retry'",
             )
             .fetch_one(&pool)
             .await
             .unwrap();
-            assert!(ack.is_some());
+            assert_eq!(row.get::<String, _>("exec_id"), "retry");
+            assert_eq!(row.get::<String, _>("request_id"), "retry-request");
+            assert_eq!(row.get::<Vec<u8>, _>("body").as_slice(), BODY);
+            assert_eq!(row.get::<String, _>("headers"), headers);
+            assert_eq!(row.get::<Option<i64>, _>("published_at"), None);
+            let retrying = accepted.is_some() || terminal.is_some();
+            assert_eq!(
+                row.get::<Option<i64>, _>("attempted_at").is_some(),
+                retrying
+            );
+
+            if retrying {
+                sqlx::query(
+                    "UPDATE deploy_dispatch_targets SET accepted_at = ?, terminal_at = ? \
+                     WHERE request_id = 'retry-request'",
+                )
+                .bind(accepted)
+                .bind(terminal)
+                .execute(&pool)
+                .await
+                .unwrap();
+                // Wait out the production retry throttle without changing the
+                // persisted attempt time.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            if terminal.is_some() {
+                sqlx::query("DROP TRIGGER interrupt_ack")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+
+            let result = pump(&pool, &nats, &url, Some("signer")).await;
+            if terminal.is_none() {
+                let error = result.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("interrupted before recording PubAck")
+                );
+            } else {
+                result.unwrap();
+            }
+
+            let sent = tokio::time::timeout(Duration::from_secs(2), publishes.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(sent.payload.as_ref(), BODY);
+            let sent_headers = sent.headers.unwrap();
+            let state = &stream.info().await.unwrap().state;
+            assert_eq!((state.messages, state.last_sequence), (1, 1));
+            let stored = stream
+                .get_last_raw_message_by_subject(&command_subject)
+                .await
+                .unwrap();
+            assert_eq!(stored.payload.as_ref(), BODY);
+            for (name, value) in SIGNED_HEADERS
+                .into_iter()
+                .chain([("Nats-Msg-Id", "retry-request")])
+            {
+                assert_eq!(sent_headers.get(name).map(|v| v.as_str()), Some(value));
+                assert_eq!(stored.headers.get(name).map(|v| v.as_str()), Some(value));
+            }
         }
 
-        deploy_plans::revoke_plan(&pool, "revoke", "operator", None, now)
-            .await
-            .unwrap();
-        publish_one(&pool, &js, "signer", "revoke").await.unwrap();
-        publish_one(&pool, &js, "signer", "expire").await.unwrap();
-        assert_eq!(stream.info().await.unwrap().state.messages, 1);
+        let ack: Option<i64> = sqlx::query_scalar(
+            "SELECT published_at FROM deploy_dispatch_targets WHERE request_id = 'retry-request'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(ack.is_some());
+        let stopped: Vec<(String, String, Option<i64>)> = sqlx::query_as(
+            "SELECT plan_id, delivery_ended, attempted_at FROM deploy_dispatch_targets \
+             WHERE plan_id <> 'retry' ORDER BY plan_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stopped.len(), 3);
+        for ((id, reason, attempted), expected) in stopped.iter().zip([
+            ("expire", "delivery_unconfirmed", None),
+            ("revoke", "revoked", None),
+            ("rotate", "delivery_unconfirmed", None),
+        ]) {
+            assert_eq!((id.as_str(), reason.as_str(), *attempted), expected);
+        }
+        pool.close().await;
     }
 }

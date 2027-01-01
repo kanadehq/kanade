@@ -469,7 +469,7 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
     use kanade_shared::{
         artifact::{TargetArch, TargetOs},
         deploy_plan::MAX_CAPABILITY_EVIDENCE_AGE_SECS,
-        signing::{Signer, generate_keypair},
+        signing::{Signer, fingerprint, generate_keypair},
         wire::{
             DeployCapabilities, DeployHandler, Heartbeat, OPERATION_DEPLOY_CLI, PROTOCOL_V2,
             TYPED_DEPLOY_CONTRACT_V1,
@@ -493,12 +493,17 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
     );
     let signer = publisher.identity().unwrap();
     let agent_key = generate_keypair().unwrap().verifying_key().to_bytes();
-    let caps = DeployCapabilities::from_handlers(&[DeployHandler::new(
+    let mut caps = DeployCapabilities::from_handlers(&[DeployHandler::new(
         TYPED_DEPLOY_CONTRACT_V1,
         OPERATION_DEPLOY_CLI,
         TargetOs::Linux,
         TargetArch::X86_64,
     )]);
+    let other_key = format!(
+        "other-backend:{}",
+        fingerprint(&generate_keypair().unwrap().verifying_key())
+    );
+    caps.typed_command_keys = Some(vec![signer.clone(), other_key.clone()]);
     let state = AppState {
         typed_dispatch: Some(Arc::new(deploy_dispatch::Settings::for_test(
             "PC-a",
@@ -524,6 +529,8 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
     let worker = fx.worker(MIB).await;
     for (case, expected) in [
         ("success", StatusCode::ACCEPTED),
+        ("typed_keys_unreported", StatusCode::UNPROCESSABLE_ENTITY),
+        ("audited_signer", StatusCode::UNPROCESSABLE_ENTITY),
         ("revoked_during_lookup", StatusCode::CONFLICT),
         ("expired_during_lookup", StatusCode::UNPROCESSABLE_ENTITY),
         (
@@ -546,10 +553,18 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
             .unwrap()
             .unwrap();
         let req = plan_request(case, &artifact, NOW, expires_at);
+        let mut caps = caps.clone();
+        match case {
+            "typed_keys_unreported" => caps.typed_command_keys = None,
+            // The agent has a usable typed key and therefore still advertises
+            // its handler, but this Backend's signer is shell-only.
+            "audited_signer" => caps.typed_command_keys = Some(vec![other_key.clone()]),
+            _ => {}
+        }
         let mut beat: Heartbeat = serde_json::from_value(serde_json::json!({
             "pc_id": "PC-a", "at": DateTime::from_timestamp(NOW, 0).unwrap(),
             "agent_version": "1.0.0", "os_family": "linux", "agent_arch": "x86_64",
-            "command_keys": [signer], "command_protocols": [PROTOCOL_V2],
+            "command_keys": [signer, other_key], "command_protocols": [PROTOCOL_V2],
             "deploy_capabilities": caps,
         }))
         .unwrap();
@@ -588,11 +603,17 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
             let now = now.clone();
             let key = object_key.clone();
             beat.at += chrono::Duration::milliseconds(1);
-            beat.command_keys = Some(vec!["rotated:different".into()]);
+            beat.deploy_capabilities
+                .as_mut()
+                .unwrap()
+                .typed_command_keys = Some(vec![other_key.clone()]);
             move |_| {
                 let (pool, now, key, beat) = (pool.clone(), now.clone(), key.clone(), beat.clone());
                 async move {
                     match case {
+                        "typed_keys_unreported" | "audited_signer" => {
+                            panic!("{case}: refused signer evidence reached artifact lookup");
+                        }
                         "revoked_during_lookup" => {
                             deploy_plans::revoke_plan(&pool, case, "revoker", None, NOW)
                                 .await

@@ -361,12 +361,57 @@ pub(crate) async fn by_exec(
     by(pool, "d.exec_id", exec_id, now_secs).await
 }
 
-// Also used by the execution list so status filters and counts have the same
-// meaning there as on plan/execution detail. Supplied columns are static SQL.
-pub(crate) fn push_execution_summary(
+pub(crate) fn push_execution_page(
     qb: &mut QueryBuilder<Sqlite>,
     now_secs: i64,
-    filter: Option<(&'static str, &str)>,
+    job_id: Option<&str>,
+    status: Option<&str>,
+    limit: i64,
+) {
+    qb.push(
+        "WITH dispatch_page AS MATERIALIZED (\
+             SELECT candidate.* FROM deploy_dispatches candidate",
+    );
+    if let Some(job_id) = job_id {
+        // Keep dispatch order as the outer scan, even for a job-specific page.
+        qb.push(" CROSS JOIN deploy_plans plan ON plan.plan_id = candidate.plan_id WHERE ");
+        // CASE short-circuits the report probe for other jobs.
+        if status.is_some() {
+            qb.push("CASE WHEN ");
+        }
+        qb.push("plan.job_id = ").push_bind(job_id);
+        if status.is_some() {
+            qb.push(" THEN ");
+        }
+    }
+    if let Some(status) = status {
+        // Status depends on the reports. Probe dispatches in index order,
+        // stopping once the limit of matching dispatches is met.
+        if job_id.is_none() {
+            qb.push(" WHERE ");
+        }
+        qb.push("(SELECT status FROM (");
+        push_execution_summary(qb, now_secs, "deploy_dispatches", |qb| {
+            qb.push(" WHERE d.plan_id = candidate.plan_id");
+        });
+        qb.push(")) = ").push_bind(status);
+        if job_id.is_some() {
+            qb.push(" END");
+        }
+    }
+    qb.push(" ORDER BY candidate.created_at DESC, candidate.exec_id LIMIT ")
+        .push_bind(limit)
+        .push(") ");
+    // Without a status filter, only these selected rows need any aggregation.
+    push_execution_summary(qb, now_secs, "dispatch_page", |_| {});
+}
+
+// Use the same status and counts on the list and plan/execution detail.
+fn push_execution_summary(
+    qb: &mut QueryBuilder<Sqlite>,
+    now_secs: i64,
+    dispatches: &'static str,
+    push_filter: impl FnOnce(&mut QueryBuilder<Sqlite>),
 ) {
     qb.push(
         "SELECT counted.*, CASE \
@@ -398,13 +443,14 @@ pub(crate) fn push_execution_summary(
                                     OR (t.delivery_ended IS NOT NULL AND t.accepted_at IS NULL AND t.terminal_at IS NULL) \
                                THEN 1 END) AS finished_count, \
                         COUNT(CASE WHEN t.published_at IS NOT NULL OR t.accepted_at IS NOT NULL OR t.terminal_at IS NOT NULL THEN 1 END) AS started_count \
-                   FROM deploy_dispatches d \
-                   JOIN deploy_plans p ON p.plan_id = d.plan_id \
-                   LEFT JOIN deploy_dispatch_targets t ON t.plan_id = d.plan_id",
+                   FROM ",
+    )
+    .push(dispatches)
+    .push(
+        " d JOIN deploy_plans p ON p.plan_id = d.plan_id \
+            LEFT JOIN deploy_dispatch_targets t ON t.plan_id = d.plan_id",
     );
-    if let Some((column, value)) = filter {
-        qb.push(" WHERE ").push(column).push(" = ").push_bind(value);
-    }
+    push_filter(qb);
     qb.push(" GROUP BY d.plan_id) AS counted");
 }
 
@@ -416,7 +462,9 @@ async fn by(
 ) -> Result<Option<DispatchView>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let mut qb = QueryBuilder::new("");
-    push_execution_summary(&mut qb, now_secs, Some((column, id)));
+    push_execution_summary(&mut qb, now_secs, "deploy_dispatches", |qb| {
+        qb.push(" WHERE ").push(column).push(" = ").push_bind(id);
+    });
     let Some(row) = qb.build().fetch_optional(&mut *tx).await? else {
         return Ok(None);
     };

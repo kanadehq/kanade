@@ -164,7 +164,10 @@ async fn a_verified_install_is_the_only_success_and_never_runs_twice() {
         .await;
     assert_eq!(outcome.status, Status::InstalledVerified, "{outcome:?}");
     assert_eq!(outcome.version.as_deref(), Some("1.0.0"));
-    assert_eq!(outcome.artifact_sha256, Some(pkg.spec.artifact_sha256));
+    assert_eq!(
+        outcome.artifact_sha256,
+        Some(ArtifactSha256::of(&pkg.archive))
+    );
     assert_eq!(r.fx.exe().unwrap(), pkg.binary);
     // The record went to `Launching` before the installer was entered.
     let recovered = r.restart();
@@ -376,7 +379,10 @@ async fn a_crash_inside_the_installer_is_settled_from_its_journal() {
         assert!(settled.recovered);
         if expected == Status::InstalledVerified {
             assert_eq!(settled.version.as_deref(), Some("1.0.0"));
-            assert_eq!(settled.artifact_sha256, Some(pkg.spec.artifact_sha256));
+            assert_eq!(
+                settled.artifact_sha256,
+                Some(ArtifactSha256::of(&pkg.archive))
+            );
             assert_eq!(r.fx.exe().unwrap(), pkg.binary, "{point:?}");
         } else {
             assert!(r.fx.exe().is_none(), "{point:?}");
