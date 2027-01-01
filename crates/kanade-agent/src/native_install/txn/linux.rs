@@ -70,7 +70,7 @@ impl Installer {
         let deploy = match self.open_deploy(None) {
             Ok(deploy) => deploy,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(InstallError::UnsafeRoot(format!("deploy directory: {e}"))),
+            Err(e) => return Err(super::dir_error("deploy directory", e)),
         };
         let _lock = self.lock(&deploy)?;
         let (recovered, cleanup) =
@@ -96,15 +96,14 @@ impl Installer {
             }
             Phase::Committed | Phase::RolledBack | Phase::Abandoned => {
                 let cleanup = (|| {
-                    let staging =
-                        match Dir::open_absolute(&self.roots.install_dir, None, self.roots.owner) {
-                            Ok(install) => {
-                                self.check_install_dir(&install).map_err(staging_pending)?;
-                                self.open_optional_staging(&install)?
-                            }
-                            Err(e) if e.kind() == ErrorKind::NotFound => None,
-                            Err(e) => return Err(staging_pending(install_dir_error(e))),
-                        };
+                    let staging = match self.open_install_dir(None) {
+                        Ok(install) => {
+                            self.check_install_dir(&install).map_err(staging_pending)?;
+                            self.open_optional_staging(&install)?
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => None,
+                        Err(e) => return Err(staging_pending(install_dir_error(e))),
+                    };
                     // A visible terminal rename may not be durable yet.
                     deploy
                         .fsync()

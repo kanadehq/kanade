@@ -975,10 +975,26 @@ mise を使わない環境では、子プロセスまで Python 3.11 以上が�
   (`kanade_shared::deploy_evidence`). The Agent re-digests the plan and job
   and checks only what it can observe (`verify_signed_evidence`); never feed
   invented principal, scope or other hosts' facts into `deploy_plan::evaluate`.
-- Two debug-build-only overrides exist for disposable end-to-end tests:
-  `KANADE_TEST_TYPED_DEPLOY_ROOT` (`typed_deploy::test_root`) and
+- The installer works in the fixed production roots for a **root** Agent only
+  (`native_install/production.rs`: `/usr/local/bin`, Linux
+  `/var/lib/kanade-agent/deploy/cli` and `/run/kanade/deploy.lock`, macOS
+  `/Library/Application Support/Kanade/deploy` and
+  `/var/run/kanade/deploy.lock`). No path comes from a command, an environment
+  variable, a config key or the plan. Only `typed_deploy::worker` can build the
+  `ProductionGrant` that `Installer::for_production` takes; the offline entry
+  points (`Installer::new`, `new_linux`, `for_host`) keep refusing production
+  roots. A directory Kanade does not own is refused with a fixed reason, never
+  repaired. Locks are taken `deploy.lock` then `cli.install.lock` under one
+  deadline, and `FileLock` unlocks explicitly on drop (a child forked on another
+  thread otherwise keeps the `flock` alive until its `exec`); do not rely on
+  `O_CLOEXEC` alone. `/run/kanade` is shared with the KLP socket directory, so
+  it is accepted at 0755, not 0700.
+- Three debug-build-only overrides exist for disposable end-to-end tests:
+  `KANADE_TEST_TYPED_DEPLOY_ROOT` (`typed_deploy::test_root`),
+  `KANADE_TEST_TYPED_DEPLOY_HOLD` (`typed_deploy::test_hold`, holds the terminal
+  outcome back until a path exists) and
   `KANADE_TEST_COMMAND_KEYRING` (`command_verify::test_keyring_file`).
-  Release builds compile both to `None`; keep it that way. The names are also
+  Release builds compile all three to `None`; keep it that way. The names are also
   spelled in `tests/nats_role_conformance/typed_deploy_agent.rs` and
   `docs/deployment-artifact-delivery.md`.
 - The typed ledger record omits `command` so an older Agent holds it as

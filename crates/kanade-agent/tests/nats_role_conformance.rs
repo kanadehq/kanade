@@ -14,7 +14,7 @@
 //!
 //! ```text
 //! cargo build -p kanade-backend -p kanade-agent -p kanade
-//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3:: --skip publisher_trust_agent::windows::
+//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3:: --skip publisher_trust_agent::windows:: --skip typed_deploy_production::
 //! ```
 //!
 //! `publisher_trust_agent::windows::` needs an elevated Windows shell, local
@@ -74,12 +74,24 @@ mod common;
 mod gate3;
 #[path = "nats_role_conformance/publisher_trust_agent.rs"]
 mod publisher_trust_agent;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 #[path = "nats_role_conformance/typed_deploy_agent.rs"]
 mod typed_deploy;
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[path = "nats_role_conformance/typed_deploy_production.rs"]
+mod typed_deploy_production;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;

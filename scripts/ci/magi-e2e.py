@@ -96,6 +96,10 @@ def commands():
         # cannot pass; a Windows host runs none of it.
         yield ["cargo", "test", "-p", "kanade-agent", "--bins", "--",
                "typed_deploy"]
+        # #1726, Unix only: the fixed production roots over a temporary layout,
+        # the shared lock order and a forked child that must never keep a lock.
+        yield ["cargo", "test", "-p", "kanade-agent", "--bins", "--",
+               "native_install::production", "native_install::fs::tests"]
     if sys.platform.startswith("linux"):
         # A real Agent process receives the signed command through the
         # broker with installer-rendered permissions and installs it.

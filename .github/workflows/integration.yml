@@ -315,7 +315,7 @@ jobs:
             # The elevated Windows Agent sync cases run, with their own
             # count checks, in the publisher trust step above; the typed
             # deployment end-to-end case runs in its own Linux step.
-            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture --skip gate3:: --skip publisher_trust_agent::windows:: --skip typed_deploy::
+            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture --skip gate3:: --skip publisher_trust_agent::windows:: --skip typed_deploy:: --skip typed_deploy_production::
             rc=$?
             secs=$((SECONDS - start))
             echo "::endgroup::"

@@ -35,9 +35,12 @@
 //!
 //! The Backend still publishes no typed command and no deploy capability is
 //! advertised (`deploy_handlers::END_TO_END_DEPLOY_READY` stays false).
-//! Production install roots are still refused by the installer, so the opt-in
-//! only takes effect in a debug build pointed at a disposable root
-//! ([`TEST_ROOT_ENV`]); a release build logs why it stays off.
+//! The installer works in the fixed production roots of the platform
+//! (`/usr/local/bin/kanade`, SPEC §2.13.6.4) and only for a root Agent; no
+//! path comes from a command, an environment variable, a config key or the
+//! plan. A debug build may instead be pointed at a disposable root
+//! ([`TEST_ROOT_ENV`]); a release build cannot. Anything the host does not
+//! satisfy keeps it off, with a fixed reason in the log.
 
 // The worker is Unix-only; Windows keeps only the refusal path.
 #![cfg_attr(not(unix), allow(dead_code))]
@@ -64,6 +67,24 @@ pub(crate) const TEST_ROOT_ENV: &str = "KANADE_TEST_TYPED_DEPLOY_ROOT";
 /// Exit code of every terminal result that is not a verified installation.
 pub(crate) const EXIT_NOT_INSTALLED: i32 = 1;
 
+/// Debug builds only: [`finish`] waits for this path to exist before it makes
+/// an outcome durable, so a test can hold the terminal report back until a
+/// broker outage has begun. Release builds compile [`test_hold`] to `None`.
+pub(crate) const TEST_HOLD_ENV: &str = "KANADE_TEST_TYPED_DEPLOY_HOLD";
+
+/// Longest [`finish`] waits for [`TEST_HOLD_ENV`]'s path.
+const TEST_HOLD_MAX: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn test_hold() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        std::env::var_os(TEST_HOLD_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    } else {
+        None
+    }
+}
+
 fn test_root() -> Option<PathBuf> {
     if cfg!(debug_assertions) {
         std::env::var_os(TEST_ROOT_ENV)
@@ -74,22 +95,48 @@ fn test_root() -> Option<PathBuf> {
     }
 }
 
+/// Where the installer works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Root {
+    /// A disposable root (see [`TEST_ROOT_ENV`]). Only a debug build can
+    /// select one: [`test_root`] is `None` in a release build.
+    Disposable(PathBuf),
+    /// The fixed production roots of this platform. Nothing configures them.
+    Production,
+}
+
 /// What the opt-in resolved to at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
     /// The publisher trust store `[publisher_trust_sync] store_dir` names.
     pub store_dir: PathBuf,
-    /// The installer's root (see [`TEST_ROOT_ENV`]).
-    pub root: PathBuf,
+    pub root: Root,
+}
+
+/// Whether this process runs as root, the principal that owns the production
+/// roots.
+fn running_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// Pure startup eligibility. `Ok(None)`: not requested. `Err(reason)`:
 /// requested but refused, with a fixed reason. Every doubt keeps it off.
+/// Without a `disposable` root the fixed production roots are meant, which
+/// need a root process.
 pub(crate) fn eligibility(
     section: &Result<TypedDeploySection, impl std::fmt::Debug>,
     trust: &Result<PublisherTrustDeliverySection, impl std::fmt::Debug>,
     platform_supported: bool,
-    root: Option<PathBuf>,
+    disposable: Option<PathBuf>,
+    is_root: bool,
 ) -> Result<Option<Settings>, &'static str> {
     let Ok(section) = section else {
         return Err("invalid_settings");
@@ -107,10 +154,12 @@ pub(crate) fn eligibility(
         }) if dir.is_absolute() => dir.clone(),
         _ => return Err("trust_store_required"),
     };
-    let root = root.ok_or("production_roots_unsupported")?;
-    if !root.is_absolute() {
-        return Err("absolute_root_required");
-    }
+    let root = match disposable {
+        Some(root) if root.is_absolute() => Root::Disposable(root),
+        Some(_) => return Err("absolute_root_required"),
+        None if is_root => Root::Production,
+        None => return Err("root_required"),
+    };
     Ok(Some(Settings { store_dir, root }))
 }
 
@@ -122,6 +171,7 @@ pub(crate) fn settings(cfg: &AgentConfig) -> Option<Settings> {
         &cfg.publisher_trust_sync,
         supported,
         test_root(),
+        running_as_root(),
     ) {
         Ok(settings) => settings,
         Err(reason) => {
@@ -431,6 +481,16 @@ const DURABLE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30
 /// overwritten before the outcome it proves is durable, and no outcome is
 /// reported while the record could still be run again after a restart.
 async fn finish(job: &Job, outcome: &Outcome, started_at: chrono::DateTime<chrono::Utc>) {
+    if let Some(hold) = test_hold() {
+        info!(
+            request_id = job.ticket.request_id(),
+            "typed deployment outcome held"
+        );
+        let deadline = std::time::Instant::now() + TEST_HOLD_MAX;
+        while !hold.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
     let result = render(job, outcome, started_at, chrono::Utc::now());
     let request_id = job.ticket.request_id().to_owned();
     let mut pause = std::time::Duration::from_secs(1);
@@ -479,7 +539,7 @@ pub(crate) fn settle_disabled(recovered: Vec<RecoveredTyped>) {
 }
 
 #[cfg(unix)]
-pub(crate) use worker::start;
+pub(crate) use worker::{ProductionGrant, start};
 
 #[cfg(unix)]
 mod worker {
@@ -502,6 +562,11 @@ mod worker {
     use crate::native_install::fs::Owner;
     use crate::native_install::model::{ExecContext, HostInfo, InstallOutcome, Roots};
     use crate::native_install::txn::{Installer, Resolved};
+
+    /// Permission to work in the fixed production roots. Its field is private
+    /// to this module, so only the worker can make one; the installer's
+    /// offline and test entry points never accept production roots.
+    pub(crate) struct ProductionGrant(());
 
     /// How often a running deployment re-reads the job's revocation flag.
     const REVOCATION_POLL: Duration = Duration::from_secs(2);
@@ -542,12 +607,20 @@ mod worker {
             settle_disabled(recovered);
             return;
         }
-        let roots = Roots {
-            install_dir: settings.root.join("bin"),
-            deploy_dir: settings.root.join("deploy"),
-            owner: Owner::current(),
+        let (installer, scope) = match &settings.root {
+            Root::Disposable(root) => (
+                Installer::for_host(Roots {
+                    install_dir: root.join("bin"),
+                    deploy_dir: root.join("deploy"),
+                    owner: Owner::current(),
+                }),
+                "disposable root",
+            ),
+            Root::Production => (
+                Installer::for_production(&ProductionGrant(())),
+                "production roots",
+            ),
         };
-        let installer = Installer::for_host(roots);
         let Some(installer) = installer else {
             warn!(reason = "unsupported_platform", "typed deployment disabled");
             settle_disabled(recovered);
@@ -574,7 +647,7 @@ mod worker {
             warn!("typed deployment gate already installed");
             return;
         }
-        info!("typed deployment enabled (admin CLI, disposable root)");
+        info!("typed deployment enabled (admin CLI, {scope})");
         tokio::spawn(async move {
             // Recovered work first (settled `Launching` before any `Pending`,
             // as the ledger orders it), each with its kill listener armed
@@ -751,6 +824,7 @@ mod worker {
             return Outcome::code("revoked");
         }
         if let Err(e) = ctx.installer.check_roots() {
+            warn!(code = e.code(), error = %e, "typed deployment refused");
             return Outcome::code(e.code());
         }
         let signed =
@@ -821,7 +895,7 @@ mod worker {
             // error's own code is kept only where it already means that.
             Err(e) => {
                 let code = e.code();
-                warn!(code, "typed deployment journal not read back");
+                warn!(code, error = %e, "typed deployment journal not read back");
                 Outcome::code(if Status::of_code(code) == Status::RecoveryRequired {
                     code
                 } else {

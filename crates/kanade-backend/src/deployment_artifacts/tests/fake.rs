@@ -55,6 +55,8 @@ struct State {
     held: Option<(String, Vec<u8>)>,
     /// This operation hangs, after notifying.
     stall: Option<(Stall, Arc<tokio::sync::Notify>)>,
+    /// Purging this one subject fails, as a broker error would.
+    fail_purge: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -231,6 +233,10 @@ impl Objects for Fake {
 
     async fn purge(&self, (): &(), subject: String, before: u64) -> Result<()> {
         self.stall(Stall::Purge).await;
+        ensure!(
+            self.with(|s| s.fail_purge.as_deref() != Some(subject.as_str())),
+            "purge of {subject} failed"
+        );
         self.with(|s| {
             if let Some(messages) = s.stored.get_mut(&subject) {
                 let n = usize::try_from(before.saturating_sub(1))
@@ -1099,4 +1105,27 @@ async fn a_publication_arriving_after_recovery_is_swept_and_a_later_approval_is_
     let report = worker.reconcile(env.clock()).await.unwrap();
     assert_eq!(report.copied, std::slice::from_ref(&k), "{report:?}");
     assert_eq!(env.fake.read(&k).as_deref(), Some(&bytes[..]));
+}
+
+#[tokio::test]
+async fn one_orphan_that_cannot_be_purged_does_not_stop_the_others() {
+    let env = Env::new().await;
+    let worker = env.worker(MIB);
+    let stuck = format!("$O.{BUCKET}.C.AAAA");
+    let loose = format!("$O.{BUCKET}.C.BBBB");
+    env.fake.with(|s| {
+        s.stored.insert(stuck.clone(), vec![vec![1]]);
+        s.stored.insert(loose.clone(), vec![vec![2]]);
+        s.fail_purge = Some(stuck.clone());
+    });
+
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert_eq!(report.refused.len(), 1, "{report:?}");
+    assert_eq!(report.refused[0].0, stuck);
+    assert_eq!(env.fake.subjects(), std::slice::from_ref(&stuck));
+
+    env.fake.with(|s| s.fail_purge = None);
+    let report = worker.reconcile(env.clock()).await.unwrap();
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert!(env.fake.subjects().is_empty());
 }

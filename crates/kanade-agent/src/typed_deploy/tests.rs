@@ -94,6 +94,29 @@ fn envelope(w: &World, request_id: &str, plan_id: &str) -> (Vec<u8>, SigHeaders)
     )
 }
 
+/// [`envelope`] under its own `exec_id`. A test that triggers a local kill
+/// needs one: the kill registry is process-wide, so a kill for the shared
+/// `exec-1` also reaches every concurrently running test's admitted job and
+/// writes a stray `cancelled` outcome into that test's outbox.
+fn envelope_for_exec(
+    w: &World,
+    request_id: &str,
+    plan_id: &str,
+    exec_id: &str,
+) -> (Vec<u8>, SigHeaders) {
+    let now = Utc::now();
+    let c = command(
+        operation_for(host_target(), "1.2.3"),
+        now,
+        now.timestamp() + 240,
+        request_id,
+        exec_id,
+        plan_id,
+        &[PC],
+    );
+    sign(&w.signer, PC, c, now)
+}
+
 fn resign(w: &World, v: &Value) -> (Vec<u8>, SigHeaders) {
     let body = serde_json::to_vec(v).unwrap();
     let headers = w.signer.headers(&body, Utc::now().timestamp_millis());
@@ -328,7 +351,7 @@ mod accepted {
     async fn a_valid_command_is_admitted_once_reported_accepted_and_queued() {
         // Signature enforcement for ordinary commands is irrelevant.
         let mut w = world(false);
-        let (body, headers) = envelope(&w, "req-1", "plan-1");
+        let (body, headers) = envelope_for_exec(&w, "req-1", "plan-1", "exec-kill-admitted");
         assert_eq!(
             settled(deliver(&w, &body, &headers, Some(&w.gate)).await),
             Settled::Typed
@@ -339,11 +362,11 @@ mod accepted {
         // waits behind another deployment is recorded, then taken.
         let cancel = job.cancel.as_ref().expect("armed at admission");
         assert!(!cancel.is_taken());
-        assert!(crate::kill::trigger_local("exec-1"));
+        assert!(crate::kill::trigger_local("exec-kill-admitted"));
         taken(cancel).await;
         assert_eq!(
             (job.job_id.as_str(), job.exec_id.as_str()),
-            ("job-1", "exec-1")
+            ("job-1", "exec-kill-admitted")
         );
         let accepted = accepted_reports(&w.fx);
         assert_eq!(accepted.len(), 1);
@@ -960,7 +983,8 @@ fn startup_eligibility_fails_closed() {
             &Ok::<_, ()>(TypedDeploySection::default()),
             &store(abs),
             true,
-            root()
+            root(),
+            true
         ),
         Ok(None)
     );
@@ -992,23 +1016,31 @@ fn startup_eligibility_fails_closed() {
             on.clone(),
             store(abs),
             true,
-            None,
-            "production_roots_unsupported",
-        ),
-        (
-            on.clone(),
-            store(abs),
-            true,
             Some(PathBuf::from("rel")),
             "absolute_root_required",
         ),
     ] {
-        assert_eq!(eligibility(&section, &trust, supported, root), Err(reason));
+        assert_eq!(
+            eligibility(&section, &trust, supported, root, true),
+            Err(reason)
+        );
     }
     assert!(
-        eligibility(&on, &store(abs), true, root())
+        eligibility(&on, &store(abs), true, root(), true)
             .unwrap()
             .is_some()
+    );
+    // No disposable root means the fixed production roots, for root only.
+    assert_eq!(
+        eligibility(&on, &store(abs), true, None, true)
+            .unwrap()
+            .unwrap()
+            .root,
+        Root::Production
+    );
+    assert_eq!(
+        eligibility(&on, &store(abs), true, None, false),
+        Err("root_required")
     );
 }
 

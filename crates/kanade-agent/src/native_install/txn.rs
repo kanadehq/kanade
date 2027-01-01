@@ -36,6 +36,7 @@ use super::fs::{Dir, FileLock, Kind, Owner, RenameMode, Stat};
 use super::macho;
 use super::model::*;
 use super::probe::{VersionProbe, expected_line};
+use super::production::{self, Layout, Which};
 
 mod linux;
 use linux::CreatedStaging;
@@ -123,8 +124,26 @@ fn digest(b: &[u8]) -> ArtifactSha256 {
     ArtifactSha256::of(b)
 }
 
+/// Which roots an installer may open.
+enum Policy {
+    /// Caller-supplied roots, refused unless they are temporary directories:
+    /// the offline and test entry points.
+    Offline,
+    /// The fixed production roots. Only [`Installer::for_production`] makes
+    /// one, and it needs a [`crate::typed_deploy::ProductionGrant`].
+    Production(Layout),
+}
+
+/// The locks one transaction holds, released in the reverse of the order they
+/// were taken: the legacy per-state lock first, then the runtime lock.
+struct Locks {
+    _legacy: FileLock,
+    _runtime: Option<FileLock>,
+}
+
 pub struct Installer {
     target: CliTarget,
+    policy: Policy,
     roots: Roots,
     probe: Box<dyn VersionProbe>,
     faults: Box<dyn Faults>,
@@ -193,6 +212,7 @@ impl Installer {
     ) -> Self {
         Self {
             target,
+            policy: Policy::Offline,
             roots,
             probe,
             faults: Box::new(NoFaults),
@@ -210,6 +230,40 @@ impl Installer {
             Box::new(super::probe::RealProbe::default()),
             target,
         ))
+    }
+
+    /// The fixed installer for this host, working in the fixed production
+    /// roots. Only the typed deployment worker holds the grant it takes.
+    pub(crate) fn for_production(_: &crate::typed_deploy::ProductionGrant) -> Option<Self> {
+        let target = super::acquire::host_target()?;
+        let layout = Layout::host();
+        let roots = Roots {
+            install_dir: PRODUCTION_INSTALL_DIR.into(),
+            deploy_dir: if target.is_linux() {
+                LINUX_DEPLOY_DIR
+            } else {
+                PRODUCTION_DEPLOY_DIR
+            }
+            .into(),
+            owner: layout.owner(),
+        };
+        let mut installer =
+            Self::for_target(roots, Box::new(super::probe::RealProbe::default()), target);
+        installer.policy = Policy::Production(layout);
+        Some(installer)
+    }
+
+    /// The production policy over a temporary layout, for tests.
+    #[cfg(test)]
+    pub(super) fn for_layout(
+        layout: Layout,
+        roots: Roots,
+        probe: Box<dyn VersionProbe>,
+        target: CliTarget,
+    ) -> Self {
+        let mut installer = Self::for_target(roots, probe, target);
+        installer.policy = Policy::Production(layout);
+        installer
     }
 
     pub fn with_clock(mut self, clock: Box<dyn WallClock>) -> Self {
@@ -322,7 +376,7 @@ impl Installer {
         check_adoption_flag(&pkg, approval)?;
         let deploy = self
             .open_deploy(Some(0o700))
-            .map_err(|e| InstallError::UnsafeRoot(format!("deploy directory: {e}")))?;
+            .map_err(|e| dir_error("deploy directory", e))?;
         let _lock = self.lock(&deploy)?;
         // Trust and admission are re-evaluated while holding the lock, so a
         // revocation that landed while we waited is honoured.
@@ -395,6 +449,33 @@ impl Installer {
         }
     }
 
+    /// No journal is visible at all. A journal is written before the install
+    /// path is touched and never removed, so an empty install path proves
+    /// this run changed nothing. An executable there cannot be told apart
+    /// from one this run installed before its state became invisible (a
+    /// state volume not mounted after a restart, say): that is not provable,
+    /// so it is not reported as never started.
+    fn no_journal_at_all(&self) -> R<Resolved> {
+        let install = match self.open_install_dir(None) {
+            Ok(install) => install,
+            // No install directory: nothing can have been installed in it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Resolved::NotStarted),
+            Err(e) => return Err(install_dir_error(e)),
+        };
+        self.check_install_dir(&install)?;
+        match install
+            .stat(INSTALL_NAME)
+            .map_err(|e| io_err("stat cli", e))?
+        {
+            None => Ok(Resolved::NotStarted),
+            Some(_) => Err(InstallError::RecoveryRequired(
+                "no installer journal is visible while the install path holds an executable; \
+                 whether this run changed it cannot be proven"
+                    .into(),
+            )),
+        }
+    }
+
     /// Refuse roots this installer will not touch, before anything is fetched.
     pub(crate) fn check_roots(&self) -> R<()> {
         self.validate_roots()
@@ -412,8 +493,8 @@ impl Installer {
         self.validate_roots()?;
         let deploy = match self.open_deploy(None) {
             Ok(deploy) => deploy,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Resolved::NotStarted),
-            Err(e) => return Err(InstallError::UnsafeRoot(format!("deploy directory: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.no_journal_at_all(),
+            Err(e) => return Err(dir_error("deploy directory", e)),
         };
         let _lock = self.lock(&deploy)?;
         let ours = |j: &JournalBody| {
@@ -422,11 +503,15 @@ impl Installer {
                 && j.new_receipt.plan_digest == *plan_digest
         };
         let journal = self.read_journal(&deploy)?;
-        // Another (earlier) transaction's journal, or none: this run never
-        // wrote one, so nothing it did reached the install path.
-        if !journal.as_ref().is_some_and(ours) {
+        // Another (earlier) transaction's journal: this run never wrote one,
+        // so nothing it did reached the install path.
+        let Some(journal) = journal else {
+            return self.no_journal_at_all();
+        };
+        if !ours(&journal) {
             return Ok(Resolved::NotStarted);
         }
+        let journal = Some(journal);
         if self.target.is_linux() {
             // Staging cleanup is reported by the next install, not here.
             let _ = self.recover_linux_locked(&deploy, journal)?;
@@ -468,22 +553,88 @@ impl Installer {
     }
 
     fn validate_roots(&self) -> R<()> {
-        if self.target.is_linux()
-            && [&self.roots.install_dir, &self.roots.deploy_dir]
-                .into_iter()
-                .any(|path| {
-                    path.starts_with(PRODUCTION_INSTALL_DIR) || path.starts_with(LINUX_DEPLOY_DIR)
-                })
+        if let Policy::Production(layout) = &self.policy {
+            return layout.require_privilege().map_err(InstallError::from);
+        }
+        if [&self.roots.install_dir, &self.roots.deploy_dir]
+            .into_iter()
+            .any(|path| {
+                [
+                    PRODUCTION_INSTALL_DIR,
+                    PRODUCTION_DEPLOY_DIR,
+                    LINUX_DEPLOY_DIR,
+                ]
+                .iter()
+                .any(|production| path.starts_with(production))
+            })
         {
             return Err(InstallError::UnsafeRoot(
-                "production Linux CLI roots are not supported by the offline installer".into(),
+                "the offline installer does not accept production CLI roots".into(),
             ));
         }
         self.roots.validate_offline()
     }
 
+    /// For production roots: every directory the transaction holds open is
+    /// still what its path names. The staging and backup directories are
+    /// checked too: the exchange works through the held handles, so a
+    /// directory mounted over one of them would hide the displaced file from
+    /// a later recovery, which opens the path afresh.
+    fn confirm_roots(&self, ctx: &Ctx) -> R<()> {
+        let Policy::Production(layout) = &self.policy else {
+            return Ok(());
+        };
+        layout
+            .confirm(Which::Install, &ctx.install)
+            .and_then(|()| layout.confirm(Which::State, ctx.deploy))
+            .map_err(|e| dir_error("production roots", e))?;
+        for (parent, name, held, code) in [
+            (
+                &ctx.install,
+                STAGING_DIR,
+                &ctx.staging,
+                "unsafe_staging_dir",
+            ),
+            (ctx.deploy, BACKUP_DIR, &ctx.backup, "unsafe_backup_dir"),
+        ] {
+            let same = parent
+                .open_dir(name, None, ctx.owner)
+                .and_then(|now| Ok(now.stat_self()?.same_file(&held.stat_self()?)));
+            match same {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(InstallError::Refused {
+                        code,
+                        detail: format!(
+                            "the {name} directory was replaced, moved or mounted over since it was opened"
+                        ),
+                    });
+                }
+                Err(e) => {
+                    return Err(InstallError::Refused {
+                        code,
+                        detail: format!("the {name} directory cannot be confirmed: {e}"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn open_install_dir(&self, create: Option<u32>) -> std::io::Result<Dir> {
+        match &self.policy {
+            Policy::Production(layout) => layout.open(Which::Install, create.is_some()),
+            Policy::Offline => {
+                Dir::open_absolute(&self.roots.install_dir, create, self.roots.owner)
+            }
+        }
+    }
+
     fn open_deploy(&self, create: Option<u32>) -> std::io::Result<Dir> {
         let owner = self.roots.owner;
+        if let Policy::Production(layout) = &self.policy {
+            return layout.open(Which::State, create.is_some());
+        }
         if Owner::current().uid != owner.uid {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -493,17 +644,37 @@ impl Installer {
         Dir::open_absolute(&self.roots.deploy_dir, create, owner)
     }
 
-    fn lock(&self, deploy: &Dir) -> R<FileLock> {
+    /// Take every lock this transaction needs, always in the same order: the
+    /// runtime `deploy.lock` (production only), then the `cli.install.lock`
+    /// of the state directory. One deadline bounds the whole wait.
+    fn lock(&self, deploy: &Dir) -> R<Locks> {
         let owner = self.roots.owner;
-        require_private_dir(deploy, owner, "deploy directory")?;
-        FileLock::acquire(deploy, LOCK_NAME, owner, self.lock_wait)
-            .map_err(|e| InstallError::UnsafeRoot(format!("lock file: {e}")))?
-            .ok_or(InstallError::LockTimeout)
+        require_private_dir(deploy, owner, "deploy directory")
+            .map_err(|e| self.refine(e, "unsafe_state_dir"))?;
+        let deadline = std::time::Instant::now() + self.lock_wait.min(production::MAX_LOCK_WAIT);
+        let runtime = match &self.policy {
+            Policy::Production(layout) => Some(
+                layout
+                    .open(Which::Lock, true)
+                    .map_err(|e| dir_error("lock directory", e))?,
+            ),
+            Policy::Offline => None,
+        };
+        take_locks(runtime.as_ref(), deploy, owner, deadline)
+    }
+
+    /// In production an unsafe-root refusal carries its fixed reason.
+    fn refine(&self, e: InstallError, code: &'static str) -> InstallError {
+        match (&self.policy, e) {
+            (Policy::Production(_), InstallError::UnsafeRoot(detail)) => {
+                InstallError::Refused { code, detail }
+            }
+            (_, e) => e,
+        }
     }
 
     fn open_install(&self, create: Option<u32>) -> R<Dir> {
-        let install = Dir::open_absolute(&self.roots.install_dir, create, self.roots.owner)
-            .map_err(install_dir_error)?;
+        let install = self.open_install_dir(create).map_err(install_dir_error)?;
         self.check_install_dir(&install)?;
         Ok(install)
     }
@@ -529,12 +700,15 @@ impl Installer {
         let owner = self.roots.owner;
         let staging = install
             .open_dir(STAGING_DIR, create.then_some(0o700), owner)
-            .map_err(|e| InstallError::UnsafeRoot(format!("staging directory: {e}")))?;
-        require_private_dir(&staging, owner, "staging directory")?;
+            .map_err(|e| InstallError::UnsafeRoot(format!("staging directory: {e}")))
+            .and_then(|d| require_private_dir(&d, owner, "staging directory").map(|()| d))
+            .and_then(|d| require_same_filesystem(&install, &d).map(|()| d))
+            .map_err(|e| self.refine(e, "unsafe_staging_dir"))?;
         let backup = deploy
             .open_dir(BACKUP_DIR, create.then_some(0o700), owner)
-            .map_err(|e| InstallError::UnsafeRoot(format!("backup directory: {e}")))?;
-        require_private_dir(&backup, owner, "backup directory")?;
+            .map_err(|e| InstallError::UnsafeRoot(format!("backup directory: {e}")))
+            .and_then(|d| require_private_dir(&d, owner, "backup directory").map(|()| d))
+            .map_err(|e| self.refine(e, "unsafe_backup_dir"))?;
         Ok(Ctx {
             install,
             deploy,
@@ -558,6 +732,10 @@ impl Installer {
             )),
             Some(s) if s.kind != Kind::Regular => Err(InstallError::ForeignPath(
                 "the install path is not a regular file".into(),
+            )),
+            Some(s) if s.size > MAX_STREAM_BYTES => Err(InstallError::ForeignPath(
+                "the existing executable is larger than any packaged CLI (externally managed)"
+                    .into(),
             )),
             Some(_) => {
                 let (bytes, stat) = install
@@ -800,6 +978,7 @@ impl Installer {
         receipt_raw: Option<Vec<u8>>,
         adopted_from: Option<ExistingObservation>,
     ) -> R<InstallReport> {
+        self.confirm_roots(ctx)?;
         if self.target.is_linux() {
             self.check_linux_staging_absent(Some(&ctx.staging), ctx.deploy)?;
         }
@@ -1021,6 +1200,7 @@ impl Installer {
         };
         self.persist(ctx, j, Phase::Swapping).map_err(Stop::pre)?;
         self.hit(Point::Swap).map_err(Stop::pre)?;
+        self.confirm_roots(ctx).map_err(Stop::pre)?;
         if self.target.is_linux() {
             self.linux_before_swap(ctx, j)
                 .map_err(|e| Stop::Frozen(self.freeze(ctx, j, "swap inputs changed", &e)))?;
@@ -1276,6 +1456,29 @@ impl Installer {
         // treating the old CLI as restored or replacing/cleaning staging.
         let restored = matches!((&j.prev, &cur),
             (Some(p), Some((_, sha))) if *sha == p.binary_sha256);
+        // What the exchange displaced: the new executable once the original
+        // went back, or the original itself (by identity, not bytes alone:
+        // a foreign file carrying the old version's bytes is not ours).
+        let displaced = ctx.staging.stat(STAGED).map_err(|e| {
+            RollbackStop::Failed(format!("cannot inspect rollback staging {STAGED}: {e}"))
+        })?;
+        if displaced.is_some() {
+            let ours = ctx
+                .staging
+                .read_file(STAGED, MAX_STREAM_BYTES)
+                .is_ok_and(|(bytes, st)| {
+                    let sha = digest(&bytes);
+                    sha == new_sha
+                        || j.prev.as_ref().is_some_and(|p| {
+                            p.file_id == Some([st.dev, st.ino]) && sha == p.binary_sha256
+                        })
+                });
+            if !ours {
+                return Err(RollbackStop::Failed(format!(
+                    "unverified rollback file retained in staging: {STAGED}"
+                )));
+            }
+        }
         for (name, expected) in [
             (
                 RESTORE,
@@ -1348,10 +1551,10 @@ impl Installer {
             .fsync()
             .and_then(|_| ctx.deploy.fsync())
             .map_err(|e| RollbackStop::Failed(format!("cannot flush the restore: {e}")))?;
-        // Prove the restored state before declaring it.
+        // Prove the restored state, mode included, before declaring it.
         match (&j.prev, self.read_exe_loose(ctx)) {
             (None, Ok(None)) => Ok(()),
-            (Some(p), Ok(Some((_, sha)))) if sha == p.binary_sha256 => Ok(()),
+            (Some(p), Ok(Some((st, sha)))) if sha == p.binary_sha256 && st.mode == p.mode => Ok(()),
             _ => Err(RollbackStop::Failed(
                 "restored state failed verification".into(),
             )),
@@ -1366,24 +1569,36 @@ impl Installer {
         new_sha: ArtifactSha256,
     ) -> Result<(), RollbackStop> {
         let fail = |m: String| RollbackStop::Failed(m);
-        let (bytes, _) = ctx
-            .backup
-            .read_file(BACKUP_BIN, MAX_STREAM_BYTES)
-            .map_err(|e| fail(format!("the retained backup is unreadable: {e}")))?;
-        if digest(&bytes) != p.binary_sha256 {
-            return Err(fail(
-                "the retained backup does not match the journal".into(),
-            ));
-        }
-        match self.hit(Point::RestoreWrite) {
-            Err(InstallError::Interrupted) => return Err(RollbackStop::Crash),
-            Err(e) => return Err(fail(e.to_string())),
-            Ok(()) => {}
-        }
-        ctx.staging
-            .remove_if_exists(RESTORE)
-            .and_then(|_| ctx.staging.write_new(RESTORE, &bytes, p.mode, ctx.owner))
-            .map_err(|e| fail(format!("cannot stage the restore: {e}")))?;
+        // The exchange left the original executable in staging. Exchanging
+        // that inode straight back needs no free space, which a rollback after
+        // ENOSPC lacks, and it never gives the original a name that a
+        // recovery from an older journal phase would not look under: before
+        // and after, the pair is either side of the one exchange `Swapping`
+        // already describes. The copy from the backup is only for when the
+        // original is gone or no longer what was journalled.
+        let source = if self.displaced_original(ctx, p) {
+            STAGED
+        } else {
+            let (bytes, _) = ctx
+                .backup
+                .read_file(BACKUP_BIN, MAX_STREAM_BYTES)
+                .map_err(|e| fail(format!("the retained backup is unreadable: {e}")))?;
+            if digest(&bytes) != p.binary_sha256 {
+                return Err(fail(
+                    "the retained backup does not match the journal".into(),
+                ));
+            }
+            match self.hit(Point::RestoreWrite) {
+                Err(InstallError::Interrupted) => return Err(RollbackStop::Crash),
+                Err(e) => return Err(fail(e.to_string())),
+                Ok(()) => {}
+            }
+            ctx.staging
+                .remove_if_exists(RESTORE)
+                .and_then(|_| ctx.staging.write_new(RESTORE, &bytes, p.mode, ctx.owner))
+                .map_err(|e| fail(format!("cannot stage the restore: {e}")))?;
+            RESTORE
+        };
         match self.hit(Point::RestoreSwap) {
             Err(InstallError::Interrupted) => return Err(RollbackStop::Crash),
             Err(e) => return Err(fail(e.to_string())),
@@ -1391,7 +1606,7 @@ impl Installer {
         }
         if exists {
             ctx.staging
-                .rename_to(RESTORE, &ctx.install, INSTALL_NAME, RenameMode::Swap)
+                .rename_to(source, &ctx.install, INSTALL_NAME, RenameMode::Swap)
                 .map_err(|e| fail(format!("cannot swap the previous executable back: {e}")))?;
             match self.hit(Point::AfterRestoreSwap) {
                 Err(InstallError::Interrupted) => return Err(RollbackStop::Crash),
@@ -1399,23 +1614,45 @@ impl Installer {
                 Ok(()) => {}
             }
             // What came out must be ours; if not, put the other party's file back.
-            let out = ctx.staging.read_file(RESTORE, MAX_STREAM_BYTES);
+            let out = ctx.staging.read_file(source, MAX_STREAM_BYTES);
             if !matches!(&out, Ok((b, _)) if digest(b) == new_sha) {
-                let _ =
-                    ctx.staging
-                        .rename_to(RESTORE, &ctx.install, INSTALL_NAME, RenameMode::Swap);
+                let _ = ctx
+                    .staging
+                    .rename_to(source, &ctx.install, INSTALL_NAME, RenameMode::Swap);
                 return Err(fail(
                     "the install path changed during rollback; left as found".into(),
                 ));
             }
             ctx.staging
-                .unlink(RESTORE)
+                .unlink(source)
                 .map_err(|e| fail(format!("cannot clean the restore area: {e}")))
         } else {
             ctx.staging
-                .rename_to(RESTORE, &ctx.install, INSTALL_NAME, RenameMode::NoReplace)
+                .rename_to(source, &ctx.install, INSTALL_NAME, RenameMode::NoReplace)
                 .map_err(|e| fail(format!("cannot place the previous executable: {e}")))
         }
+    }
+
+    /// Whether the file the exchange displaced into staging is still the
+    /// journalled original: the same device and inode, size and digest, a
+    /// single link, the journalled mode and the installer principal as owner
+    /// (which the backup copy would be given). Anything else is left to the
+    /// backup copy.
+    fn displaced_original(&self, ctx: &Ctx, p: &PrevState) -> bool {
+        let Some(id) = p.file_id else {
+            return false;
+        };
+        ctx.staging
+            .read_file(STAGED, MAX_STREAM_BYTES)
+            .is_ok_and(|(bytes, st)| {
+                [st.dev, st.ino] == id
+                    && st.nlink == 1
+                    && st.size == p.binary_size_bytes
+                    && st.mode == p.mode
+                    && st.uid == ctx.owner.uid
+                    && st.gid == ctx.owner.gid
+                    && digest(&bytes) == p.binary_sha256
+            })
     }
 
     fn restore_receipt(&self, ctx: &Ctx, j: &JournalBody) -> Result<(), RollbackStop> {
@@ -1536,6 +1773,12 @@ impl Installer {
                 }
                 (None, Ok((bytes, _)), Ok(None)) => digest(bytes) == j.new_receipt.binary_sha256,
                 (None, Err(_), _) => ctx.staging.stat(STAGED).is_ok_and(|s| s.is_none()),
+                // A rollback exchanged the original back and removed what it
+                // displaced: the install path holds the journalled original.
+                (Some(prev), Err(_), Ok(Some(cur))) => {
+                    prev.file_id == Some([cur.dev, cur.ino])
+                        && ctx.staging.stat(STAGED).is_ok_and(|s| s.is_none())
+                }
                 _ => false,
             };
             if !known {
@@ -1576,13 +1819,21 @@ impl Installer {
         let is_new = matches!(&cur, Some((_, s)) if *s == new_sha);
         let rcpt = self.read_receipt(ctx.deploy)?;
         if is_prev && !is_new {
-            if matches!(&rcpt, RcptState::Valid { receipt, .. } if receipt.body == j.new_receipt) {
-                return Err(self.freeze(
-                    ctx,
-                    &mut j,
-                    "the receipt is new but the executable is not",
-                    &cause,
-                ));
+            // A new receipt over the old executable, or a journal that proves
+            // the exchange happened (`Swapped` or later): only a rollback
+            // stopped after putting the executable back leaves either,
+            // possibly with its own journal write lost to a full disk. The
+            // retained backups prove the old pair; finish that rollback, so
+            // the outcome is reported as rolled back, not as an install that
+            // never touched anything.
+            let new_receipt =
+                matches!(&rcpt, RcptState::Valid { receipt, .. } if receipt.body == j.new_receipt);
+            if new_receipt || j.phase != Phase::Swapping {
+                return match self.rollback(ctx, &mut j) {
+                    Ok(()) => Ok(Some("an interrupted rollback was completed".into())),
+                    Err(RollbackStop::Crash) => Err(InstallError::Interrupted),
+                    Err(RollbackStop::Failed(why)) => Err(self.freeze(ctx, &mut j, &why, &cause)),
+                };
             }
             self.clean_staging(ctx)?;
             j.note = Some("the swap had not happened".into());
@@ -1695,7 +1946,80 @@ enum RollbackStop {
 }
 
 fn install_dir_error(e: std::io::Error) -> InstallError {
-    InstallError::UnsafeRoot(format!("install directory: {e}"))
+    dir_error("install directory", e)
+}
+
+/// A directory could not be opened: a fixed production reason when it has
+/// one, the generic unsafe-root refusal otherwise.
+fn dir_error(what: &str, e: std::io::Error) -> InstallError {
+    match production::refusal_of(&e) {
+        Some(r) => InstallError::Refused {
+            code: r.code,
+            detail: format!("{what}: {}", r.detail),
+        },
+        None => InstallError::UnsafeRoot(format!("{what}: {e}")),
+    }
+}
+
+impl From<production::Refusal> for InstallError {
+    fn from(r: production::Refusal) -> Self {
+        InstallError::Refused {
+            code: r.code,
+            detail: r.detail,
+        }
+    }
+}
+
+/// The swap is a rename inside the install directory's filesystem: staging
+/// must be on that filesystem, not on a mount placed over it.
+fn require_same_filesystem(install: &Dir, staging: &Dir) -> R<()> {
+    let install = install
+        .stat_self()
+        .map_err(|e| io_err("stat install directory", e))?;
+    let staging = staging
+        .stat_self()
+        .map_err(|e| io_err("stat staging directory", e))?;
+    if install.dev == staging.dev {
+        Ok(())
+    } else {
+        Err(InstallError::UnsafeRoot(
+            "staging directory is on another filesystem than the install directory".into(),
+        ))
+    }
+}
+
+/// `deploy.lock` in `runtime` (the production lock directory, when given),
+/// then `cli.install.lock` in `deploy`, both before one `deadline`. A failure
+/// or timeout on the second releases the first: it drops with the error.
+fn take_locks(
+    runtime: Option<&Dir>,
+    deploy: &Dir,
+    owner: Owner,
+    deadline: std::time::Instant,
+) -> R<Locks> {
+    let in_production = runtime.is_some();
+    let lock_error = |e: std::io::Error, code: &'static str| {
+        let detail = format!("lock file: {e}");
+        if in_production {
+            InstallError::Refused { code, detail }
+        } else {
+            InstallError::UnsafeRoot(detail)
+        }
+    };
+    let runtime = runtime
+        .map(|dir| {
+            FileLock::acquire_until(dir, production::LOCK_NAME, owner, deadline)
+                .map_err(|e| lock_error(e, "unsafe_lock_dir"))?
+                .ok_or(InstallError::LockTimeout)
+        })
+        .transpose()?;
+    let legacy = FileLock::acquire_until(deploy, LOCK_NAME, owner, deadline)
+        .map_err(|e| lock_error(e, "unsafe_state_dir"))?
+        .ok_or(InstallError::LockTimeout)?;
+    Ok(Locks {
+        _legacy: legacy,
+        _runtime: runtime,
+    })
 }
 
 fn require_private_dir(d: &Dir, owner: Owner, what: &str) -> R<()> {
@@ -1726,5 +2050,131 @@ fn check_adoption_flag(pkg: &VerifiedPackage, approval: &Approval) -> R<()> {
                 .into(),
         )),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// A runtime lock directory and a state directory, both private.
+    fn dirs() -> (tempfile::TempDir, Dir, Dir) {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().canonicalize().unwrap();
+        let open = |name: &str| {
+            let path = base.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Dir::open_absolute(&path, None, Owner::current()).unwrap()
+        };
+        let (run, deploy) = (open("run"), open("deploy"));
+        (t, run, deploy)
+    }
+
+    fn free(dir: &Dir, name: &str) -> bool {
+        FileLock::acquire(dir, name, Owner::current(), Duration::ZERO)
+            .unwrap()
+            .is_some()
+    }
+
+    fn hold(dir: &Dir, name: &str) -> FileLock {
+        FileLock::acquire(dir, name, Owner::current(), Duration::ZERO)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn both_locks_are_held_together_and_released_together() {
+        let (_t, run, deploy) = dirs();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let held = take_locks(Some(&run), &deploy, Owner::current(), deadline).unwrap();
+        assert!(!free(&run, production::LOCK_NAME));
+        assert!(!free(&deploy, LOCK_NAME));
+        drop(held);
+        assert!(free(&run, production::LOCK_NAME));
+        assert!(free(&deploy, LOCK_NAME));
+    }
+
+    /// An older installer that only knows `cli.install.lock` holds it: the
+    /// wait for it shares the one deadline with the runtime lock, and the
+    /// runtime lock taken first is given back with the timeout.
+    #[test]
+    fn a_timeout_on_the_inner_lock_releases_the_outer_one_within_the_shared_bound() {
+        let (_t, run, deploy) = dirs();
+        let older = hold(&deploy, LOCK_NAME);
+        let started = Instant::now();
+        let err = take_locks(
+            Some(&run),
+            &deploy,
+            Owner::current(),
+            started + Duration::from_millis(300),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err, InstallError::LockTimeout);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "the two waits share one deadline"
+        );
+        assert!(
+            free(&run, production::LOCK_NAME),
+            "the outer lock is released with the timeout"
+        );
+        drop(older);
+    }
+
+    /// The runtime lock comes first: while another installer holds it, the
+    /// state lock is never taken, so the two locks can never be held in the
+    /// opposite order by two installers.
+    #[test]
+    fn the_outer_lock_is_taken_first() {
+        let (_t, run, deploy) = dirs();
+        let other = hold(&run, production::LOCK_NAME);
+        let err = take_locks(
+            Some(&run),
+            &deploy,
+            Owner::current(),
+            Instant::now() + Duration::from_millis(100),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err, InstallError::LockTimeout);
+        assert!(free(&deploy, LOCK_NAME), "the inner lock was never taken");
+        // Offline installers take only the state lock.
+        let offline = take_locks(
+            None,
+            &deploy,
+            Owner::current(),
+            Instant::now() + Duration::from_millis(100),
+        );
+        assert!(offline.is_ok());
+        drop(other);
+    }
+
+    #[test]
+    fn a_planted_runtime_lock_link_is_refused_with_its_fixed_reason() {
+        let (t, run, deploy) = dirs();
+        std::os::unix::fs::symlink(
+            "/etc/passwd",
+            t.path()
+                .canonicalize()
+                .unwrap()
+                .join("run")
+                .join(production::LOCK_NAME),
+        )
+        .unwrap();
+        let err = take_locks(
+            Some(&run),
+            &deploy,
+            Owner::current(),
+            Instant::now() + Duration::from_millis(100),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.code(), "unsafe_lock_dir", "{err:?}");
+        assert!(free(&deploy, LOCK_NAME));
     }
 }

@@ -1453,6 +1453,240 @@ fn disk_full_while_writing_the_receipt_rolls_the_pair_back() {
     );
 }
 
+#[test]
+fn disk_full_rollback_puts_the_displaced_original_back_without_writing_a_copy() {
+    use std::os::unix::fs::MetadataExt;
+    let fx = Fx::new();
+    let v1 = Pkg::new(&fx, "1.0.0");
+    fx.ok(&v1);
+    let receipt = fx.receipt_raw().unwrap();
+    let original = std::fs::metadata(fx.exe_path()).unwrap().ino();
+    // The disk stays full: any new copy of the old executable would fail too.
+    let err = fx
+        .run(
+            &fx.installer_with(|q| {
+                if matches!(q, Point::ReceiptWrite | Point::RestoreWrite) {
+                    Fault::Errno(ENOSPC)
+                } else {
+                    Fault::Pass
+                }
+            }),
+            &Pkg::new(&fx, "1.1.0"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, InstallError::RolledBack { .. }), "{err:?}");
+    assert_eq!(fx.exe().unwrap(), v1.binary);
+    assert_eq!(std::fs::metadata(fx.exe_path()).unwrap().ino(), original);
+    assert_eq!(fx.receipt_raw().unwrap(), receipt);
+    assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
+    assert!(fx.staging_entries().is_empty());
+}
+
+#[test]
+fn a_displaced_original_whose_mode_changed_is_restored_from_the_backup() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let v1 = Pkg::new(&fx, "1.0.0");
+    fx.ok(&v1);
+    let receipt = fx.receipt_raw().unwrap();
+    let displaced = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
+    let err = fx
+        .run(
+            &fx.installer_with(move |q| {
+                if q == Point::ReceiptWrite {
+                    std::fs::set_permissions(&displaced, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                    Fault::Errno(ENOSPC)
+                } else {
+                    Fault::Pass
+                }
+            }),
+            &Pkg::new(&fx, "1.1.0"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, InstallError::RolledBack { .. }), "{err:?}");
+    assert_eq!(fx.exe().unwrap(), v1.binary);
+    assert_eq!(
+        std::fs::metadata(fx.exe_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o755
+    );
+    assert_eq!(fx.receipt_raw().unwrap(), receipt);
+    // Nothing drifted: the next update goes through.
+    assert_eq!(
+        fx.ok(&Pkg::new(&fx, "1.1.0")).outcome,
+        InstallOutcome::Updated
+    );
+}
+
+/// The journal writes of the swap and of the rollback, any of which a full
+/// disk can cost.
+pub(super) const LOSABLE_JOURNAL_WRITES: [Phase; 6] = [
+    Phase::Swapping,
+    Phase::Swapped,
+    Phase::ReceiptWritten,
+    Phase::Committed,
+    Phase::RollingBack,
+    Phase::RolledBack,
+];
+
+/// What [`journal_loss`] did during one run.
+#[derive(Default)]
+pub(super) struct Loss {
+    injected: bool,
+    steps: usize,
+    stopped: bool,
+}
+
+/// A fault plan: ENOSPC on the write of the `phase` journal (and, when
+/// `sticky`, on every journal write after it: the disk stays full), then a
+/// stop dead at the `stop`-th fault point after that write. `rollback` also
+/// fails the receipt write with ENOSPC, so the rollback's own journal writes
+/// are reached.
+pub(super) fn journal_loss(
+    phase: Phase,
+    sticky: bool,
+    rollback: bool,
+    stop: usize,
+) -> (
+    impl Fn(Point) -> Fault + Send + Sync + 'static,
+    std::sync::Arc<std::sync::Mutex<Loss>>,
+) {
+    let loss = std::sync::Arc::new(std::sync::Mutex::new(Loss::default()));
+    let seen = loss.clone();
+    let hook = move |q: Point| {
+        let mut s = seen.lock().unwrap();
+        if !s.injected && q == Point::BeforePhase(phase) {
+            s.injected = true;
+            return Fault::Errno(ENOSPC);
+        }
+        if s.injected && !s.stopped {
+            let step = s.steps;
+            s.steps += 1;
+            if step == stop {
+                s.stopped = true;
+                return Fault::Crash;
+            }
+            if sticky && matches!(q, Point::BeforePhase(_)) {
+                return Fault::Errno(ENOSPC);
+            }
+        }
+        if rollback && q == Point::ReceiptWrite {
+            return Fault::Errno(ENOSPC);
+        }
+        Fault::Pass
+    };
+    (hook, loss)
+}
+
+/// A rollback whose own journal write was lost to a full disk, stopped right
+/// after it exchanged the original back: the journal still says `Swapped`,
+/// which proves the exchange happened. The restart reports the rollback it
+/// finishes, not an install that never touched anything.
+#[test]
+fn a_rollback_stopped_after_its_lost_journal_write_is_reported_rolled_back() {
+    let fx = Fx::new();
+    let v1 = Pkg::new(&fx, "1.0.0");
+    let v2 = Pkg::new(&fx, "1.1.0");
+    fx.ok(&v1);
+    let receipt = fx.receipt_raw().unwrap();
+    let inst = fx.installer_with(|q| match q {
+        Point::ReceiptWrite | Point::BeforePhase(Phase::RollingBack) => Fault::Errno(ENOSPC),
+        Point::AfterRestoreSwap => Fault::Crash,
+        _ => Fault::Pass,
+    });
+    assert!(matches!(fx.run(&inst, &v2), Err(InstallError::Interrupted)));
+    assert_eq!(fx.journal().unwrap().phase, Phase::Swapped);
+    assert_eq!(fx.exe().unwrap(), v1.binary);
+
+    let resolved = fx
+        .installer()
+        .resolve(&v2.exec(), v2.approval().plan_digest())
+        .unwrap();
+    assert!(matches!(resolved, Resolved::RolledBack), "{resolved:?}");
+    assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
+    assert_eq!(fx.exe().unwrap(), v1.binary);
+    assert_eq!(fx.receipt_raw().unwrap(), receipt);
+    assert!(fx.staging_entries().is_empty());
+}
+
+/// With no journal visible at all, a read-back proves "not started" only
+/// while the install path is empty: an executable there may be this run's,
+/// installed before its state became invisible (an unmounted state volume).
+#[test]
+fn a_read_back_with_no_visible_journal_proves_nothing_over_an_executable() {
+    let fx = Fx::new();
+    let v1 = Pkg::new(&fx, "1.0.0");
+    let v2 = Pkg::new(&fx, "1.1.0");
+    let approval = v2.approval();
+    let digest = approval.plan_digest();
+    assert!(matches!(
+        fx.installer().resolve(&v2.exec(), digest),
+        Ok(Resolved::NotStarted)
+    ));
+    fx.ok(&v1);
+    // The state directory disappears from view; the CLI does not.
+    let hidden = fx.base.join("state-volume-not-mounted");
+    std::fs::rename(&fx.roots.deploy_dir, &hidden).unwrap();
+    let err = fx.installer().resolve(&v2.exec(), digest).unwrap_err();
+    assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err:?}");
+    // An empty state directory where the volume would be: the same.
+    std::fs::create_dir(&fx.roots.deploy_dir).unwrap();
+    std::fs::set_permissions(&fx.roots.deploy_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = fx.installer().resolve(&v2.exec(), digest).unwrap_err();
+    assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err:?}");
+    assert_eq!(fx.exe().unwrap(), v1.binary);
+}
+
+/// A lost journal write, then a stop after each later step and a restart:
+/// the restart always ends with a whole pair, never `recovery_required`,
+/// because every file stays provable.
+#[test]
+fn a_lost_journal_write_then_a_stop_after_any_later_step_ends_in_a_whole_pair() {
+    for rollback in [false, true] {
+        for sticky in [false, true] {
+            for phase in LOSABLE_JOURNAL_WRITES {
+                for stop in 0.. {
+                    let case = format!("{phase:?} sticky={sticky} rollback={rollback} stop={stop}");
+                    let fx = Fx::new();
+                    let v1 = Pkg::new(&fx, "1.0.0");
+                    let v2 = Pkg::new(&fx, "1.1.0");
+                    fx.ok(&v1);
+                    let (hook, loss) = journal_loss(phase, sticky, rollback, stop);
+                    let first = fx.run(&fx.installer_with(hook), &v2);
+                    let (injected, stopped) = {
+                        let l = loss.lock().unwrap();
+                        (l.injected, l.stopped)
+                    };
+                    assert!(
+                        !matches!(first, Err(InstallError::RecoveryRequired(_))),
+                        "{case}: {first:?}"
+                    );
+                    if !stopped {
+                        // Ran to its end: whichever pair it reported is whole.
+                        let exe = fx.exe().unwrap();
+                        assert!(exe == v1.binary || exe == v2.binary, "{case}");
+                        assert_eq!(
+                            fx.receipt().unwrap().body.binary_sha256,
+                            ArtifactSha256::of(&exe),
+                            "{case}"
+                        );
+                    }
+                    fx.run(&fx.installer(), &v2)
+                        .unwrap_or_else(|e| panic!("{case}: restart: {e:?}"));
+                    assert_consistent(&fx, &v2);
+                    if !injected || !stopped {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ======================= verification failure, rollback, rollback failure ============
 
 #[test]
@@ -1573,14 +1807,18 @@ fn rollback_failure_freezes_with_backups_and_stops_retrying() {
 
 #[test]
 fn a_missing_backup_makes_a_failed_rollback_recovery_required_not_a_guess() {
+    // Neither the retained backup nor the displaced original inode is left
+    // to restore from.
     let fx = Fx::new();
     fx.ok(&Pkg::new(&fx, "1.0.0"));
     let exe = fx.exe_path();
     fx.probe.fail_when(move |p| p == exe);
     let backup = fx.roots.deploy_dir.join(BACKUP_DIR).join("kanade.prev");
+    let displaced = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
     let inst = fx.installer_with(move |q| {
         if q == Point::BeforePhase(Phase::Swapped) {
             std::fs::remove_file(&backup).unwrap();
+            std::fs::remove_file(&displaced).unwrap();
         }
         Fault::Pass
     });
@@ -2057,11 +2295,9 @@ fn interrupted_restore_exchange_preserves_unverified_displaced_paths() {
             assert!(result.recovered.is_some());
             assert!(fx.staging_entries().is_empty());
         } else {
-            let displaced = fx
-                .roots
-                .install_dir
-                .join(STAGING_DIR)
-                .join("kanade.restore");
+            // The restore exchanged the displaced original straight back, so
+            // what it displaced in turn is under the name it came from.
+            let displaced = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
             for _ in 0..2 {
                 assert!(matches!(
                     fx.run(&fx.installer(), &v1),
