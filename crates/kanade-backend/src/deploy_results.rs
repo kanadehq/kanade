@@ -553,7 +553,12 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let sign = seed_dispatch(&pool).await;
+        (pool, sign)
+    }
+
+    async fn seed_dispatch(pool: &SqlitePool) -> impl Fn(Domain, &[u8]) -> String + use<> {
+        sqlx::migrate!("./migrations").run(pool).await.unwrap();
         let key = decode_secret("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=").unwrap();
         let public_key = key.verifying_key().to_bytes();
         sqlx::query(
@@ -564,14 +569,14 @@ mod tests {
         )
         .bind(PLAN_DIGEST)
         .bind(json!({"artifact":{"identity":{"version":"1.2.3"},"integrity":{"sha256":ARCHIVE}}}).to_string())
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
         sqlx::query(
             "INSERT INTO deploy_dispatches (plan_id, exec_id, approval_revision, signer, initiated_by, created_at, deadline)
              VALUES ('plan', 'exec', 1, 'signer', 'operator', 2, 100)",
         )
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
         for (pc, request_id) in [("pc-a", "request-a"), ("pc-b", "request-b")] {
@@ -583,11 +588,11 @@ mod tests {
             .bind(request_id)
             .bind(format!("commands.pc.{pc}"))
             .bind(public_key.as_slice())
-            .execute(&pool)
+            .execute(pool)
             .await
             .unwrap();
         }
-        (pool, move |domain, body| sign(&key, domain, body))
+        move |domain, body| sign(&key, domain, body)
     }
 
     fn success(pc_id: &str, request_id: &str, id: &str) -> ExecResult {
@@ -863,7 +868,19 @@ mod tests {
         })
         .await
         .unwrap();
-        let (pool, sign) = fixture().await;
+        let db = tempfile::tempdir().unwrap();
+        let path = db.path().join("kanade.db");
+        let options = crate::shutdown::sqlite_options(path.to_str().unwrap()).unwrap();
+        let pool = SqlitePool::connect_with(options.clone()).await.unwrap();
+        let sign = seed_dispatch(&pool).await;
+        // Start at the persisted PubAck boundary. The separate outbox test
+        // exercises the real publisher up to this boundary.
+        sqlx::query("UPDATE deploy_dispatch_targets SET published_at = 3 WHERE pc_id = 'pc-a'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        drop(pool);
 
         let terminal = success("pc-a", "request-a", UUID);
         let mut terminal_sequence = 0;
@@ -903,6 +920,9 @@ mod tests {
             .unix_timestamp_nanos()
             / 1_000_000;
 
+        let pool = SqlitePool::connect_with(options.create_if_missing(false))
+            .await
+            .unwrap();
         let projector = tokio::spawn(results::run(
             js,
             pool.clone(),
@@ -932,6 +952,7 @@ mod tests {
             .unwrap();
         assert_eq!(view.status, "failed");
         assert_eq!((view.success_count, view.failure_count), (0, 2));
+        assert_eq!(view.targets[0].published_at, Some(3));
         let projected = view.targets[0].terminal.as_ref().unwrap();
         assert!(projected.late);
         assert_eq!(i128::from(projected.recorded_at), broker_time);
@@ -943,6 +964,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(rows, [(shell.request_id, shell.stdout)]);
+        pool.close().await;
     }
 
     #[tokio::test]
