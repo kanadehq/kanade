@@ -62,7 +62,7 @@ pub(super) fn offline_error(e: AdmissionError) -> InstallError {
 
 pub(super) fn acquired_error(e: AdmissionError) -> InstallError {
     match e {
-        AdmissionError::Trust(e) => InstallError::ManagedTrust(e.into()),
+        AdmissionError::Trust(e) => InstallError::managed_trust(e),
         other => offline_error(other),
     }
 }

@@ -645,11 +645,27 @@ mod worker {
             }
             Root::Production => readiness,
         };
-        let stage_dir = data_dir.join("typed-deploy");
-        if let Err(e) = private_dir(&stage_dir) {
-            warn!(error = %e, reason = "stage_dir", "typed deployment disabled");
-            settle_disabled(recovered);
-            return;
+        let stage_dir = match prepare_stage_dir(data_dir) {
+            Ok(dir) => dir,
+            Err(StageDirError { step, path, error }) => {
+                warn!(
+                    reason = "stage_dir",
+                    step,
+                    path = %path.display(),
+                    %error,
+                    "typed deployment disabled"
+                );
+                settle_disabled(recovered);
+                return;
+            }
+        };
+        if std::fs::canonicalize(&settings.store_dir).is_ok_and(|real| real != settings.store_dir) {
+            // The store refuses a link anywhere on its path; say so up front.
+            warn!(
+                store_dir = %settings.store_dir.display(),
+                "publisher trust store_dir is reached through a symbolic link and will be \
+                 refused: configure its real path (on macOS /private/var/... rather than /var/...)"
+            );
         }
         let (installer, scope) = match &settings.root {
             Root::Disposable(root) => (
@@ -747,13 +763,44 @@ mod worker {
         }
     }
 
-    fn private_dir(dir: &Path) -> std::io::Result<()> {
+    /// Which step of preparing the staging directory failed, on which path.
+    #[derive(Debug)]
+    pub(crate) struct StageDirError {
+        pub step: &'static str,
+        pub path: PathBuf,
+        pub error: std::io::Error,
+    }
+
+    /// Create the Agent's own download staging directory (`0700`) below
+    /// `data_dir` and return its real path. The package source opens it
+    /// without following a link in any component, and the documented macOS
+    /// data dir `/var/lib/kanade-agent` is reached through the
+    /// `/var -> private/var` link. Resolving it once here, after the last
+    /// component is confirmed to be a real directory, keeps every later
+    /// no-follow check whole.
+    pub(crate) fn prepare_stage_dir(data_dir: &Path) -> Result<PathBuf, StageDirError> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let path = data_dir.join("typed-deploy");
+        let failed = |step, error| StageDirError {
+            step,
+            path: path.clone(),
+            error,
+        };
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .create(&path)
+            .map_err(|e| failed("create", e))?;
+        let md = std::fs::symlink_metadata(&path).map_err(|e| failed("stat", e))?;
+        if !md.is_dir() {
+            return Err(failed(
+                "stat",
+                std::io::Error::other("not a directory (a symbolic link or another file type)"),
+            ));
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| failed("chmod", e))?;
+        std::fs::canonicalize(&path).map_err(|e| failed("resolve", e))
     }
 
     async fn run_one(env: &Arc<Env>, mut job: Job) {
@@ -956,7 +1003,7 @@ mod worker {
 }
 
 #[cfg(all(test, unix))]
-pub(crate) use worker::{Ctx, execute, numeric_version, resolve};
+pub(crate) use worker::{Ctx, execute, numeric_version, prepare_stage_dir, resolve};
 
 #[cfg(test)]
 mod tests;

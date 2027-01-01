@@ -641,6 +641,13 @@ pub enum InstallError {
 }
 
 impl InstallError {
+    /// A publisher trust refusal. The reported reason stays the fixed code;
+    /// the detail, which can name a local path, goes only to the Agent log.
+    pub fn managed_trust(err: kanade_shared::publisher_trust::TrustError) -> Self {
+        tracing::warn!(error = %err, "publisher trust refused");
+        Self::ManagedTrust(err.into())
+    }
+
     pub fn class(&self) -> FailureClass {
         match self {
             InstallError::RolledBack { .. } => FailureClass::RolledBack,

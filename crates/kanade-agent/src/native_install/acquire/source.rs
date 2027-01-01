@@ -140,16 +140,35 @@ async fn record(
 #[cfg(unix)]
 fn scratch(path: &Path) -> Result<(crate::native_install::fs::FileLock, File), FetchError> {
     use crate::native_install::fs::{Dir, FileLock, Owner};
+    // The reported reason is the code; the log keeps which step failed.
+    let failed = |step: &'static str, error: &dyn std::fmt::Display| {
+        tracing::warn!(
+            code = "package_staging",
+            step,
+            path = %path.display(),
+            %error,
+            "package staging failed"
+        );
+        FetchError::Stage
+    };
     let owner = Owner::current();
-    let dir = Dir::open_absolute(path, None, owner).map_err(|_| FetchError::Stage)?;
-    let st = dir.stat_self().map_err(|_| FetchError::Stage)?;
+    let dir = Dir::open_absolute(path, None, owner).map_err(|e| failed("open", &e))?;
+    let st = dir.stat_self().map_err(|e| failed("stat", &e))?;
     if st.mode != 0o700 || st.uid != owner.uid {
-        return Err(FetchError::Stage);
+        return Err(failed(
+            "mode_or_owner",
+            &format_args!(
+                "mode {:o} uid {}, want 700 uid {}",
+                st.mode, st.uid, owner.uid
+            ),
+        ));
     }
     let lock = FileLock::acquire(&dir, LOCK, owner, Duration::ZERO)
-        .map_err(|_| FetchError::Stage)?
+        .map_err(|e| failed("lock", &e))?
         .ok_or(FetchError::Busy)?;
-    let file = dir.anonymous_scratch().map_err(|_| FetchError::Stage)?;
+    let file = dir
+        .anonymous_scratch()
+        .map_err(|e| failed("scratch_file", &e))?;
     Ok((lock, file))
 }
 

@@ -1784,8 +1784,15 @@ fn check_trust_directory(dir: &Path) -> Result<(), TrustError> {
     {
         check_absolute_dir(dir)?;
         for parent in dir.ancestors().skip(1) {
-            no_extended_acl(parent)?;
             let md = std::fs::symlink_metadata(parent).map_err(|e| storage("stat ancestor", e))?;
+            if md.file_type().is_symlink() {
+                return Err(TrustError::Broken(format!(
+                    "trust directory ancestor {} is a symbolic link: configure the real path \
+                     (on macOS /private/var/... rather than /var/...)",
+                    parent.display()
+                )));
+            }
+            no_extended_acl(parent)?;
             check_ancestor_metadata(&md)?;
         }
     }
@@ -3834,6 +3841,17 @@ mod tests {
             PublisherTrustStore::open_system(linked).load_root(),
             Err(TrustError::Broken(_))
         ));
+        // A link above the store (macOS `/var`) is refused with the real-path hint.
+        let alias = ancestor.join("alias");
+        std::os::unix::fs::symlink(ancestor, &alias).unwrap();
+        let through = alias.join(env.path.file_name().unwrap());
+        match PublisherTrustStore::open_system(through).load_root() {
+            Err(TrustError::Broken(msg)) => {
+                assert!(msg.contains("symbolic link"), "{msg}");
+                assert!(msg.contains("/private/var/"), "{msg}");
+            }
+            other => panic!("linked ancestor accepted: {:?}", other.err()),
+        }
     }
 
     #[cfg(target_os = "macos")]
