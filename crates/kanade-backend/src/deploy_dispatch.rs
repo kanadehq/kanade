@@ -134,10 +134,7 @@ pub(crate) async fn record_capability(
     seen_at: i64,
 ) -> anyhow::Result<()> {
     // At equal report times, only a withdrawal can supersede an advertisement.
-    let withdrawn = hb
-        .deploy_capabilities
-        .as_ref()
-        .is_none_or(|c| c.handlers.is_empty());
+    let withdrawn = capability_withdrawn(hb);
     sqlx::query("INSERT INTO deploy_capability_reports (pc_id, report_at, seen_at, public_key, heartbeat) VALUES (?, ?, ?, ?, ?) \
                  ON CONFLICT(pc_id) DO UPDATE SET report_at = excluded.report_at, seen_at = excluded.seen_at, \
                  public_key = excluded.public_key, heartbeat = excluded.heartbeat \
@@ -148,6 +145,12 @@ pub(crate) async fn record_capability(
         .bind(&hb.pc_id).bind(hb.at.timestamp_millis()).bind(seen_at).bind(key.as_slice())
         .bind(serde_json::to_string(hb)?).bind(withdrawn).execute(conn).await?;
     Ok(())
+}
+
+pub(crate) fn capability_withdrawn(hb: &Heartbeat) -> bool {
+    hb.deploy_capabilities
+        .as_ref()
+        .is_none_or(|c| c.handlers.is_empty())
 }
 
 async fn facts(
@@ -561,8 +564,8 @@ pub(crate) async fn run(state: AppState) {
 async fn pump(state: &AppState) -> anyhow::Result<()> {
     let now = Utc::now().timestamp();
     let signer = state.typed_dispatch.as_ref().map(|s| s.signer.as_str());
-    const ENDED: &str = "published_at IS NULL AND delivery_ended IS NULL AND accepted_at IS NULL \
-        AND terminal_at IS NULL AND plan_id IN (SELECT plan_id FROM deploy_dispatches \
+    const ENDED: &str = "published_at IS NULL AND delivery_ended IS NULL \
+        AND plan_id IN (SELECT plan_id FROM deploy_dispatches \
         WHERE deadline <= ? OR (? IS NOT NULL AND signer <> ?))";
     let any_ended: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM deploy_dispatch_targets WHERE {ENDED})"
@@ -603,11 +606,7 @@ async fn pump(state: &AppState) -> anyhow::Result<()> {
         }
     }
     let Some(signer) = signer else { return Ok(()) };
-    let candidates: Vec<String> = sqlx::query_scalar("SELECT t.request_id FROM deploy_dispatch_targets t JOIN deploy_dispatches d USING(plan_id) \
-        WHERE t.published_at IS NULL AND t.delivery_ended IS NULL AND t.accepted_at IS NULL AND t.terminal_at IS NULL \
-        AND d.revoked_at IS NULL AND d.deadline > ? AND d.signer = ? \
-        AND (t.attempted_at IS NULL OR t.attempted_at <= ? - 2) ORDER BY t.attempted_at, t.request_id LIMIT 32")
-        .bind(now).bind(signer).bind(now).fetch_all(&state.pool).await?;
+    let candidates = pending_publications(&state.pool, now, signer).await?;
     if candidates.is_empty() {
         return Ok(());
     }
@@ -629,6 +628,19 @@ async fn pump(state: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn pending_publications(
+    pool: &SqlitePool,
+    now: i64,
+    signer: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    // A report proves the Agent saw the command, not that the Backend got a PubAck.
+    sqlx::query_scalar("SELECT t.request_id FROM deploy_dispatch_targets t JOIN deploy_dispatches d USING(plan_id) \
+        WHERE t.published_at IS NULL AND t.delivery_ended IS NULL \
+        AND d.revoked_at IS NULL AND d.deadline > ? AND d.signer = ? \
+        AND (t.attempted_at IS NULL OR t.attempted_at <= ? - 2) ORDER BY t.attempted_at, t.request_id LIMIT 32")
+        .bind(now).bind(signer).bind(now).fetch_all(pool).await
+}
+
 async fn publish_one(
     pool: &SqlitePool,
     js: &async_nats::jetstream::Context,
@@ -640,7 +652,7 @@ async fn publish_one(
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let now = Utc::now().timestamp();
     let row = sqlx::query("UPDATE deploy_dispatch_targets SET attempted_at = ? WHERE request_id = ? \
-        AND published_at IS NULL AND delivery_ended IS NULL AND accepted_at IS NULL AND terminal_at IS NULL \
+        AND published_at IS NULL AND delivery_ended IS NULL \
         AND plan_id IN (SELECT d.plan_id FROM deploy_dispatches d JOIN deploy_plans p USING(plan_id) \
         WHERE d.revoked_at IS NULL AND d.signer = ? AND d.deadline > ? \
         AND p.state = 'approved' AND p.expires_at > ? AND p.not_before <= ?) \
@@ -847,21 +859,23 @@ mod tests {
                 .get(signing::SIG)
                 .is_some_and(|v| v.as_str() == "stored-signature")
         );
-        // The broker stored the message but the local acknowledgement was lost.
-        sqlx::query(
-            "UPDATE deploy_dispatch_targets SET published_at = NULL WHERE request_id = 'retry'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        publish_one(&pool, &js, "signer", "retry").await.unwrap();
-        let ack: Option<i64> = sqlx::query_scalar(
-            "SELECT published_at FROM deploy_dispatch_targets WHERE request_id = 'retry'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert!(ack.is_some());
+        // Lose the local ACK, then let either kind of Agent report win the race
+        // against outbox recovery. Neither substitutes for a broker ACK.
+        for (accepted, terminal) in [(Some(now * 1000), None), (None, Some(now * 1000))] {
+            sqlx::query("UPDATE deploy_dispatch_targets SET published_at = NULL, \
+                         attempted_at = ?, accepted_at = ?, terminal_at = ? WHERE request_id = 'retry'")
+                .bind(now - 2).bind(accepted).bind(terminal).execute(&pool).await.unwrap();
+            let candidates = pending_publications(&pool, now, "signer").await.unwrap();
+            assert!(candidates.iter().any(|id| id == "retry"));
+            publish_one(&pool, &js, "signer", "retry").await.unwrap();
+            let ack: Option<i64> = sqlx::query_scalar(
+                "SELECT published_at FROM deploy_dispatch_targets WHERE request_id = 'retry'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(ack.is_some());
+        }
 
         deploy_plans::revoke_plan(&pool, "revoke", "operator", None, now)
             .await

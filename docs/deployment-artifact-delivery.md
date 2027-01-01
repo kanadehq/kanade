@@ -304,6 +304,10 @@ macOS arm64 の Admin CLI 向けに限り、次の条件をすべて満たす必
 Backend は対象端末の署名済み heartbeat を capability の証拠として検査する。
 Agent の heartbeat と結果は各 payload の正確なバイト列に対する別添署名を持ち、
 共有 broker role だけでは対象 `pc_id` からの報告とみなさない。
+Agent のテレメトリー鍵を交換する前に、その鍵で受理した実行を終端まで進める。
+署名済みの結果は outbox に残っていても交換前の署名で送信し、Backend も
+dispatch 時点の公開鍵で検証する。未完了の実行がある状態で Agent の鍵を交換した場合は、
+旧鍵を設定し直して Agent を再起動し、結果を確定させてから交換する。
 
 認可された operator は、承認済み plan に対して
 `POST /api/deploy-plans/{plan_id}/dispatch` に
@@ -335,7 +339,7 @@ dispatch の `202 Accepted` 応答、および `GET /api/deploy-plans/{plan_id}`
 | `installed_verified`（検証済み成功） | `terminal.status` が `installed_verified` かつ `terminal.late` が false。全体の成功には全対象が必要 |
 | `failed`（失敗） | 成功以外の終端結果は `terminal.status` / `terminal.code` を確認する |
 | `no_answer`（期限内の終端応答なし） | `no_answer_before_deadline` が true |
-| `delivery_unconfirmed`（配送未確認） | `delivery_ended` が `"delivery_unconfirmed"`。未配送とは限らない |
+| `delivery_unconfirmed`（配送 ACK 未確認） | `delivery_ended` が `"delivery_unconfirmed"`。受理や終端の報告と併存しうる |
 | `revoked`（失効） | plan または全体の dispatch が失効。未実行とは限らない |
 
 `installed_verified` だけが検証済み成功である。応答が失われた場合や、Agent の

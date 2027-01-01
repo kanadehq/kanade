@@ -1072,6 +1072,12 @@ class E2eTests(unittest.TestCase):
         self.assertTrue(any("deployment_artifact_acl_is_an_exact_one_grant_opt_in" in cmd
                             and "--exact" in cmd for cmd in commands))
 
+    def test_deployment_publish_retry_is_required_nonempty_coverage(self):
+        name = ("deploy_dispatch::tests::"
+                "publish_retry_reuses_committed_bytes_and_stops_on_revoke_expiry_and_rotation")
+        command = next(cmd for cmd in e2e.commands() if name in cmd)
+        self.assertEqual(command[command.index("--") + 1:], ["--ignored", "--exact"])
+
     def test_typed_deployment_unix_filters_are_required_coverage(self):
         for name, platform, unit, broker in (
                 ("posix", "linux", True, True),

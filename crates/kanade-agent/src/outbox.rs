@@ -29,14 +29,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use ed25519_dalek::SigningKey;
 use kanade_shared::ExecResult;
-use kanade_shared::deploy_identity::Domain;
 use kanade_shared::kv::{OBJECT_RESULT_OUTPUT, STDOUT_INLINE_THRESHOLD};
 use kanade_shared::subject;
 use tracing::{debug, info, warn};
 
-use crate::admission_ledger::Ledger;
+use crate::admission_ledger::{Ledger, LedgerError};
 
 /// Drain-loop poll interval. Aggressive on purpose so a result
 /// published to disk reaches the broker within ~ a second when
@@ -112,11 +110,9 @@ pub fn spawn_drain(
     client: async_nats::Client,
     outbox_dir: PathBuf,
     admissions: Arc<Ledger>,
-    identity: Option<Arc<SigningKey>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let js = async_nats::jetstream::new(client);
-        let unsigned_test = crate::typed_deploy::allows_unsigned_test_reports();
         // Mirroring events_outbox::spawn_drain (Gemini #73 high fix):
         // retry mkdir on each loop iteration instead of dying forever.
         // The original "die on mkdir failure" was a startup
@@ -139,15 +135,7 @@ pub fn spawn_drain(
                 tokio::time::sleep(DRAIN_INTERVAL).await;
                 continue;
             }
-            drain_once(
-                &js,
-                &outbox_dir,
-                &mut ledger,
-                &admissions,
-                identity.as_deref(),
-                unsigned_test,
-            )
-            .await;
+            drain_once(&js, &outbox_dir, &mut ledger, &admissions).await;
             tokio::time::sleep(DRAIN_INTERVAL).await;
         }
     })
@@ -158,8 +146,6 @@ async fn drain_once(
     outbox_dir: &Path,
     ledger: &mut crate::outbox_retry::RetryLedger,
     admissions: &Ledger,
-    identity: Option<&SigningKey>,
-    unsigned_test: bool,
 ) {
     let entries = match std::fs::read_dir(outbox_dir) {
         Ok(e) => e,
@@ -202,7 +188,7 @@ async fn drain_once(
         if !ledger.is_due(&path, now) {
             continue;
         }
-        match publish_one(js, &path, admissions, identity, unsigned_test).await {
+        match publish_one(js, &path, admissions).await {
             Ok(()) => ledger.record_success(&path),
             Err(e) => {
                 let outcome = ledger.record_failure(&path, now);
@@ -221,7 +207,7 @@ async fn drain_once(
                     );
                 }
                 if outcome == crate::outbox_retry::AfterFailure::Quarantine
-                    && !e.is::<MissingDeployIdentity>()
+                    && !matches!(e.downcast_ref(), Some(LedgerError::TypedIdentity(_)))
                     && crate::outbox_retry::quarantine(&path, "outbox")
                 {
                     // Only once the file has actually left the directory.
@@ -245,16 +231,10 @@ async fn drain_once(
 /// iteration tries again.
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Debug, thiserror::Error)]
-#[error("deployment result held until the Agent has a telemetry identity")]
-struct MissingDeployIdentity;
-
 async fn publish_one(
     js: &async_nats::jetstream::Context,
     path: &Path,
     admissions: &Ledger,
-    identity: Option<&SigningKey>,
-    unsigned_test: bool,
 ) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("read {path:?}"))?;
     // #499: treat parse failure as "drop the corrupted file and
@@ -277,14 +257,7 @@ async fn publish_one(
         }
     };
 
-    let signer = if admissions.authenticates_typed_report(&result, &bytes)? {
-        if identity.is_none() && !unsigned_test {
-            return Err(MissingDeployIdentity.into());
-        }
-        identity
-    } else {
-        None
-    };
+    let typed_headers = admissions.typed_report_headers(&result, &bytes)?;
 
     // #227: offload stdout / stderr > 256 KB to OBJECT_RESULT_OUTPUT
     // BEFORE the NATS publish — the inline ExecResult would otherwise
@@ -293,7 +266,9 @@ async fn publish_one(
     // fresh smaller payload; the on-disk file keeps the full bytes
     // so a retry after broker outage re-runs the upload (an identical
     // object already stored is reused, never overwritten).
-    let overflowed = offload_overflow(js, &mut result).await?;
+    // Typed reports carry bounded structured data, not script output. Their
+    // signed bytes must go to the broker unchanged.
+    let overflowed = typed_headers.is_none() && offload_overflow(js, &mut result).await?;
     let publish_bytes = if overflowed {
         serde_json::to_vec(&result)
             .with_context(|| format!("re-serialise overflow ExecResult for {path:?}"))?
@@ -302,8 +277,7 @@ async fn publish_one(
     };
 
     let subj = subject::results(&result.request_id);
-    let published = if let Some(signer) = signer {
-        let headers = crate::typed_deploy::identity_headers(signer, Domain::Result, &publish_bytes);
+    let published = if let Some(headers) = typed_headers.filter(|h| !h.is_empty()) {
         js.publish_with_headers(subj.clone(), headers, publish_bytes.into())
             .await
     } else {

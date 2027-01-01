@@ -889,8 +889,7 @@ pub async fn revoke_plan(
     if revoked.rows_affected() != 0 {
         sqlx::query(
             "UPDATE deploy_dispatch_targets SET delivery_ended = 'revoked' \
-                     WHERE plan_id = ? AND published_at IS NULL AND delivery_ended IS NULL \
-                     AND accepted_at IS NULL AND terminal_at IS NULL",
+                     WHERE plan_id = ? AND published_at IS NULL AND delivery_ended IS NULL",
         )
         .bind(plan_id)
         .execute(&mut *tx)

@@ -13,7 +13,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
 use crate::admission_ledger::tests_support::Fixture;
-use crate::admission_ledger::{AdmitOutcome, Ledger, NewTypedAdmission, Ticket};
+use crate::admission_ledger::{
+    AdmitOutcome, Ledger, LedgerError, NewTypedAdmission, Ticket, TypedReportIdentity,
+};
 use crate::command_intake::{Delivery, Intake, NoAck, Settled, process_delivery_with};
 use crate::command_verify::Verifier;
 use crate::native_install::acquire::binding::test_support::{
@@ -895,54 +897,156 @@ fn accepted_and_terminal_reports_survive_an_unwritable_outbox() {
 }
 
 #[test]
-fn recovered_typed_reports_are_signable_but_copied_script_output_is_not() {
-    use kanade_shared::deploy_identity::{HEADER, verify};
+fn recovered_typed_reports_keep_their_original_signatures_after_rotation() {
+    use kanade_shared::deploy_identity::{HEADER, sign, verify};
 
+    let old = Arc::new(SigningKey::from_bytes(&[24; 32]));
+    let new = Arc::new(SigningKey::from_bytes(&[25; 32]));
+    let files = ["req-1.accepted.json", "req-1.json"];
+    for interrupted_enqueue in [false, true] {
+        let fx = Fixture::new();
+        if interrupted_enqueue {
+            std::fs::write(fx.outbox_dir(), b"not a directory").unwrap();
+        }
+        let ledger = fx.open_with_identity(TypedReportIdentity::Signed(old.clone()));
+        let job = job_for(admit(&ledger, "req-1", "plan-1"), "exec-1");
+        let now = Utc::now();
+        job.ticket
+            .finish_durable(render(&job, &Outcome::code("trust_revoked"), now, now))
+            .unwrap();
+        let before = if interrupted_enqueue {
+            assert!(fx.outbox_files().is_empty());
+            std::fs::remove_file(fx.outbox_dir()).unwrap();
+            None
+        } else {
+            Some(files.map(|file| {
+                let bytes = std::fs::read(fx.outbox_dir().join(file)).unwrap();
+                ledger
+                    .typed_report_headers(&serde_json::from_slice(&bytes).unwrap(), &bytes)
+                    .unwrap()
+                    .unwrap()
+            }))
+        };
+        drop((job, ledger));
+
+        let restarted = fx.open_with_identity(TypedReportIdentity::Signed(new.clone()));
+        let recovery = restarted.recover();
+        assert!(!recovery.typed_blocked);
+        assert_eq!(recovery.requeued, if interrupted_enqueue { 1 } else { 0 });
+        for (index, file) in files.into_iter().enumerate() {
+            let bytes = std::fs::read(fx.outbox_dir().join(file)).unwrap();
+            let mut result: ExecResult = serde_json::from_slice(&bytes).unwrap();
+            let headers = restarted
+                .typed_report_headers(&result, &bytes)
+                .unwrap()
+                .unwrap();
+            let signature = headers.get(HEADER).unwrap().as_str();
+            assert!(signature == sign(&old, Domain::Result, &bytes));
+            if let Some(before) = &before {
+                assert!(signature == before[index].get(HEADER).unwrap().as_str());
+            }
+            assert!(verify(
+                old.verifying_key().as_bytes(),
+                Domain::Result,
+                &bytes,
+                signature
+            ));
+            assert!(!verify(
+                new.verifying_key().as_bytes(),
+                Domain::Result,
+                &bytes,
+                signature
+            ));
+
+            // A different report with the same ids is held, while an
+            // ordinary script copying typed stdout gets no identity header.
+            result.exit_code = 7;
+            let tampered = serde_json::to_vec(&result).unwrap();
+            assert!(matches!(
+                restarted.typed_report_headers(&result, &tampered),
+                Err(LedgerError::TypedIdentity(_))
+            ));
+            result.request_id = "ordinary-script".into();
+            let copied = serde_json::to_vec(&result).unwrap();
+            assert!(restarted.typed_report_headers(&result, &copied).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn active_typed_plans_are_held_until_the_admission_key_is_restored() {
+    let fx = Fixture::new();
+    let old = Arc::new(SigningKey::from_bytes(&[24; 32]));
+    let ledger = fx.open_with_identity(TypedReportIdentity::Signed(old.clone()));
+    admit(&ledger, "req-p", "plan-p");
+    admit(&ledger, "req-l", "plan-l").mark_launching().unwrap();
+    drop(ledger);
+
+    let new = Arc::new(SigningKey::from_bytes(&[25; 32]));
+    let rotated = fx.open_with_identity(TypedReportIdentity::Signed(new));
+    let held = rotated.recover();
+    assert!(held.typed_blocked);
+    assert!(held.typed.is_empty());
+    assert!(terminal_reports(&fx).is_empty());
+    drop(rotated);
+
+    let restored = fx.open_with_identity(TypedReportIdentity::Signed(old.clone()));
+    let recovered = restored.recover();
+    assert!(!recovered.typed_blocked);
+    assert_eq!(recovered.typed.len(), 2);
+    for record in recovered.typed {
+        let launched = record.launched;
+        let job = Job::from(record);
+        let now = Utc::now();
+        let report = render(&job, &Outcome::code("cancelled"), now, now);
+        if launched {
+            job.ticket.finish_durable(report).unwrap();
+        } else {
+            assert!(job.ticket.cancel_pending(report).unwrap());
+        }
+        let file = fx.outbox_dir().join(format!("{}.json", job.ticket.request_id()));
+        let bytes = std::fs::read(file).unwrap();
+        let headers = restored
+            .typed_report_headers(&serde_json::from_slice(&bytes).unwrap(), &bytes)
+            .unwrap()
+            .unwrap();
+        assert!(deploy_identity::verify(
+            old.verifying_key().as_bytes(),
+            Domain::Result,
+            &bytes,
+            headers.get(deploy_identity::HEADER).unwrap().as_str()
+        ));
+    }
+}
+
+#[test]
+fn legacy_queued_typed_reports_are_held_instead_of_signed_with_the_current_key() {
     let fx = Fixture::new();
     let ledger = fx.open();
-    let ticket = admit(&ledger, "req-1", "plan-1");
-    let job = job_for(ticket, "exec-1");
+    let job = job_for(admit(&ledger, "req-1", "plan-1"), "exec-1");
     let now = Utc::now();
     job.ticket
         .finish_durable(render(&job, &Outcome::code("trust_revoked"), now, now))
         .unwrap();
+    let mut legacy: Value = serde_json::from_slice(&ledger.record_bytes_for_test("req-1")).unwrap();
+    legacy["typed"].as_object_mut().unwrap().remove("authentication");
     drop((job, ledger));
+    let path = std::fs::read_dir(fx.ledger_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    std::fs::write(path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
-    let restarted = fx.open();
-    restarted.recover();
-    let signer = SigningKey::from_bytes(&[24; 32]);
-    let public = signer.verifying_key().to_bytes();
+    let key = Arc::new(SigningKey::from_bytes(&[25; 32]));
+    let restarted = fx.open_with_identity(TypedReportIdentity::Signed(key));
+    assert!(!restarted.recover().typed_blocked);
     for file in ["req-1.accepted.json", "req-1.json"] {
         let bytes = std::fs::read(fx.outbox_dir().join(file)).unwrap();
-        let mut result: ExecResult = serde_json::from_slice(&bytes).unwrap();
-        assert!(
-            restarted
-                .authenticates_typed_report(&result, &bytes)
-                .unwrap()
-        );
-        let headers = identity_headers(&signer, Domain::Result, &bytes);
-        let signature = headers.get(HEADER).unwrap().as_str();
-        assert!(verify(&public, Domain::Result, &bytes, signature));
-        assert!(!verify(&public, Domain::Heartbeat, &bytes, signature));
-
-        // The same stdout, request id and result id do not authenticate a
-        // different result; the detached signature covers the whole report.
-        result.exit_code = 7;
-        let tampered = serde_json::to_vec(&result).unwrap();
-        assert!(
-            !restarted
-                .authenticates_typed_report(&result, &tampered)
-                .unwrap()
-        );
-        assert!(!verify(&public, Domain::Result, &tampered, signature));
-
-        result.request_id = "ordinary-script".into();
-        let copied = serde_json::to_vec(&result).unwrap();
-        assert!(
-            !restarted
-                .authenticates_typed_report(&result, &copied)
-                .unwrap()
-        );
+        assert!(matches!(
+            restarted.typed_report_headers(&serde_json::from_slice(&bytes).unwrap(), &bytes),
+            Err(LedgerError::TypedIdentity(_))
+        ));
     }
 }
 

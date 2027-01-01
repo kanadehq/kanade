@@ -404,14 +404,16 @@ pub(crate) fn push_execution_summary(
                         COUNT(CASE WHEN t.terminal_at < d.deadline * 1000 \
                                     AND t.terminal_status = 'installed_verified' THEN 1 END) AS success_count, \
                         COUNT(CASE WHEN (t.terminal_at < d.deadline * 1000 AND t.terminal_status <> 'installed_verified') \
-                                    OR (t.delivery_ended = 'delivery_unconfirmed' AND t.terminal_at IS NULL) \
+                                    OR (t.delivery_ended = 'delivery_unconfirmed' AND t.accepted_at IS NULL AND t.terminal_at IS NULL) \
                                     OR (t.pc_id IS NOT NULL AND d.deadline <= ",
     )
     .push_bind(now_secs)
     .push(
         " AND (t.terminal_at IS NULL OR t.terminal_at >= d.deadline * 1000)) \
                                THEN 1 END) AS failure_count, \
-                        COUNT(CASE WHEN t.terminal_at < d.deadline * 1000 OR t.delivery_ended IS NOT NULL THEN 1 END) AS finished_count, \
+                        COUNT(CASE WHEN t.terminal_at < d.deadline * 1000 \
+                                    OR (t.delivery_ended IS NOT NULL AND t.accepted_at IS NULL AND t.terminal_at IS NULL) \
+                               THEN 1 END) AS finished_count, \
                         COUNT(CASE WHEN t.published_at IS NOT NULL OR t.accepted_at IS NOT NULL OR t.terminal_at IS NOT NULL THEN 1 END) AS started_count \
                    FROM deploy_dispatches d \
                    JOIN deploy_plans p ON p.plan_id = d.plan_id \
@@ -777,6 +779,12 @@ mod tests {
                 .iter()
                 .all(|target| target.accepted_at.is_none())
         );
+        sqlx::query("UPDATE deploy_dispatch_targets SET accepted_at = 95000, \
+                     delivery_ended = 'delivery_unconfirmed', published_at = NULL WHERE request_id = 'request-a'")
+            .execute(&pool).await.unwrap();
+        let accepted = by_plan(&pool, "plan", 99).await.unwrap().unwrap();
+        assert_eq!(accepted.status, "running");
+        assert_eq!(accepted.failure_count, 1);
         let view = by_plan(&pool, "plan", 100).await.unwrap().unwrap();
         assert_eq!(view.status, "failed");
         assert_eq!((view.success_count, view.failure_count), (0, 2));

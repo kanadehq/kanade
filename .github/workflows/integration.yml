@@ -128,7 +128,7 @@ jobs:
         run: >-
           cargo llvm-cov --locked -p kanade-backend -p kanade-shared --bin kanade-backend
           --lcov --output-path agent-admission-lcov.info --
-          api::agent_releases api::app_artifacts api::exec::typed_gate_e2e
+          api::agent_releases api::app_artifacts api::exec::typed_gate_e2e deploy_dispatch::tests::
           api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies
           api::agent_config api::agent_meta api::test_broker
           publisher_trust_mirror::broker::tests::
@@ -157,7 +157,7 @@ jobs:
           KANADE_APP_ARTIFACT_PUBLICATION: backend-exclusive
         run: >-
           cargo test -p kanade-backend --
-          api::agent_releases api::app_artifacts api::exec::typed_gate_e2e
+          api::agent_releases api::app_artifacts api::exec::typed_gate_e2e deploy_dispatch::tests::
           api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies --ignored
           --skip publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback
 

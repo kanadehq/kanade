@@ -1054,6 +1054,7 @@ pub(crate) async fn run_agent() -> Result<()> {
         default_paths::data_dir().join("outbox"),
         obs_outbox::default_dir(),
         pc_id.clone(),
+        admission_ledger::TypedReportIdentity::configured(identity.clone()),
     );
 
     // #210: OBJECT_SCRIPTS-backed manifest scripts. Constructed
@@ -1085,14 +1086,16 @@ pub(crate) async fn run_agent() -> Result<()> {
         );
         // Before any intake path starts, so a typed command is never seen
         // with the gate half-installed.
-        start_typed_deploy(
-            &cfg,
-            &client,
-            &pc_id,
-            &verifier,
-            recovery.typed,
-            readiness.clone(),
-        );
+        if !recovery.typed_blocked {
+            start_typed_deploy(
+                &cfg,
+                &client,
+                &pc_id,
+                &verifier,
+                recovery.typed,
+                readiness.clone(),
+            );
+        }
         tokio::spawn(command_intake::run_recovered(
             recovery.pending,
             client.clone(),
@@ -1156,12 +1159,7 @@ pub(crate) async fn run_agent() -> Result<()> {
     // deletes on PubAck. Survives agent crashes + broker-down
     // periods longer than the async-nats client buffer.
     let outbox_dir = default_paths::data_dir().join("outbox");
-    let _outbox_handle = outbox::spawn_drain(
-        client.clone(),
-        outbox_dir.clone(),
-        ledger.clone(),
-        identity.clone(),
-    );
+    let _outbox_handle = outbox::spawn_drain(client.clone(), outbox_dir.clone(), ledger.clone());
     // v0.30 / PR α' unified: parallel outbox for `EventStarted`
     // lifecycle events (script-spawn time). Same atomic write +
     // drain pattern as the ExecResult outbox; separate directory so

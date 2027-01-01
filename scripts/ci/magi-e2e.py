@@ -53,6 +53,9 @@ def commands():
            "api::agent_releases", "api::app_artifacts",
            "api::exec::typed_gate_e2e", "deployment_artifacts::tests::",
            "--ignored", "--skip", OFFLINE_MIRROR_TEST]
+    yield ["cargo", "test", "--locked", "-p", "kanade-backend", "--bin", "kanade-backend",
+           "deploy_dispatch::tests::publish_retry_reuses_committed_bytes_and_stops_on_revoke_expiry_and_rotation",
+           "--", "--ignored", "--exact"]
     # #1725: the Agent reads approved artifacts through its one exact grant,
     # with the installer-rendered users ACL, and installs into temporary
     # roots where the platform supports it.
