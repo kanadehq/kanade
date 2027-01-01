@@ -1785,8 +1785,10 @@ async fn run_backend_inner(
 
     resources.spawn(deploy_dispatch::run(app_state.clone()));
 
-    // Scheduler runs alongside the projectors; if it can't init (no
-    // schedules KV, bad cron, etc.) the backend keeps serving HTTP.
+    // Scheduler runs alongside the projectors. It retries broker calls
+    // (opening the schedules KV included) until they succeed, so it only
+    // returns when the in-process JobScheduler cannot start; the backend
+    // keeps serving HTTP either way.
     {
         let s = app_state.clone();
         resources.spawn(async move {

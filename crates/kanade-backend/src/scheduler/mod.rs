@@ -70,20 +70,62 @@ type Registered = Arc<Mutex<HashMap<String, Uuid>>>;
 /// every cron tick block on a `get_key_value` (gemini #472).
 type FreezeMirror = Arc<tokio::sync::RwLock<Option<Freeze>>>;
 
+/// Delay between attempts of every broker call `run` retries.
+const RETRY_DELAY: StdDuration = StdDuration::from_secs(5);
+
 pub async fn run(state: AppState) -> Result<()> {
-    // Always create-or-attach to the schedules KV at boot so the watch
-    // loop is live for the first `kanade schedule create` even on a
-    // fresh broker (otherwise the get-only path would idle until a
-    // setup-time KV provisioning step ran).
-    let kv = state
-        .jetstream
-        .create_key_value(async_nats::jetstream::kv::Config {
-            bucket: BUCKET_SCHEDULES.into(),
-            history: 5,
-            ..Default::default()
-        })
-        .await
-        .context("ensure schedules KV")?;
+    let js = state.jetstream.clone();
+    run_with(
+        state,
+        move || open_schedules(js.clone()),
+        RETRY_DELAY,
+        Registered::default(),
+    )
+    .await
+}
+
+/// Always create-or-attach to the schedules KV at boot so the watch
+/// loop is live for the first `kanade schedule create` even on a
+/// fresh broker (otherwise the get-only path would idle until a
+/// setup-time KV provisioning step ran).
+async fn open_schedules(
+    js: async_nats::jetstream::Context,
+) -> Result<async_nats::jetstream::kv::Store> {
+    js.create_key_value(async_nats::jetstream::kv::Config {
+        bucket: BUCKET_SCHEDULES.into(),
+        history: 5,
+        ..Default::default()
+    })
+    .await
+    .context("ensure schedules KV")
+}
+
+/// Body of [`run`], with the bucket opener, retry delay and registry
+/// injected so tests can fail the first opens and observe registration.
+async fn run_with<F, Fut>(
+    state: AppState,
+    mut open: F,
+    retry_delay: StdDuration,
+    registered: Registered,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<async_nats::jetstream::kv::Store>>,
+{
+    // Retried until it succeeds: on a slow broker right after start this
+    // first JetStream call can time out, and returning here would leave
+    // every `runs_on: backend` schedule stopped until a process restart
+    // while HTTP keeps answering. The sleep is a cancellation point, so
+    // shutdown's abort still ends the task while it waits.
+    let kv = loop {
+        match open().await {
+            Ok(kv) => break kv,
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "open schedules KV failed; retrying");
+                tokio::time::sleep(retry_delay).await;
+            }
+        }
+    };
 
     // In-flight dispatch marks for bounded re-fire suppression. Best
     // effort: if the bucket can't be provisioned, suppression simply
@@ -114,7 +156,6 @@ pub async fn run(state: AppState) -> Result<()> {
 
     let sched = JobScheduler::new().await.context("init JobScheduler")?;
     sched.start().await.context("start JobScheduler")?;
-    let registered: Registered = Arc::new(Mutex::new(HashMap::new()));
 
     // #418 Phase 5: seed the fleet change-freeze mirror once, then keep
     // it fresh with a watch task. Every `tick` reads this Arc — no
@@ -153,7 +194,7 @@ pub async fn run(state: AppState) -> Result<()> {
             Ok(s) => s,
             Err(e) => {
                 warn!(error = %e, "schedules KV status failed; retrying initial load");
-                tokio::time::sleep(StdDuration::from_secs(5)).await;
+                tokio::time::sleep(retry_delay).await;
                 continue;
             }
         };
@@ -165,12 +206,12 @@ pub async fn run(state: AppState) -> Result<()> {
                 Ok(keys) => break keys,
                 Err(e) => {
                     warn!(error = %e, "collect schedules KV keys failed; retrying initial load");
-                    tokio::time::sleep(StdDuration::from_secs(5)).await;
+                    tokio::time::sleep(retry_delay).await;
                 }
             },
             Err(e) => {
                 warn!(error = %e, "list schedules KV keys failed; retrying initial load");
-                tokio::time::sleep(StdDuration::from_secs(5)).await;
+                tokio::time::sleep(retry_delay).await;
             }
         }
     };
@@ -190,7 +231,7 @@ pub async fn run(state: AppState) -> Result<()> {
                 Ok(None) => continue 'entries,
                 Err(e) => {
                     warn!(error = %e, key = %k, "kv get failed; retrying");
-                    tokio::time::sleep(StdDuration::from_secs(5)).await;
+                    tokio::time::sleep(retry_delay).await;
                 }
             }
         };
@@ -248,7 +289,7 @@ pub async fn run(state: AppState) -> Result<()> {
             Ok(w) => w,
             Err(e) => {
                 warn!(error = %e, "schedules watch_all failed; retrying");
-                tokio::time::sleep(StdDuration::from_secs(5)).await;
+                tokio::time::sleep(retry_delay).await;
                 continue;
             }
         };
@@ -302,7 +343,7 @@ pub async fn run(state: AppState) -> Result<()> {
             }
         }
         warn!("schedules watch ended; reopening");
-        tokio::time::sleep(StdDuration::from_secs(5)).await;
+        tokio::time::sleep(retry_delay).await;
     }
 }
 
@@ -1458,6 +1499,108 @@ mod tests {
             "id: j\nversion: 1.0.0\nexecute:\n  shell: powershell\n  script: \"echo hi\"\n  timeout: {timeout}\n"
         ))
         .expect("manifest parse")
+    }
+
+    async fn live_state() -> (AppState, crate::api::test_broker::TestBroker) {
+        let (nats, broker) = crate::api::test_broker::TestBroker::start().await;
+        let pool = fresh_pool().await;
+        let state = AppState {
+            typed_dispatch: None,
+            passkeys: Default::default(),
+            pool: pool.clone(),
+            query_pool: pool,
+            commands: Arc::new(crate::command_publisher::CommandPublisher::new(
+                nats.clone(),
+                None,
+            )),
+            jetstream: async_nats::jetstream::new(nats.clone()),
+            nats,
+            explode_spec_cache: Default::default(),
+            sql_view_cache: crate::api::view_sql::new_cache(),
+            group_cache: crate::api::group_sql::new_cache(),
+            mailer: None,
+            public_url: None,
+            nats_url: String::new(),
+            login_throttle: Default::default(),
+            app_artifact_publisher_trust: None,
+        };
+        (state, broker)
+    }
+
+    /// The first opens of the schedules bucket fail (a JetStream timeout
+    /// on a slow broker at boot); the scheduler must keep trying and then
+    /// register the schedule already in the bucket.
+    #[tokio::test]
+    #[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+    async fn registers_existing_schedule_after_failed_bucket_opens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (state, _broker) = live_state().await;
+        let kv = open_schedules(state.jetstream.clone()).await.unwrap();
+        let schedule = schedule_with("");
+        kv.put(&schedule.id, serde_json::to_vec(&schedule).unwrap().into())
+            .await
+            .unwrap();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let registered = Registered::default();
+        let js = state.jetstream.clone();
+        let counter = attempts.clone();
+        let task = tokio::spawn(run_with(
+            state,
+            move || {
+                let js = js.clone();
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        anyhow::bail!("JetStream error: timed out")
+                    }
+                    open_schedules(js).await
+                }
+            },
+            StdDuration::from_millis(10),
+            registered.clone(),
+        ));
+
+        let seen = tokio::time::timeout(StdDuration::from_secs(20), async {
+            while !registered.lock().await.contains_key(&schedule.id) {
+                assert!(!task.is_finished(), "scheduler exited before registering");
+                tokio::time::sleep(StdDuration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let finished = task.is_finished();
+        task.abort();
+        let outcome = task.await;
+        assert!(
+            seen.is_ok() && !finished,
+            "schedule never registered; scheduler outcome: {outcome:?}"
+        );
+        assert!(attempts.load(Ordering::SeqCst) >= 3);
+    }
+
+    /// Shutdown aborts the task; it must end while waiting to retry.
+    #[tokio::test]
+    #[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
+    async fn abort_ends_run_while_waiting_to_reopen_bucket() {
+        let (state, _broker) = live_state().await;
+        let tried = Arc::new(tokio::sync::Notify::new());
+        let notify = tried.clone();
+        let task = tokio::spawn(run_with(
+            state,
+            move || {
+                notify.notify_one();
+                async { anyhow::bail!("JetStream error: timed out") }
+            },
+            StdDuration::from_secs(3600),
+            Registered::default(),
+        ));
+        tried.notified().await;
+        task.abort();
+        let ended = tokio::time::timeout(StdDuration::from_secs(5), task)
+            .await
+            .expect("task did not stop after abort");
+        assert!(ended.unwrap_err().is_cancelled());
     }
 
     fn schedule_with(extra: &str) -> Schedule {
