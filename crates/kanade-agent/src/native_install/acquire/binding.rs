@@ -401,6 +401,7 @@ pub(crate) mod test_support {
                 revision: 2,
             },
             adoption: None,
+            result_key: None,
             plan: content,
         };
         let command = TypedCommand::from_manifest(

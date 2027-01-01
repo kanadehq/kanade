@@ -114,13 +114,6 @@ pub async fn run(
                     // directly if the row needs to be re-projected.
                 }
 
-                if r.stdout_object.is_some() && crate::deploy_results::has_typed_schema(&r.stdout) {
-                    if let Err(e) = msg.ack().await {
-                        warn!(error = ?e, "ack deployment result");
-                    }
-                    continue;
-                }
-
                 // Resolve once and reuse for log + insert. For v0.29+
                 // agents this is just `r.result_id`; for legacy
                 // payloads this is the deterministic UUIDv5 derived

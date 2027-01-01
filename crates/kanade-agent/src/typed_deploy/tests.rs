@@ -496,6 +496,7 @@ mod accepted {
 
 fn admission(request_id: &str, plan_id: &str, payload: &[u8]) -> NewTypedAdmission {
     NewTypedAdmission {
+        result_key: None,
         request_id: request_id.into(),
         job_id: "job-1".into(),
         exec_id: "exec-1".into(),
@@ -968,8 +969,72 @@ fn recovered_typed_reports_keep_their_original_signatures_after_rotation() {
             ));
             result.request_id = "ordinary-script".into();
             let copied = serde_json::to_vec(&result).unwrap();
-            assert!(restarted.typed_report_headers(&result, &copied).unwrap().is_none());
+            assert!(
+                restarted
+                    .typed_report_headers(&result, &copied)
+                    .unwrap()
+                    .is_none()
+            );
         }
+    }
+}
+
+#[test]
+fn a_command_waiting_in_the_broker_cannot_admit_under_a_rotated_result_key() {
+    let mut w = world(false);
+    let old = Arc::new(SigningKey::from_bytes(&[24; 32]));
+    let rotated = Arc::new(SigningKey::from_bytes(&[25; 32]));
+    let (body, _) = envelope(&w, "req-1", "plan-1");
+    let mut wire: Value = serde_json::from_slice(&body).unwrap();
+    wire["command"]["deploy_evidence"]["result_key"] =
+        serde_json::json!(old.verifying_key().to_bytes());
+    let (body, headers) = resign(&w, &wire);
+    let verified = w
+        .verifier
+        .admit_typed(&body, &headers, "commands.pc.PC1", Utc::now())
+        .unwrap();
+    let make_admission = || NewTypedAdmission {
+        result_key: verified
+            .command
+            .deploy_evidence
+            .as_ref()
+            .unwrap()
+            .result_key,
+        headers: headers.clone(),
+        ..admission("req-1", "plan-1", &body)
+    };
+
+    w.ledger =
+        w.fx.open_with_identity(TypedReportIdentity::Signed(rotated));
+    assert!(matches!(
+        w.ledger.admit_typed(make_admission()),
+        Err(LedgerError::TypedIdentity(_))
+    ));
+    nothing_recorded(&mut w, "telemetry key rotated before delivery");
+
+    w.ledger =
+        w.fx.open_with_identity(TypedReportIdentity::Signed(old.clone()));
+    let AdmitOutcome::Admitted(ticket) = w.ledger.admit_typed(make_admission()).unwrap() else {
+        panic!("matching telemetry identity did not admit");
+    };
+    let job = job_for(ticket, "exec-1");
+    let now = Utc::now();
+    job.ticket
+        .finish_durable(render(&job, &Outcome::code("trust_revoked"), now, now))
+        .unwrap();
+    for file in ["req-1.accepted.json", "req-1.json"] {
+        let bytes = std::fs::read(w.fx.outbox_dir().join(file)).unwrap();
+        let headers = w
+            .ledger
+            .typed_report_headers(&serde_json::from_slice(&bytes).unwrap(), &bytes)
+            .unwrap()
+            .unwrap();
+        assert!(deploy_identity::verify(
+            old.verifying_key().as_bytes(),
+            Domain::Result,
+            &bytes,
+            headers.get(deploy_identity::HEADER).unwrap().as_str()
+        ));
     }
 }
 
@@ -1004,7 +1069,9 @@ fn active_typed_plans_are_held_until_the_admission_key_is_restored() {
         } else {
             assert!(job.ticket.cancel_pending(report).unwrap());
         }
-        let file = fx.outbox_dir().join(format!("{}.json", job.ticket.request_id()));
+        let file = fx
+            .outbox_dir()
+            .join(format!("{}.json", job.ticket.request_id()));
         let bytes = std::fs::read(file).unwrap();
         let headers = restored
             .typed_report_headers(&serde_json::from_slice(&bytes).unwrap(), &bytes)
@@ -1029,7 +1096,10 @@ fn legacy_queued_typed_reports_are_held_instead_of_signed_with_the_current_key()
         .finish_durable(render(&job, &Outcome::code("trust_revoked"), now, now))
         .unwrap();
     let mut legacy: Value = serde_json::from_slice(&ledger.record_bytes_for_test("req-1")).unwrap();
-    legacy["typed"].as_object_mut().unwrap().remove("authentication");
+    legacy["typed"]
+        .as_object_mut()
+        .unwrap()
+        .remove("authentication");
     drop((job, ledger));
     let path = std::fs::read_dir(fx.ledger_dir())
         .unwrap()

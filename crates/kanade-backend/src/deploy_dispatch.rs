@@ -426,9 +426,15 @@ pub(crate) async fn dispatch_with(
                     revision: approval_revision,
                 },
                 adoption: req.adoption.clone(),
+                result_key: None,
             };
             let mut rows = Vec::with_capacity(scope.pcs.len());
             for pc in &scope.pcs {
+                let result_key = settings.keys[pc];
+                let evidence = DeployEvidence {
+                    result_key: Some(result_key),
+                    ..evidence.clone()
+                };
                 let request_id = uuid::Uuid::new_v4().to_string();
                 let command = TypedCommand::from_manifest(
                     &job,
@@ -444,7 +450,7 @@ pub(crate) async fn dispatch_with(
                         },
                     },
                 )
-                .and_then(|cmd| cmd.with_evidence(evidence.clone()))
+                .and_then(|cmd| cmd.with_evidence(evidence))
                 .map_err(|_| {
                     refused(DeployRefusal::JobMismatch(
                         "cannot build the approved typed job".into(),
@@ -465,7 +471,7 @@ pub(crate) async fn dispatch_with(
                     headers.at_ms,
                 ])
                 .map_err(|_| conflict())?;
-                rows.push((pc, request_id, body, headers));
+                rows.push((pc, request_id, body, headers, result_key));
             }
             Ok::<_, ApiError>(rows)
         })
@@ -520,10 +526,10 @@ pub(crate) async fn dispatch_with(
     sqlx::query("INSERT INTO deploy_dispatches (plan_id, exec_id, approval_revision, signer, initiated_by, created_at, deadline) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(&plan_id).bind(&exec_id).bind(req.revision).bind(&settings.signer).bind(&who).bind(now).bind(expiry.timestamp())
         .execute(&mut *tx).await.map_err(deploy_plans::db_error)?;
-    for (pc, request_id, body, headers) in prepared {
+    for (pc, request_id, body, headers, result_key) in prepared {
         sqlx::query("INSERT INTO deploy_dispatch_targets (plan_id, pc_id, request_id, subject, body, headers, result_key) VALUES (?, ?, ?, ?, ?, ?, ?)")
             .bind(&plan_id).bind(pc).bind(request_id).bind(subject::commands_pc(pc)).bind(body).bind(headers)
-            .bind(settings.keys[pc].as_slice()).execute(&mut *tx).await.map_err(deploy_plans::db_error)?;
+            .bind(result_key.as_slice()).execute(&mut *tx).await.map_err(deploy_plans::db_error)?;
     }
     // The writer lock stabilizes the facts, but inserting the outbox can
     // take the plan or capability reports past their validity windows.

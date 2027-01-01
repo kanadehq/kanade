@@ -286,6 +286,7 @@ pub(super) fn signed_command_for(
             revision: 2,
         },
         adoption: None,
+        result_key: None,
         plan,
     };
     let command = TypedCommand::from_manifest(

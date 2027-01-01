@@ -64,6 +64,7 @@ impl Run {
         let AdmitOutcome::Admitted(ticket) = self
             .ledger
             .admit_typed(NewTypedAdmission {
+                result_key: None,
                 request_id: request_id.into(),
                 job_id: "job-1".into(),
                 exec_id: "exec-1".into(),
@@ -261,6 +262,7 @@ async fn the_signed_job_timeout_bounds_the_acquisition() {
     let AdmitOutcome::Admitted(ticket) = r
         .ledger
         .admit_typed(NewTypedAdmission {
+            result_key: None,
             request_id: "req-1".into(),
             job_id: "job-1".into(),
             exec_id: "exec-1".into(),

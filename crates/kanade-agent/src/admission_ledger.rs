@@ -287,6 +287,7 @@ const PLAN_CLAIMS: &str = "typed-plans";
 
 /// What the typed intake hands the ledger for a verified typed deployment.
 pub struct NewTypedAdmission {
+    pub result_key: Option<[u8; 32]>,
     pub request_id: String,
     pub job_id: String,
     pub exec_id: String,
@@ -776,12 +777,26 @@ impl Ledger {
             authentication: None,
         };
         typed.authentication = Some(match &self.typed_identity {
-            TypedReportIdentity::Signed(key) => TypedAuthentication::Signed {
-                public_key: key.verifying_key().to_bytes(),
-                accepted: Self::sign_result(key, &self.accepted_result(&rec, &typed))?,
-                terminal: None,
-            },
-            TypedReportIdentity::UnsignedTest => TypedAuthentication::UnsignedTest,
+            TypedReportIdentity::Signed(key)
+                if new
+                    .result_key
+                    .as_ref()
+                    .is_none_or(|expected| key.verifying_key().as_bytes() == expected) =>
+            {
+                TypedAuthentication::Signed {
+                    public_key: key.verifying_key().to_bytes(),
+                    accepted: Self::sign_result(key, &self.accepted_result(&rec, &typed))?,
+                    terminal: None,
+                }
+            }
+            TypedReportIdentity::UnsignedTest if new.result_key.is_none() => {
+                TypedAuthentication::UnsignedTest
+            }
+            TypedReportIdentity::Signed(_) | TypedReportIdentity::UnsignedTest => {
+                return Err(LedgerError::TypedIdentity(
+                    "restore the telemetry key pinned by the deployment before admitting it",
+                ));
+            }
             TypedReportIdentity::Unavailable => {
                 return Err(LedgerError::TypedIdentity(
                     "configure an Agent telemetry identity",
@@ -845,7 +860,8 @@ impl Ledger {
     }
 
     fn sign_result(key: &SigningKey, result: &ExecResult) -> Result<String, LedgerError> {
-        let payload = serde_json::to_vec(result).map_err(|e| io_err("serialise typed report", e))?;
+        let payload =
+            serde_json::to_vec(result).map_err(|e| io_err("serialise typed report", e))?;
         Ok(deploy_identity::sign(key, Domain::Result, &payload))
     }
 
@@ -870,7 +886,8 @@ impl Ledger {
         let Some(typed) = &record.typed else {
             return Ok(None);
         };
-        let accepted = result.result_id == typed_accepted_result_id(&record.request_id, &self.pc_id);
+        let accepted =
+            result.result_id == typed_accepted_result_id(&record.request_id, &self.pc_id);
         if !accepted && result.result_id != record.result_id {
             return Ok(None);
         }
@@ -1231,7 +1248,9 @@ impl Ledger {
             // A finished record queues its Accepted report in `requeue_locked`.
             if rec.typed.as_ref().is_some_and(|t| !t.accepted_queued)
                 && !matches!(rec.state, State::Finished { .. })
-                && self.queue_accepted_locked(&mut stats, &path, &mut rec).is_err()
+                && self
+                    .queue_accepted_locked(&mut stats, &path, &mut rec)
+                    .is_err()
             {
                 continue;
             }

@@ -1,7 +1,5 @@
 //! Authenticated deployment results are durable dispatch state, not shell output.
 
-use std::borrow::Cow;
-
 use async_nats::HeaderMap;
 use kanade_shared::deploy_identity::{Domain, HEADER, verify};
 use kanade_shared::wire::{EXIT_TYPED_ACCEPTED, ExecResult, typed_accepted_result_id};
@@ -10,18 +8,6 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
 const RESULT_SCHEMA: &str = "kanade.typed_deploy.v1";
-
-#[derive(Deserialize)]
-struct SchemaProbe<'a> {
-    #[serde(borrow)]
-    schema: Cow<'a, str>,
-}
-
-pub(crate) fn has_typed_schema(stdout: &str) -> bool {
-    stdout.trim_start().starts_with('{')
-        && serde_json::from_str::<SchemaProbe<'_>>(stdout)
-            .is_ok_and(|r| r.schema.starts_with("kanade.typed_deploy."))
-}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -166,9 +152,6 @@ pub(crate) async fn intercept(
     });
     let subject_request = subject.strip_prefix("results.");
     let Some((_, values)) = auth.next() else {
-        if has_typed_schema(&result.stdout) {
-            return Ok(true);
-        }
         return sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM deploy_dispatch_targets WHERE request_id = ?) \
                  OR EXISTS (SELECT 1 FROM deploy_dispatch_targets WHERE request_id = ?) \
@@ -796,7 +779,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typed_markers_and_reserved_ids_never_fall_through_to_shell_projection() {
+    async fn only_header_or_reserved_ids_intercept_shell_projection() {
         let (pool, _) = fixture().await;
         let mut r = success("pc-a", "request-a", UUID);
         r.stdout.clear();
@@ -839,18 +822,16 @@ mod tests {
             .await
             .unwrap()
         );
-        r.stdout = r#"{"schema":"kanade.typed_deploy.v9"}"#.into();
-        assert!(
-            intercept(&pool, "results.ordinary-request", None, b"", &r, || None)
-                .await
-                .unwrap()
-        );
-
-        r.stdout = r#"{"schema":"ordinary"}"#.into();
-        assert!(
-            !intercept(&pool, "results.ordinary-request", None, b"", &r, || None)
-                .await
-                .unwrap()
-        );
+        for stdout in [
+            r#"{"schema":"kanade.typed_deploy.v1"}"#,
+            r#"{"schema":"ordinary"}"#,
+        ] {
+            r.stdout = stdout.into();
+            assert!(
+                !intercept(&pool, "results.ordinary-request", None, b"", &r, || None)
+                    .await
+                    .unwrap()
+            );
+        }
     }
 }

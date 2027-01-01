@@ -304,10 +304,12 @@ macOS arm64 の Admin CLI 向けに限り、次の条件をすべて満たす必
 Backend は対象端末の署名済み heartbeat を capability の証拠として検査する。
 Agent の heartbeat と結果は各 payload の正確なバイト列に対する別添署名を持ち、
 共有 broker role だけでは対象 `pc_id` からの報告とみなさない。
-Agent のテレメトリー鍵を交換する前に、その鍵で受理した実行を終端まで進める。
-署名済みの結果は outbox に残っていても交換前の署名で送信し、Backend も
-dispatch 時点の公開鍵で検証する。未完了の実行がある状態で Agent の鍵を交換した場合は、
-旧鍵を設定し直して Agent を再起動し、結果を確定させてから交換する。
+Agent のテレメトリー鍵を交換する前に、新規 dispatch を止め、旧鍵を固定した発行済み
+コマンド（未受理を含む）の終端を確認する。署名済みの結果は outbox に残っていても
+交換前の署名で送信し、Backend も dispatch 時点の公開鍵で検証する。
+未受理のコマンドは一致する鍵がないと実行されない。有効期限内に旧鍵を設定し直して
+Agent を再起動するか、旧 plan を失効させ、新しい鍵が反映された後に新しい plan を承認する。
+受理済みの実行が残っている場合は、旧鍵を設定し直して Agent を再起動し、結果を確定させる。
 
 認可された operator は、承認済み plan に対して
 `POST /api/deploy-plans/{plan_id}/dispatch` に

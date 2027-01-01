@@ -680,6 +680,25 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
             "{case}: {body}"
         );
 
+        if case == "success" {
+            let (body, stored_key): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+                "SELECT body, result_key FROM deploy_dispatch_targets WHERE plan_id = ?",
+            )
+            .bind(case)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+            let envelope: kanade_shared::wire::CommandEnvelope<kanade_shared::wire::TypedCommand> =
+                serde_json::from_slice(&body).unwrap();
+            let expected = envelope
+                .command
+                .deploy_evidence
+                .unwrap()
+                .result_key
+                .unwrap();
+            assert!(expected == agent_key && stored_key == expected);
+        }
+
         if case == "generation_changed_during_lookup" {
             sqlx::query("UPDATE deployment_artifacts SET nuid = ? WHERE object_key = ?")
                 .bind(delivery.nuid)
