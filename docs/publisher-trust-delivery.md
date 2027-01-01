@@ -712,6 +712,9 @@ Windows Integration の昇格した専用ジョブで、上記と同じ `rotatio
 ボリュームシリアルと NTFS ファイル ID も比較する。Windows でも公開確認または
 認証済み再接続の観測から耐久読み戻しまでの上限は 120 秒であり、切断中の Agent は
 失効未反映、旧 root の Agent は交代未反映と報告する。
+交代後の後継 state が取得可能な間に、基準 state とロックはあるが pin がない別 Agent も
+起動する。認証済み接続と同期の `no_pin` を確認し、正常停止後に pin が作られず、
+基準 state とロックが変わらないことを `prepared_hosts_resumed` の条件に含める。
 
 使い捨ての Windows ホストの昇格シェルでは、既存と同じ二つのエントリポイントで実行する。
 

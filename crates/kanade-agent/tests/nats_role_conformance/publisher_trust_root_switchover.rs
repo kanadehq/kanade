@@ -752,6 +752,41 @@ async fn root_switchover_canary() {
     assert!(file_stamp(&hosts[2].store.join("state.json")) == old_c_state);
     assert!(file_stamp(&hosts[2].store.join("root.json")) == old_c_pin);
     assert_eq!(primaries(&fleet, &hosts, [true; 3]).await, reconnected);
+    #[cfg(windows)]
+    {
+        // Keep the unprepared host on its old pin. A separate Agent has an
+        // intact baseline and lock but no pin, with the successor available.
+        let mut unpinned = Host::new("switchover-no-pin", &fleet.broker).await;
+        provision(&unpinned.store, &root_file, &staged, &baseline).await;
+        let pin = unpinned.store.join("root.json");
+        let state = unpinned.store.join("state.json");
+        let lock = unpinned.store.join("write.lock");
+        let (state_before, lock_before) = (file_stamp(&state), file_stamp(&lock));
+        std::fs::remove_file(&pin).unwrap();
+        unpinned.start();
+        wait_log(
+            &fleet,
+            unpinned.process(),
+            deadline(),
+            SYNC,
+            &["result=no_pin".into()],
+        )
+        .await;
+        poll(
+            &fleet,
+            deadline(),
+            "authenticated Agent without a pin",
+            || async {
+                assert!(unpinned.process().alive());
+                unpinned.primary(&agent_connections(&fleet.broker, "open").await)
+            },
+        )
+        .await;
+        unpinned.stop().await;
+        assert!(matches!(pin.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(file_stamp(&state) == state_before);
+        assert!(file_stamp(&lock) == lock_before);
+    }
     let retained_identity = identity_at(&successor, 2, revision);
     evidence(
         "prepared_hosts_resumed",

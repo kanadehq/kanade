@@ -381,14 +381,15 @@ jobs:
         run: |
           ./scripts/ci/cleanup-gate4-windows.Tests.ps1
           python -m unittest discover -s scripts/ci -p test_magi_e2e.py -k Gate4 -k gate4
-      - name: Provision protected run scopes (requires elevation)
+      - name: Reserve run identities for independent cleanup
         run: |
           $programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
           foreach ($case in 'ROTATION', 'SWITCHOVER') {
             $root = Join-Path $programData "kanade-gate4-$([guid]::NewGuid().ToString('N'))"
-            # Record each scope before creation for the independent cleanup.
+            $owner = [guid]::NewGuid().ToString('N')
+            "::add-mask::$owner"
             "GATE4_${case}_ROOT=$root" >> $env:GITHUB_ENV
-            $null = ./scripts/ci/cleanup-gate4-windows.ps1 -Provision -RunRoot $root
+            "KANADE_GATE4_${case}_OWNER=$owner" >> $env:GITHUB_ENV
           }
       - name: Run publisher rotation and administrative root switchover
         id: gate4
@@ -397,10 +398,12 @@ jobs:
           $evidence = Join-Path $env:RUNNER_TEMP "publisher-trust-gate4-$([guid]::NewGuid().ToString('N'))"
           $null = [IO.Directory]::CreateDirectory($evidence)
           $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_ROTATION_ROOT
+          $env:KANADE_GATE4_WINDOWS_OWNER = $env:KANADE_GATE4_ROTATION_OWNER
           $rotation = Join-Path $evidence 'rotation.json'
           python scripts/ci/magi-e2e.py --publisher-trust-gate4 $rotation
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_SWITCHOVER_ROOT
+          $env:KANADE_GATE4_WINDOWS_OWNER = $env:KANADE_GATE4_SWITCHOVER_OWNER
           $switchover = Join-Path $evidence 'switchover.json'
           python scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover $switchover
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -414,7 +417,9 @@ jobs:
         timeout-minutes: 3
         run: |
           $failed = $false
-          foreach ($root in $env:GATE4_ROTATION_ROOT, $env:GATE4_SWITCHOVER_ROOT) {
+          foreach ($case in 'ROTATION', 'SWITCHOVER') {
+            $root = [Environment]::GetEnvironmentVariable("GATE4_${case}_ROOT")
+            $env:KANADE_GATE4_WINDOWS_OWNER = [Environment]::GetEnvironmentVariable("KANADE_GATE4_${case}_OWNER")
             if ($root) {
               try { ./scripts/ci/cleanup-gate4-windows.ps1 -RunRoot $root }
               catch { $failed = $true }

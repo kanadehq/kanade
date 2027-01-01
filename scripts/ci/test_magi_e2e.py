@@ -491,7 +491,7 @@ class Gate4WindowsTests(unittest.TestCase):
                            GATE3_PR_HEAD_SHA=sha, GATE3_JOB_URL=job_url)
             if provided:
                 env[e2e.WINDOWS_GATE4_ROOT] = str(work)
-                (work / "tmp").mkdir(parents=True)
+                env[e2e.WINDOWS_GATE4_OWNER] = "a" * 32
             source_nats = base / "pinned-nats.exe"
             source_nats.write_bytes(b"pinned nats")
             env["KANADE_TEST_NATS_SERVER"] = str(source_nats)
@@ -509,11 +509,9 @@ class Gate4WindowsTests(unittest.TestCase):
                 if args[0] == "pwsh" and args[4] == str(e2e.WINDOWS_GATE4_CLEANUP):
                     self.assertIsNone(work)
                     self.assertEqual(args[5:7], ["-RunRoot", str(bin_dir.parent)])
+                    self.assertEqual(child_env[e2e.WINDOWS_GATE4_OWNER], ("a" if provided else "e") * 32)
                     if args[7:] == ["-Provision"]:
-                        self.assertFalse(provided)
                         (bin_dir.parent / "tmp").mkdir(parents=True)
-                    elif args[7:] == ["-ValidateOnly"]:
-                        self.assertTrue(provided)
                     else:
                         self.assertEqual(args[7:], [])
                         self.assertFalse(report.exists())
@@ -548,6 +546,7 @@ class Gate4WindowsTests(unittest.TestCase):
                 self.assertTrue(canary)
                 self.assertEqual(args[-5:], ["nats_role_conformance", case, "--", "--ignored", "--exact"])
                 self.assertEqual(child_env[e2e.WINDOWS_GATE4_ROOT], str(work))
+                self.assertNotIn(e2e.WINDOWS_GATE4_OWNER, child_env)
                 self.assertEqual(Path(child_env["KANADE_CONFORMANCE_BACKEND_BIN"]).read_bytes(),
                                  b"release kanade-backend")
                 self.assertEqual(Path(child_env["KANADE_GATE3_AGENT_BIN"]).read_bytes(), b"debug kanade-agent")
@@ -587,6 +586,30 @@ class Gate4WindowsTests(unittest.TestCase):
             else:
                 self.assertEqual(result["reason"], "identity_mismatch")
                 self.assertEqual(result["cases"], [])
+
+    def test_gate4_windows_does_not_clean_an_unacquired_scope(self):
+        for failure in ("report_inside_scope", "provision_conflict"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                work = base / ("kanade-gate4-" + "e" * 32)
+                work.mkdir()
+                marker = work / "foreign"
+                marker.write_text("keep", encoding="utf-8")
+                report = work / "report.json" if failure == "report_inside_scope" else base / "report.json"
+                env = {"PROGRAMDATA": str(base), e2e.WINDOWS_GATE4_ROOT: str(work),
+                       e2e.WINDOWS_GATE4_OWNER: "a" * 32}
+                with patch.dict(os.environ, env, clear=True), \
+                        patch.object(e2e, "gate4_windows_workspace", side_effect=e2e.Gate3Failure(
+                            e2e.Gate3Reason.COMMAND_FAILED)) as workspace, redirect_stderr(io.StringIO()):
+                    self.assertEqual(e2e.publisher_trust_gate4_windows(report, switchover=False), 1)
+                if failure == "report_inside_scope":
+                    workspace.assert_not_called()
+                    self.assertFalse(report.exists())
+                else:
+                    self.assertEqual(workspace.call_count, 1)
+                    self.assertEqual(workspace.call_args.args[-1], "-Provision")
+                    self.assertFalse(json.loads(report.read_text(encoding="utf-8"))["passed"])
+                self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
     def test_gate4_windows_rejects_missing_ignored_and_wrong_test(self):
         case = e2e.GATE4_TEST

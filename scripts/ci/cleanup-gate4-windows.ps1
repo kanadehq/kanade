@@ -124,6 +124,10 @@ try {
         throw 'Unexpected run root location.'
     }
 
+    $ownerToken = $env:KANADE_GATE4_WINDOWS_OWNER
+    if ($ownerToken -cnotmatch '^[0-9a-f]{32}\z') { throw 'Missing or invalid run ownership token.' }
+    $receipt = Join-Path $RunRoot 'owner.txt'
+
     $trustedSids = @('S-1-5-18', 'S-1-5-32-544') # SYSTEM and built-in Administrators
     $trustedOwners = $trustedSids
     # Same per-run key as the installer ACL renderer in nats-users.Tests.ps1.
@@ -146,18 +150,23 @@ try {
         # the inherited ProgramData permissions before a separate ACL update.
         [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($RunRoot), $acl)
         Assert-ProtectedRoot $RunRoot
-        $null = [IO.Directory]::CreateDirectory((Join-Path $RunRoot 'tmp'))
+        $file = [IO.FileStream]::new($receipt, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        try {
+            $bytes = [Text.Encoding]::ASCII.GetBytes($ownerToken)
+            $file.Write($bytes, 0, $bytes.Length)
+            $file.Flush($true)
+        } finally { $file.Dispose() }
+        try {
+            $null = [IO.Directory]::CreateDirectory((Join-Path $RunRoot 'tmp'))
+        } catch {
+            # No canary has started; undo just the scope whose receipt we wrote.
+            [IO.Directory]::Delete($RunRoot, $true)
+            throw
+        }
         $RunRoot
         return
     }
-    if ($ValidateOnly) {
-        Assert-ProtectedRoot $RunRoot
-        Assert-PlainDirectory (Join-Path $RunRoot 'tmp')
-        Assert-PlainTree $RunRoot
-        return
-    }
-
-    if ($null -eq (Get-PathAttributes $RunRoot)) {
+    if (-not $ValidateOnly -and $null -eq (Get-PathAttributes $RunRoot)) {
         if (@(Get-ScopedServiceNames).Count -or (Test-Path -LiteralPath $rendererKey)) {
             throw 'Run root missing with resources present.'
         }
@@ -165,6 +174,11 @@ try {
     }
     Assert-ProtectedRoot $RunRoot
     Assert-PlainTree $RunRoot
+    if ([IO.File]::ReadAllText($receipt) -cne $ownerToken) { throw 'Run ownership does not match.' }
+    if ($ValidateOnly) {
+        Assert-PlainDirectory (Join-Path $RunRoot 'tmp')
+        return
+    }
     $ledger = Join-Path $RunRoot 'services.txt'
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     if ($null -ne (Get-PathAttributes $ledger)) {

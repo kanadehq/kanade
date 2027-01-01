@@ -19,6 +19,8 @@ function Invoke-Sc([string[]]$Arguments) {
 
 $cleanup = Join-Path $PSScriptRoot 'cleanup-gate4-windows.ps1'
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
+$owner = [guid]::NewGuid().ToString('N')
+$env:KANADE_GATE4_WINDOWS_OWNER = $owner
 $root = & $cleanup -Provision
 $prefix = [IO.Path]::GetFileName($root)
 $name = "$prefix-$([guid]::NewGuid().ToString('N'))"
@@ -31,6 +33,13 @@ $created = $false
 try {
     & $cleanup -ValidateOnly -RunRoot $root
     [IO.File]::WriteAllText($marker, 'fixture')
+    try {
+        $env:KANADE_GATE4_WINDOWS_OWNER = [guid]::NewGuid().ToString('N')
+        Assert-Refused $root
+        if (-not [IO.File]::Exists($marker)) { throw 'Cleanup removed another run scope.' }
+    } finally {
+        $env:KANADE_GATE4_WINDOWS_OWNER = $owner
+    }
     # The basename alone is not enough: only the exact ProgramData child is valid.
     Assert-Refused (Join-Path $root $prefix)
     Assert-Refused (Join-Path $root '..' $prefix)

@@ -875,6 +875,7 @@ def run_publisher_trust_gate3(record, *, rotation=False, switchover=False):
 
 
 WINDOWS_GATE4_ROOT = "KANADE_GATE4_WINDOWS_ROOT"
+WINDOWS_GATE4_OWNER = "KANADE_GATE4_WINDOWS_OWNER"
 WINDOWS_GATE4_CLEANUP = ROOT / "scripts" / "ci" / "cleanup-gate4-windows.ps1"
 
 
@@ -1018,10 +1019,15 @@ def publisher_trust_gate4_windows(evidence_path, *, switchover):
     env = os.environ.copy()
     try:
         program_data = Path(env["PROGRAMDATA"]).resolve(strict=True)
-        provided = env.get(WINDOWS_GATE4_ROOT)
-        work = Path(provided) if provided is not None else program_data / f"kanade-gate4-{uuid.uuid4().hex}"
+        scope = env.get(WINDOWS_GATE4_ROOT)
+        if scope is None:
+            work = program_data / f"kanade-gate4-{uuid.uuid4().hex}"
+            env[WINDOWS_GATE4_OWNER] = uuid.uuid4().hex
+        else:
+            work = Path(scope)
         if (not work.is_absolute() or work.parent != program_data
-                or not gate3_token(work.name, r"kanade-gate4-[0-9a-f]{32}")):
+                or not gate3_token(work.name, r"kanade-gate4-[0-9a-f]{32}")
+                or not gate3_token(env.get(WINDOWS_GATE4_OWNER), r"[0-9a-f]{32}")):
             raise ValueError("invalid Gate 4 root")
     except (KeyError, OSError, ValueError):
         print("Gate 4 failed: stage=prepare_workspace reason=operation_failed", file=sys.stderr)
@@ -1039,7 +1045,11 @@ def publisher_trust_gate4_windows(evidence_path, *, switchover):
         nonlocal interrupted
         interrupted = True
 
+    acquired = False
+
     def cleanup():
+        if not acquired:
+            return True
         try:
             gate4_windows_workspace(work, env, 180)
             return not work.exists()
@@ -1047,11 +1057,12 @@ def publisher_trust_gate4_windows(evidence_path, *, switchover):
             return False
 
     def run(record):
+        nonlocal acquired
         record["stage"] = "prepare_workspace"
         if sys.version_info < (3, 11):
             raise Gate3Failure(Gate3Reason.UNSUPPORTED_HOST)
-        option = "-ValidateOnly" if provided is not None else "-Provision"
-        gate4_windows_workspace(work, env, 60, option)
+        gate4_windows_workspace(work, env, 60, "-Provision")
+        acquired = True
         run_publisher_trust_gate4_windows(record, work, env, lambda: interrupted, switchover=switchover)
 
     signals = (signal.SIGINT, signal.SIGTERM)
@@ -1067,8 +1078,6 @@ def publisher_trust_gate4_windows(evidence_path, *, switchover):
                 if path.absolute().is_relative_to(work) or path.resolve().is_relative_to(work):
                     raise ValueError("Gate 4 evidence must be outside the run root")
         except (OSError, RuntimeError, ValueError):
-            if not cleanup():
-                return gate4_windows_cleanup_failure()
             return gate3_report_failure(4)
         cases = GATE4_SWITCHOVER_CASES if switchover else GATE4_CASES
         return publisher_trust_canary(evidence_path, 4, cases, run, cleanup=cleanup,

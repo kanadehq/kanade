@@ -40,6 +40,7 @@ class BasicAccounting(ctypes.Structure):
 
 
 JOB_BASIC_ACCOUNTING = 1
+JOB_PROCESS_IDS = 3
 JOB_EXTENDED_LIMITS = 9
 KILL_ON_JOB_CLOSE = 0x2000
 CREATE_SUSPENDED = 0x4
@@ -65,25 +66,66 @@ if os.name == "nt":
                        ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, wintypes.LPDWORD)
     _assign = _bind("AssignProcessToJobObject", wintypes.BOOL, wintypes.HANDLE, wintypes.HANDLE)
     _terminate = _bind("TerminateJobObject", wintypes.BOOL, wintypes.HANDLE, wintypes.UINT)
+    _in_job = _bind("IsProcessInJob", wintypes.BOOL, wintypes.HANDLE, wintypes.HANDLE, wintypes.LPBOOL)
     _resume = _bind("ResumeThread", wintypes.DWORD, wintypes.HANDLE)
 
 
-def _drain(job):
-    # A successful terminate initiates termination; don't release fixture
-    # paths until the job has actually reached zero active processes.
-    if not _terminate(job, 1):
-        raise CleanupError(ctypes.get_last_error())
-    end = time.monotonic() + 10
-    accounting = BasicAccounting()
+def _process_ids(job, end):
+    capacity = 16
+    header = wintypes.DWORD * 2  # assigned count, then count returned in the PID list
     while True:
-        if not _query_job(job, JOB_BASIC_ACCOUNTING, ctypes.byref(accounting),
-                          ctypes.sizeof(accounting), None):
+        pids = ctypes.c_size_t * capacity
+        buffer = ctypes.create_string_buffer(ctypes.sizeof(header) + ctypes.sizeof(pids))
+        if _query_job(job, JOB_PROCESS_IDS, buffer, len(buffer), None):
+            _, count = header.from_buffer(buffer)
+            return pids.from_buffer(buffer, ctypes.sizeof(header))[:count]
+        error = ctypes.get_last_error()
+        if error != 234 or time.monotonic() >= end:  # ERROR_MORE_DATA
+            raise CleanupError(error)
+        capacity *= 2
+
+
+def _drain(job):
+    end = time.monotonic() + 10
+    processes = []
+    try:
+        # Job accounting can reach zero while a terminating descendant still
+        # owns its log handles. Keep handles to the members observed before
+        # termination and wait for their actual exit as well as zero active.
+        for pid in _process_ids(job, end):
+            try:
+                handle = _winapi.OpenProcess(0x00101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+            except OSError as error:
+                if error.winerror != 87:  # process has already exited
+                    raise
+                continue
+            member = wintypes.BOOL()
+            if not _in_job(handle, job, ctypes.byref(member)):
+                _winapi.CloseHandle(handle)
+                raise CleanupError(ctypes.get_last_error())
+            if member.value:
+                processes.append(handle)
+            else:
+                _winapi.CloseHandle(handle)  # PID was recycled
+        if not _terminate(job, 1):
             raise CleanupError(ctypes.get_last_error())
-        if not accounting.active:
-            return
-        if time.monotonic() >= end:
-            raise CleanupError("Windows job did not drain")
-        time.sleep(0.02)
+        for handle in processes:
+            remaining = max(0, int((end - time.monotonic()) * 1000))
+            if _winapi.WaitForSingleObject(handle, remaining) != WAIT_OBJECT_0:
+                raise CleanupError("Windows job member did not exit")
+        accounting = BasicAccounting()
+        while True:
+            if not _query_job(job, JOB_BASIC_ACCOUNTING, ctypes.byref(accounting),
+                              ctypes.sizeof(accounting), None):
+                raise CleanupError(ctypes.get_last_error())
+            if not accounting.active:
+                return
+            if time.monotonic() >= end:
+                raise CleanupError("Windows job did not drain")
+            time.sleep(0.02)
+    finally:
+        for handle in processes:
+            _winapi.CloseHandle(handle)
 
 
 def _spawn(executable, command, cwd, env, log):
