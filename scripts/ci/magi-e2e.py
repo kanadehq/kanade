@@ -882,7 +882,7 @@ WINDOWS_GATE4_CLEANUP = ROOT / "scripts" / "ci" / "cleanup-gate4-windows.ps1"
 
 def gate4_windows_command(command, env, timeout, *, cancelled, work=None, canary=False):
     # Provision/validate/cleanup must not write a log under the managed root.
-    with (open(os.devnull, "w") if work is None else
+    with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") if work is None else
           (work / "command.log").open("w+", encoding="utf-8", errors="replace")) as log:
         try:
             status = windows_job.run(command, cwd=ROOT, env=env, log=log,
@@ -897,12 +897,26 @@ def gate4_windows_command(command, env, timeout, *, cancelled, work=None, canary
             raise Gate3Failure(Gate3Reason.DEADLINE_EXCEEDED) from None
         except OSError:
             raise Gate3Failure(Gate3Reason.SPAWN_FAILED) from None
-        if work is not None:
-            log.seek(0)
+        log.seek(0)
         if status:
             reason = Gate3Reason.COMMAND_FAILED
-            if canary and any(line.startswith("test result: FAILED.") for line in log):
-                reason = Gate3Reason.TEST_FAILED
+            if work is None:
+                for line in log:
+                    if re.fullmatch(r"Gate 4 cleanup detail: check=[a-z_]+ hresult=[0-9A-F]{8}\n?", line):
+                        print(line.rstrip(), file=sys.stderr)
+            elif canary:
+                for line in log:
+                    if line.startswith("test result: FAILED."):
+                        reason = Gate3Reason.TEST_FAILED
+                    location = re.fullmatch(
+                        r"thread '[^'\r\n]+' \(\d+\) panicked at "
+                        r"crates[\\/]kanade-agent[\\/]tests[\\/]nats_role_conformance"
+                        r"(?:[\\/](publisher_trust_(?:gate3|gate4|gate4_windows|root_switchover)))?"
+                        r"\.rs:(\d{1,5}):\d{1,5}:\n?", line)
+                    if location:
+                        module, number = location.groups()
+                        print(f"Gate 4 assertion: {module or 'nats_role_conformance'}.rs:{number}",
+                              file=sys.stderr)
             raise Gate3Failure(reason)
         return log.read() if work is not None else ""
 
@@ -1097,7 +1111,11 @@ def publisher_trust_gate4_windows(evidence_path, *, switchover):
             signal.signal(sig, handler)
 
 
-def gate4_windows_cleanup_failure():
+def gate4_windows_cleanup_failure(record=None):
+    if record and "reason" in record:
+        next_case = f" next_case={record['next_case']}" if "next_case" in record else ""
+        print(f"Gate 4 before cleanup: stage={record['stage']} reason={record['reason']}{next_case}",
+              file=sys.stderr)
     print("Gate 4 failed: stage=cleanup reason=cleanup_failed", file=sys.stderr)
     return 1
 
@@ -1143,7 +1161,7 @@ def publisher_trust_canary(evidence_path, gate, cases, run_canary, *, cleanup=No
         record.update(stage="complete", passed=True)
     if cleanup is not None:
         if not cleanup() or record.get("reason") == Gate3Reason.CLEANUP_FAILED.value:
-            return gate4_windows_cleanup_failure()
+            return gate4_windows_cleanup_failure(record)
         if record["passed"] and cancelled():
             record.update(stage="cleanup", passed=False, reason=Gate3Reason.INTERRUPTED.value)
     draft = None

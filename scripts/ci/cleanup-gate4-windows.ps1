@@ -111,29 +111,50 @@ function Get-OwnedService([string]$Name) {
 function Remove-OwnedService([string]$Name) {
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     $stopRequested = $false
-    while ($deadline.Elapsed.TotalSeconds -lt 35) {
-        $service = Get-OwnedService $Name
-        if ($null -eq $service) { return }
-        switch ($service.State) {
-            'Stopped' {
-                $result = Invoke-CimMethod -InputObject $service -MethodName Delete -OperationTimeoutSec 5
-                if ($result.ReturnValue -notin 0, 16) { throw 'SCM refused service deletion.' }
-                return
-            }
-            { $_ -in 'Start Pending', 'Stop Pending' } {}
-            default {
-                if (-not $stopRequested) {
-                    $result = Invoke-CimMethod -InputObject $service -MethodName StopService -OperationTimeoutSec 5
-                    if ($result.ReturnValue -notin 0, 6) { throw 'SCM refused service stop.' }
-                    $stopRequested = $true
+    $process = $null
+    try {
+        while ($deadline.Elapsed.TotalMilliseconds -lt 35000) {
+            $service = Get-OwnedService $Name
+            if ($null -eq $service) { return }
+            if ($null -eq $process -and $service.ProcessId) {
+                try {
+                    $process = [Diagnostics.Process]::GetProcessById($service.ProcessId)
+                    # Subscribe before Stop. SCM clears the PID at Stopped, which
+                    # the Backend reports before dropping its runtime.
+                    $process.EnableRaisingEvents = $true
+                } catch [ArgumentException] {
+                    # The PID disappeared between the SCM query and opening it.
+                    if ($null -ne $process) { $process.Dispose(); $process = $null }
                 }
             }
+            switch ($service.State) {
+                'Stopped' {
+                    if ($null -ne $process -and
+                        -not $process.WaitForExit([Math]::Max(0, 35000 - $deadline.ElapsedMilliseconds))) {
+                        throw 'Stopped service process did not exit.'
+                    }
+                    $result = Invoke-CimMethod -InputObject $service -MethodName Delete -OperationTimeoutSec 5
+                    if ($result.ReturnValue -notin 0, 16) { throw 'SCM refused service deletion.' }
+                    return
+                }
+                { $_ -in 'Start Pending', 'Stop Pending' } {}
+                default {
+                    if (-not $stopRequested) {
+                        $result = Invoke-CimMethod -InputObject $service -MethodName StopService -OperationTimeoutSec 5
+                        if ($result.ReturnValue -notin 0, 6) { throw 'SCM refused service stop.' }
+                        $stopRequested = $true
+                    }
+                }
+            }
+            Start-Sleep -Milliseconds 200
         }
-        Start-Sleep -Milliseconds 200
+        throw 'SCM stop timed out.'
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
     }
-    throw 'SCM stop timed out.'
 }
 
+$check = 'scope'
 try {
     $programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
     for ($parent = [IO.DirectoryInfo]::new($programData); $null -ne $parent; $parent = $parent.Parent) {
@@ -198,6 +219,7 @@ try {
         $RunRoot
         return
     }
+    $check = 'provisioning_claim'
     $claimed = -not $ValidateOnly -and $null -ne (Get-PathAttributes $claim)
     if ($claimed) {
         Assert-ProtectedRoot $claim
@@ -227,13 +249,17 @@ try {
         if ($claimed) { [IO.Directory]::Delete($claim) }
         return
     }
+    $check = 'root_acl'
     Assert-ProtectedRoot $RunRoot
+    $check = 'root_tree'
     Assert-PlainTree $RunRoot
+    $check = 'owner_receipt'
     if ([IO.File]::ReadAllText($receipt) -cne $ownerToken) { throw 'Run ownership does not match.' }
     if ($ValidateOnly) {
         Assert-PlainDirectory (Join-Path $RunRoot 'tmp')
         return
     }
+    $check = 'service_ledger'
     $ledger = Join-Path $RunRoot 'services.txt'
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     if ($null -ne (Get-PathAttributes $ledger)) {
@@ -250,19 +276,28 @@ try {
         $null = $allowedExecutables.Add((Join-Path $RunRoot "bin\$exe"))
     }
     # Validate the entire ledger before sending any SCM mutating request.
+    $check = 'service_identity'
     foreach ($name in $names) { $null = Get-OwnedService $name }
+    $check = 'service_removal'
     foreach ($name in $names) { Remove-OwnedService $name }
+    $check = 'service_registry'
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     while (@(Get-ScopedServiceNames).Count) {
         if ($deadline.Elapsed.TotalSeconds -ge 10) { throw 'SCM deletion timed out.' }
         Start-Sleep -Milliseconds 200
     }
+    $check = 'root_tree'
     Assert-PlainTree $RunRoot
+    $check = 'renderer_registry'
     if (Test-Path -LiteralPath $rendererKey) { Remove-Item -LiteralPath $rendererKey -Recurse }
+    $check = 'root_removal'
     [IO.Directory]::Delete($RunRoot, $true)
+    $check = 'claim_removal'
     if ($claimed) { [IO.Directory]::Delete($claim) }
 } catch {
     # Native paths, SCM command lines and fixture content must not reach CI logs.
     if ($Provision -or $ValidateOnly) { throw 'Gate 4 failed: stage=prepare_workspace reason=operation_failed' }
+    $cause = $_.Exception.GetBaseException()
+    Write-Host ('Gate 4 cleanup detail: check={0} hresult={1:X8}' -f $check, $cause.HResult)
     throw 'Gate 4 failed: stage=cleanup reason=cleanup_failed'
 }

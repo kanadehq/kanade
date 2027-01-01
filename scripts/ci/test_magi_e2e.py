@@ -575,7 +575,8 @@ class Gate4WindowsTests(unittest.TestCase):
             if not cleanup_ok:
                 self.assertFalse(report.exists())
                 self.assertFalse(summary.exists())
-                self.assertEqual(diagnostics.getvalue(), "Gate 4 failed: stage=cleanup reason=cleanup_failed\n")
+                before = "" if valid_identity else "Gate 4 before cleanup: stage=identify_run reason=identity_mismatch\n"
+                self.assertEqual(diagnostics.getvalue(), before + "Gate 4 failed: stage=cleanup reason=cleanup_failed\n")
                 return
             result = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(result["passed"], valid_identity)
@@ -661,6 +662,33 @@ class Gate4WindowsTests(unittest.TestCase):
 
     def test_checkout_mismatch_fails_before_starting_fixtures(self):
         self.exercise(valid_identity=False)
+
+    def test_cleanup_failure_preserves_the_earlier_failure_reason(self):
+        self.exercise(cleanup_ok=False, valid_identity=False)
+
+    def test_gate4_windows_failure_details_do_not_expose_raw_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for work, text, expected in (
+                (None, "Gate 4 cleanup detail: check=root_removal hresult=80070020\n",
+                 "Gate 4 cleanup detail: check=root_removal hresult=80070020\n"),
+                (Path(directory),
+                 "thread 'test' (47) panicked at crates\\kanade-agent\\tests\\"
+                 "nats_role_conformance\\publisher_trust_gate4.rs:123:4:\ntest result: FAILED.\n",
+                 "Gate 4 assertion: publisher_trust_gate4.rs:123\n"),
+            ):
+                def fail(_command, *, log, **_):
+                    log.write("fixture payload and local path must stay private\n" + text)
+                    log.flush()
+                    return 1
+
+                diagnostics = io.StringIO()
+                with patch.object(e2e.windows_job, "run", side_effect=fail), redirect_stderr(diagnostics):
+                    with self.assertRaises(e2e.Gate3Failure) as failure:
+                        e2e.gate4_windows_command([], {}, 5, cancelled=lambda: False, work=work,
+                                                  canary=work is not None)
+                reason = e2e.Gate3Reason.COMMAND_FAILED if work is None else e2e.Gate3Reason.TEST_FAILED
+                self.assertEqual(failure.exception.reason, reason)
+                self.assertEqual(diagnostics.getvalue(), expected)
 
 
 @unittest.skipUnless(os.name == "nt", "requires Windows Job Objects")
