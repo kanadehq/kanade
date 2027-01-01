@@ -454,7 +454,7 @@ fn delivery_is_off_unless_explicitly_enabled_with_a_bound() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires disposable nats-server on PATH"]
 async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
     use crate::{
@@ -567,7 +567,7 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
             "audited_signer" => caps.typed_command_keys = Some(vec![other_key.clone()]),
             _ => {}
         }
-        let mut beat: Heartbeat = serde_json::from_value(serde_json::json!({
+        let beat: Heartbeat = serde_json::from_value(serde_json::json!({
             "pc_id": "PC-a", "at": DateTime::from_timestamp(NOW, 0).unwrap(),
             "agent_version": "1.0.0", "os_family": "linux", "agent_arch": "x86_64",
             "command_keys": [signer, other_key], "command_protocols": [PROTOCOL_V2],
@@ -637,6 +637,7 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
             let pool = fx.pool.clone();
             let now = now.clone();
             let key = object_key.clone();
+            let mut beat = beat.clone();
             beat.at += chrono::Duration::milliseconds(1);
             beat.deploy_capabilities
                 .as_mut()
@@ -676,6 +677,11 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
                 }
             }
         });
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let pause = Arc::new(std::sync::Mutex::new(
+            (case == "success").then_some((entered, blocked)),
+        ));
         let route = Router::new()
             .route(
                 "/api/deploy-plans/{plan_id}/dispatch",
@@ -685,6 +691,7 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
                           caller: Caller,
                           Json(req): Json<DispatchRequest>| {
                         let (catalog, now) = (catalog.clone(), now.clone());
+                        let pause = std::sync::Mutex::new(pause.lock().unwrap().take());
                         async move {
                             let reads = AtomicI64::new(0);
                             deploy_dispatch::dispatch_with(
@@ -695,7 +702,20 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
                                 &catalog,
                                 || {
                                     // Advance only on the fifth sample, after writing the outbox.
-                                    let after_writes = reads.fetch_add(1, Ordering::SeqCst) >= 4;
+                                    let sample = reads.fetch_add(1, Ordering::SeqCst);
+                                    if sample == 0
+                                        && let Some((entered, blocked)) =
+                                            pause.lock().unwrap().take()
+                                    {
+                                        tokio::task::block_in_place(|| {
+                                            // Park after the initial lookup, before reading capability.
+                                            entered.send(()).unwrap();
+                                            blocked
+                                                .recv_timeout(std::time::Duration::from_secs(10))
+                                                .unwrap();
+                                        });
+                                    }
+                                    let after_writes = sample >= 4;
                                     let at = match (case, after_writes) {
                                         ("expired_at_commit", true) => expires_at,
                                         ("stale_at_commit", true) => {
@@ -712,11 +732,36 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
                 ),
             )
             .with_state(state.clone());
-        let (status, body) = plans::call(
-            &route, plans::operator("op"), "POST", &format!("/api/deploy-plans/{case}/dispatch"),
-            Some(serde_json::json!({"plan_digest": req.plan_digest, "revision": 1, "targets": ["PC-a"]})),
-        ).await;
+        let send = move |router: Router| async move {
+            plans::call(
+                &router, plans::operator("op"), "POST", &format!("/api/deploy-plans/{case}/dispatch"),
+                Some(serde_json::json!({"plan_digest": req.plan_digest, "revision": 1, "targets": ["PC-a"]})),
+            ).await
+        };
+        let retry = if case == "success" {
+            let retry = tokio::spawn(send(route.clone()));
+            tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+                .await
+                .unwrap()
+                .unwrap();
+            Some(retry)
+        } else {
+            None
+        };
+        let (status, body) = send(route).await;
         assert_eq!(status, expected, "{case}: {body}");
+        if let Some(retry) = retry {
+            let mut conn = fx.pool.acquire().await.unwrap();
+            let mut withdrew = beat.clone();
+            withdrew.at -= chrono::Duration::seconds(1);
+            withdrew.deploy_capabilities = None;
+            deploy_dispatch::record_capability(&mut conn, &withdrew, &agent_key, NOW)
+                .await
+                .unwrap();
+            drop(conn);
+            resume.send(()).unwrap();
+            assert_eq!(retry.await.unwrap(), (status, body.clone()));
+        }
         let counts: (i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM deploy_plan_applications WHERE plan_id = ?1),
                     (SELECT count(*) FROM deploy_dispatches WHERE plan_id = ?1),

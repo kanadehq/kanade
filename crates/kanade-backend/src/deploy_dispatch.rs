@@ -152,15 +152,18 @@ pub(crate) async fn record_capability(
     key: &PublicKey,
     seen_at: i64,
 ) -> anyhow::Result<()> {
-    // At equal report times, only a withdrawal can supersede an advertisement.
+    // A withdrawal can arrive after a clock rollback. Accept the veto without
+    // lowering the watermark, so replaying the prior advertisement cannot undo it.
     let withdrawn = capability_withdrawn(hb);
     sqlx::query("INSERT INTO deploy_capability_reports (pc_id, report_at, seen_at, public_key, heartbeat) VALUES (?, ?, ?, ?, ?) \
-                 ON CONFLICT(pc_id) DO UPDATE SET report_at = excluded.report_at, seen_at = excluded.seen_at, \
-                 public_key = excluded.public_key, heartbeat = excluded.heartbeat \
+                 ON CONFLICT(pc_id) DO UPDATE SET report_at = CASE \
+                     WHEN excluded.public_key = deploy_capability_reports.public_key \
+                     THEN MAX(excluded.report_at, deploy_capability_reports.report_at) \
+                     ELSE excluded.report_at END, \
+                 seen_at = excluded.seen_at, public_key = excluded.public_key, heartbeat = excluded.heartbeat \
                  WHERE excluded.public_key <> deploy_capability_reports.public_key \
                  OR excluded.report_at > deploy_capability_reports.report_at \
-                 OR (excluded.report_at = deploy_capability_reports.report_at AND ? \
-                     AND json_array_length(deploy_capability_reports.heartbeat, '$.deploy_capabilities.handlers') > 0)")
+                 OR (? AND json_array_length(deploy_capability_reports.heartbeat, '$.deploy_capabilities.handlers') > 0)")
         .bind(&hb.pc_id).bind(hb.at.timestamp_millis()).bind(seen_at).bind(key.as_slice())
         .bind(serde_json::to_string(hb)?).bind(withdrawn).execute(conn).await?;
     Ok(())
@@ -362,6 +365,7 @@ pub(crate) async fn dispatch_with(
     if row.revision != req.revision {
         return Err(conflict());
     }
+    let now = clock().timestamp();
     let current = facts(&mut conn, settings, &scope.pcs).await?;
     let input = GateInput {
         manifest: &job,
@@ -370,9 +374,17 @@ pub(crate) async fn dispatch_with(
         scope: &scope,
         targets: &current,
         signer: Some(&settings.signer),
-        now: clock().timestamp(),
+        now,
     };
-    deploy_plan::dispatch_admin_cli(&input, Ok(()), true).map_err(refused)?;
+    if let Err(error) = deploy_plan::dispatch_admin_cli(&input, Ok(()), true) {
+        // A concurrent request can commit between the initial lookup and the
+        // mutable preflight reads. Its dispatch takes precedence over refusal.
+        if prior(&mut conn, &plan, &req, &scope).await? {
+            drop(conn);
+            return view(&state.pool, &plan_id).await;
+        }
+        return Err(refused(error));
+    }
     let artifact = &plan.content.artifact;
     let key = artifact
         .identity
