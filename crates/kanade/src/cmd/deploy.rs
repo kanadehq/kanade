@@ -691,6 +691,10 @@ async fn parse_view(resp: reqwest::Response, what: &str) -> Result<PlanView> {
 }
 
 async fn fetch(base: &str, plan_id: &str) -> Result<PlanView> {
+    fetch_with(&crate::http_client::authed_client()?, base, plan_id).await
+}
+
+async fn fetch_with(client: &reqwest::Client, base: &str, plan_id: &str) -> Result<PlanView> {
     // Plan ids are `A-Za-z0-9._-`; refuse anything else before it reaches a URL.
     DeployAuthorizationRef {
         plan_id: plan_id.to_owned(),
@@ -699,7 +703,7 @@ async fn fetch(base: &str, plan_id: &str) -> Result<PlanView> {
     .validate()
     .map_err(anyhow::Error::msg)?;
     let url = format!("{base}/api/deploy-plans/{plan_id}");
-    let resp = crate::http_client::authed_client()?
+    let resp = client
         .get(&url)
         .send()
         .await
@@ -748,6 +752,8 @@ const NOT_READY: &str = "deployment artifact is not ready; retry with the same p
 struct Pace {
     /// Between two reads of the plan while waiting for the result.
     poll: Duration,
+    /// Longest wait for one of those reads before it counts as failed.
+    read_for: Duration,
     /// Longest time the [`NOT_READY`] answer is retried.
     not_ready_for: Duration,
     /// Between two dispatch attempts while the artifact is not ready.
@@ -759,6 +765,7 @@ struct Pace {
 
 const PACE: Pace = Pace {
     poll: Duration::from_secs(2),
+    read_for: Duration::from_secs(20),
     not_ready_for: Duration::from_secs(60),
     not_ready_every: Duration::from_secs(2),
     grace_secs: 30,
@@ -1033,7 +1040,8 @@ where
 {
     let say = Say { json: a.json };
     let id = a.plan_id.as_str();
-    let mut view = fetch(base, id).await?;
+    let client = crate::http_client::authed_client()?;
+    let mut view = fetch_with(&client, base, id).await?;
     let at = now();
     let assessment = assess(&view, id, at);
     say.block(&status_text(&view, &assessment, at));
@@ -1067,7 +1075,6 @@ where
         }
     }
 
-    let client = crate::http_client::authed_client()?;
     if approve {
         let digest = view.plan_digest.clone();
         view = approve_plan(&client, base, &view).await?;
@@ -1128,12 +1135,35 @@ where
             if now() >= deadline {
                 break Outcome::NoAnswer;
             }
-            tokio::select! {
+            // The read runs inside the select so that Ctrl-C also ends a
+            // read the backend never answers.
+            let read = async {
+                tokio::time::sleep(pace.poll).await;
+                tokio::time::timeout(pace.read_for, fetch_with(&client, base, id))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("no reply within {:?}", pace.read_for)))
+            };
+            let next = tokio::select! {
                 () = &mut interrupt => break Outcome::Interrupted,
-                () = tokio::time::sleep(pace.poll) => {}
-            }
-            let next = fetch(base, id).await?;
-            refuse_integrity_problems(&assess(&next, id, now()))?;
+                next = read => next,
+            };
+            // The deployment goes on without this CLI; a failed read is
+            // retried until the deadline rather than ending the wait.
+            let next = match next {
+                Ok(next) => next,
+                Err(e) => {
+                    say.line(&format!(
+                        "poll        : reading plan {id} failed ({e:#}); retrying (exec_id: {exec_id})"
+                    ));
+                    continue;
+                }
+            };
+            refuse_integrity_problems(&assess(&next, id, now())).with_context(|| {
+                format!(
+                    "stopped waiting for exec_id {exec_id}; the deployment was NOT stopped. \
+                     Check `kanade deploy status {id}`"
+                )
+            })?;
             if let Some(d) = &next.dispatch {
                 if d.exec_id != exec_id {
                     bail!(
@@ -1522,6 +1552,7 @@ mod tests {
 
     const FAST: Pace = Pace {
         poll: Duration::from_millis(1),
+        read_for: Duration::from_secs(5),
         not_ready_for: Duration::from_secs(5),
         not_ready_every: Duration::from_millis(1),
         grace_secs: 30,
@@ -1750,6 +1781,22 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown_status"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn apply_keeps_waiting_through_a_failed_poll() {
+        let b = cli_built(false);
+        let (base, log) = fake_backend_bytes(vec![
+            (200, bytes(&view_json(&b, "approved", &[]))),
+            (202, bytes(&dispatch_json("running", None))),
+            (502, b"bad gateway".to_vec()),
+            (200, dispatched(&b, 2, verified())),
+        ])
+        .await;
+        run_apply(&base, apply_args(false, true, false), None)
+            .await
+            .unwrap();
+        assert_eq!(seen(&log).len(), 4);
     }
 
     #[tokio::test]
