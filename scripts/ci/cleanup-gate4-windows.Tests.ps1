@@ -31,6 +31,10 @@ $rendererKey = "HKCU:\SOFTWARE\$prefix-nats-render"
 $ledger = Join-Path $root 'services.txt'
 $link = Join-Path $root 'junction'
 $marker = Join-Path $root 'tmp\must-survive'
+$cacheRelative = 'tmp\gate4-agent-ABC123\data\client_cache'
+$cache = Join-Path $root $cacheRelative
+$cacheLink = Join-Path $cache 'junction'
+$cacheOriginal = $null
 $created = $false
 try {
     & $cleanup -ValidateOnly -RunRoot $root
@@ -83,6 +87,20 @@ try {
     Invoke-Sc @('create', $name, 'binPath=', $exe)
     $created = $true
     $null = New-Item -Path $rendererKey
+    [IO.File]::WriteAllLines($ledger, @("$name`t$cacheRelative"))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $cache 'scripts'))
+    [IO.File]::WriteAllText((Join-Path $cache 'scripts\fixture.json'), '{}')
+    $cacheOriginal = Get-Acl -LiteralPath $cache
+    $cachePrivate = Get-Acl -LiteralPath $cache
+    $cachePrivate.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;S-1-5-18)', 'Access')
+    $null = New-Item -ItemType Junction -Path $cacheLink -Target (Join-Path $root 'tmp')
+    Set-Acl -LiteralPath $cache -AclObject $cachePrivate
+    Assert-Refused $root
+    if (Test-Path -LiteralPath $key) { throw 'Cleanup refused before reaching cache recovery.' }
+    if ([IO.File]::ReadAllText($marker) -cne 'fixture') { throw 'Cleanup followed the protected cache junction.' }
+    Set-Acl -LiteralPath $cache -AclObject $cacheOriginal
+    [IO.Directory]::Delete($cacheLink)
+    Set-Acl -LiteralPath $cache -AclObject $cachePrivate
     & $cleanup -RunRoot $root
     if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $rendererKey) -or
         [IO.Directory]::Exists($root)) {
@@ -138,6 +156,10 @@ try {
 } finally {
     if ($created -and (Test-Path -LiteralPath $key)) { Invoke-Sc @('delete', $name) }
     if ([IO.Directory]::Exists($root)) {
+        if ($null -ne $cacheOriginal -and [IO.Directory]::Exists($cache)) {
+            Set-Acl -LiteralPath $cache -AclObject $cacheOriginal
+            if ([IO.Directory]::Exists($cacheLink)) { [IO.Directory]::Delete($cacheLink) }
+        }
         if ([IO.Directory]::Exists($link)) { [IO.Directory]::Delete($link) }
         [IO.File]::Delete($ledger)
     }

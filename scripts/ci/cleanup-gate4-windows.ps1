@@ -45,7 +45,15 @@ function Assert-ProtectedRoot([string]$Path) {
     }
 }
 
-function Assert-PlainTree([string]$Path) {
+function Assert-PlainFile([string]$Path) {
+    $attributes = Get-PathAttributes $Path
+    if ($null -eq $attributes -or
+        ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint))) {
+        throw 'Expected a regular file.'
+    }
+}
+
+function Assert-PlainTree([string]$Path, $CachePaths = $null, $PrivateCaches = $null) {
     # Do not ask a recursive provider to enumerate or delete an unchecked junction.
     foreach ($entry in [IO.DirectoryInfo]::new($Path).EnumerateFileSystemInfos()) {
         $attributes = $entry.Attributes
@@ -53,7 +61,16 @@ function Assert-PlainTree([string]$Path) {
             throw 'Reparse point in run root.'
         }
         if ($attributes -band [IO.FileAttributes]::Directory) {
-            Assert-PlainTree $entry.FullName
+            if ($null -ne $CachePaths -and $CachePaths.Contains($entry.FullName)) {
+                if (-not ('Gate4CacheAccess' -as [type])) {
+                    Add-Type -Path (Join-Path $PSScriptRoot 'cleanup-gate4-windows-cache.cs')
+                }
+                if ([Gate4CacheAccess]::IsSystemOnly($entry.FullName)) {
+                    $PrivateCaches.Add($entry.FullName)
+                    continue
+                }
+            }
+            Assert-PlainTree $entry.FullName $CachePaths $PrivateCaches
         }
     }
 }
@@ -251,21 +268,26 @@ try {
     }
     $check = 'root_acl'
     Assert-ProtectedRoot $RunRoot
-    $check = 'root_tree'
-    Assert-PlainTree $RunRoot
     $check = 'owner_receipt'
+    Assert-PlainFile $receipt
     if ([IO.File]::ReadAllText($receipt) -cne $ownerToken) { throw 'Run ownership does not match.' }
     if ($ValidateOnly) {
+        Assert-PlainTree $RunRoot
         Assert-PlainDirectory (Join-Path $RunRoot 'tmp')
         return
     }
     $check = 'service_ledger'
     $ledger = Join-Path $RunRoot 'services.txt'
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $cachePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     if ($null -ne (Get-PathAttributes $ledger)) {
-        foreach ($name in [IO.File]::ReadAllLines($ledger)) {
-            if ($name -cnotmatch "^$prefix-[0-9a-f]{32}\z") { throw 'Invalid service ledger entry.' }
-            $null = $names.Add($name)
+        Assert-PlainFile $ledger
+        foreach ($line in [IO.File]::ReadAllLines($ledger)) {
+            if ($line -cnotmatch "^($prefix-[0-9a-f]{32})(?:`t(tmp\\gate4-agent-[A-Za-z0-9]{6}\\data\\client_cache))?\z") {
+                throw 'Invalid service ledger entry.'
+            }
+            $null = $names.Add($Matches[1])
+            if ($Matches[2]) { $null = $cachePaths.Add((Join-Path $RunRoot $Matches[2])) }
         }
     }
     foreach ($name in Get-ScopedServiceNames) {
@@ -278,6 +300,9 @@ try {
     # Validate the entire ledger before sending any SCM mutating request.
     $check = 'service_identity'
     foreach ($name in $names) { $null = Get-OwnedService $name }
+    $privateCaches = [Collections.Generic.List[string]]::new()
+    $check = 'root_tree'
+    Assert-PlainTree $RunRoot $cachePaths $privateCaches
     $check = 'service_removal'
     foreach ($name in $names) { Remove-OwnedService $name }
     $check = 'service_registry'
@@ -286,6 +311,11 @@ try {
         if ($deadline.Elapsed.TotalSeconds -ge 10) { throw 'SCM deletion timed out.' }
         Start-Sleep -Milliseconds 200
     }
+    $check = 'root_tree'
+    $privateCaches.Clear()
+    Assert-PlainTree $RunRoot $cachePaths $privateCaches
+    $check = 'agent_cache'
+    foreach ($cache in $privateCaches) { [Gate4CacheAccess]::RestoreCleanupAccess($cache) }
     $check = 'root_tree'
     Assert-PlainTree $RunRoot
     $check = 'renderer_registry'

@@ -114,7 +114,12 @@ impl ServiceProcess {
             .create(true)
             .open(root.join("services.txt"))
             .unwrap();
-        writeln!(ledger, "{name}").unwrap();
+        if matches!(role, Role::Agent) {
+            let cache = data.strip_prefix(&root).unwrap().join("client_cache");
+            writeln!(ledger, "{name}\t{}", cache.display()).unwrap();
+        } else {
+            writeln!(ledger, "{name}").unwrap();
+        }
         ledger.sync_all().unwrap();
         let bin = format!("\"{}\" --config \"{}\"", binary.display(), config.display());
         assert!(

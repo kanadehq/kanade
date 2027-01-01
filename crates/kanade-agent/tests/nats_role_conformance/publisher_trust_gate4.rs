@@ -44,6 +44,9 @@ struct Host {
 
 impl Host {
     async fn new(id: &'static str, broker: &Broker) -> Self {
+        #[cfg(windows)]
+        let dir = TempDir::with_prefix("gate4-agent-").unwrap();
+        #[cfg(unix)]
         let dir = TempDir::new().unwrap();
         #[cfg(unix)]
         let store = dir.path().canonicalize().unwrap().join("trust");
