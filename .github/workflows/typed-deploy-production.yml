@@ -6,7 +6,8 @@ name: Typed deploy in the production roots
 # installer-rendered users configuration and test-only keys. The CLI it installs
 # is two pinned, unmodified official releases. Linux x86_64 and macOS arm64
 # also run the release Backend's opt-in API through signed publication, plan
-# approval and dispatch, refusing a registered target without a trusted key.
+# approval and dispatch (through the release `kanade deploy apply`), refusing a
+# registered target without a trusted key.
 # Nothing here is a production host, key or broker. The harness refuses to
 # run anywhere but a GitHub-hosted runner.
 #
@@ -21,6 +22,7 @@ on:
       - crates/kanade-agent/tests/nats_role_conformance/typed_deploy_*.rs
       - crates/kanade-backend/src/**
       - crates/kanade-backend/migrations/**
+      - crates/kanade/src/**
       - crates/kanade-shared/src/**
       - Cargo.lock
       - configs/nats-server.users.conf
@@ -105,9 +107,9 @@ jobs:
         run: |
           cargo build --locked --release -p kanade-agent
           cargo test --locked --release -p kanade-agent --test nats_role_conformance --no-run
-      - name: Build the release Backend for API dispatch
+      - name: Build the release Backend and CLI for API dispatch
         if: matrix.release_api
-        run: cargo build --locked --release -p kanade-backend
+        run: cargo build --locked --release -p kanade-backend -p kanade
       - name: Install, update, refuse, recover and exercise production API dispatch as root
         env:
           # Read-only release API lookups for the two pinned CLI releases.

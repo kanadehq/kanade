@@ -1,19 +1,20 @@
-//! `kanade deploy` — passive deployment-plan surface (SPEC §2.13.8.4 Task 7).
+//! `kanade deploy` — deployment plans (SPEC §2.13.8.4 Task 7, #1728).
 //!
-//! Only `plan` and `status` exist. Both are inspection tools over the typed
-//! plan contract in `kanade_shared::deploy_plan` and the backend plan API
-//! (`/api/deploy-plans`):
+//! `plan` and `status` are inspection tools over the typed plan contract in
+//! `kanade_shared::deploy_plan` and the backend plan API
+//! (`/api/deploy-plans`); `apply` is the one command here that writes:
 //!
 //! - `plan` builds and verifies a plan locally; it registers nothing unless
 //!   `--register` is given, and a registered plan is only `pending`: it gives
 //!   no delivery authority.
 //! - `status` reads a stored plan, re-verifies its digest / job binding, and
 //!   shows approval, validity, consumption and recorded dispatch as independent facts.
+//! - `apply` verifies a stored admin CLI plan the way `status` does, approves
+//!   it only when `--approve` is given, dispatches it through
+//!   `POST /api/deploy-plans/{id}/dispatch` and waits for the result.
 //!
-//! Nothing here delivers, dispatches or executes. `apply` is accepted by the
-//! parser only so that it can refuse, before any I/O, with a clear error.
-//! Dispatch and verification status, if present, are reported by the backend,
-//! not independently verified by the CLI.
+//! Dispatch and verification status are reported by the backend, not
+//! independently verified by the CLI.
 
 use crate::term;
 use anyhow::{Context, Result, bail};
@@ -25,13 +26,13 @@ use kanade_shared::deploy_plan::{
 };
 use kanade_shared::manifest::Manifest;
 use kanade_shared::typed_operation::DeployAuthorizationRef;
+use kanade_shared::typed_operation::TypedOperation;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-
-/// Error `apply` returns. It is the whole behaviour of the command.
-pub const APPLY_UNAVAILABLE: &str = "`kanade deploy apply` is not available yet: this command \
-cannot dispatch a deployment. Use `deploy plan` to prepare a plan and `deploy status` to inspect it";
+use std::time::Duration;
 
 #[derive(Args, Debug)]
 pub struct DeployArgs {
@@ -51,7 +52,12 @@ pub enum DeploySub {
     /// Exit zero means the plan passed integrity checks, not that deployment
     /// succeeded. Automation should inspect `dispatch.status` in `--json`.
     Status(StatusArgs),
-    /// Not available yet: always fails before any request is made.
+    /// Dispatch an admin CLI plan and wait for the result.
+    ///
+    /// Verifies the stored plan exactly as `status` does first. A `pending`
+    /// plan is approved only with `--approve`; a revoked or expired plan is
+    /// refused. Exit zero means every target reported `installed_verified`
+    /// (or, with `--no-wait`, only that the dispatch was accepted).
     Apply(ApplyArgs),
 }
 
@@ -98,15 +104,39 @@ pub struct StatusArgs {
 
 #[derive(Args, Debug)]
 pub struct ApplyArgs {
-    /// Accepted for forward compatibility; ignored.
-    pub plan_id: Option<String>,
+    /// Plan id, not an execution id.
+    pub plan_id: String,
+    /// Approve a `pending` plan at the digest and revision shown, then
+    /// dispatch it. Without it a pending plan is refused: approval is never
+    /// implied.
+    #[arg(long)]
+    pub approve: bool,
+    /// Do not ask for confirmation. Required when stdin is not a terminal.
+    #[arg(long)]
+    pub yes: bool,
+    /// Return once the dispatch is accepted. That is not a successful
+    /// deployment; follow it with `deploy status`.
+    #[arg(long)]
+    pub no_wait: bool,
+    /// One final machine-readable document on stdout; progress on stderr.
+    #[arg(long)]
+    pub json: bool,
 }
 
 pub async fn execute(backend_url: &str, args: DeployArgs) -> Result<()> {
     let base = backend_url.trim_end_matches('/');
     match args.sub {
-        // Refused first: no client, no file read, no network.
-        DeploySub::Apply(_) => bail!(APPLY_UNAVAILABLE),
+        DeploySub::Apply(a) => {
+            apply_with(
+                base,
+                a,
+                || chrono::Utc::now().timestamp(),
+                &PACE,
+                confirm_on_terminal,
+                interrupted(),
+            )
+            .await
+        }
         DeploySub::Plan(a) => plan(base, a, chrono::Utc::now().timestamp()).await,
         DeploySub::Status(a) => status(base, a, chrono::Utc::now().timestamp()).await,
     }
@@ -384,6 +414,13 @@ struct DispatchView {
     exec_id: String,
     status: String,
     targets: Vec<Value>,
+    /// The approval revision the dispatch was made with. A repeated dispatch
+    /// must name it: consumption moves the plan's own revision past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval_revision: Option<i64>,
+    /// Unix seconds after which the backend stops waiting for answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -681,6 +718,10 @@ async fn status(base: &str, a: StatusArgs, now: i64) -> Result<()> {
     } else {
         print!("{}", status_text(&view, &assessment, now));
     }
+    refuse_integrity_problems(&assessment)
+}
+
+fn refuse_integrity_problems(assessment: &Assessment) -> Result<()> {
     if !assessment.problems.is_empty() {
         term::eprintln!(
             "{} the plan record failed verification",
@@ -692,6 +733,463 @@ async fn status(base: &str, a: StatusArgs, now: i64) -> Result<()> {
         );
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// apply
+// ---------------------------------------------------------------------------
+
+/// The Backend's 503 body while an approved artifact is still being copied
+/// into the delivery store. Same text as `unavailable()` in
+/// `crates/kanade-backend/src/deploy_dispatch.rs`; only this answer is retried.
+const NOT_READY: &str = "deployment artifact is not ready; retry with the same plan";
+
+/// Timing of `apply`. The command uses [`PACE`]; tests shorten it.
+struct Pace {
+    /// Between two reads of the plan while waiting for the result.
+    poll: Duration,
+    /// Longest time the [`NOT_READY`] answer is retried.
+    not_ready_for: Duration,
+    /// Between two dispatch attempts while the artifact is not ready.
+    not_ready_every: Duration,
+    /// How long past the dispatch deadline to keep reading: the backend turns
+    /// an unanswered target into `failed` only once the deadline has passed.
+    grace_secs: i64,
+}
+
+const PACE: Pace = Pace {
+    poll: Duration::from_secs(2),
+    not_ready_for: Duration::from_secs(60),
+    not_ready_every: Duration::from_secs(2),
+    grace_secs: 30,
+};
+
+/// How a run of `apply` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Accepted,
+    InstalledVerified,
+    Failed,
+    Revoked,
+    NoAnswer,
+    UnknownStatus,
+    Interrupted,
+}
+
+impl Outcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::InstalledVerified => "installed_verified",
+            Self::Failed => "failed",
+            Self::Revoked => "revoked",
+            Self::NoAnswer => "no_answer_before_deadline",
+            Self::UnknownStatus => "unknown_status",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// Human-facing lines: stdout normally, stderr under `--json` so stdout
+/// carries only the final document.
+struct Say {
+    json: bool,
+}
+
+impl Say {
+    fn line(&self, s: &str) {
+        if self.json {
+            eprintln!("{s}");
+        } else {
+            println!("{s}");
+        }
+    }
+
+    fn block(&self, s: &str) {
+        if self.json {
+            eprint!("{s}");
+        } else {
+            print!("{s}");
+        }
+    }
+}
+
+/// `Ok(None)` when stdin is not a terminal; the caller refuses.
+async fn confirm_on_terminal(prompt: String) -> Result<Option<bool>> {
+    tokio::task::spawn_blocking(move || -> Result<Option<bool>> {
+        use std::io::{IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        eprint!("{prompt} [y/N] ");
+        std::io::stderr().flush().ok();
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_line(&mut buf)
+            .context("read confirmation from stdin")?;
+        Ok(Some(matches!(
+            buf.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes"
+        )))
+    })
+    .await
+    .context("confirmation prompt task")?
+}
+
+/// Resolves on Ctrl-C. Without a signal handler it never resolves, so a
+/// failure to install one cannot end the wait early.
+async fn interrupted() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Everything that makes a verified plan unfit for `apply`, before any write.
+fn refuse_unless_applicable(v: &PlanView, a: &Assessment, approve: bool) -> Result<()> {
+    refuse_integrity_problems(a)?;
+    let id = &v.plan_id;
+    match a.approval {
+        PlanState::Revoked => bail!("plan {id} is revoked; it cannot be applied"),
+        PlanState::Pending | PlanState::Approved => {}
+    }
+    match a.validity {
+        Validity::Expired => bail!("plan {id} has expired; register a new plan"),
+        Validity::NotYetValid => bail!(
+            "plan {id} is not valid before {}; nothing was changed",
+            fmt_ts(v.content.not_before)
+        ),
+        Validity::Valid => {}
+    }
+    let TypedOperation::DeployCli(spec) = &v.content.operation else {
+        bail!(
+            "`deploy apply` supports only admin CLI (deploy_cli) plans; plan {id} is {}",
+            operation_type(&v.content)
+        );
+    };
+    // The backend's `check_adoption` requires an observation exactly when the
+    // approved job carries an adoption digest; this command never guesses one.
+    if spec.adopt_existing_cli || spec.adoption_observation_sha256.is_some() {
+        bail!(
+            "plan {id} adopts an existing macOS CLI and needs the adoption observation it was \
+             approved with; `deploy apply` does not supply adoption evidence. Nothing was changed"
+        );
+    }
+    if a.approval == PlanState::Pending && !approve {
+        bail!(
+            "plan {id} is pending. Approval is a separate, explicit act: review the plan above and \
+             re-run with --approve to approve plan_digest {} at revision {} and dispatch it. \
+             Nothing was changed",
+            v.plan_digest,
+            v.revision
+        );
+    }
+    Ok(())
+}
+
+async fn post_json(
+    client: &reqwest::Client,
+    url: &str,
+    body: &Value,
+) -> Result<(StatusCode, String)> {
+    let resp = client
+        .post(url)
+        .json(body)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    let code = resp.status();
+    let text = resp
+        .text()
+        .await
+        .with_context(|| format!("POST {url}: read reply"))?;
+    Ok((code, text))
+}
+
+async fn approve_plan(client: &reqwest::Client, base: &str, v: &PlanView) -> Result<PlanView> {
+    let url = format!("{base}/api/deploy-plans/{}/approve", v.plan_id);
+    let what = format!(
+        "approve plan_id={} plan_digest={} revision={}",
+        v.plan_id, v.plan_digest, v.revision
+    );
+    let resp = client
+        .post(&url)
+        .json(&json!({"plan_digest": v.plan_digest, "revision": v.revision}))
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))
+        .with_context(|| {
+            format!(
+                "approval outcome unknown; check `kanade deploy status {}` before retrying",
+                v.plan_id
+            )
+        })?;
+    parse_view(resp, &what).await
+}
+
+/// POST the dispatch, retrying only the backend's [`NOT_READY`] answer, for
+/// at most `pace.not_ready_for` and never past the plan's expiry.
+async fn dispatch_plan(
+    client: &reqwest::Client,
+    base: &str,
+    view: &PlanView,
+    request: &Value,
+    now: &impl Fn() -> i64,
+    pace: &Pace,
+    say: &Say,
+) -> Result<DispatchView> {
+    let id = &view.plan_id;
+    let expires_at = view.content.expires_at;
+    let url = format!("{base}/api/deploy-plans/{id}/dispatch");
+    let started = tokio::time::Instant::now();
+    let mut announced = false;
+    loop {
+        let (code, body) = post_json(client, &url, request).await.with_context(|| {
+            format!(
+                "dispatch outcome unknown for plan_id={id}; check `kanade deploy status {id}`. \
+                 Re-running `kanade deploy apply {id}` is safe: a repeated dispatch returns the same exec_id"
+            )
+        })?;
+        if code.is_success() {
+            return serde_json::from_str(&body).with_context(|| {
+                format!(
+                    "dispatch plan_id={id} was accepted ({code}) but the reply is not a recognised \
+                     dispatch record; check `kanade deploy status {id}`"
+                )
+            });
+        }
+        let retry = code == StatusCode::SERVICE_UNAVAILABLE
+            && body.trim() == NOT_READY
+            && started.elapsed() + pace.not_ready_every <= pace.not_ready_for
+            && now() < expires_at;
+        if !retry {
+            bail!("dispatch plan_id={id} failed: {code} — {body}");
+        }
+        if !announced {
+            say.line(&format!("dispatch    : {code} — {body}; retrying"));
+            announced = true;
+        }
+        tokio::time::sleep(pace.not_ready_every).await;
+    }
+}
+
+/// One target's state as the backend reports it. The target shape is read
+/// loosely so that an unfamiliar field never hides a result.
+fn target_state(t: &Value) -> (String, String) {
+    let pc = t["pc_id"].as_str().unwrap_or("<unknown pc>").to_owned();
+    let state = if !t["terminal"].is_null() {
+        let term = &t["terminal"];
+        let mut s = term["status"].as_str().unwrap_or("unknown").to_owned();
+        if let Some(code) = term["code"].as_str() {
+            s.push_str(&format!(" (code: {code})"));
+        }
+        if term["late"].as_bool() == Some(true) {
+            s.push_str(" late");
+        }
+        s
+    } else if t["no_answer_before_deadline"].as_bool() == Some(true) {
+        "no_answer_before_deadline".to_owned()
+    } else if let Some(ended) = t["delivery_ended"].as_str() {
+        format!("delivery_ended: {ended}")
+    } else if !t["accepted_at"].is_null() {
+        "accepted".to_owned()
+    } else if !t["published_at"].is_null() {
+        "published".to_owned()
+    } else {
+        "queued".to_owned()
+    };
+    (pc, state)
+}
+
+/// Print the overall status and every target whose state changed since the
+/// last report. The empty key holds the overall status.
+fn report_changes(say: &Say, d: &DispatchView, last: &mut BTreeMap<String, String>) {
+    if last.get("") != Some(&d.status) {
+        say.line(&format!(
+            "dispatch    : {} (exec_id: {})",
+            d.status, d.exec_id
+        ));
+        last.insert(String::new(), d.status.clone());
+    }
+    for t in &d.targets {
+        let (pc, state) = target_state(t);
+        if last.get(&pc) != Some(&state) {
+            say.line(&format!("  target    : {pc}: {state}"));
+            last.insert(pc, state);
+        }
+    }
+}
+
+async fn apply_with<F, Fut>(
+    base: &str,
+    a: ApplyArgs,
+    now: impl Fn() -> i64,
+    pace: &Pace,
+    confirm: F,
+    interrupt: impl Future<Output = ()>,
+) -> Result<()>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<Option<bool>>>,
+{
+    let say = Say { json: a.json };
+    let id = a.plan_id.as_str();
+    let mut view = fetch(base, id).await?;
+    let at = now();
+    let assessment = assess(&view, id, at);
+    say.block(&status_text(&view, &assessment, at));
+    refuse_unless_applicable(&view, &assessment, a.approve)?;
+
+    let approve = view.state == PlanState::Pending;
+    let action = if approve {
+        "approve and dispatch"
+    } else {
+        "dispatch"
+    };
+    say.line(&format!(
+        "apply       : {action} {} {} to {} target(s): {}",
+        operation_type(&view.content),
+        view.content.artifact.identity.version().as_str(),
+        view.content.targets.len(),
+        view.content.targets.join(", ")
+    ));
+    if !a.yes {
+        let prompt = format!(
+            "{action} plan {id} (plan_digest {}, revision {})?",
+            view.plan_digest, view.revision
+        );
+        match confirm(prompt).await? {
+            Some(true) => {}
+            Some(false) => bail!("aborted; nothing was changed"),
+            None => bail!(
+                "refusing to {action} without confirmation: stdin is not a terminal. Pass --yes \
+                 to confirm non-interactively. Nothing was changed"
+            ),
+        }
+    }
+
+    let client = crate::http_client::authed_client()?;
+    if approve {
+        let digest = view.plan_digest.clone();
+        view = approve_plan(&client, base, &view).await?;
+        refuse_integrity_problems(&assess(&view, id, now()))?;
+        if view.plan_digest != digest || view.state != PlanState::Approved {
+            bail!(
+                "the backend answered the approval of plan {id} with plan_digest {} in state {}; \
+                 check `kanade deploy status {id}`",
+                view.plan_digest,
+                state_str(view.state)
+            );
+        }
+        say.line(&format!(
+            "approval    : approved at revision {} (by {})",
+            view.revision,
+            view.approved_by.as_deref().unwrap_or("?")
+        ));
+    }
+
+    // A plan dispatched before was consumed, which moved its revision past
+    // the approval; repeating the dispatch names the approval revision.
+    let revision = view
+        .dispatch
+        .as_ref()
+        .and_then(|d| d.approval_revision)
+        .unwrap_or(view.revision);
+    let request = json!({
+        "plan_digest": view.plan_digest,
+        "revision": revision,
+        "targets": view.content.targets,
+    });
+    let dispatch = dispatch_plan(&client, base, &view, &request, &now, pace, &say).await?;
+    let exec_id = dispatch.exec_id.clone();
+    let mut last = BTreeMap::new();
+    report_changes(&say, &dispatch, &mut last);
+    let deadline = dispatch
+        .deadline
+        .unwrap_or(view.content.expires_at)
+        .saturating_add(pace.grace_secs);
+    view.dispatch = Some(dispatch);
+
+    let outcome = if a.no_wait {
+        say.line(&format!(
+            "result      : accepted, NOT a successful deployment — the result is not known yet. \
+             Follow it with `kanade deploy status {id}`"
+        ));
+        Outcome::Accepted
+    } else {
+        let mut interrupt = std::pin::pin!(interrupt);
+        loop {
+            match view.dispatch.as_ref().map_or("", |d| d.status.as_str()) {
+                "installed_verified" => break Outcome::InstalledVerified,
+                "failed" => break Outcome::Failed,
+                "revoked" => break Outcome::Revoked,
+                "pending" | "running" => {}
+                _ => break Outcome::UnknownStatus,
+            }
+            if now() >= deadline {
+                break Outcome::NoAnswer;
+            }
+            tokio::select! {
+                () = &mut interrupt => break Outcome::Interrupted,
+                () = tokio::time::sleep(pace.poll) => {}
+            }
+            let next = fetch(base, id).await?;
+            refuse_integrity_problems(&assess(&next, id, now()))?;
+            if let Some(d) = &next.dispatch {
+                if d.exec_id != exec_id {
+                    bail!(
+                        "plan {id} now reports exec_id {} instead of {exec_id}",
+                        d.exec_id
+                    );
+                }
+                report_changes(&say, d, &mut last);
+                view = next;
+            }
+        }
+    };
+
+    let at = now();
+    if a.json {
+        let mut doc = status_json(&view, &assess(&view, id, at), at);
+        doc["apply"] = json!({
+            "approved_by_this_run": approve,
+            "exec_id": exec_id,
+            "waited": !a.no_wait,
+            "outcome": outcome.as_str(),
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    }
+    match outcome {
+        Outcome::Accepted => Ok(()),
+        Outcome::InstalledVerified => {
+            say.line("result      : installed_verified on every target");
+            Ok(())
+        }
+        Outcome::Interrupted => bail!(
+            "stopped waiting; the deployment was NOT stopped and continues. \
+             Follow it with `kanade deploy status {id}`"
+        ),
+        other => {
+            let dispatch = view.dispatch.as_ref();
+            let detail: Vec<String> = dispatch
+                .map_or(&[][..], |d| &d.targets[..])
+                .iter()
+                .map(|t| {
+                    let (pc, state) = target_state(t);
+                    format!("{pc}: {state}")
+                })
+                .collect();
+            for line in &detail {
+                say.line(&format!("  target    : {line}"));
+            }
+            bail!(
+                "deployment of plan {id} did not succeed: {} (dispatch status {:?}; {}). \
+                 See `kanade deploy status {id}`",
+                other.as_str(),
+                dispatch.map_or("", |d| d.status.as_str()),
+                detail.join("; ")
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -744,11 +1242,15 @@ mod tests {
     }
 
     fn built(pcs: &[&str]) -> BuiltPlan {
+        built_with(&job_yaml(), artifact(), pcs)
+    }
+
+    fn built_with(job_text: &str, artifact: PlanArtifact, pcs: &[&str]) -> BuiltPlan {
         let pcs: Vec<String> = pcs.iter().map(|s| s.to_string()).collect();
         build_plan(
             &PlanInput {
-                job_text: &job_yaml(),
-                artifact: artifact(),
+                job_text,
+                artifact,
                 pcs: &pcs,
                 plan_id: "plan-1".into(),
                 not_before: NOW,
@@ -783,6 +1285,55 @@ mod tests {
 
     fn view(v: Value) -> PlanView {
         serde_json::from_value(v).unwrap()
+    }
+
+    fn cli_artifact(macos: bool) -> PlanArtifact {
+        let (os, arch, abi) = if macos {
+            ("macos", "aarch64", "darwin")
+        } else {
+            ("linux", "x86_64", "musl")
+        };
+        PlanArtifact {
+            identity: serde_json::from_value(json!({
+                "role": "cli", "version": "0.80.0", "os": os,
+                "arch": arch, "distro_abi": abi, "format": "tar_gz"
+            }))
+            .unwrap(),
+            integrity: ArtifactIntegrity::of(b"cli bytes"),
+            manifest_sha256: ArtifactSha256::of(b"cli manifest"),
+        }
+    }
+
+    /// An admin CLI plan for `PC-a`; `adopt` makes it a macOS adoption of an
+    /// existing CLI.
+    fn cli_built(adopt: bool) -> BuiltPlan {
+        let a = cli_artifact(adopt);
+        let mut spec = json!({
+            "artifact_identity": a.identity,
+            "package_object_key": a.identity.app_package_key().unwrap(),
+            "artifact_sha256": a.integrity.sha256,
+            "artifact_size_bytes": a.integrity.size_bytes,
+            "package_id": "com.kanade.package",
+            "manifest_sha256": a.manifest_sha256,
+        });
+        if adopt {
+            spec["adopt_existing_cli"] = json!(true);
+            spec["adoption_observation_sha256"] = json!(ArtifactSha256::of(b"observed"));
+        }
+        let job = serde_json::to_string(&json!({
+            "id": "deploy-cli",
+            "version": "1",
+            "require_approval": true,
+            "execute": {
+                "kind": "typed_operation",
+                "payload_version": 1,
+                "timeout": "5m",
+                "run_as": "system",
+                "operation": {"type": "deploy_cli", "spec": spec}
+            }
+        }))
+        .unwrap();
+        built_with(&job, a, &["PC-a"])
     }
 
     #[test]
@@ -969,21 +1520,370 @@ mod tests {
         assert!(serde_json::from_value::<PlanView>(j).is_err());
     }
 
-    #[tokio::test]
-    async fn apply_is_refused_without_any_request() {
-        let (base, log) = fake_backend_bytes(vec![]).await;
-        let err = execute(
-            &base,
-            DeployArgs {
-                sub: DeploySub::Apply(ApplyArgs {
-                    plan_id: Some("plan-1".into()),
-                }),
-            },
+    const FAST: Pace = Pace {
+        poll: Duration::from_millis(1),
+        not_ready_for: Duration::from_secs(5),
+        not_ready_every: Duration::from_millis(1),
+        grace_secs: 30,
+    };
+
+    fn apply_args(approve: bool, yes: bool, no_wait: bool) -> ApplyArgs {
+        ApplyArgs {
+            plan_id: "plan-1".into(),
+            approve,
+            yes,
+            no_wait,
+            json: true,
+        }
+    }
+
+    /// Run `apply` with a fixed clock; `answer` is what the terminal says
+    /// (`None`: not a terminal).
+    async fn run_apply(base: &str, args: ApplyArgs, answer: Option<bool>) -> Result<()> {
+        apply_with(
+            base,
+            args,
+            || NOW,
+            &FAST,
+            move |_| async move { Ok(answer) },
+            std::future::pending(),
         )
         .await
-        .unwrap_err();
-        assert!(err.to_string().contains("not available yet"));
-        assert!(seen(&log).is_empty());
+    }
+
+    fn dispatch_json(status: &str, terminal: Option<(&str, &str)>) -> Value {
+        json!({
+            "exec_id": "exec-1",
+            "status": status,
+            "approval_revision": 1,
+            "deadline": NOW + 3600,
+            "targets": [{
+                "pc_id": "PC-a",
+                "published_at": NOW,
+                "accepted_at": terminal.map(|_| NOW * 1000),
+                "no_answer_before_deadline": false,
+                "terminal": terminal.map(|(s, c)| json!({"status": s, "code": c, "late": false})),
+            }],
+        })
+    }
+
+    fn verified() -> Value {
+        dispatch_json("installed_verified", Some(("installed_verified", "ok")))
+    }
+
+    fn bytes(v: &Value) -> Vec<u8> {
+        serde_json::to_vec(v).unwrap()
+    }
+
+    /// An approved plan as read back after a dispatch was recorded.
+    fn dispatched(b: &BuiltPlan, revision: i64, d: Value) -> Vec<u8> {
+        let mut v = view_json(b, "approved", &["PC-a"]);
+        v["revision"] = json!(revision);
+        v["dispatch"] = d;
+        bytes(&v)
+    }
+
+    fn body(s: &crate::test_http::Seen) -> Value {
+        serde_json::from_str(&s.body).unwrap()
+    }
+
+    fn dispatch_body(b: &BuiltPlan, revision: i64) -> Value {
+        json!({"plan_digest": b.digest, "revision": revision, "targets": ["PC-a"]})
+    }
+
+    #[tokio::test]
+    async fn apply_dispatches_an_approved_plan_and_waits_for_verification() {
+        let b = cli_built(false);
+        let (base, log) = fake_backend_bytes(vec![
+            (200, bytes(&view_json(&b, "approved", &[]))),
+            (202, bytes(&dispatch_json("running", None))),
+            (200, dispatched(&b, 2, dispatch_json("running", None))),
+            (200, dispatched(&b, 2, verified())),
+        ])
+        .await;
+        run_apply(&base, apply_args(false, true, false), None)
+            .await
+            .unwrap();
+        let got = seen(&log);
+        let calls: Vec<_> = got
+            .iter()
+            .map(|s| (s.method.as_str(), s.target.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("GET", "/api/deploy-plans/plan-1"),
+                ("POST", "/api/deploy-plans/plan-1/dispatch"),
+                ("GET", "/api/deploy-plans/plan-1"),
+                ("GET", "/api/deploy-plans/plan-1"),
+            ]
+        );
+        assert_eq!(body(&got[1]), dispatch_body(&b, 1));
+    }
+
+    #[tokio::test]
+    async fn apply_never_approves_a_pending_plan_without_the_flag() {
+        let b = cli_built(false);
+        let (base, log) =
+            fake_backend_bytes(vec![(200, bytes(&view_json(&b, "pending", &[])))]).await;
+        let err = run_apply(&base, apply_args(false, true, false), Some(true))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--approve") && err.contains("pending"),
+            "{err}"
+        );
+        let got = seen(&log);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn apply_approves_at_the_shown_revision_then_dispatches_the_new_one() {
+        let b = cli_built(false);
+        let mut approved = view_json(&b, "approved", &[]);
+        approved["revision"] = json!(2);
+        let (base, log) = fake_backend_bytes(vec![
+            (200, bytes(&view_json(&b, "pending", &[]))),
+            (200, bytes(&approved)),
+            (202, bytes(&verified())),
+        ])
+        .await;
+        run_apply(&base, apply_args(true, false, false), Some(true))
+            .await
+            .unwrap();
+        let got = seen(&log);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[1].method, "POST");
+        assert_eq!(got[1].target, "/api/deploy-plans/plan-1/approve");
+        assert_eq!(
+            body(&got[1]),
+            json!({"plan_digest": b.digest, "revision": 1})
+        );
+        assert_eq!(got[2].target, "/api/deploy-plans/plan-1/dispatch");
+        assert_eq!(body(&got[2]), dispatch_body(&b, 2));
+    }
+
+    #[tokio::test]
+    async fn apply_retries_only_the_not_ready_answer() {
+        let b = cli_built(false);
+        let (base, log) = fake_backend_bytes(vec![
+            (200, bytes(&view_json(&b, "approved", &[]))),
+            (503, NOT_READY.as_bytes().to_vec()),
+            (202, bytes(&verified())),
+        ])
+        .await;
+        run_apply(&base, apply_args(false, true, false), None)
+            .await
+            .unwrap();
+        let got = seen(&log);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[1].target, "/api/deploy-plans/plan-1/dispatch");
+        assert_eq!(got[1].target, got[2].target);
+        assert_eq!(body(&got[1]), body(&got[2]));
+
+        // Any other refusal is shown verbatim and not retried.
+        for (code, text) in [
+            (503, "typed deployment dispatch is not enabled"),
+            (
+                409,
+                "the request does not match the approved plan digest or revision",
+            ),
+            (
+                422,
+                "target PC-a is not eligible: no fresh capability report",
+            ),
+        ] {
+            let (base, log) = fake_backend_bytes(vec![
+                (200, bytes(&view_json(&b, "approved", &[]))),
+                (code, text.as_bytes().to_vec()),
+            ])
+            .await;
+            let err = run_apply(&base, apply_args(false, true, false), None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&code.to_string()) && err.contains(text),
+                "{err}"
+            );
+            assert_eq!(seen(&log).len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_fails_with_each_targets_status_and_code() {
+        let b = cli_built(false);
+        let (base, log) = fake_backend_bytes(vec![
+            (200, bytes(&view_json(&b, "approved", &[]))),
+            (202, bytes(&dispatch_json("running", None))),
+            (
+                200,
+                dispatched(
+                    &b,
+                    2,
+                    dispatch_json("failed", Some(("install_failed", "min_os_version"))),
+                ),
+            ),
+        ])
+        .await;
+        let err = run_apply(&base, apply_args(false, true, false), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not succeed: failed"), "{err}");
+        assert!(
+            err.contains("PC-a: install_failed (code: min_os_version)"),
+            "{err}"
+        );
+        assert_eq!(seen(&log).len(), 3);
+
+        // An unknown overall status is not success either.
+        let (base, _) = fake_backend_bytes(vec![
+            (200, bytes(&view_json(&b, "approved", &[]))),
+            (202, bytes(&dispatch_json("exploded", None))),
+        ])
+        .await;
+        let err = run_apply(&base, apply_args(false, true, false), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown_status"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn apply_gives_up_after_the_deadline_without_an_answer() {
+        let b = cli_built(false);
+        let (base, log) = fake_backend_bytes(vec![
+            (200, bytes(&view_json(&b, "approved", &[]))),
+            (202, bytes(&dispatch_json("running", None))),
+            (200, dispatched(&b, 2, dispatch_json("running", None))),
+        ])
+        .await;
+        // The clock jumps past deadline + grace after the first poll.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let clock = || {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < 2 { NOW } else { NOW + 3600 + 31 }
+        };
+        let err = apply_with(
+            &base,
+            apply_args(false, true, false),
+            clock,
+            &FAST,
+            |_| async { Ok(None) },
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no_answer_before_deadline"), "{err}");
+        assert!(err.contains("PC-a: published"), "{err}");
+        assert_eq!(seen(&log).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn apply_stops_waiting_on_interrupt_without_touching_the_deployment() {
+        let b = cli_built(false);
+        let (base, log) = fake_backend_bytes(vec![
+            (200, bytes(&view_json(&b, "approved", &[]))),
+            (202, bytes(&dispatch_json("running", None))),
+        ])
+        .await;
+        let err = apply_with(
+            &base,
+            apply_args(false, true, false),
+            || NOW,
+            &Pace {
+                poll: Duration::from_secs(60),
+                ..FAST
+            },
+            |_| async { Ok(None) },
+            async {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("NOT stopped") && err.contains("deploy status plan-1"),
+            "{err}"
+        );
+        assert_eq!(seen(&log).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn apply_refuses_revoked_tampered_adoption_and_other_roles_before_any_write() {
+        let cli = cli_built(false);
+        let mut tampered = view_json(&cli, "approved", &[]);
+        tampered["plan_digest"] = json!("f".repeat(64));
+        let backend = built(&["PC-a"]);
+        let mut expired = view_json(&cli, "approved", &[]);
+        expired["expired"] = json!(true);
+        for (reply, expect) in [
+            (view_json(&cli, "revoked", &[]), "revoked"),
+            (expired, "expired"),
+            (tampered, "integrity"),
+            (view_json(&cli_built(true), "approved", &[]), "adoption"),
+            (view_json(&backend, "approved", &[]), "deploy_cli"),
+        ] {
+            let (base, log) = fake_backend_bytes(vec![(200, bytes(&reply))]).await;
+            let err = run_apply(&base, apply_args(true, true, false), Some(true))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expect), "{expect}: {err}");
+            let got = seen(&log);
+            assert_eq!(got.len(), 1, "{expect}");
+            assert_eq!(got[0].method, "GET");
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_needs_yes_or_a_terminal_answer() {
+        let b = cli_built(false);
+        for (answer, expect) in [(None, "--yes"), (Some(false), "aborted")] {
+            let (base, log) =
+                fake_backend_bytes(vec![(200, bytes(&view_json(&b, "approved", &[])))]).await;
+            let err = run_apply(&base, apply_args(false, false, false), answer)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expect), "{err}");
+            assert_eq!(seen(&log).len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_no_wait_returns_once_accepted() {
+        let b = cli_built(false);
+        let (base, log) = fake_backend_bytes(vec![
+            (200, bytes(&view_json(&b, "approved", &[]))),
+            (202, bytes(&dispatch_json("pending", None))),
+        ])
+        .await;
+        run_apply(&base, apply_args(false, true, true), None)
+            .await
+            .unwrap();
+        let got = seen(&log);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1].target, "/api/deploy-plans/plan-1/dispatch");
+    }
+
+    #[tokio::test]
+    async fn apply_repeats_a_recorded_dispatch_with_its_approval_revision() {
+        let b = cli_built(false);
+        let (base, log) = fake_backend_bytes(vec![
+            (200, dispatched(&b, 3, verified())),
+            (202, bytes(&verified())),
+        ])
+        .await;
+        run_apply(&base, apply_args(false, true, false), None)
+            .await
+            .unwrap();
+        let got = seen(&log);
+        assert_eq!(got.len(), 2);
+        assert_eq!(body(&got[1]), dispatch_body(&b, 1));
     }
 
     #[tokio::test]

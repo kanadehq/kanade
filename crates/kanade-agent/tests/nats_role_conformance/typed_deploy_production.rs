@@ -11,8 +11,9 @@
 //! checks the runner and runs them with `--ignored --test-threads=1`, insists
 //! that every required test ran, and removes what they left. On Linux x86_64
 //! and macOS arm64 the release Backend also drives a signed API deployment
-//! using that same broker configuration. Nothing here is a production host,
-//! key or broker.
+//! using that same broker configuration, dispatched by the real
+//! `kanade deploy apply` binary. Nothing here is a production host, key or
+//! broker.
 
 use super::typed_deploy::{Package, Placement, Rig, package_from, signed_command_for};
 use super::*;
@@ -431,6 +432,32 @@ mod api {
         json!({"plan_digest": plan["plan_digest"], "revision": plan["revision"], "targets": [pc]})
     }
 
+    /// `kanade deploy apply --yes --json` as the operator, through the CLI
+    /// binary this workspace built — never the `kanade` the deployment
+    /// installs into `/usr/local/bin`.
+    async fn cli_apply(fleet: &Fleet, plan_id: &str) -> std::process::Output {
+        let mut cmd = Command::new(exe("kanade"));
+        cmd.args(["deploy", "apply", plan_id, "--yes", "--json"])
+            .env(
+                "KANADE_BACKEND_URL",
+                format!("http://127.0.0.1:{}", fleet.http_port),
+            )
+            .env("KANADE_AUTH_TOKEN", fleet.api_token.as_deref().unwrap())
+            .env("KANADE_NO_AUTOUPDATE", "1")
+            .env("RUST_LOG", "error")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        guarded(
+            &CATCH_UP,
+            "kanade deploy apply to report the installation result",
+            fleet.watch(),
+            cmd.output(),
+        )
+        .await
+        .expect("run kanade deploy apply")
+    }
+
     #[tokio::test]
     #[ignore = "changes the host: run by scripts/ci/typed_deploy_production.py on a hosted runner"]
     async fn the_release_api_refuses_an_untrusted_target_and_verifies_a_real_install() {
@@ -538,12 +565,28 @@ mod api {
             .0,
             401
         );
-        let (queued, concurrent) = tokio::join!(
-            api_json(&fleet, "POST", &dispatch_path, Some(&request), 202),
+        // The real CLI dispatches the approved plan and waits for the result
+        // while a concurrent API dispatch of the same plan races it; both
+        // must name the same execution.
+        let (cli, concurrent) = tokio::join!(
+            cli_apply(&fleet, eligible_id),
             api_json(&fleet, "POST", &dispatch_path, Some(&request), 202),
         );
-        assert_eq!(queued["exec_id"], concurrent["exec_id"]);
-        let exec_id = queued["exec_id"]
+        assert!(
+            cli.status.success(),
+            "kanade deploy apply failed: {}\n{}",
+            String::from_utf8_lossy(&cli.stderr),
+            String::from_utf8_lossy(&cli.stdout)
+        );
+        let applied_by_cli: Value =
+            serde_json::from_slice(&cli.stdout).expect("one JSON document on stdout");
+        assert_eq!(applied_by_cli["apply"]["outcome"], "installed_verified");
+        assert_eq!(applied_by_cli["apply"]["approved_by_this_run"], false);
+        assert_eq!(applied_by_cli["dispatch"]["status"], "installed_verified");
+        assert_eq!(applied_by_cli["deployment_verified"], true);
+        assert_eq!(applied_by_cli["apply"]["exec_id"], concurrent["exec_id"]);
+        assert_eq!(applied_by_cli["dispatch"]["exec_id"], concurrent["exec_id"]);
+        let exec_id = concurrent["exec_id"]
             .as_str()
             .filter(|id| !id.is_empty())
             .unwrap();
