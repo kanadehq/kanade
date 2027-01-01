@@ -69,7 +69,11 @@
 
 #[path = "common/mod.rs"]
 mod common;
-#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 #[path = "nats_role_conformance/publisher_trust_gate3.rs"]
 mod gate3;
 #[path = "nats_role_conformance/publisher_trust_agent.rs"]
@@ -479,6 +483,8 @@ fn record_timing(kind: &str, switch: &str, step: &str, elapsed: Duration, outcom
 enum Output {
     File(PathBuf),
     Ring(Arc<Mutex<VecDeque<String>>>),
+    #[cfg(windows)]
+    Service(Arc<gate3::windows::ServiceProcess>),
 }
 
 /// A child process that is expected to stay up. Waits consult it on every
@@ -521,6 +527,8 @@ impl Sentinel {
                 .map(str::to_string)
                 .collect(),
             Output::Ring(r) => r.lock().unwrap().iter().cloned().collect(),
+            #[cfg(windows)]
+            Output::Service(service) => return service.tail(),
         };
         let from = lines.len().saturating_sub(OUTPUT_TAIL_LINES);
         lines[from..].join("\n")
@@ -528,6 +536,12 @@ impl Sentinel {
 
     /// `Some(report)` when the process has exited without being stopped.
     fn exited(&self) -> Option<String> {
+        #[cfg(windows)]
+        if let Output::Service(service) = &self.output {
+            return service
+                .exited()
+                .then(|| format!("{} exited on its own", self.name));
+        }
         let status = self
             .child
             .lock()
@@ -967,7 +981,7 @@ impl Broker {
     /// `(connection name, authorized_user, connection id)` for every live
     /// connection. The id is never reused, so it tells a connection that
     /// survived from one opened since.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     async fn connections(&self) -> Vec<(String, String, u64)> {
         let v = self.monitor("/connz?auth=1").await;
         v["connections"]
@@ -1317,15 +1331,23 @@ impl Fleet {
     }
 
     fn backend_command(&self, extra_config: &str) -> Command {
+        self.backend_command_with_log(
+            extra_config,
+            &self.backend_dir.path().join("backend.log"),
+            0,
+        )
+    }
+
+    fn backend_command_with_log(&self, extra_config: &str, log: &Path, keep_days: u8) -> Command {
         let dir = self.backend_dir.path();
         let toml = format!(
             "[server]\nbind = '127.0.0.1:{}'\n\n[nats]\nurl = '{}'\nmonitor_url = 'http://127.0.0.1:{}'\n\n\
-             [db]\nsqlite_path = '{}'\n\n[log]\npath = '{}'\nlevel = 'info'\nkeep_days = 0\n{extra_config}",
+             [db]\nsqlite_path = '{}'\n\n[log]\npath = '{}'\nlevel = 'info'\nkeep_days = {keep_days}\n{extra_config}",
             self.http_port,
             self.dial_url,
             self.broker.http_port,
             toml_path(&dir.join("backend.db")),
-            toml_path(&dir.join("backend.log")),
+            toml_path(log),
         );
         let cfg = dir.join("backend.toml");
         std::fs::write(&cfg, toml).expect("backend.toml");
@@ -1346,8 +1368,12 @@ impl Fleet {
     }
 
     async fn start_backend_command(&mut self, cmd: Command) {
+        self.wait_for_backend(Proc::spawn(cmd, "[backend]")).await;
+    }
+
+    async fn wait_for_backend(&mut self, process: Proc) {
         let spawned = Instant::now();
-        self.backend = Some(Proc::spawn(cmd, "[backend]"));
+        self.backend = Some(process);
         let port = self.http_port;
         wait_until(
             Waiter::new(&BACKEND_READY, "backend HTTP answers", self.watch()).since(spawned),
@@ -3553,21 +3579,21 @@ async fn denied_operations_are_denied_per_role() {
 /// A TCP pass-through whose live connections can all be cut at once, so a
 /// client is forced to authenticate again — which is the moment its
 /// credential selection runs.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct Proxy {
     port: u16,
     state: Arc<Mutex<ProxyState>>,
     accept: tokio::task::JoinHandle<()>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Default)]
 struct ProxyState {
     blocked: bool,
     conns: Vec<tokio::task::AbortHandle>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Proxy {
     async fn start(target: u16) -> Self {
         Self::start_with(target, |mut inbound, mut out| async move {
@@ -3626,7 +3652,7 @@ impl Proxy {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for Proxy {
     fn drop(&mut self) {
         self.accept.abort();
@@ -3646,7 +3672,7 @@ async fn principals(b: &Broker) -> Vec<(String, String)> {
 }
 
 /// Ids of the kanade connections the broker has right now.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn kanade_cids(b: &Broker) -> BTreeSet<u64> {
     b.connections()
         .await

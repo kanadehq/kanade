@@ -1,4 +1,8 @@
+use super::super::publisher_trust_agent::AUXILIARY;
+#[cfg(unix)]
 use super::super::publisher_trust_agent::start_named_agent;
+#[cfg(windows)]
+use super::windows::{run_root, start_mirror, start_named_agent};
 use super::*;
 use ::kanade_shared as shared;
 use shared::package_admission::AdmissionError;
@@ -11,6 +15,25 @@ mod switchover;
 
 const OUTPUT: &str = "KANADE_GATE4_CASES";
 
+#[cfg(unix)]
+async fn start_mirror(fleet: &mut Fleet, config: &str) {
+    fleet
+        .start_backend_command(fleet.backend_command(config))
+        .await;
+}
+
+fn admin_dir(fleet: &Fleet) -> PathBuf {
+    #[cfg(unix)]
+    {
+        fleet.backend_dir.path().canonicalize().unwrap()
+    }
+    #[cfg(windows)]
+    {
+        assert!(fleet.backend_dir.path().starts_with(run_root()));
+        run_root()
+    }
+}
+
 struct Host {
     id: &'static str,
     _dir: TempDir,
@@ -21,10 +44,17 @@ struct Host {
 
 impl Host {
     async fn new(id: &'static str, broker: &Broker) -> Self {
+        #[cfg(windows)]
+        let dir = TempDir::with_prefix("gate4-agent-").unwrap();
+        #[cfg(unix)]
         let dir = TempDir::new().unwrap();
+        #[cfg(unix)]
+        let store = dir.path().canonicalize().unwrap().join("trust");
+        #[cfg(windows)]
+        let store = run_root().join(format!("{id}-trust"));
         Self {
             id,
-            store: dir.path().canonicalize().unwrap().join("trust"),
+            store,
             _dir: dir,
             proxy: Proxy::start(broker.port).await,
             process: None,
@@ -32,13 +62,25 @@ impl Host {
     }
 
     fn start(&mut self) {
+        #[cfg(unix)]
+        let dir = self.store.parent().unwrap();
+        #[cfg(windows)]
+        let dir = self._dir.path();
         self.process = Some(start_named_agent(
             self.id,
             &format!("nats://127.0.0.1:{}", self.proxy.port),
-            self.store.parent().unwrap(),
+            dir,
             &self.store,
             true,
         ));
+    }
+
+    fn select_new_store(&mut self) {
+        #[cfg(unix)]
+        let name = "new-trust";
+        #[cfg(windows)]
+        let name = format!("{}-new-trust", self.id);
+        self.store.set_file_name(name);
     }
 
     fn process(&self) -> &Proc {
@@ -180,7 +222,7 @@ async fn rotation_canary() {
         Host::new("rotation-b", &broker).await,
     ];
     let mut fleet = Fleet::with_broker(broker, false, None);
-    let backend_dir = fleet.backend_dir.path().canonicalize().unwrap();
+    let backend_dir = admin_dir(&fleet);
     let source = backend_dir.join("trust");
     let staged = backend_dir.join("successor.json");
     let config = format!("\n[publisher_trust_mirror]\nenabled = true\nstore_dir = {source:?}\n");
@@ -210,17 +252,24 @@ async fn rotation_canary() {
     let overlap = signed(2, &[&old, &new], vec![]);
     let revoked = signed(3, &[&new], vec![old_id]);
     let dirs = [&source, &hosts[0].store, &hosts[1].store];
+    #[cfg(unix)]
     for dir in dirs {
-        let store = PublisherTrustStore::open_system(dir);
+        let store = local_store(dir);
         store.provision_root(&root.to_root_json()).unwrap();
         store.apply(&baseline.bytes).unwrap();
         baseline.readback(dir);
     }
+    #[cfg(windows)]
+    {
+        let root_file = backend_dir.join("administrative-root.json");
+        std::fs::write(&root_file, root.to_root_json()).unwrap();
+        for dir in dirs {
+            switchover::provision(dir, &root_file, &staged, &baseline).await;
+        }
+    }
     let pins = dirs.map(|dir| file_stamp(&dir.join("root.json")));
     initialize(&fleet, &config, &admin, &baseline).await;
-    fleet
-        .start_backend_command(fleet.backend_command(&config))
-        .await;
+    start_mirror(&mut fleet, &config).await;
     let deadline = || Instant::now() + OPERATION.bound();
     for host in &mut hosts {
         host.start();
@@ -237,7 +286,7 @@ async fn rotation_canary() {
     let old_manifest = manifest(&old, id.clone(), BYTES);
     let new_manifest = manifest(&new, id.clone(), BYTES);
     let admission = |host: &Host, state: &State, old_revoked: bool| {
-        let store = PublisherTrustStore::open_system(&host.store);
+        let store = local_store(&host.store);
         let check = |signed| admit(&store, signed, BYTES, &id, &policy);
         let old_result = check(old_manifest.as_slice());
         if old_revoked {

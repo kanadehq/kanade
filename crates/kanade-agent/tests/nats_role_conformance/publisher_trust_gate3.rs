@@ -1,16 +1,26 @@
-use super::publisher_trust_agent::{
-    AUXILIARY, PRIMARY, agent_connections, assert_only_primary, start_agent,
-};
+#[cfg(unix)]
+use super::publisher_trust_agent::AUXILIARY;
+use super::publisher_trust_agent::agent_connections;
+#[cfg(unix)]
+use super::publisher_trust_agent::{PRIMARY, assert_only_primary, start_agent};
 use super::*;
 use kanade_shared::package_manifest::PublisherSigningKey;
+#[cfg(unix)]
+use kanade_shared::publisher_trust::MAX_DELIVERY_STATE_BYTES;
 use kanade_shared::publisher_trust::{
-    MAX_DELIVERY_STATE_BYTES, PublisherTrustStore, TrustRoot, TrustStateClaims, sign_trust_state,
-    verify_trust_state,
+    PublisherTrustStore, TrustRoot, TrustStateClaims, sign_trust_state, verify_trust_state,
 };
 use kanade_shared::publisher_trust_broker::{STREAM, StreamEpoch, read_current};
 use serde_json::{Value, json};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+
+#[cfg(windows)]
+#[path = "publisher_trust_gate4_windows.rs"]
+pub(super) mod windows;
+#[cfg(windows)]
+use windows::{file_stamp, local_store, stop};
 
 #[path = "publisher_trust_gate4.rs"]
 mod gate4;
@@ -39,7 +49,7 @@ impl State {
     }
 
     fn readback(&self, path: &Path) {
-        let status = PublisherTrustStore::open_system(path).status();
+        let status = local_store(path).status();
         assert_eq!(status.health, "ok");
         assert_eq!(status.root_key_id.as_deref(), Some(self.root.as_str()));
         let saved = status.state.unwrap();
@@ -64,6 +74,7 @@ impl State {
     }
 }
 
+#[cfg(unix)]
 fn evidence(case: &str, details: Value) {
     write_evidence("KANADE_GATE3_CASES", case, details);
 }
@@ -79,6 +90,7 @@ fn write_evidence(output: &str, case: &str, details: Value) {
     .unwrap();
 }
 
+#[cfg(unix)]
 fn file_stamp(path: &Path) -> (Vec<u8>, u64, u64, i64, i64) {
     let md = path.metadata().unwrap();
     (
@@ -88,6 +100,11 @@ fn file_stamp(path: &Path) -> (Vec<u8>, u64, u64, i64, i64) {
         md.mtime(),
         md.mtime_nsec(),
     )
+}
+
+#[cfg(unix)]
+fn local_store(path: &Path) -> PublisherTrustStore {
+    PublisherTrustStore::open_system(path)
 }
 
 fn logged(line: &str, message: &str, fields: &[String]) -> bool {
@@ -149,6 +166,7 @@ async fn wait_log(
     .await
 }
 
+#[cfg(unix)]
 async fn agent_commit(
     fleet: &Fleet,
     deadline: Instant,
@@ -220,6 +238,7 @@ async fn publish(writer: &RoleClient, bytes: &[u8]) -> u64 {
     ack.sequence
 }
 
+#[cfg(unix)]
 async fn stop(proc: Proc) {
     let mut child = proc.sentinel.take().expect("running child");
     let pid = child.id().unwrap() as libc::pid_t;
@@ -232,6 +251,7 @@ async fn stop(proc: Proc) {
     assert!(status.success(), "child shutdown failed: {status}");
 }
 
+#[cfg(unix)]
 async fn agent_pair(fleet: &Fleet, deadline: Instant, previous: Option<(u64, u64)>) -> (u64, u64) {
     poll(
         fleet,
@@ -253,6 +273,7 @@ async fn agent_pair(fleet: &Fleet, deadline: Instant, previous: Option<(u64, u64
     .await
 }
 
+#[cfg(unix)]
 async fn agent_isolated(fleet: &Fleet) {
     poll(
         fleet,
@@ -268,6 +289,7 @@ async fn agent_isolated(fleet: &Fleet) {
     .await;
 }
 
+#[cfg(unix)]
 fn window_evidence(
     case: &str,
     state: &State,
@@ -431,6 +453,9 @@ async fn start_trust_broker() -> (Broker, RoleClient) {
 
 async fn initialize(fleet: &Fleet, config: &str, admin: &RoleClient, baseline: &State) {
     let mut init = fleet.backend_command(config);
+    #[cfg(windows)]
+    init.env_remove("KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR")
+        .env_remove("KANADE_BACKEND_CONFIG");
     let result = trust_command(init.arg("publisher-trust-init")).await;
     assert!(
         result.status.success() && stdout_of(&result).contains("Verified current:"),
@@ -446,6 +471,7 @@ async fn trust_command(command: &mut Command) -> std::process::Output {
         .unwrap()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "use magi-e2e.py --publisher-trust-gate3"]
 async fn delivery_canary() {
