@@ -671,6 +671,9 @@ class Gate4WindowsTests(unittest.TestCase):
             for work, text, expected in (
                 (None, "Gate 4 cleanup detail: check=root_removal hresult=80070020\n",
                  "Gate 4 cleanup detail: check=root_removal hresult=80070020\n"),
+                (None, "Gate 4 cleanup detail: check=agent_cache hresult=80004005 win32_error=5\n"
+                 "Gate 4 cleanup detail: check=agent_cache hresult=80004005 win32_error=5 private text\n",
+                 "Gate 4 cleanup detail: check=agent_cache hresult=80004005 win32_error=5\n"),
                 (Path(directory),
                  "thread 'test' (47) panicked at crates\\kanade-agent\\tests\\"
                  "nats_role_conformance\\publisher_trust_gate4.rs:123:4:\ntest result: FAILED.\n",

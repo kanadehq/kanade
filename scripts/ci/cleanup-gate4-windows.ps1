@@ -328,6 +328,10 @@ try {
     # Native paths, SCM command lines and fixture content must not reach CI logs.
     if ($Provision -or $ValidateOnly) { throw 'Gate 4 failed: stage=prepare_workspace reason=operation_failed' }
     $cause = $_.Exception.GetBaseException()
-    Write-Host ('Gate 4 cleanup detail: check={0} hresult={1:X8}' -f $check, $cause.HResult)
+    $detail = 'Gate 4 cleanup detail: check={0} hresult={1:X8}' -f $check, $cause.HResult
+    if ($cause -is [ComponentModel.Win32Exception]) {
+        $detail += ' win32_error={0}' -f $cause.NativeErrorCode
+    }
+    Write-Host $detail
     throw 'Gate 4 failed: stage=cleanup reason=cleanup_failed'
 }

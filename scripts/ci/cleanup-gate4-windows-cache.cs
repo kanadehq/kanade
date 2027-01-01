@@ -59,7 +59,8 @@ public static class Gate4CacheAccess
     private static void Collect(FileSystemInfo entry, List<SafeFileHandle> entries)
     {
         var directory = entry as DirectoryInfo;
-        var handle = Open(entry.FullName, ReadAttributes | WriteDac, directory != null);
+        // SetSecurityInfo also reads the current security descriptor.
+        var handle = Open(entry.FullName, ReadControl | ReadAttributes | WriteDac, directory != null);
         try
         {
             // The .NET Windows enumerator opens directories with backup intent.

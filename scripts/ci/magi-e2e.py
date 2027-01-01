@@ -902,7 +902,8 @@ def gate4_windows_command(command, env, timeout, *, cancelled, work=None, canary
             reason = Gate3Reason.COMMAND_FAILED
             if work is None:
                 for line in log:
-                    if re.fullmatch(r"Gate 4 cleanup detail: check=[a-z_]+ hresult=[0-9A-F]{8}\n?", line):
+                    if re.fullmatch(r"Gate 4 cleanup detail: check=[a-z_]+ hresult=[0-9A-F]{8}"
+                                    r"(?: win32_error=-?[0-9]{1,10})?\n?", line):
                         print(line.rstrip(), file=sys.stderr)
             elif canary:
                 for line in log:
