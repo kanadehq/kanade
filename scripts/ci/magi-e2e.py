@@ -876,6 +876,7 @@ def run_publisher_trust_gate3(record, *, rotation=False, switchover=False):
 
 WINDOWS_GATE4_ROOT = "KANADE_GATE4_WINDOWS_ROOT"
 WINDOWS_GATE4_OWNER = "KANADE_GATE4_WINDOWS_OWNER"
+WINDOWS_GATE4_ATTEMPT = "KANADE_GATE4_WINDOWS_ATTEMPT"
 WINDOWS_GATE4_CLEANUP = ROOT / "scripts" / "ci" / "cleanup-gate4-windows.ps1"
 
 
@@ -1023,11 +1024,13 @@ def publisher_trust_gate4_windows(evidence_path, *, switchover):
         if scope is None:
             work = program_data / f"kanade-gate4-{uuid.uuid4().hex}"
             env[WINDOWS_GATE4_OWNER] = uuid.uuid4().hex
+            env[WINDOWS_GATE4_ATTEMPT] = uuid.uuid4().hex
         else:
             work = Path(scope)
         if (not work.is_absolute() or work.parent != program_data
                 or not gate3_token(work.name, r"kanade-gate4-[0-9a-f]{32}")
-                or not gate3_token(env.get(WINDOWS_GATE4_OWNER), r"[0-9a-f]{32}")):
+                or not gate3_token(env.get(WINDOWS_GATE4_OWNER), r"[0-9a-f]{32}")
+                or not gate3_token(env.get(WINDOWS_GATE4_ATTEMPT), r"[0-9a-f]{32}")):
             raise ValueError("invalid Gate 4 root")
     except (KeyError, OSError, ValueError):
         print("Gate 4 failed: stage=prepare_workspace reason=operation_failed", file=sys.stderr)
@@ -1040,6 +1043,7 @@ def publisher_trust_gate4_windows(evidence_path, *, switchover):
             env[key] = str(program_data)
 
     staging = work.with_name(f"{work.name}-staging-{env[WINDOWS_GATE4_OWNER]}")
+    claim = staging.with_name(f"{staging.name}-claim-{env[WINDOWS_GATE4_ATTEMPT]}")
     interrupted = False
 
     def on_signal(_number, _frame):
@@ -1052,10 +1056,10 @@ def publisher_trust_gate4_windows(evidence_path, *, switchover):
         try:
             if acquired:
                 gate4_windows_workspace(work, env, 180)
-                return not work.exists() and not staging.exists()
-            if attempted and (staging.exists() or work.exists()):
+                return not work.exists() and not staging.exists() and not claim.exists()
+            if attempted and claim.exists():
                 gate4_windows_workspace(work, env, 180, "-AfterProvisionFailure")
-                return not staging.exists()
+                return not staging.exists() and not claim.exists()
             return True
         except (Gate3Failure, OSError, ValueError):
             return False
@@ -1081,7 +1085,7 @@ def publisher_trust_gate4_windows(evidence_path, *, switchover):
                 destinations.append(Path(summary))
             for path in destinations:
                 if any(candidate.is_relative_to(scope) for candidate in (path.absolute(), path.resolve())
-                       for scope in (work, staging)):
+                       for scope in (work, staging, claim)):
                     raise ValueError("Gate 4 evidence must be outside the run scope")
         except (OSError, RuntimeError, ValueError):
             return gate3_report_failure(4)

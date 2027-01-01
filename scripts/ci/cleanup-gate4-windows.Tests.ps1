@@ -21,6 +21,8 @@ $cleanup = Join-Path $PSScriptRoot 'cleanup-gate4-windows.ps1'
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
 $owner = [guid]::NewGuid().ToString('N')
 $env:KANADE_GATE4_WINDOWS_OWNER = $owner
+$attempt = [guid]::NewGuid().ToString('N')
+$env:KANADE_GATE4_WINDOWS_ATTEMPT = $attempt
 $root = & $cleanup -Provision
 $prefix = [IO.Path]::GetFileName($root)
 $name = "$prefix-$([guid]::NewGuid().ToString('N'))"
@@ -91,6 +93,7 @@ try {
 
     # Recreate each on-disk boundary reachable if provisioning is killed.
     $staging = "$root-staging-$owner"
+    $claim = "$staging-claim-$attempt"
     foreach ($phase in 'before-receipt', 'partial-receipt', 'after-move') {
         $null = & $cleanup -Provision -RunRoot $root
         if ($phase -ne 'after-move') {
@@ -99,12 +102,36 @@ try {
             $receipt = Join-Path $staging 'owner.txt'
             if ($phase -eq 'before-receipt') { [IO.File]::Delete($receipt) }
             else { [IO.File]::WriteAllText($receipt, $owner.Substring(0, 8)) }
+            if ($phase -eq 'before-receipt') {
+                # A different invocation with the same root and owner cannot
+                # claim staging it found already present.
+                try {
+                    $env:KANADE_GATE4_WINDOWS_ATTEMPT = [guid]::NewGuid().ToString('N')
+                    $refused = $false
+                    try { $null = & $cleanup -Provision -RunRoot $root }
+                    catch {
+                        if ($_.Exception.Message -ne 'Gate 4 failed: stage=prepare_workspace reason=operation_failed') {
+                            throw
+                        }
+                        $refused = $true
+                    }
+                    if (-not $refused) { throw 'Provisioning adopted existing staging.' }
+                    & $cleanup -RunRoot $root -AfterProvisionFailure
+                    & $cleanup -RunRoot $root
+                    if (-not [IO.Directory]::Exists($staging) -or -not [IO.Directory]::Exists($claim)) {
+                        throw 'Failed provisioning removed staging from another attempt.'
+                    }
+                } finally {
+                    $env:KANADE_GATE4_WINDOWS_ATTEMPT = $attempt
+                }
+            }
             # The hosted always step has the reserved identity but no receipt.
             & $cleanup -RunRoot $root
         } else {
             & $cleanup -RunRoot $root -AfterProvisionFailure
         }
-        if ([IO.Directory]::Exists($root) -or [IO.Directory]::Exists($staging)) {
+        if ([IO.Directory]::Exists($root) -or [IO.Directory]::Exists($staging) -or
+            [IO.Directory]::Exists($claim)) {
             throw 'Interrupted provisioning left test state behind.'
         }
     }

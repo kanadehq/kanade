@@ -387,9 +387,12 @@ jobs:
           foreach ($case in 'ROTATION', 'SWITCHOVER') {
             $root = Join-Path $programData "kanade-gate4-$([guid]::NewGuid().ToString('N'))"
             $owner = [guid]::NewGuid().ToString('N')
+            $attempt = [guid]::NewGuid().ToString('N')
             "::add-mask::$owner"
+            "::add-mask::$attempt"
             "GATE4_${case}_ROOT=$root" >> $env:GITHUB_ENV
             "KANADE_GATE4_${case}_OWNER=$owner" >> $env:GITHUB_ENV
+            "KANADE_GATE4_${case}_ATTEMPT=$attempt" >> $env:GITHUB_ENV
           }
       - name: Run publisher rotation and administrative root switchover
         id: gate4
@@ -402,16 +405,24 @@ jobs:
           try {
             $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_ROTATION_ROOT
             $env:KANADE_GATE4_WINDOWS_OWNER = $env:KANADE_GATE4_ROTATION_OWNER
+            $env:KANADE_GATE4_WINDOWS_ATTEMPT = $env:KANADE_GATE4_ROTATION_ATTEMPT
             python scripts/ci/magi-e2e.py --publisher-trust-gate4 $rotation
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_SWITCHOVER_ROOT
             $env:KANADE_GATE4_WINDOWS_OWNER = $env:KANADE_GATE4_SWITCHOVER_OWNER
+            $env:KANADE_GATE4_WINDOWS_ATTEMPT = $env:KANADE_GATE4_SWITCHOVER_ATTEMPT
             python scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover $switchover
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not ([IO.File]::Exists($rotation) -and [IO.File]::Exists($switchover))) {
               throw 'Gate 4 failed: stage=write_report reason=operation_failed'
             }
           } finally {
+            foreach ($report in $rotation, $switchover) {
+              if ([IO.File]::Exists($report) -and
+                  ([IO.File]::ReadAllText($report) | ConvertFrom-Json).reason -ceq 'identity_mismatch') {
+                [IO.File]::Delete($report)
+              }
+            }
             if ([IO.File]::Exists($rotation) -or [IO.File]::Exists($switchover)) {
               "report=$evidence" >> $env:GITHUB_OUTPUT
             }
@@ -425,6 +436,7 @@ jobs:
           foreach ($case in 'ROTATION', 'SWITCHOVER') {
             $root = [Environment]::GetEnvironmentVariable("GATE4_${case}_ROOT")
             $env:KANADE_GATE4_WINDOWS_OWNER = [Environment]::GetEnvironmentVariable("KANADE_GATE4_${case}_OWNER")
+            $env:KANADE_GATE4_WINDOWS_ATTEMPT = [Environment]::GetEnvironmentVariable("KANADE_GATE4_${case}_ATTEMPT")
             if ($root) {
               try { ./scripts/ci/cleanup-gate4-windows.ps1 -RunRoot $root }
               catch { $failed = $true }

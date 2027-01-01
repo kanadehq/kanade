@@ -154,6 +154,9 @@ try {
     # The independent cleaner knows this private name before any directory
     # exists. Only the fully provisioned directory is renamed to the run root.
     $staging = Join-Path $programData "$prefix-staging-$ownerToken"
+    $attempt = $env:KANADE_GATE4_WINDOWS_ATTEMPT
+    if ($attempt -cnotmatch '^[0-9a-f]{32}\z') { throw 'Missing or invalid provisioning identity.' }
+    $claim = "$staging-claim-$attempt"
 
     $trustedSids = @('S-1-5-18', 'S-1-5-32-544') # SYSTEM and built-in Administrators
     $trustedOwners = $trustedSids
@@ -161,6 +164,7 @@ try {
     $rendererKey = "HKCU:\SOFTWARE\$prefix-nats-render"
     if ($Provision) {
         if ($null -ne (Get-PathAttributes $RunRoot) -or $null -ne (Get-PathAttributes $staging) -or
+            $null -ne (Get-PathAttributes $claim) -or
             @(Get-ScopedServiceNames).Count -or
             (Test-Path -LiteralPath $rendererKey)) {
             throw 'Run scope already exists.'
@@ -176,6 +180,10 @@ try {
         }
         # Supply the DACL to the create call rather than opening a window with
         # the inherited ProgramData permissions before a separate ACL update.
+        # Only this invocation's claim authorizes cleanup of incomplete staging.
+        # Record it after checking for a collision and before creating staging.
+        [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($claim), $acl)
+        Assert-ProtectedRoot $claim
         [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($staging), $acl)
         Assert-ProtectedRoot $staging
         $file = [IO.FileStream]::new((Join-Path $staging 'owner.txt'),
@@ -190,25 +198,33 @@ try {
         $RunRoot
         return
     }
-    if (-not $ValidateOnly) { Remove-ProvisioningDirectory $staging }
+    $claimed = -not $ValidateOnly -and $null -ne (Get-PathAttributes $claim)
+    if ($claimed) {
+        Assert-ProtectedRoot $claim
+        Remove-ProvisioningDirectory $staging
+    }
     if ($AfterProvisionFailure) {
         # A pre-existing root can be why provisioning failed. Only collect a
         # published root if the move completed and our full receipt is present.
-        if ($null -eq (Get-PathAttributes $RunRoot)) { return }
-        Assert-ProtectedRoot $RunRoot
-        Assert-PlainTree $RunRoot
-        if ([IO.File]::Exists($receipt) -and [IO.File]::ReadAllText($receipt) -ceq $ownerToken) {
-            Assert-ProvisioningDirectory $RunRoot
-            # Keep the receipt intact at the live name until the move succeeds.
-            [IO.Directory]::Move($RunRoot, $staging)
-            Remove-ProvisioningDirectory $staging
+        if (-not $claimed) { return }
+        if ($null -ne (Get-PathAttributes $RunRoot)) {
+            Assert-ProtectedRoot $RunRoot
+            Assert-PlainTree $RunRoot
+            if ([IO.File]::Exists($receipt) -and [IO.File]::ReadAllText($receipt) -ceq $ownerToken) {
+                Assert-ProvisioningDirectory $RunRoot
+                # Keep the receipt intact at the live name until the move succeeds.
+                [IO.Directory]::Move($RunRoot, $staging)
+                Remove-ProvisioningDirectory $staging
+            }
         }
+        [IO.Directory]::Delete($claim)
         return
     }
     if (-not $ValidateOnly -and $null -eq (Get-PathAttributes $RunRoot)) {
         if (@(Get-ScopedServiceNames).Count -or (Test-Path -LiteralPath $rendererKey)) {
             throw 'Run root missing with resources present.'
         }
+        if ($claimed) { [IO.Directory]::Delete($claim) }
         return
     }
     Assert-ProtectedRoot $RunRoot
@@ -221,7 +237,7 @@ try {
     $ledger = Join-Path $RunRoot 'services.txt'
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     if ($null -ne (Get-PathAttributes $ledger)) {
-        foreach ($name in [IO.File]::ReadLines($ledger)) {
+        foreach ($name in [IO.File]::ReadAllLines($ledger)) {
             if ($name -cnotmatch "^$prefix-[0-9a-f]{32}\z") { throw 'Invalid service ledger entry.' }
             $null = $names.Add($name)
         }
@@ -244,6 +260,7 @@ try {
     Assert-PlainTree $RunRoot
     if (Test-Path -LiteralPath $rendererKey) { Remove-Item -LiteralPath $rendererKey -Recurse }
     [IO.Directory]::Delete($RunRoot, $true)
+    if ($claimed) { [IO.Directory]::Delete($claim) }
 } catch {
     # Native paths, SCM command lines and fixture content must not reach CI logs.
     if ($Provision -or $ValidateOnly) { throw 'Gate 4 failed: stage=prepare_workspace reason=operation_failed' }

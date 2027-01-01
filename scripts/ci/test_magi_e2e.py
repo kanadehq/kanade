@@ -492,6 +492,7 @@ class Gate4WindowsTests(unittest.TestCase):
             if provided:
                 env[e2e.WINDOWS_GATE4_ROOT] = str(work)
                 env[e2e.WINDOWS_GATE4_OWNER] = "a" * 32
+                env[e2e.WINDOWS_GATE4_ATTEMPT] = "b" * 32
             source_nats = base / "pinned-nats.exe"
             source_nats.write_bytes(b"pinned nats")
             env["KANADE_TEST_NATS_SERVER"] = str(source_nats)
@@ -510,6 +511,7 @@ class Gate4WindowsTests(unittest.TestCase):
                     self.assertIsNone(work)
                     self.assertEqual(args[5:7], ["-RunRoot", str(bin_dir.parent)])
                     self.assertEqual(child_env[e2e.WINDOWS_GATE4_OWNER], ("a" if provided else "e") * 32)
+                    self.assertEqual(child_env[e2e.WINDOWS_GATE4_ATTEMPT], ("b" if provided else "e") * 32)
                     if args[7:] == ["-Provision"]:
                         (bin_dir.parent / "tmp").mkdir(parents=True)
                     else:
@@ -547,6 +549,7 @@ class Gate4WindowsTests(unittest.TestCase):
                 self.assertEqual(args[-5:], ["nats_role_conformance", case, "--", "--ignored", "--exact"])
                 self.assertEqual(child_env[e2e.WINDOWS_GATE4_ROOT], str(work))
                 self.assertNotIn(e2e.WINDOWS_GATE4_OWNER, child_env)
+                self.assertNotIn(e2e.WINDOWS_GATE4_ATTEMPT, child_env)
                 self.assertEqual(Path(child_env["KANADE_CONFORMANCE_BACKEND_BIN"]).read_bytes(),
                                  b"release kanade-backend")
                 self.assertEqual(Path(child_env["KANADE_GATE3_AGENT_BIN"]).read_bytes(), b"debug kanade-agent")
@@ -588,28 +591,32 @@ class Gate4WindowsTests(unittest.TestCase):
                 self.assertEqual(result["cases"], [])
 
     def test_gate4_windows_provision_failure_only_collects_its_staging(self):
-        for failure in ("report_inside_scope", "provision_conflict", "interrupted_provision"):
+        for failure in ("report_inside_scope", "root_conflict", "staging_conflict", "interrupted_provision"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 base = Path(directory).resolve()
                 work = base / ("kanade-gate4-" + "e" * 32)
                 staging = base / f"{work.name}-staging-{'a' * 32}"
-                marker = work / "foreign"
-                if failure != "interrupted_provision":
+                claim = base / f"{staging.name}-claim-{'b' * 32}"
+                if failure == "staging_conflict":
+                    staging.mkdir()
+                elif failure != "interrupted_provision":
                     work.mkdir()
-                    marker.write_text("keep", encoding="utf-8")
                 report = work / "report.json" if failure == "report_inside_scope" else base / "report.json"
                 env = {"PROGRAMDATA": str(base), e2e.WINDOWS_GATE4_ROOT: str(work),
-                       e2e.WINDOWS_GATE4_OWNER: "a" * 32}
+                       e2e.WINDOWS_GATE4_OWNER: "a" * 32, e2e.WINDOWS_GATE4_ATTEMPT: "b" * 32}
+
                 def workspace_command(path, _env, _timeout, option):
                     self.assertEqual(path, work)
                     if option == "-Provision":
                         if failure == "interrupted_provision":
+                            claim.mkdir()
                             staging.mkdir()
                             (staging / "owner.txt").write_text("partial", encoding="utf-8")
                         raise e2e.Gate3Failure(e2e.Gate3Reason.COMMAND_FAILED)
                     self.assertEqual(option, "-AfterProvisionFailure")
-                    if staging.exists():
-                        shutil.rmtree(staging)
+                    self.assertTrue(claim.is_dir())
+                    shutil.rmtree(staging)
+                    claim.rmdir()
 
                 with patch.dict(os.environ, env, clear=True), \
                         patch.object(e2e, "gate4_windows_workspace", side_effect=workspace_command) as workspace, \
@@ -619,12 +626,14 @@ class Gate4WindowsTests(unittest.TestCase):
                     workspace.assert_not_called()
                     self.assertFalse(report.exists())
                 else:
-                    self.assertEqual([call.args[-1] for call in workspace.call_args_list],
-                                     ["-Provision", "-AfterProvisionFailure"])
+                    expected = ["-Provision"]
+                    if failure == "interrupted_provision":
+                        expected.append("-AfterProvisionFailure")
+                    self.assertEqual([call.args[-1] for call in workspace.call_args_list], expected)
                     self.assertFalse(json.loads(report.read_text(encoding="utf-8"))["passed"])
-                self.assertFalse(staging.exists())
-                if failure != "interrupted_provision":
-                    self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+                self.assertFalse(claim.exists())
+                self.assertEqual(staging.exists(), failure == "staging_conflict")
+                self.assertEqual(work.exists(), failure in ("report_inside_scope", "root_conflict"))
 
     def test_gate4_windows_rejects_missing_ignored_and_wrong_test(self):
         case = e2e.GATE4_TEST
