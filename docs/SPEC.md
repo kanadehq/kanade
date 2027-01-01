@@ -239,9 +239,10 @@ fn service_main(_args: Vec<OsString>) {
 
 以下のコマンドと OIDC 認証は初期案の記録。現行バイナリは `kanade` で、
 `job create` → `exec <job-id> --pcs ...`、`login` と HTTP bearer 認証を使う。
-`deploy apply` は未提供（I/O の前に必ず失敗する）。`deploy plan` は計画を作成し、
-`deploy status <plan-id>` は計画と、記録されている場合は配信の状況を確認する
-（§2.13.5.1）。配信できるのは明示的に有効化した Admin CLI 向け API 経路に限る。
+`deploy plan` は計画を作成し、`deploy status <plan-id>` は計画と、記録されている場合は
+配信の状況を確認する。`deploy apply <plan-id>` は Admin CLI の plan を
+（`--approve` を付けた場合に限り承認してから）配信し、結果を待つ（§2.13.5.1）。
+配信できるのは明示的に有効化した Admin CLI 向け API 経路に限る。
 
 **役割**: オペレーターの手元で動くツール。YAML 読み込み、Backend API 呼び出し、進捗表示。
 
@@ -2620,7 +2621,7 @@ pub struct JobProgress {
 
 本節は実装と将来の設計を併記する。現行の型付き配信は、Linux x86_64 / aarch64 と
 macOS arm64 の Admin CLI 向けに限り、既定無効の専用 API 経路を持つ
-（§2.13.5.1）。`deploy apply` は未提供で、汎用実行経路、他 role、Windows へは
+（§2.13.5.1）。`deploy apply` はこの経路だけを使い、汎用実行経路、他 role、Windows へは
 拡張しない。既存運用は移行 gate 完了まで継続する。
 
 ### 2.13.1 背景・スコープ・確定判断と技術 proposal
@@ -2954,10 +2955,48 @@ kanade deploy status <plan-id | exec-id>
 ```
 
 **現行 CLI**: `plan`（`--job` / `--artifact` / 繰り返し可能な `--pc` / `--plan-id` /
-`--not-before` / `--valid-for` / `--register` / `--json`）と `status <plan-id>` が利用できる。
-`--group` / `--all`、`latest` 解決、CLI での `approve` / `revoke`、実行 ID による
-直接の検索は未提供。`deploy apply` は上記の目標設計であり、I/O の前に必ず失敗する。
-CLI の `deploy apply` を有効にするには、オーナーの明示的な承認が必要である。
+`--not-before` / `--valid-for` / `--register` / `--json`）、`status <plan-id>`、
+`apply <plan-id>`（`--approve` / `--yes` / `--no-wait` / `--json`）が利用できる。
+`--group` / `--all`、`latest` 解決、単独の `approve` / `revoke` コマンド、実行 ID による
+直接の検索は未提供。`deploy apply` は 2027-01-02 にオーナーが有効化を承認した。
+
+`deploy apply` は Admin CLI（`deploy_cli`）の plan だけを扱う。
+
+1. plan を取得し、`deploy status` と同じ検査（digest、job の束縛、有効期間）を行う。
+   検査に失敗した場合、失効済み・期限切れ・有効期間前の plan、他 role の plan、
+   macOS の明示採用（`adoption` の観測値が必要）の plan は、書き込み前に拒否する。
+2. plan id、digest、revision、role、版、対象、有効期間、状態を表示する。
+3. `pending` の plan は `--approve` がなければ拒否する。承認は暗黙に行わない。
+   `--approve` を付けると、表示した digest と revision で
+   `POST /api/deploy-plans/{plan_id}/approve` を送る。`approved` の plan には不要。
+4. 承認・配信の前に端末で確認を求める。`--yes` で省略でき、端末でなく `--yes` もなければ拒否する。
+5. `POST /api/deploy-plans/{plan_id}/dispatch` に digest、revision、plan の対象集合を送る。
+   承認直後、Backend の worker が成果物を複製するまでの 503
+   `deployment artifact is not ready; retry with the same plan` に限り、
+   同じ要求を最大 60 秒再送する。再送は冪等で、同じ `exec_id` が返る。
+   既に dispatch 済みの plan には、その dispatch の `approval_revision` を送る。
+   409 / 422 / その他の 503 は Backend の本文をそのまま表示して終了する。
+6. plan を約 2 秒ごとに読み直し、対象ごとの状態変化を表示する。
+   dispatch の期限を 30 秒過ぎても終端しなければ失敗とする。
+   Ctrl-C は待機だけを止め、配備は止めない（`deploy status` の案内を表示する）。
+7. 終了コード 0 は `dispatch.status` が `installed_verified` の場合だけである。
+   `--no-wait` は受理時点で 0 を返すが、成功を意味しない。失敗・失効・期限内応答なし・
+   未知の状態は、対象ごとの status と code を表示して非 0（1）で終了する。
+   `--json` は最終文書を 1 つだけ stdout に出し（`deploy status --json` の内容に
+   `apply.outcome` / `apply.exec_id` / `apply.approved_by_this_run` / `apply.waited` を加える）、
+   進捗は stderr に出す。
+
+Linux の Agent は package の `min_os_version` をカーネルリリース
+（`typed_deploy.rs` の `host_os_version`、例: `6.8.0`）と比較する。distribution の版ではない。
+`22.04` のような Ubuntu の版を書いた package は 6.x カーネルの端末で拒否される。
+macOS では OS の版（例: `14.5`）と比較する。
+
+```sh
+kanade deploy plan --job deploy-cli.yaml --artifact cli-artifact.json \
+  --pc build-host-01 --plan-id cli-0-80-0 --register
+kanade deploy apply cli-0-80-0 --approve   # 表示内容を確認し、y で承認と配信
+kanade deploy status cli-0-80-0
+```
 
 **現行の型付き配信（既定無効）**: 認可された operator は、承認済み plan に対し
 `POST /api/deploy-plans/{plan_id}/dispatch` に `{plan_digest, revision, targets}` を
@@ -3016,7 +3055,7 @@ plan 詳細の `dispatch` は任意であり、存在する場合は `exec_id`�
 #### 2.13.5.6 認可・承認・実行ゲート契約
 - 以下は新規実装を要する技術 proposal であり、承認済み製品判断とは区別する。特に別人による二者承認の必須化・適用閾値は未解決。既存 `require_approval` は parse-only なので enforcement の実装前に承認済み実行を保証しない。
 - デプロイの実行は CLI のローカルプロンプトだけで完結させない。
-- `plan` は既定ではローカル入力だけで内容 digest 付き計画を構築する。`--register` を付けると Backend は確定済みの署名付き成果物との束縛を検証して承認待ちレコードを作る。`apply` は未提供。
+- `plan` は既定ではローカル入力だけで内容 digest 付き計画を構築する。`--register` を付けると Backend は確定済みの署名付き成果物との束縛を検証して承認待ちレコードを作る。`apply` は Admin CLI の plan に限り、`--approve` を明示した場合だけ承認してから配信する（§2.13.5.1）。
 - 承認と実行ゲートでも同じ束縛を照合し直す。未署名の成果物を参照する旧 plan は、一覧・閲覧・取消は可能だが承認も実行もできない。既存の承認でこの制約を免除しない。plan 内容の書換えや成果物の署名付きへの昇格は行わず、別 identity で署名付き公開し、新しい plan を登録する。
 - **Agent 側の承認証拠（#1724 / #1725、既定無効）**: Agent は NATS しか持たず、plan や承認を Backend から読めない。そのため Backend が署名する typed `kanade.command.v2` の bytes に、承認済み plan の内容・plan が承認した job manifest・承認者と revision（`DeployEvidence`）を入れ、Agent はそこから plan と job の digest を再計算して `deploy_authorization` と照合する（`deploy_evidence::verify_signed_evidence`）。Agent が自分で確かめるのは、署名・宛先・期限、plan の構造と digest、job の束縛、plan の有効期間、自 pc_id が plan の対象であることだけ。承認済み・未失効、operator の現在の権限、preflight、単回適用は Backend の署名が保証する事実として区別し、偽の入力で共有 gate を再評価しない。署名後に失効した plan は、Agent が既存の kill / `script_status` 失効を受け取らない限り、envelope か plan の期限まで実行できる。broker 権限・HTTP・新しい trust root は追加していない。typed envelope は署名側と Agent 側の両方で 256 KiB（`MAX_TYPED_ENVELOPE_BYTES`）を上限とし、超過は切詰め・圧縮・分割せず拒否する。
 - `apply` の実行には、Backend の RBAC における `operator` 以上のロール権限が必要であり、高リスク操作（後述の `--wipe-db` やフリート規模の更新）には Backend 側の plan に束縛した承認ゲート（Approval Gate）を要求する案とする。二者承認 policy は上記の未解決事項。
@@ -3095,11 +3134,11 @@ deploy_authorization:
     - **capability**: `Heartbeat.deploy_capabilities: Option<DeployCapabilities>` は `schema_version`、`handlers`、型付きコマンドに利用できる鍵の `typed_command_keys` を持つ。`None` は旧 Agent・ping（unknown）、`handlers: []` は報告済み非対応。Backend は通常の一覧とは別に、端末ごとの公開鍵で認証した同一 heartbeat 由来の capability・版・protocol・OS・arch を報告時刻と受信時刻と共に保持する。古い報告は新しい報告や撤回を覆さず、報告時刻が同じミリ秒なら到着順にかかわらず撤回を優先する。現行 agent_version と証拠の版が異なる場合は再利用しない。
     - **preflight**: target の登録（pc_id 完全一致）、証拠の有無・空・鮮度（報告時刻・受信時刻とも 300 秒以内。欠落・未来時刻は不可）・版一致、OS と `agent_arch`（heartbeat と証拠と artifact）、(operation, os, arch) の handler 一致、`command_protocols` に `kanade.command.v2`、`deploy_capabilities.typed_command_keys` に Backend の現在の signer の `kid:fingerprint`、を検査する。型付きコマンドに利用できる鍵が報告されなければ、通常の `command_keys` に同じ鍵があっても拒否する。Agent self-update（publish / rollout）はこの検査を経由せず、plan の role にも `agent` は存在しない。
   - **Agent 受信（#1724 / #1725、既定無効）**: Linux x86_64 / aarch64 と macOS arm64 の Agent は、`agent.toml` の `[typed_deploy] enabled = true`、絶対パスの `[publisher_trust_sync] store_dir`、端末専用の署名鍵があるときだけ、本番の固定配置先を使って `deploy_evidence` を持つ署名済み `deploy_cli` を受け付ける。通常コマンドの署名強制設定に関係なく `verify_typed_envelope` を通し、自ホストの platform 以外・他 role・未知の操作・未署名・legacy / bare・期限切れ・宛先違い・改ざん・証拠欠落は ledger に何も記録せず拒否し、shell 経路には流さない。admission ledger が `(pc_id, request_id)` と同じ排他区間で plan も占有し、記録後に Accepted を出す。専用 worker が直列実行し、installer に入る直前に ledger を `Launching` にする。handoff ごとに現在の keyring で封筒を検証し、期限・信頼・取消を再確認する。opt-in が無い、または Windows では全 typed envelope を拒否する。詳細は [配送の設計](deployment-artifact-delivery.md#agent-での受信1724既定無効)。
-  - **残範囲**: Windows、Client、Backend、Agent の配信、trust 鍵配送、承認 UI、CLI の `deploy apply`、Scheduler への委譲、`deploy plan` の動的な成果物解決・inventory 照合はこの管理 CLI 配信に含めない。二者承認の要否と適用閾値も未決（同一 operator による登録・承認を許すが、両者は別々に記録する）。承認対象の一部だけを配信することはできない。
+  - **残範囲**: Windows、Client、Backend、Agent の配信、trust 鍵配送、承認 UI、Scheduler への委譲、`deploy plan` の動的な成果物解決・inventory 照合はこの管理 CLI 配信に含めない。二者承認の要否と適用閾値も未決（同一 operator による登録・承認を許すが、両者は別々に記録する）。承認対象の一部だけを配信することはできない。
 
 - typed branch は shell / script / script_file / script_object / cwd / 任意 install_path を禁止し、未知 field・enum、role/identity 不一致を拒否する。system 実行のみ、timeout と deadline は上限を検査。型別 spec は共通の完全な identity・artifact / manifest digest に加え、backend は上記安全設定、client は `opt_out_policy: respect` と `restart_gui_session_only: true`、cli は管理済み固定配置先を持つ。後掲 Rust は Command 内の概念スケッチであり、この必須 job validation を省略しない。Force opt-out は deploy では許可しない。
 - `kanade job validate/create`、`POST /api/jobs`、更新 API、保存済み manifest の読込で union の排他検証を共有する。typed の script source resolver は呼ばない。schema だけを受理して実行 gate 未実装の状態を release しない。
-- `plan --register` が Backend に登録した不変 plan の digest と revision に承認を結び付ける（§2.13.5.6）。現行 installer の `require_approval` は parse-only であり、それだけを信用しない。変更時は新しい plan が必要。`apply` と実行 id による冪等な適用は未実装。
+- `plan --register` が Backend に登録した不変 plan の digest と revision に承認を結び付ける（§2.13.5.6）。現行 installer の `require_approval` は parse-only であり、それだけを信用しない。変更時は新しい plan が必要。`deploy apply` は承認済み digest・revision と対象集合を送り、再実行しても同じ `exec_id` に収束する（§2.13.5.1）。
 - `POST /api/exec/{job_id}` と scheduler の共通 dispatch 境界で、対象 scope の既存 exec 権限・operator 以上・未失効の plan 承認・manifest digest・対象 inventory / capability を再検証する。通常 exec で typed job を直接指定しても plan 承認なしなら拒否。scheduler actor は承認済み一回分の plan/対象/期限を消費するだけで、新しい承認や繰返し deploy を生成しない。
 - KLP のローカル job 実行・action 起動にも同じ拒否条件を置く。既存 job/action allowlist は必要条件だが特権 deploy の十分条件ではない。Backend 承認に結び付いた署名 envelope を取得できない KLP/local scheduler 経路は typed を拒否し、ローカルから Command を直構築して迂回しない。一般 shell job の既存認可は維持する。
 - 検証済み Manifest.execute.operation を 1 対象 1 Command へ変換し、共通 timeout、exec/request/job id、承認 digest をコピーする。対象別 signed envelope を既存 command signer で署名し、既存 admission ledger・Outbox・execution audit に記録する。Agent は署名・宛先・expiry と job/plan digest を検証してから typed handler に入る。
@@ -3458,7 +3497,7 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
     - lock は固定順で、まず runtime の `deploy.lock`、次に混在期間の `cli.install.lock` を取り、単一の期限（`min(lock_wait, 60 秒)`）を共有する。解放時は明示的に `flock(LOCK_UN)` し、別スレッドで fork された子が exec までコピーを持っていても lock を保持させない。既知の制限: Agent が SIGKILL された時点で exec 前の子がいると、その子が exec（O_CLOEXEC で閉じる）か終了するまで lock が残る。これが待機上限を超えるのは特権者が子を exec 前で停止させた場合だけで、出荷済みの systemd unit（既定 `KillMode=control-group`）と launchd plist（既定で process group を終了）は再起動前にそれを片付ける。超えた場合も `lock_timeout` は何も変えず journal を保持し、次の試行で復旧する（`native_install::fs::tests::a_killed_holders_lock_outlives_it_only_until_a_pre_exec_child_execs`）。runtime directory は毎回存在確認して作り直す（再起動後を含む）。journal 復旧（`Installer::resolve`）も同じ二重 lock 下で行う。
     - receipt のない既存の `/usr/local/bin/kanade`（native install script・package manager・手動コピー）は上書き・移動・削除せず `unmanaged_existing`（symlink・他者所有・多重リンクは `foreign_path`）で拒否する。Linux の adopt は未対応で、既存 CLI を Kanade 管理へ移すには operator が事前に撤去する **移行要件** がある。macOS の adopt は既存の明示・plan 束縛のままである。Agent・Backend・Client の binary、service、ユーザー設定、認証情報、PATH には触れず、実行中の旧 CLI は旧 inode で動き続ける。
     - 復旧: 各 journal phase での kill・再起動・電源断の後は、旧ペア全体か新ペア全体のどちらかで終わり、実結果は ledger に `installed_verified` / `rolled_back` として報告される。証明できない状態は `recovery_required` のまま、journal と backup を保持する。
-    - **この段階の範囲外**: Backend dispatch、plan 消費、capability 広告は後続の専用 API 経路（§2.13.5.1）を参照。`deploy apply`、Windows、Client / Backend role は未提供。同梱の systemd unit と launchd plist のファイル書込み保護は変更していない。
+    - **この段階の範囲外**: Backend dispatch、plan 消費、capability 広告、`deploy apply` は後続の専用 API 経路（§2.13.5.1）を参照。Windows、Client / Backend role は未提供。同梱の systemd unit と launchd plist のファイル書込み保護は変更していない。
     - 試験: 一時 layout 上の単体・fault 注入試験（`native_install::production::`、`native_install::tests::linux::production_policy::`）、lock の fork 競合試験（`native_install::fs::tests::a_child_forked_elsewhere_never_keeps_a_released_lock_alive`）、および GitHub-hosted の使い捨て runner での実 release Agent による e2e（`.github/workflows/typed-deploy-production.yml`、Linux x86_64 / arm64 と macOS arm64）。**未検証**: 実電源断、実 fleet ホスト、実 broker・実 key、Windows の magi gate 上の Unix 限定試験と hosted job。
   - Linux の残り: Backend 用 x86_64・aarch64 tar.gz 展開・receipt・atomic swap・固定 systemd unit、Client 用 apt/dpkg の独立 handler を実装
   - 排他ロック、管理プロセスのみの停止、配置/稼働別の成功検証、ジャーナル、有界リトライを実装
@@ -3468,8 +3507,8 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
   - ユーザー別 opt-out 設定の永続化と更新時引き継ぎ
 - [ ] **Task 7: kanade deploy CLI コマンド実装 (CLI)**
   - [x] 計画と確認（#1728）: `kanade deploy plan` は明示された typed job・不変 artifact・固定 `--pc` target に束縛する plan をローカルで検証する。既定では登録せず、`--register` でも `pending` の保存だけを行う。`kanade deploy status <plan-id>` は digest と job の束縛を再検証し、承認状態・有効期間・消費記録と、存在すれば `dispatch` を表示する。deploy コマンドは背景 self-update を行わない。
-  - `kanade deploy apply`: 専用配信 API とは別であり、I/O の前に「未提供」で必ず失敗する。
-  - 残り: `deploy apply` と承認操作 CLI、`--group` / `--all`、`latest` の解決、実行 ID による直接の検索、他 role の postcondition 検証とヘルスチェック照合。
+  - [x] `kanade deploy apply <plan-id>`（#1728）: Admin CLI の plan を `status` と同じ検査の後、`--approve` を明示した場合だけ承認し、専用配信 API で配信して `installed_verified` まで待つ（§2.13.5.1）。`typed-deploy-production.yml` の release API 試験は実 `kanade deploy apply` を経由する。
+  - 残り: 単独の承認・失効 CLI、`--group` / `--all`、`latest` の解決、実行 ID による直接の検索、他 role の適用と postcondition 検証・ヘルスチェック照合。
 - [ ] **Task 8a: Ubuntu Client GUI 前提 (Client / CI)**
   - Linux exit-fast shim に代わる Ubuntu 24.04 x86_64 GNOME 対応 GUI entrypoint と GNU/WebKitGTK build を整備
   - §2.11.7 の未実装 session / KLP / 通知契約を個別検証。GUI と Task 6 の受入前に Linux packaging を完了扱いしない

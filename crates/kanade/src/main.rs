@@ -92,9 +92,10 @@ enum SubCmd {
     /// CRUD the generic app-package Object Store (`OBJECT_APP_PACKAGES`, #207).
     /// Goes through the backend API (needs KANADE_AUTH_TOKEN), not NATS.
     App(cmd::app::AppArgs),
-    /// Passive deployment plans: `plan` (local build / verify, optional
-    /// pending registration) and `status` (read-only). `apply` is not
-    /// available yet. Goes through the backend API, not NATS.
+    /// Deployment plans: `plan` (local build / verify, optional pending
+    /// registration), `status` (read-only) and `apply` (approve with
+    /// `--approve`, dispatch an admin CLI plan, wait for the result). Goes
+    /// through the backend API, not NATS.
     Deploy(cmd::deploy::DeployArgs),
     /// CRUD the manifest-script Object Store (`OBJECT_SCRIPTS`, #211).
     /// Bodies referenced by `execute.script_object` (#213 / #214). Goes

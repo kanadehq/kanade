@@ -331,8 +331,30 @@ Agent を再起動するか、旧 plan を失効させ、新しい鍵が反映�
 `wipe-projector` は再構築と認可・配送記録の復元を一括で確定するため、復元に失敗しても
 元の記録が残る。plan は対象ごとに単回適用である。
 この経路は Windows、Client、Backend、Agent self-update、汎用ジョブ実行や
-Scheduler には適用されない。**`kanade deploy apply` は未提供で、I/O の前に必ず失敗する。**
-CLI の `deploy apply` を有効にするには、オーナーの明示的な承認が必要である。
+Scheduler には適用されない。
+
+CLI では `kanade deploy apply <plan-id>` がこの要求を送る（2027-01-02 にオーナーが
+有効化を承認）。plan を `deploy status` と同じく検査し、`pending` の plan は
+`--approve` を明示した場合だけ表示した digest と revision で承認する。端末での確認
+（`--yes` で省略、端末でなければ `--yes` が必須）の後に dispatch し、
+成果物の複製待ちの 503 `deployment artifact is not ready; retry with the same plan`
+だけを最大 60 秒再送する。その後 plan を読み直して対象ごとの状態を表示し、
+`installed_verified` の場合だけ 0 で終了する。`--no-wait` は受理だけを確認して 0 を
+返すが、成功ではない。409 / 422 / その他の 503 は Backend の本文をそのまま表示する。
+macOS の明示採用の plan は `adoption` を推測せず拒否する。Admin CLI 以外の role も拒否する。
+
+```sh
+kanade deploy plan --job deploy-cli.yaml --artifact cli-artifact.json \
+  --pc build-host-01 --plan-id cli-0-80-0 --register
+kanade deploy apply cli-0-80-0 --approve        # 表示を確認し y で承認と配信
+kanade deploy apply cli-0-80-0 --yes --json     # 再実行は同じ exec_id を返す
+kanade deploy status cli-0-80-0
+```
+
+Linux の Agent は package の `min_os_version` をカーネルリリース
+（`crates/kanade-agent/src/typed_deploy.rs` の `host_os_version`、例: `6.8.0`）と比較する。
+distribution の版ではないため、`22.04` のような Ubuntu の版を書いた package は
+6.x カーネルの端末で拒否される。macOS では OS の版（例: `14.5`）と比較する。
 
 ### 状況と終端
 
