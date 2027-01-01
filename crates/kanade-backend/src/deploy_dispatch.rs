@@ -29,7 +29,7 @@ use kanade_shared::{
     wire::{Heartbeat, TypedCommand, TypedCommandRequest},
 };
 use serde::Deserialize;
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use tokio::sync::Notify;
 
 use crate::{
@@ -528,8 +528,10 @@ pub(crate) async fn dispatch_with(
         })
         .transpose();
 
-    let mut tx = state
-        .pool
+    let mut writer = crate::shutdown::deployment_writer(&state.pool)
+        .await
+        .map_err(deploy_plans::db_error)?;
+    let mut tx = writer
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(deploy_plans::db_error)?;
@@ -537,7 +539,8 @@ pub(crate) async fn dispatch_with(
         .await
         .map_err(deploy_plans::load_error)?;
     if prior(&mut tx, &latest, &req, &scope).await? {
-        drop(tx);
+        tx.rollback().await.map_err(deploy_plans::db_error)?;
+        drop(writer);
         return view(&state.pool, &plan_id).await;
     }
     let current = facts(&mut tx, settings, &scope.pcs).await?;
@@ -594,6 +597,7 @@ pub(crate) async fn dispatch_with(
     )
     .map_err(refused)?;
     tx.commit().await.map_err(deploy_plans::db_error)?;
+    drop(writer);
     wake();
     crate::audit::record(
         &state.nats, &who, "deploy_plan.dispatch", Some(&plan_id), Some(&caller),

@@ -4,7 +4,7 @@ use std::{future::Future, str::FromStr, time::Duration};
 
 use anyhow::{Context, Result};
 use sqlx::{
-    SqlitePool,
+    ConnectOptions, SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
 };
 use tokio::task::JoinHandle;
@@ -51,11 +51,20 @@ pub(crate) fn sqlite_options(path: &str) -> Result<SqliteConnectOptions> {
         .with_context(|| format!("parse sqlite path {path}"))?
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
-        // Commits precede external effects (command publish and result ACK).
-        // This must also hold on restart with dispatch disabled and during rebuild.
-        .synchronous(SqliteSynchronous::Full)
+        .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(BUSY_TIMEOUT)
         .pragma("journal_size_limit", WAL_RETAIN_BYTES.to_string()))
+}
+
+/// Deployment consumption and result commits must survive an external publish
+/// or ACK. Set FULL before any transaction, on a connection that is never pooled.
+pub(crate) async fn deployment_writer(pool: &SqlitePool) -> Result<SqliteConnection, sqlx::Error> {
+    pool.connect_options()
+        .as_ref()
+        .clone()
+        .synchronous(SqliteSynchronous::Full)
+        .connect()
+        .await
 }
 
 #[derive(Default)]
@@ -176,7 +185,7 @@ pub(crate) async fn console_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use sqlx::{Connection, sqlite::SqlitePoolOptions};
 
     #[tokio::test]
     async fn wal_shrinks_on_reuse_and_every_writer_has_the_limit() {
@@ -195,11 +204,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(limit, WAL_RETAIN_BYTES as i64);
-            let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
-                .fetch_one(&mut **connection)
-                .await
-                .unwrap();
-            assert_eq!(synchronous, 2, "every writer must sync each WAL commit");
         }
         sqlx::query("CREATE TABLE payload (data BLOB)")
             .execute(&mut *first)
@@ -220,6 +224,35 @@ mod tests {
         assert!(std::fs::metadata(&wal).unwrap().len() <= WAL_RETAIN_BYTES);
         drop(first);
         drop(second);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn deployment_sync_is_separate_from_ordinary_pool_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deployment-sync.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(sqlite_options(path.to_str().unwrap()).unwrap())
+            .await
+            .unwrap();
+        let mut deployment = deployment_writer(&pool).await.unwrap();
+        let mode: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&mut deployment)
+            .await
+            .unwrap();
+        assert_eq!(mode, 2); // FULL
+        let mut first = pool.acquire().await.unwrap();
+        let mut second = pool.acquire().await.unwrap();
+        for ordinary in [&mut first, &mut second] {
+            let mode: i64 = sqlx::query_scalar("PRAGMA synchronous")
+                .fetch_one(&mut **ordinary)
+                .await
+                .unwrap();
+            assert_eq!(mode, 1); // NORMAL
+        }
+        deployment.close().await.unwrap();
+        drop((first, second));
         pool.close().await;
     }
 

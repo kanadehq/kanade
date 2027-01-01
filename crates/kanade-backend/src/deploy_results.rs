@@ -237,7 +237,7 @@ pub(crate) async fn intercept(
             .bind(&result.request_id)
             .bind(report.terminal_result_id)
             .bind(ms)
-            .execute(pool)
+            .execute(&mut crate::shutdown::deployment_writer(pool).await?)
             .await?;
         }
         Ok(Report::Terminal(report))
@@ -294,7 +294,7 @@ pub(crate) async fn intercept(
             .bind(report.status)
             .bind(report.code)
             .bind(report.binary_sha256)
-            .execute(pool)
+            .execute(&mut crate::shutdown::deployment_writer(pool).await?)
             .await?;
         }
         _ => {}
