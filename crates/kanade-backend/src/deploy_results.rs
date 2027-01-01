@@ -827,6 +827,125 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires disposable nats-server on PATH"]
+    async fn broker_results_keep_late_deployments_separate_from_shell_history() {
+        use std::{process::Command, time::Duration};
+
+        use async_nats::jetstream::{self, consumer::PullConsumer};
+        use kanade_shared::{
+            kv::{BUCKET_JOBS, STREAM_RESULTS},
+            subject,
+        };
+
+        use crate::{
+            api::test_broker::TestBroker,
+            projector::{results, spec_cache::ExplodeSpecCache},
+        };
+
+        let (nats, _broker, _) =
+            TestBroker::start_with_connector(Command::new("nats-server"), async |url| {
+                Ok(async_nats::connect(url).await?)
+            })
+            .await
+            .unwrap();
+        let js = jetstream::new(nats);
+        let stream = js
+            .create_stream(jetstream::stream::Config {
+                name: STREAM_RESULTS.into(),
+                subjects: vec!["results.>".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        js.create_key_value(jetstream::kv::Config {
+            bucket: BUCKET_JOBS.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (pool, sign) = fixture().await;
+
+        let terminal = success("pc-a", "request-a", UUID);
+        let mut terminal_sequence = 0;
+        let mut last_sequence = 0;
+        let mut shell = terminal.clone();
+        shell.result_id = "ordinary-result".into();
+        shell.request_id = "ordinary-request".into();
+        shell.exec_id = None;
+        shell.manifest_id = None;
+        for (result, auth) in [
+            (&terminal, true),
+            (&terminal, true),
+            (&success("pc-b", "request-b", WRONG_UUID), false),
+            (&shell, false),
+        ] {
+            let bytes = serde_json::to_vec(result).unwrap();
+            let mut headers = HeaderMap::new();
+            if auth {
+                headers.insert(HEADER, sign(Domain::Result, &bytes).as_str());
+            }
+            last_sequence = js
+                .publish_with_headers(subject::results(&result.request_id), headers, bytes.into())
+                .await
+                .unwrap()
+                .await
+                .unwrap()
+                .sequence;
+            if terminal_sequence == 0 {
+                terminal_sequence = last_sequence;
+            }
+        }
+        let broker_time = stream
+            .get_raw_message(terminal_sequence)
+            .await
+            .unwrap()
+            .time
+            .unix_timestamp_nanos()
+            / 1_000_000;
+
+        let projector = tokio::spawn(results::run(
+            js,
+            pool.clone(),
+            ExplodeSpecCache::new(),
+            None,
+        ));
+        let acked = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let consumer: Result<PullConsumer, _> =
+                    stream.get_consumer(results::CONSUMER_NAME).await;
+                if let Ok(mut consumer) = consumer
+                    && consumer.info().await.unwrap().ack_floor.stream_sequence == last_sequence
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        projector.abort();
+        assert!(projector.await.unwrap_err().is_cancelled());
+        acked.expect("projector did not acknowledge all results");
+
+        let view = by_plan(&pool, "plan", chrono::Utc::now().timestamp())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.status, "failed");
+        assert_eq!((view.success_count, view.failure_count), (0, 2));
+        let projected = view.targets[0].terminal.as_ref().unwrap();
+        assert!(projected.late);
+        assert_eq!(i128::from(projected.recorded_at), broker_time);
+        assert!(view.targets[1].terminal.is_none());
+
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT request_id, stdout FROM execution_results")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(shell.request_id, shell.stdout)]);
+    }
+
+    #[tokio::test]
     async fn only_header_or_reserved_ids_intercept_shell_projection() {
         let (pool, _) = fixture().await;
         let mut r = success("pc-a", "request-a", UUID);
