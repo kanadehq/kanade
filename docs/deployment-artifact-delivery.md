@@ -310,7 +310,10 @@ Agent の heartbeat と結果は各 payload の正確なバイト列に対する
 `{plan_digest, revision, targets}` を送る。macOS の明示採用では承認した digest に対応する
 観測値を `adoption` として添える。`targets` は plan と完全一致する
 `pc_id` の集合である。plan の承認、期限、成果物の配信準備、各端末の preflight
-が必要で、plan 登録や承認だけでは実行されない。plan は対象ごとに単回適用である。
+が必要で、plan 登録や承認だけでは実行されない。Backend は配送ストアの実データの
+サイズと SHA-256 を確認し、同じ配送世代のままの場合にのみ plan を消費する。
+`wipe-projector` は再構築と認可・配送記録の復元を一括で確定するため、復元に失敗しても
+元の記録が残る。plan は対象ごとに単回適用である。
 この経路は Windows、Client、Backend、Agent self-update、汎用ジョブ実行や
 Scheduler には適用されない。**`kanade deploy apply` は未提供で、I/O の前に必ず失敗する。**
 

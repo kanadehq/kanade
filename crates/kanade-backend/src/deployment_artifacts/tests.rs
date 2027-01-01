@@ -451,6 +451,247 @@ fn delivery_is_off_unless_explicitly_enabled_with_a_bound() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable nats-server on PATH"]
+async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
+    use crate::{
+        api::{AppState, deploy_plans::test_support as plans},
+        audit::Caller,
+        command_publisher::CommandPublisher,
+        deploy_dispatch::{self, DispatchRequest},
+    };
+    use axum::{
+        Json, Router,
+        extract::{Path, State},
+        http::StatusCode,
+        routing::post,
+    };
+    use chrono::{DateTime, Utc};
+    use kanade_shared::{
+        artifact::{TargetArch, TargetOs},
+        deploy_plan::MAX_CAPABILITY_EVIDENCE_AGE_SECS,
+        signing::{Signer, generate_keypair},
+        wire::{
+            DeployCapabilities, DeployHandler, Heartbeat, OPERATION_DEPLOY_CLI, PROTOCOL_V2,
+            TYPED_DEPLOY_CONTRACT_V1,
+        },
+    };
+
+    let fx = Fx::new().await;
+    let (artifact, bytes) = fx.commit("1.2.3", 64).await;
+    let object_key = key(&artifact);
+    let committed = fx
+        .js
+        .get_object_store(OBJECT_APP_PACKAGES)
+        .await
+        .unwrap()
+        .info(&object_key)
+        .await
+        .unwrap();
+    let publisher = CommandPublisher::new(
+        fx.nats.clone(),
+        Some(Signer::new(generate_keypair().unwrap(), "dispatch-test")),
+    );
+    let signer = publisher.identity().unwrap();
+    let agent_key = generate_keypair().unwrap().verifying_key().to_bytes();
+    let caps = DeployCapabilities::from_handlers(&[DeployHandler::new(
+        TYPED_DEPLOY_CONTRACT_V1,
+        OPERATION_DEPLOY_CLI,
+        TargetOs::Linux,
+        TargetArch::X86_64,
+    )]);
+    let state = AppState {
+        typed_dispatch: Some(Arc::new(deploy_dispatch::Settings::for_test(
+            "PC-a",
+            agent_key,
+            signer.clone(),
+        ))),
+        passkeys: Default::default(),
+        pool: fx.pool.clone(),
+        query_pool: fx.pool.clone(),
+        commands: Arc::new(publisher),
+        nats: fx.nats.clone(),
+        jetstream: fx.js.clone(),
+        explode_spec_cache: Default::default(),
+        sql_view_cache: crate::api::view_sql::new_cache(),
+        group_cache: crate::api::group_sql::new_cache(),
+        mailer: None,
+        public_url: None,
+        nats_url: fx.url.clone(),
+        login_throttle: Default::default(),
+        app_artifact_publisher_trust: None,
+    };
+    let expires_at = NOW + 600;
+    let worker = fx.worker(MIB).await;
+    for (case, expected) in [
+        ("success", StatusCode::ACCEPTED),
+        ("revoked_during_lookup", StatusCode::CONFLICT),
+        ("expired_during_lookup", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            "signer_trust_changed_during_lookup",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "generation_changed_during_lookup",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        ("expired_at_commit", StatusCode::UNPROCESSABLE_ENTITY),
+        ("stale_at_commit", StatusCode::UNPROCESSABLE_ENTITY),
+        ("corrupt_bytes", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        fx.approve(case, &artifact, expires_at).await;
+        let report = worker.reconcile(|| NOW).await.unwrap();
+        assert!(report.refused.is_empty(), "{report:?}");
+        let delivery = wire::read_info(&fx.nats, &object_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let req = plan_request(case, &artifact, NOW, expires_at);
+        let mut beat: Heartbeat = serde_json::from_value(serde_json::json!({
+            "pc_id": "PC-a", "at": DateTime::from_timestamp(NOW, 0).unwrap(),
+            "agent_version": "1.0.0", "os_family": "linux", "agent_arch": "x86_64",
+            "command_keys": [signer], "command_protocols": [PROTOCOL_V2],
+            "deploy_capabilities": caps,
+        }))
+        .unwrap();
+        sqlx::query("DELETE FROM deploy_capability_reports")
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let mut conn = fx.pool.acquire().await.unwrap();
+        crate::projector::heartbeat::upsert_baseline(&mut *conn, &beat)
+            .await
+            .unwrap();
+        deploy_dispatch::record_capability(&mut conn, &beat, &agent_key, NOW)
+            .await
+            .unwrap();
+        drop(conn);
+
+        if case == "corrupt_bytes" {
+            let (seq, _) = wire::read_chunk(&fx.nats, &delivery.nuid, 1)
+                .await
+                .unwrap()
+                .unwrap();
+            let stream = fx.js.get_stream(STREAM).await.unwrap();
+            assert!(stream.delete_message(seq).await.unwrap());
+            fx.js
+                .publish(chunk_subject(&delivery.nuid), vec![0; bytes.len()].into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+        }
+
+        let now = Arc::new(AtomicI64::new(NOW));
+        let catalog = ArtifactCatalog::fixed([committed.clone()]);
+        catalog.set_on_lookup({
+            let pool = fx.pool.clone();
+            let now = now.clone();
+            let key = object_key.clone();
+            beat.at += chrono::Duration::milliseconds(1);
+            beat.command_keys = Some(vec!["rotated:different".into()]);
+            move |_| {
+                let (pool, now, key, beat) = (pool.clone(), now.clone(), key.clone(), beat.clone());
+                async move {
+                    match case {
+                        "revoked_during_lookup" => {
+                            deploy_plans::revoke_plan(&pool, case, "revoker", None, NOW)
+                                .await
+                                .unwrap();
+                        }
+                        "expired_during_lookup" => now.store(expires_at, Ordering::SeqCst),
+                        "signer_trust_changed_during_lookup" => {
+                            let mut conn = pool.acquire().await.unwrap();
+                            deploy_dispatch::record_capability(&mut conn, &beat, &agent_key, NOW)
+                                .await
+                                .unwrap();
+                        }
+                        "generation_changed_during_lookup" => {
+                            sqlx::query(
+                                "UPDATE deployment_artifacts SET nuid = ? WHERE object_key = ?",
+                            )
+                            .bind("a".repeat(32))
+                            .bind(&key)
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        let route = Router::new()
+            .route(
+                "/api/deploy-plans/{plan_id}/dispatch",
+                post(
+                    move |State(state): State<AppState>,
+                          Path(id): Path<String>,
+                          caller: Caller,
+                          Json(req): Json<DispatchRequest>| {
+                        let (catalog, now) = (catalog.clone(), now.clone());
+                        async move {
+                            let reads = AtomicI64::new(0);
+                            deploy_dispatch::dispatch_with(
+                                &state,
+                                id,
+                                caller,
+                                req,
+                                &catalog,
+                                || {
+                                    // Advance only on the fifth sample, after writing the outbox.
+                                    let after_writes = reads.fetch_add(1, Ordering::SeqCst) >= 4;
+                                    let at = match (case, after_writes) {
+                                        ("expired_at_commit", true) => expires_at,
+                                        ("stale_at_commit", true) => {
+                                            NOW + MAX_CAPABILITY_EVIDENCE_AGE_SECS + 1
+                                        }
+                                        _ => now.load(Ordering::SeqCst),
+                                    };
+                                    DateTime::<Utc>::from_timestamp(at, 0).unwrap()
+                                },
+                            )
+                            .await
+                        }
+                    },
+                ),
+            )
+            .with_state(state.clone());
+        let (status, body) = plans::call(
+            &route, plans::operator("op"), "POST", &format!("/api/deploy-plans/{case}/dispatch"),
+            Some(serde_json::json!({"plan_digest": req.plan_digest, "revision": 1, "targets": ["PC-a"]})),
+        ).await;
+        assert_eq!(status, expected, "{case}: {body}");
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM deploy_plan_applications WHERE plan_id = ?1),
+                    (SELECT count(*) FROM deploy_dispatches WHERE plan_id = ?1),
+                    (SELECT count(*) FROM deploy_dispatch_targets WHERE plan_id = ?1)",
+        )
+        .bind(case)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            counts,
+            if case == "success" {
+                (1, 1, 1)
+            } else {
+                (0, 0, 0)
+            },
+            "{case}: {body}"
+        );
+
+        if case == "generation_changed_during_lookup" {
+            sqlx::query("UPDATE deployment_artifacts SET nuid = ? WHERE object_key = ?")
+                .bind(delivery.nuid)
+                .bind(&object_key)
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
 async fn nothing_is_created_until_delivery_starts() {
     let fx = Fx::new().await;

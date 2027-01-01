@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use futures::TryStreamExt;
-use sqlx::{AssertSqlSafe, Row, SqlitePool, TypeInfo, ValueRef};
+use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool, TypeInfo, ValueRef};
 
 // Restore parents before children. A table not yet present on the old schema
 // has no history to restore; in particular, never infer dispatches from the
@@ -102,8 +102,7 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    pub(crate) async fn restore(&self, pool: &SqlitePool) -> Result<()> {
-        let mut tx = pool.begin().await?;
+    pub(crate) async fn restore(&self, conn: &mut SqliteConnection) -> Result<()> {
         for Table {
             name,
             columns,
@@ -126,12 +125,11 @@ impl Snapshot {
                     };
                 }
                 query
-                    .execute(&mut *tx)
+                    .execute(&mut *conn)
                     .await
                     .with_context(|| format!("restore {name}"))?;
             }
         }
-        tx.commit().await?;
         Ok(())
     }
 }
@@ -194,7 +192,9 @@ mod tests {
         old.close().await;
         let rebuilt = legacy_schema().await;
         install_dispatch_schema(&rebuilt).await;
-        snapshot.restore(&rebuilt).await.unwrap();
+        let mut tx = rebuilt.begin().await.unwrap();
+        snapshot.restore(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
 
         let record: (String, String, i64, Option<String>, String, i64) = sqlx::query_as(
             "SELECT p.content, p.state, p.revision, p.revoked_by, a.exec_id, a.applied_at
@@ -260,7 +260,9 @@ mod tests {
         old.close().await;
         let rebuilt = legacy_schema().await;
         install_dispatch_schema(&rebuilt).await;
-        snapshot.restore(&rebuilt).await.unwrap();
+        let mut tx = rebuilt.begin().await.unwrap();
+        snapshot.restore(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
 
         let (restored_body, restored_headers, restored_key, exec_id, published_at, accepted_at): (
             Vec<u8>,

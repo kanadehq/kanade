@@ -21,7 +21,7 @@ use kanade_shared::{
         self, CapabilityEvidence, DeployRefusal, DispatchActor, GateInput, PlanRecord,
         RequestedScope, TargetFacts,
     },
-    deployment_artifacts::{delivered, read_info},
+    deployment_artifacts::{BUCKET, delivered, read_info},
     manifest::Manifest,
     signing::{self, SigHeaders},
     subject,
@@ -61,6 +61,14 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
+    #[cfg(test)]
+    pub(crate) fn for_test(pc: &str, key: PublicKey, signer: String) -> Self {
+        Self {
+            keys: BTreeMap::from([(pc.into(), key)]),
+            signer,
+        }
+    }
+
     pub(crate) fn from_env(
         signer: Option<String>,
         delivery: bool,
@@ -125,12 +133,20 @@ pub(crate) async fn record_capability(
     key: &PublicKey,
     seen_at: i64,
 ) -> anyhow::Result<()> {
+    // At equal report times, only a withdrawal can supersede an advertisement.
+    let withdrawn = hb
+        .deploy_capabilities
+        .as_ref()
+        .is_none_or(|c| c.handlers.is_empty());
     sqlx::query("INSERT INTO deploy_capability_reports (pc_id, report_at, seen_at, public_key, heartbeat) VALUES (?, ?, ?, ?, ?) \
                  ON CONFLICT(pc_id) DO UPDATE SET report_at = excluded.report_at, seen_at = excluded.seen_at, \
                  public_key = excluded.public_key, heartbeat = excluded.heartbeat \
-                 WHERE excluded.public_key <> deploy_capability_reports.public_key OR excluded.report_at > deploy_capability_reports.report_at")
+                 WHERE excluded.public_key <> deploy_capability_reports.public_key \
+                 OR excluded.report_at > deploy_capability_reports.report_at \
+                 OR (excluded.report_at = deploy_capability_reports.report_at AND ? \
+                     AND json_array_length(deploy_capability_reports.heartbeat, '$.deploy_capabilities.handlers') > 0)")
         .bind(&hb.pc_id).bind(hb.at.timestamp_millis()).bind(seen_at).bind(key.as_slice())
-        .bind(serde_json::to_string(hb)?).execute(conn).await?;
+        .bind(serde_json::to_string(hb)?).bind(withdrawn).execute(conn).await?;
     Ok(())
 }
 
@@ -277,6 +293,18 @@ pub(crate) async fn dispatch(
     caller: Caller,
     Json(req): Json<DispatchRequest>,
 ) -> Result<(StatusCode, Json<DispatchView>), ApiError> {
+    let catalog = ArtifactCatalog::Store(Box::new(state.jetstream.clone()));
+    dispatch_with(&state, plan_id, caller, req, &catalog, Utc::now).await
+}
+
+pub(crate) async fn dispatch_with(
+    state: &AppState,
+    plan_id: String,
+    caller: Caller,
+    req: DispatchRequest,
+    catalog: &ArtifactCatalog,
+    clock: impl Fn() -> DateTime<Utc>,
+) -> Result<(StatusCode, Json<DispatchView>), ApiError> {
     let principal = caller
         .principal()
         .filter(|p| p.operator && p.exec_feature)
@@ -314,7 +342,7 @@ pub(crate) async fn dispatch(
         scope: &scope,
         targets: &current,
         signer: Some(&settings.signer),
-        now: Utc::now().timestamp(),
+        now: clock().timestamp(),
     };
     deploy_plan::dispatch_admin_cli(&input, Ok(()), true).map_err(refused)?;
     let artifact = &plan.content.artifact;
@@ -327,10 +355,9 @@ pub(crate) async fn dispatch(
 
     // Admission and inspection can wait on JetStream; neither runs under a DB write lock.
     let remaining = plan.content.expires_at.saturating_sub(input.now);
-    let catalog = ArtifactCatalog::Store(Box::new(state.jetstream.clone()));
     let readiness = async {
         deploy_plans::admit_within_validity(
-            &catalog,
+            catalog,
             artifact,
             StatusCode::UNPROCESSABLE_ENTITY,
             remaining,
@@ -358,12 +385,29 @@ pub(crate) async fn dispatch(
         {
             return Err(unavailable());
         }
+        let remaining = plan.content.expires_at.saturating_sub(clock().timestamp());
+        tokio::time::timeout(Duration::from_secs(remaining.max(0) as u64), async {
+            let store = state
+                .jetstream
+                .get_object_store(BUCKET)
+                .await
+                .map_err(|_| unavailable())?;
+            let mut object = store.get(&key).await.map_err(|_| unavailable())?;
+            if object.info().nuid != nuid {
+                return Err(unavailable());
+            }
+            crate::api::app_artifacts::verify(&mut object, &artifact.integrity)
+                .await
+                .map_err(|_| unavailable())
+        })
+        .await
+        .map_err(|_| unavailable())??;
         Ok(nuid)
     }
     .await;
 
     let exec_id = uuid::Uuid::new_v4().to_string();
-    let sign_at = Utc::now();
+    let sign_at = clock();
     let expiry = DateTime::from_timestamp(plan.content.expires_at, 0).ok_or_else(conflict)?;
     let prepared = readiness
         .as_ref()
@@ -437,7 +481,7 @@ pub(crate) async fn dispatch(
         return view(&state.pool, &plan_id).await;
     }
     let current = facts(&mut tx, settings, &scope.pcs).await?;
-    let now = Utc::now().timestamp();
+    let now = clock().timestamp();
     let latest_input = GateInput {
         plan: Some(&latest),
         targets: &current,
@@ -478,6 +522,17 @@ pub(crate) async fn dispatch(
             .bind(&plan_id).bind(pc).bind(request_id).bind(subject::commands_pc(pc)).bind(body).bind(headers)
             .bind(settings.keys[pc].as_slice()).execute(&mut *tx).await.map_err(deploy_plans::db_error)?;
     }
+    // The writer lock stabilizes the facts, but inserting the outbox can
+    // take the plan or capability reports past their validity windows.
+    deploy_plan::dispatch_admin_cli(
+        &GateInput {
+            now: clock().timestamp(),
+            ..latest_input
+        },
+        Ok(()),
+        true,
+    )
+    .map_err(refused)?;
     tx.commit().await.map_err(deploy_plans::db_error)?;
     wake();
     crate::audit::record(
@@ -683,8 +738,12 @@ mod tests {
         record_capability(&mut conn, &beat, &public, now.timestamp() - 1)
             .await
             .unwrap();
-        let mut withdrew = beat.clone();
-        withdrew.at = now;
+        let mut advertised = beat.clone();
+        advertised.at = now;
+        record_capability(&mut conn, &advertised, &public, now.timestamp())
+            .await
+            .unwrap();
+        let mut withdrew = advertised.clone();
         withdrew.deploy_capabilities = None;
         record_capability(&mut conn, &withdrew, &public, now.timestamp())
             .await
@@ -695,9 +754,35 @@ mod tests {
         record_capability(&mut conn, &withdrew, &public, now.timestamp() + 2)
             .await
             .unwrap();
-        let facts = facts(&mut conn, &settings, &["PC-a".into()]).await.unwrap();
-        assert!(facts[0].evidence.capabilities.is_none());
-        assert_eq!(facts[0].evidence.received_at, Some(now.timestamp()));
+        record_capability(&mut conn, &advertised, &public, now.timestamp() + 3)
+            .await
+            .unwrap();
+        let target = ["PC-a".into()];
+        let after = facts(&mut conn, &settings, &target).await.unwrap();
+        assert!(after[0].evidence.capabilities.is_none());
+        assert_eq!(after[0].evidence.received_at, Some(now.timestamp()));
+
+        // At a new report time, reverse the order and use an explicit empty report.
+        withdrew.at += chrono::Duration::milliseconds(1);
+        advertised.at = withdrew.at;
+        withdrew.deploy_capabilities =
+            Some(kanade_shared::wire::DeployCapabilities::from_handlers(&[]));
+        record_capability(&mut conn, &withdrew, &public, now.timestamp())
+            .await
+            .unwrap();
+        record_capability(&mut conn, &advertised, &public, now.timestamp())
+            .await
+            .unwrap();
+        let after = facts(&mut conn, &settings, &target).await.unwrap();
+        assert!(
+            after[0]
+                .evidence
+                .capabilities
+                .as_ref()
+                .unwrap()
+                .handlers
+                .is_empty()
+        );
     }
 
     #[tokio::test]

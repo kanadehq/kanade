@@ -23,12 +23,10 @@
 //!     `WITH x AS (…) DELETE …` that slips past the leading-keyword check,
 //!     and `ATTACH`, which a read-only connection wouldn't fully contain).
 //!     The keyword check ignores literals, quoted identifiers, and comments.
-//!   * **Private dispatch targets** — the shared query validator reserves the
-//!     dispatch target table name and SQLite's raw page readers. The target
-//!     table contains signed commands and result-authentication keys; a
-//!     read-only connection or BLOB output formatting alone cannot hide them.
-//!     This applies to the app-owned schema, which does not install views or
-//!     extensions that expose the private table.
+//!   * **Private dispatch targets** — the read-only pool's SQLite authorizer
+//!     denies reads of signed commands and result-authentication keys even
+//!     through schema views. The validator also reserves raw-page and
+//!     extension-loading names.
 //!   * **Row cap** — results stream and stop at `limit` (+1 to flag
 //!     truncation), so a `SELECT * FROM big_table` can't balloon memory.
 //!   * **Wall-clock timeout** — the whole fetch is wrapped in a
@@ -48,6 +46,55 @@ use sqlx::{AssertSqlSafe, Column, Executor, Row, SqlSafeStr, SqlitePool, TypeInf
 use tracing::warn;
 
 use super::AppState;
+
+pub(crate) async fn protect_dispatch_outbox(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<(), sqlx::Error> {
+    use libsqlite3_sys::{SQLITE_DENY, SQLITE_OK, SQLITE_READ, sqlite3_set_authorizer};
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    unsafe extern "C" fn authorize(
+        _: *mut c_void,
+        action: c_int,
+        table: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+    ) -> c_int {
+        if action == SQLITE_READ && !table.is_null() {
+            // SQLite supplies a NUL-terminated name valid for this callback.
+            let name = unsafe { CStr::from_ptr(table) }.to_bytes();
+            if [
+                &b"deploy_dispatch_targets"[..],
+                b"sqlite_dbpage",
+                b"sqlite_dbdata",
+                b"sqlite_dbptr",
+            ]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+            {
+                return SQLITE_DENY;
+            }
+        }
+        SQLITE_OK
+    }
+
+    let mut handle = conn.lock_handle().await?;
+    // The lock excludes sqlx's worker; the static callback borrows no state.
+    let rc = unsafe {
+        sqlite3_set_authorizer(
+            handle.as_raw_handle().as_ptr(),
+            Some(authorize),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != SQLITE_OK {
+        return Err(sqlx::Error::Protocol(
+            "could not protect dispatch outbox".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Default cap on returned rows when the caller doesn't specify one.
 const DEFAULT_LIMIT: usize = 1_000;
@@ -435,6 +482,48 @@ pub async fn execute(
 mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn authorizer_protects_dispatch_targets_through_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projector.db");
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(path);
+        let writer = SqlitePoolOptions::new()
+            .connect_with(opts.clone().create_if_missing(true))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE deploy_dispatch_targets (body BLOB);
+             INSERT INTO deploy_dispatch_targets VALUES (x'00');
+             CREATE VIEW status_export AS SELECT hex(body) AS value FROM deploy_dispatch_targets;
+             CREATE VIEW public_status AS SELECT 1 AS value;",
+        )
+        .execute(&writer)
+        .await
+        .unwrap();
+        let reader = SqlitePoolOptions::new()
+            .after_connect(|conn, _| Box::pin(protect_dispatch_outbox(conn)))
+            .connect_with(opts.read_only(true))
+            .await
+            .unwrap();
+        let result = run_read_only(&reader, "SELECT value FROM public_status", 1, None)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![serde_json::json!(1)]]);
+        assert!(matches!(
+            run_read_only(&reader, "SELECT value FROM status_export", 1, None).await,
+            Err(ReadOnlyError::Sql(message)) if message.contains("prohibited")
+        ));
+        assert!(
+            sqlx::query("SELECT body FROM deploy_dispatch_targets")
+                .fetch_one(&reader)
+                .await
+                .is_err()
+        );
+        reader.close().await;
+        writer.close().await;
+    }
 
     #[test]
     fn accepts_select_and_with() {
