@@ -1078,6 +1078,10 @@ class E2eTests(unittest.TestCase):
         command = next(cmd for cmd in e2e.commands() if name in cmd)
         self.assertEqual(command[command.index("--") + 1:], ["--ignored", "--exact"])
 
+    def test_scheduler_startup_retry_is_required_coverage(self):
+        command = next(cmd for cmd in e2e.commands() if "scheduler::tests::" in cmd)
+        self.assertEqual(command[command.index("--") + 1:], ["--ignored"])
+
     def test_typed_deployment_unix_filters_are_required_coverage(self):
         for name, platform, unit, broker in (
                 ("posix", "linux", True, True),

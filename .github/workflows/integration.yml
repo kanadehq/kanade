@@ -135,6 +135,7 @@ jobs:
           api::agent_config api::agent_meta api::test_broker
           publisher_trust_mirror::broker::tests::
           projector::nats_conns::tests::publisher_trust_dedicated_user_preserves_backend_auth_audit
+          scheduler::tests::
           --ignored
 
       - name: Agent publisher trust coverage (real NATS)
@@ -160,7 +161,8 @@ jobs:
         run: >-
           cargo test -p kanade-backend --
           api::agent_releases api::app_artifacts api::exec::typed_gate_e2e deploy_dispatch::tests::
-          api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies --ignored
+          api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies
+          scheduler::tests:: --ignored
           --skip publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback
 
       - uses: actions/setup-go@v6
