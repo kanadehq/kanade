@@ -832,8 +832,10 @@ pub(crate) async fn run_agent() -> Result<()> {
         AGENT_VERSION.to_string(),
         cfg_rx.clone(),
         verifier.clone(),
-        identity.clone(),
-        ready_rx,
+        heartbeat::DeployHeartbeat {
+            identity: identity.clone(),
+            readiness: ready_rx,
+        },
         heartbeat_stop,
     ));
     #[cfg(not(unix))]

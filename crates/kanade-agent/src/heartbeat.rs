@@ -105,11 +105,16 @@ fn refresh_self_perf(sys: &mut System, is_first_tick: bool) -> SelfPerf {
     }
 }
 
+pub(crate) struct DeployHeartbeat {
+    pub(crate) identity: Option<Arc<SigningKey>>,
+    pub(crate) readiness: watch::Receiver<crate::deploy_handlers::State>,
+}
+
 /// Heartbeat publisher loop. Cadence is taken from
 /// [`EffectiveConfig::heartbeat_duration`] and updates live the
 /// moment the config_supervisor pushes a new value on the watch
 /// channel.
-pub async fn heartbeat_loop(
+pub(crate) async fn heartbeat_loop(
     client: async_nats::Client,
     pc_id: String,
     agent_version: String,
@@ -118,8 +123,10 @@ pub async fn heartbeat_loop(
     // command paths so the heartbeat describes the ring those paths actually
     // use, including any reload they triggered.
     verifier: Arc<crate::command_verify::Verifier>,
-    identity: Option<Arc<SigningKey>>,
-    mut readiness: watch::Receiver<crate::deploy_handlers::State>,
+    DeployHeartbeat {
+        identity,
+        mut readiness,
+    }: DeployHeartbeat,
     mut stop: oneshot::Receiver<()>,
 ) {
     let mut cfg_open = true;
