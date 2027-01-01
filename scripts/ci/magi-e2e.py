@@ -56,6 +56,9 @@ def commands():
     yield ["cargo", "test", "--locked", "-p", "kanade-backend", "--bin", "kanade-backend",
            "deploy_dispatch::tests::publish_retry_reuses_committed_bytes_and_stops_on_revoke_expiry_and_rotation",
            "--", "--ignored", "--exact"]
+    # #1380: the scheduler retries opening its bucket and stays abortable.
+    yield ["cargo", "test", "--locked", "-p", "kanade-backend", "--bin", "kanade-backend",
+           "scheduler::tests::", "--", "--ignored"]
     # #1725: the Agent reads approved artifacts through its one exact grant,
     # with the installer-rendered users ACL, and installs into temporary
     # roots where the platform supports it.
