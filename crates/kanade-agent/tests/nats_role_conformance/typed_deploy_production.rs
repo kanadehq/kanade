@@ -229,8 +229,8 @@ fn live() -> Vec<u8> {
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
 mod api {
     use super::super::typed_deploy::{
-        PRODUCTION_KEYRING, PRODUCTION_SCRATCH, cli_plan, provision_telemetry_identity,
-        provision_trust, users_conf,
+        PRODUCTION_KEYRING, PRODUCTION_SCRATCH, cli_plan, production_data_parent,
+        provision_telemetry_identity, provision_trust, users_conf,
     };
     use super::*;
     use kanade_shared::deployment_artifacts::{delivered, read_info};
@@ -343,6 +343,7 @@ mod api {
     async fn start_target(
         fleet: &mut Fleet,
         work: &Path,
+        data: &Path,
         trust: &Path,
         pc: &str,
         require_trusted_evidence: bool,
@@ -364,7 +365,7 @@ mod api {
         let mut cmd = Command::new(agent_exe());
         cmd.arg("--config")
             .arg(config)
-            .env("KANADE_AGENT_DATA_DIR", dir.join("data"))
+            .env("KANADE_AGENT_DATA_DIR", data.join(pc))
             .env("KANADE_KLP_SOCKET_PATH", dir.join("agent.sock"))
             .env("KANADE_TYPED_DEPLOY_IDENTITY", dir.join("telemetry.key"))
             .env("RUST_LOG", "info")
@@ -438,6 +439,7 @@ mod api {
         let (release, archive) = load_release("NEW");
         let pkg = &release.pkg;
         let work = TempDir::new_in(PRODUCTION_SCRATCH).unwrap();
+        let data = production_data_parent();
         let dir = work.path();
         let trust = dir.join("trust");
         provision_trust(&trust, &pkg.publisher);
@@ -472,7 +474,7 @@ mod api {
 
         // This target has a live release Agent but its heartbeat signer was
         // not provisioned in the Backend's exact pc_id -> public key map.
-        start_target(&mut fleet, dir, &trust, UNTRUSTED, false).await;
+        start_target(&mut fleet, dir, data.path(), &trust, UNTRUSTED, false).await;
         let refused_id = "refused-cli";
         let refused_path = format!("/api/deploy-plans/{refused_id}");
         let refused = approve(&fleet, refused_id, UNTRUSTED, pkg).await;
@@ -519,7 +521,7 @@ mod api {
         assert!(!Path::new(INSTALL).exists());
         fleet.stop_agent().await;
 
-        start_target(&mut fleet, dir, &trust, ELIGIBLE, true).await;
+        start_target(&mut fleet, dir, data.path(), &trust, ELIGIBLE, true).await;
         let eligible_id = "eligible-cli";
         let eligible_path = format!("/api/deploy-plans/{eligible_id}");
         let eligible = approve(&fleet, eligible_id, ELIGIBLE, pkg).await;

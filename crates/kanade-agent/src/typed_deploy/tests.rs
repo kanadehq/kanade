@@ -23,6 +23,8 @@ use crate::native_install::acquire::binding::test_support::{
 };
 use crate::native_install::acquire::host_target;
 use crate::native_install::model::CliTarget;
+#[cfg(unix)]
+use crate::typed_deploy::prepare_stage_dir;
 
 /// `Fixture` opens its ledger for this pc_id.
 const PC: &str = "PC1";
@@ -1306,6 +1308,40 @@ fn host_versions_are_reduced_to_the_manifest_syntax() {
     ] {
         assert_eq!(numeric_version(raw), want, "{raw}");
     }
+}
+
+/// The documented macOS data dir `/var/lib/kanade-agent` is reached through
+/// the `/var` link; the stage directory must still open without following one.
+#[cfg(unix)]
+#[test]
+fn the_stage_dir_is_resolved_through_a_linked_data_dir() {
+    use crate::native_install::fs::{Dir, Owner};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let stage = prepare_stage_dir(&link.join("data")).unwrap();
+    let want = std::fs::canonicalize(real.join("data").join("typed-deploy")).unwrap();
+    assert_eq!(stage, want);
+    let mode = std::fs::metadata(&stage).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o700);
+    Dir::open_absolute(&stage, None, Owner::current()).unwrap();
+    // The unresolved path is what the source refused before (package_staging).
+    let unresolved = link.join("data").join("typed-deploy");
+    assert!(Dir::open_absolute(&unresolved, None, Owner::current()).is_err());
+
+    // A stage directory that is itself a link is refused, not followed.
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let data = tmp.path().join("data2");
+    std::fs::create_dir(&data).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, data.join("typed-deploy")).unwrap();
+    let err = prepare_stage_dir(&data).unwrap_err();
+    assert_eq!(err.step, "stat");
 }
 
 #[test]

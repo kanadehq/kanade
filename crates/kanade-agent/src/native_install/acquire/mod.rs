@@ -71,7 +71,7 @@ pub(crate) async fn run(
         let trust = local
             .store
             .begin_acquisition()
-            .map_err(|e| InstallError::ManagedTrust(e.into()).code())?;
+            .map_err(|e| InstallError::managed_trust(e).code())?;
 
         // Anchor the start window and acquisition budget to the first check.
         let start_window = (bound.start_deadline() - checked_at)

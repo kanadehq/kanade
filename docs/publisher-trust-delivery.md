@@ -319,7 +319,8 @@ store_dir = '/var/lib/kanade/publisher-trust-delivery'
 # Windows: store_dir = 'C:\ProgramData\Kanade\publisher-trust-delivery'
 ```
 
-`store_dir` は対象 Agent に管理者があらかじめ用意した絶対パス。Windows では
+`store_dir` は対象 Agent に管理者があらかじめ用意した絶対パス。祖先に symlink を
+含むパスは拒否するので、macOS では `/var/...` ではなく `/private/var/...` で書く。Windows では
 ドライブ文字付きの絶対パスに限り、`\trust` や `C:trust` のようなルート相対・
 ドライブ相対の指定は起動時に `absolute_path_required` で拒否する。UNC など
 固定ローカル NTFS 以外は、ストアの検査が `invalid_store` で拒否する。Windows の

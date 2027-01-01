@@ -194,6 +194,16 @@ store_dir = "/var/lib/kanade-agent/publisher-trust"   # 絶対パス。同期の
 enabled = true
 ```
 
+`store_dir` はどの祖先にも symlink を含まない実パスで書く。macOS の `/var` は
+`private/var` への symlink なので、macOS では `/var/...` ではなく `/private/var/...`
+（例: `/private/var/lib/kanade-agent/publisher-trust`）を指定する。`/var/...` のままでは
+ストアが symlink の祖先として拒否し（この検査は緩めない）、Agent のログには起動時の
+警告と、拒否した祖先のパスと `/private/var/...` を指定するよう求める理由が残る。
+Agent 自身のデータディレクトリ（`KANADE_AGENT_DATA_DIR`、macOS の
+標準は `/var/lib/kanade-agent`）はこの対象ではない。Agent は配下の取得用
+staging ディレクトリ `typed-deploy` を作成した後に一度だけ実パスへ解決して使うため、
+plist を変える必要はない。
+
 **配線済みの範囲**
 
 - コマンドは自己完結している。`kanade.command.v2` の署名済み bytes が、
@@ -333,6 +343,44 @@ Agent を再起動するか、旧 plan を失効させ、新しい鍵が反映�
 この経路は Windows、Client、Backend、Agent self-update、汎用ジョブ実行や
 Scheduler には適用されない。**`kanade deploy apply` は未提供で、I/O の前に必ず失敗する。**
 CLI の `deploy apply` を有効にするには、オーナーの明示的な承認が必要である。
+
+### macOS での有効化
+
+macOS の Agent は launchd の system daemon（`/Library/LaunchDaemons/com.kanade.agent.plist`）
+として動くので、`KANADE_TYPED_DEPLOY_IDENTITY` は plist の `EnvironmentVariables` に
+書く（既存の 2 つのキーはそのまま残す。seed ファイルは通常の読み取りなので `/var/...` で
+よい）。
+
+```xml
+<key>EnvironmentVariables</key>
+<dict>
+    <key>KANADE_AGENT_CONFIG</key>
+    <string>/etc/kanade/agent.toml</string>
+    <key>KANADE_AGENT_DATA_DIR</key>
+    <string>/var/lib/kanade-agent</string>
+    <key>KANADE_TYPED_DEPLOY_IDENTITY</key>
+    <string>/var/lib/kanade-agent/telemetry.key</string>
+</dict>
+```
+
+編集後、plist を読み直させるために service を一度外して登録し直す。
+
+```sh
+sudo launchctl bootout system/com.kanade.agent
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.kanade.agent.plist
+```
+
+`launchctl kickstart -k` は process を再起動するだけで plist を読み直さないため、
+追加した環境変数は反映されない。system ドメインでの `launchctl setenv` は SIP に
+拒否される。`deploy/macos/setup-agent.sh` を再実行すると plist が置き換わるので、
+その後はキーを追加し直す。`agent.toml` の `[publisher_trust_sync] store_dir` は上記の
+とおり `/private/var/...` で書く。
+
+実機確認（関連: #1726、#1730）: 2027-01-02 に、テスト鍵を使って Ubuntu 24.04 x86_64 と
+macOS arm64 の実機で install と update を確認した。macOS は、この修正の前の Agent に対して
+`KANADE_AGENT_DATA_DIR` を `/private/var/lib/kanade-agent` にする回避策を使った場合だけで
+あり、回避策なし（標準の `/var/lib/kanade-agent`）の実機確認はまだない。回避策を
+使わない場合、修正前の Agent は `package_staging` で失敗する。
 
 ### 状況と終端
 
@@ -476,13 +524,16 @@ shasum -a 256 /usr/local/bin/kanade                 # 期待する公式版の d
 
 ### 未検証の範囲
 
-実電源断、実 fleet ホスト、実 broker と実 key、macOS の実機（hosted runner 以外）、
-Windows の magi gate 上の Unix 限定試験は未検証。実 release Agent の e2e は
+実電源断、実 fleet ホスト、実 broker と実 key、Windows の magi gate 上の Unix 限定試験は
+未検証。実機は [macOS での有効化](#macos-での有効化) の install と update の確認
+（テスト鍵、macOS は `/private/var` の回避策あり）だけである。実 release Agent の e2e は
 GitHub-hosted の使い捨て runner（Linux x86_64 / arm64、macOS arm64）だけで走る
 （`.github/workflows/typed-deploy-production.yml`）。配置する CLI は offline 受入と
 同じ公式リリース 2 本のピン（`linux_cli_acceptance_lifecycle_pins.json`、
 `macos_cli_acceptance_pins.json`）で、release API とピンの size・SHA-256 を照合してから
-使う（macOS 段でも C コンパイラは不要）。SIGKILL 後は runtime ディレクトリを消して
+使う（macOS 段でも C コンパイラは不要）。macOS 段の Agent のデータディレクトリは、実際の
+導入と同じく `/var` の symlink を経由するパス（`/var/tmp` 配下。`/private/var` ではない）で
+渡す。SIGKILL 後は runtime ディレクトリを消して
 再起動を模し、lock ディレクトリの再作成を確認する。runner の `/usr/local` と
 `/usr/local/bin` が root 所有でない、または group/other 書込み可能な場合は、管理された
 ホストと同じ形に揃えてから実行し、その前後を証跡（`install-dirs.txt`、upload artifact）

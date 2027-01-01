@@ -367,7 +367,7 @@ impl Installer {
                 handoff
                     .trust
                     .authorize(pkg.admitted.publisher().as_str())
-                    .map_err(|e| InstallError::ManagedTrust(e.into()))?;
+                    .map_err(InstallError::managed_trust)?;
             }
             Ok(())
         };

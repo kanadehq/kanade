@@ -324,6 +324,10 @@ pub(super) struct Rig {
     pub(super) backend: RoleClient,
     pub(super) pkg: Package,
     dir: TempDir,
+    /// The Agent's `KANADE_AGENT_DATA_DIR`, and for a production rig the
+    /// directory that holds it.
+    data_dir: PathBuf,
+    _data: Option<TempDir>,
     pub(super) signer: Signer,
     root: PathBuf,
     config: PathBuf,
@@ -364,6 +368,31 @@ pub(super) const PRODUCTION_KEYRING: &str = "/etc/kanade/command-keys.json";
 pub(super) const PRODUCTION_SCRATCH: &str = "/private/tmp";
 #[cfg(not(target_os = "macos"))]
 pub(super) const PRODUCTION_SCRATCH: &str = "/tmp";
+
+/// A production Agent's data dir parent. A real macOS install names
+/// `/var/lib/kanade-agent`, below the `/var -> private/var` link, and the
+/// Agent must reach its own staging directory through that link; so the
+/// macOS data dir is named through `/var`, never by its real path.
+#[cfg(target_os = "macos")]
+const PRODUCTION_DATA_PARENT: &str = "/var/tmp";
+#[cfg(not(target_os = "macos"))]
+const PRODUCTION_DATA_PARENT: &str = PRODUCTION_SCRATCH;
+
+/// A directory to hold production Agent data dirs, named as a real install
+/// names its data dir.
+pub(super) fn production_data_parent() -> TempDir {
+    let dir = TempDir::new_in(PRODUCTION_DATA_PARENT).unwrap();
+    if cfg!(target_os = "macos") {
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        assert!(
+            dir.path().starts_with("/var/") && real != dir.path(),
+            "{} must be reached through the /var link (real path {})",
+            dir.path().display(),
+            real.display()
+        );
+    }
+    dir
+}
 
 /// Write a disposable Agent's telemetry seed and return the corresponding
 /// public key for provisioning on the Backend.
@@ -479,6 +508,13 @@ impl Rig {
         std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o600)).unwrap();
         let root = dir.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let (data_dir, data) = match placement {
+            Placement::Disposable => (dir.path().join("data"), None),
+            Placement::Production => {
+                let parent = production_data_parent();
+                (parent.path().join("data"), Some(parent))
+            }
+        };
         let config = dir.path().join("agent.toml");
         std::fs::write(
             &config,
@@ -498,6 +534,8 @@ impl Rig {
             backend,
             pkg,
             dir,
+            data_dir,
+            _data: data,
             signer,
             root,
             config,
@@ -526,7 +564,7 @@ impl Rig {
         }
         cmd.arg("--config")
             .arg(&self.config)
-            .env("KANADE_AGENT_DATA_DIR", self.dir.path().join("data"))
+            .env("KANADE_AGENT_DATA_DIR", &self.data_dir)
             .env("KANADE_KLP_SOCKET_PATH", self.dir.path().join("agent.sock"));
         if self.placement == Placement::Disposable {
             cmd.env("KANADE_TEST_TYPED_DEPLOY_ROOT", &self.root)
