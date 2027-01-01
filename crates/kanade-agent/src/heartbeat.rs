@@ -1,7 +1,12 @@
+use std::sync::Arc;
+
+use async_nats::connection::State;
+use ed25519_dalek::SigningKey;
+use kanade_shared::deploy_identity::Domain;
 use kanade_shared::subject;
 use kanade_shared::wire::{EffectiveConfig, Heartbeat};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
 
 /// `COMPUTERNAME` on Windows, `HOSTNAME` on Unix-likes. Best-effort —
@@ -100,11 +105,16 @@ fn refresh_self_perf(sys: &mut System, is_first_tick: bool) -> SelfPerf {
     }
 }
 
+pub(crate) struct DeployHeartbeat {
+    pub(crate) identity: Option<Arc<SigningKey>>,
+    pub(crate) readiness: watch::Receiver<crate::deploy_handlers::State>,
+}
+
 /// Heartbeat publisher loop. Cadence is taken from
 /// [`EffectiveConfig::heartbeat_duration`] and updates live the
 /// moment the config_supervisor pushes a new value on the watch
 /// channel.
-pub async fn heartbeat_loop(
+pub(crate) async fn heartbeat_loop(
     client: async_nats::Client,
     pc_id: String,
     agent_version: String,
@@ -112,8 +122,15 @@ pub async fn heartbeat_loop(
     // #1165: read once per tick for the trusted-key report. Shared with the
     // command paths so the heartbeat describes the ring those paths actually
     // use, including any reload they triggered.
-    verifier: std::sync::Arc<crate::command_verify::Verifier>,
+    verifier: Arc<crate::command_verify::Verifier>,
+    DeployHeartbeat {
+        identity,
+        mut readiness,
+    }: DeployHeartbeat,
+    mut stop: oneshot::Receiver<()>,
 ) {
+    let mut cfg_open = true;
+    let mut readiness_open = identity.is_some();
     let mut current_dur = cfg_rx.borrow().heartbeat_duration();
     let mut ticker = tokio::time::interval(current_dur);
     // Read once at startup — neither hostname nor OS family changes
@@ -154,12 +171,34 @@ pub async fn heartbeat_loop(
     );
 
     loop {
+        let next_report = async {
+            tokio::select! {
+                biased;
+                _ = &mut stop => true,
+                changed = readiness.changed(), if readiness_open => {
+                    readiness_open = changed.is_ok();
+                    false
+                }
+                _ = ticker.tick() => false,
+            }
+        };
         tokio::select! {
-            _ = ticker.tick() => {
+            stopping = next_report => {
+                if stopping && (identity.is_none() || client.connection_state() != State::Connected) {
+                    return;
+                }
                 let perf = refresh_self_perf(&mut sys, is_first_tick);
                 is_first_tick = false;
                 let (last_logon_user, last_logon_display_name) = last_logon();
-                let (command_keys, enforcing) = verifier.refresh_and_report();
+                let keys = verifier.refresh_and_report();
+                let deploy_ready = !stopping
+                    && identity.is_some()
+                    && client.connection_state() == State::Connected
+                    && readiness.borrow_and_update().ready();
+                let mut capabilities = crate::deploy_handlers::capabilities(
+                    deploy_ready && !keys.typed_command_keys.is_empty(),
+                );
+                capabilities.typed_command_keys = Some(keys.typed_command_keys);
                 let hb = Heartbeat {
                     agent_arch: Some(std::env::consts::ARCH.into()),
                     remote_viewing: Some(crate::remote_viewing_available()),
@@ -185,36 +224,44 @@ pub async fn heartbeat_loop(
                     // until the agent restarted. See `refresh_and_report`; this
                     // interval is what bounds revocation latency.
                     //
-                    // One call for both because they are one observation: read
-                    // separately, a reload landing in between could pair a
-                    // populated ring with the `enforcing: false` that an empty
-                    // one produces, and describe a machine that never existed.
-                    command_keys: Some(command_keys),
-                    enforcing: Some(enforcing),
+                    // Report shell and typed key trust from one ring snapshot.
+                    command_keys: Some(keys.command_keys),
+                    enforcing: Some(keys.enforcing),
                     command_protocols: Some(kanade_shared::wire::supported_command_protocols()),
-                    // Always `Some`: built from the handler registry, which has no
-                    // entry today, so this reports "supports nothing typed" and
-                    // stays distinct from an agent too old to say.
-                    deploy_capabilities: Some(crate::deploy_handlers::capabilities()),
+                    // An explicit empty report withdraws support and stays
+                    // distinct from an agent too old to report capabilities.
+                    deploy_capabilities: Some(capabilities),
                 };
                 let payload = match serde_json::to_vec(&hb) {
                     Ok(b) => b,
                     Err(e) => {
                         warn!(error = %e, "serialize heartbeat");
+                        if stopping {
+                            return;
+                        }
                         continue;
                     }
                 };
-                if let Err(e) = client
-                    .publish(subject::heartbeat(&pc_id), payload.into())
-                    .await
-                {
+                let subject = subject::heartbeat(&pc_id);
+                let published = if let Some(signer) = &identity {
+                    let headers = crate::typed_deploy::identity_headers(signer, Domain::Heartbeat, &payload);
+                    client.publish_with_headers(subject, headers, payload.into()).await
+                } else {
+                    client.publish(subject, payload.into()).await
+                };
+                if let Err(e) = published {
                     warn!(error = %e, "publish heartbeat");
                 }
+                if stopping {
+                    if let Err(e) = client.flush().await {
+                        warn!(error = %e, "flush deployment capability withdrawal");
+                    }
+                    return;
+                }
             }
-            res = cfg_rx.changed() => {
+            res = cfg_rx.changed(), if cfg_open => {
                 if res.is_err() {
-                    // Supervisor dropped: just keep ticking at the
-                    // last cadence we knew.
+                    cfg_open = false;
                     continue;
                 }
                 let new_dur = cfg_rx.borrow().heartbeat_duration();

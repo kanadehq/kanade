@@ -716,23 +716,39 @@ fn operation_token(op: &TypedOperation) -> &'static str {
     }
 }
 
-/// Re-evaluate the latest facts before considering the backend's bounded
-/// artifact lookup result and the independent handler-availability barrier.
-/// No native handler exists, so this never returns `Ok`; a plan, an approval
-/// or any capability evidence cannot bypass the barrier.
+/// Ordinary exec and scheduler paths have no typed delivery handler.
 pub fn dispatch(
     input: &GateInput<'_>,
     artifact_admission: Result<(), DeployRefusal>,
 ) -> Result<AuthorizedDeployment, DeployRefusal> {
-    let authorized = evaluate(input)?;
-    artifact_admission?;
-    handler_barrier()?;
-    Ok(authorized)
+    dispatch_at(input, artifact_admission, false)
 }
 
-/// Native handlers are not implemented (SPEC §2.13 Task 5).
-fn handler_barrier() -> Result<(), DeployRefusal> {
-    Err(DeployRefusal::HandlerUnavailable)
+/// The dedicated Backend plan route is the only typed delivery boundary.
+pub fn dispatch_admin_cli(
+    input: &GateInput<'_>,
+    artifact_admission: Result<(), DeployRefusal>,
+    enabled: bool,
+) -> Result<AuthorizedDeployment, DeployRefusal> {
+    dispatch_at(input, artifact_admission, enabled)
+}
+
+fn dispatch_at(
+    input: &GateInput<'_>,
+    artifact_admission: Result<(), DeployRefusal>,
+    admin_cli_enabled: bool,
+) -> Result<AuthorizedDeployment, DeployRefusal> {
+    let authorized = evaluate(input)?;
+    artifact_admission?;
+    if !admin_cli_enabled
+        || !matches!(
+            input.manifest.execute.typed().map(|job| &job.operation),
+            Some(TypedOperation::DeployCli(_))
+        )
+    {
+        return Err(DeployRefusal::HandlerUnavailable);
+    }
+    Ok(authorized)
 }
 
 #[cfg(test)]

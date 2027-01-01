@@ -371,7 +371,10 @@ fn job_json(artifact: &PlanArtifact, auth: (&str, &ArtifactSha256)) -> serde_jso
 }
 
 fn plan_request(plan_id: &str, artifact: &PlanArtifact, now: i64, expires_at: i64) -> CreatePlan {
-    let draft = job_json(artifact, ("x", &ArtifactSha256::of(b"x")));
+    let mut draft = job_json(artifact, ("x", &ArtifactSha256::of(b"x")));
+    if plan_id == "wrong_package_id" {
+        draft["execute"]["operation"]["spec"]["package_id"] = "com.kanade.other".into();
+    }
     let job: Manifest =
         kanade_shared::strict::from_json_slice(&serde_json::to_vec(&draft).unwrap()).unwrap();
     let typed = job.execute.typed().unwrap();
@@ -389,10 +392,11 @@ fn plan_request(plan_id: &str, artifact: &PlanArtifact, now: i64, expires_at: i6
         execution_policy: ExecutionPolicy::SingleUsePerTarget,
     };
     let digest = content.digest();
+    draft["deploy_authorization"] = serde_json::json!({"plan_id": plan_id, "plan_digest": digest});
     serde_json::from_value(serde_json::json!({
         "plan_id": plan_id,
         "plan_digest": digest,
-        "job": job_json(artifact, (plan_id, &digest)),
+        "job": draft,
         "artifact": artifact,
         "targets": ["PC-a"],
         "not_before": content.not_before,
@@ -447,6 +451,363 @@ fn delivery_is_off_unless_explicitly_enabled_with_a_bound() {
         (Some("yes"), Some("10")),
     ] {
         assert!(settings(enable, max).is_err(), "{enable:?} {max:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable nats-server on PATH"]
+async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
+    use crate::{
+        api::{AppState, deploy_plans::test_support as plans},
+        audit::Caller,
+        command_publisher::CommandPublisher,
+        deploy_dispatch::{self, DispatchRequest},
+    };
+    use axum::{
+        Json, Router,
+        extract::{Path, State},
+        http::StatusCode,
+        routing::post,
+    };
+    use chrono::{DateTime, Utc};
+    use kanade_shared::{
+        artifact::{TargetArch, TargetOs},
+        deploy_plan::MAX_CAPABILITY_EVIDENCE_AGE_SECS,
+        signing::{Signer, fingerprint, generate_keypair},
+        wire::{
+            DeployCapabilities, DeployHandler, Heartbeat, OPERATION_DEPLOY_CLI, PROTOCOL_V2,
+            TYPED_DEPLOY_CONTRACT_V1,
+        },
+    };
+
+    let fx = Fx::new().await;
+    let (artifact, bytes) = fx.commit("1.2.3", 64).await;
+    let object_key = key(&artifact);
+    let committed = fx
+        .js
+        .get_object_store(OBJECT_APP_PACKAGES)
+        .await
+        .unwrap()
+        .info(&object_key)
+        .await
+        .unwrap();
+    let publisher = CommandPublisher::new(
+        fx.nats.clone(),
+        Some(Signer::new(generate_keypair().unwrap(), "dispatch-test")),
+    );
+    let signer = publisher.identity().unwrap();
+    let agent_key = generate_keypair().unwrap().verifying_key().to_bytes();
+    let mut caps = DeployCapabilities::from_handlers(&[DeployHandler::new(
+        TYPED_DEPLOY_CONTRACT_V1,
+        OPERATION_DEPLOY_CLI,
+        TargetOs::Linux,
+        TargetArch::X86_64,
+    )]);
+    let other_key = format!(
+        "other-backend:{}",
+        fingerprint(&generate_keypair().unwrap().verifying_key())
+    );
+    caps.typed_command_keys = Some(vec![signer.clone(), other_key.clone()]);
+    let state = AppState {
+        typed_dispatch: Some(Arc::new(deploy_dispatch::Settings::for_test(
+            "PC-a",
+            agent_key,
+            signer.clone(),
+        ))),
+        passkeys: Default::default(),
+        pool: fx.pool.clone(),
+        query_pool: fx.pool.clone(),
+        commands: Arc::new(publisher),
+        nats: fx.nats.clone(),
+        jetstream: fx.js.clone(),
+        explode_spec_cache: Default::default(),
+        sql_view_cache: crate::api::view_sql::new_cache(),
+        group_cache: crate::api::group_sql::new_cache(),
+        mailer: None,
+        public_url: None,
+        nats_url: fx.url.clone(),
+        login_throttle: Default::default(),
+        app_artifact_publisher_trust: None,
+    };
+    let expires_at = NOW + 600;
+    let worker = fx.worker(MIB).await;
+    for (case, expected) in [
+        ("success", StatusCode::ACCEPTED),
+        ("wrong_package_id", StatusCode::UNPROCESSABLE_ENTITY),
+        ("unsigned_withdrawal", StatusCode::UNPROCESSABLE_ENTITY),
+        ("typed_keys_unreported", StatusCode::UNPROCESSABLE_ENTITY),
+        ("audited_signer", StatusCode::UNPROCESSABLE_ENTITY),
+        ("revoked_during_lookup", StatusCode::CONFLICT),
+        ("expired_during_lookup", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            "signer_trust_changed_during_lookup",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "generation_changed_during_lookup",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        ("expired_at_commit", StatusCode::UNPROCESSABLE_ENTITY),
+        ("stale_at_commit", StatusCode::UNPROCESSABLE_ENTITY),
+        ("corrupt_bytes", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        fx.approve(case, &artifact, expires_at).await;
+        let report = worker.reconcile(|| NOW).await.unwrap();
+        assert!(report.refused.is_empty(), "{report:?}");
+        let delivery = wire::read_info(&fx.nats, &object_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let req = plan_request(case, &artifact, NOW, expires_at);
+        let mut caps = caps.clone();
+        match case {
+            "typed_keys_unreported" => caps.typed_command_keys = None,
+            // The agent has a usable typed key and therefore still advertises
+            // its handler, but this Backend's signer is shell-only.
+            "audited_signer" => caps.typed_command_keys = Some(vec![other_key.clone()]),
+            _ => {}
+        }
+        let beat: Heartbeat = serde_json::from_value(serde_json::json!({
+            "pc_id": "PC-a", "at": DateTime::from_timestamp(NOW, 0).unwrap(),
+            "agent_version": "1.0.0", "os_family": "linux", "agent_arch": "x86_64",
+            "command_keys": [signer, other_key], "command_protocols": [PROTOCOL_V2],
+            "deploy_capabilities": caps,
+        }))
+        .unwrap();
+        sqlx::query("DELETE FROM deploy_capability_reports")
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let mut conn = fx.pool.acquire().await.unwrap();
+        crate::projector::heartbeat::upsert_baseline(&mut *conn, &beat)
+            .await
+            .unwrap();
+        deploy_dispatch::record_capability(&mut conn, &beat, &agent_key, NOW)
+            .await
+            .unwrap();
+        if case == "unsigned_withdrawal" {
+            let mut withdrawn = beat.clone();
+            withdrawn.deploy_capabilities = Some(DeployCapabilities::from_handlers(&[]));
+            let msg = async_nats::Message {
+                subject: kanade_shared::subject::heartbeat(&withdrawn.pc_id).into(),
+                reply: None,
+                payload: serde_json::to_vec(&withdrawn).unwrap().into(),
+                headers: None,
+                status: None,
+                description: None,
+                length: 0,
+            };
+            let settings = state.typed_dispatch.as_ref().unwrap();
+            let key = settings
+                .capability_report_key(&withdrawn, &msg, NOW)
+                .unwrap();
+            deploy_dispatch::record_capability(&mut conn, &withdrawn, &key, NOW)
+                .await
+                .unwrap();
+            // The startup withdrawal can share the preceding report's millisecond.
+            let stored: String = sqlx::query_scalar(
+                "SELECT heartbeat FROM deploy_capability_reports WHERE pc_id = 'PC-a'",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+            let stored: Heartbeat = serde_json::from_str(&stored).unwrap();
+            assert!(deploy_dispatch::capability_withdrawn(&stored));
+        }
+        drop(conn);
+
+        if case == "corrupt_bytes" {
+            let (seq, _) = wire::read_chunk(&fx.nats, &delivery.nuid, 1)
+                .await
+                .unwrap()
+                .unwrap();
+            let stream = fx.js.get_stream(STREAM).await.unwrap();
+            assert!(stream.delete_message(seq).await.unwrap());
+            fx.js
+                .publish(chunk_subject(&delivery.nuid), vec![0; bytes.len()].into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+        }
+
+        let now = Arc::new(AtomicI64::new(NOW));
+        let catalog = ArtifactCatalog::fixed([committed.clone()]);
+        catalog.set_on_lookup({
+            let pool = fx.pool.clone();
+            let now = now.clone();
+            let key = object_key.clone();
+            let mut beat = beat.clone();
+            beat.at += chrono::Duration::milliseconds(1);
+            beat.deploy_capabilities
+                .as_mut()
+                .unwrap()
+                .typed_command_keys = Some(vec![other_key.clone()]);
+            move |_| {
+                let (pool, now, key, beat) = (pool.clone(), now.clone(), key.clone(), beat.clone());
+                async move {
+                    match case {
+                        "typed_keys_unreported" | "audited_signer" | "unsigned_withdrawal" => {
+                            panic!("{case}: refused capability evidence reached artifact lookup");
+                        }
+                        "revoked_during_lookup" => {
+                            deploy_plans::revoke_plan(&pool, case, "revoker", None, NOW)
+                                .await
+                                .unwrap();
+                        }
+                        "expired_during_lookup" => now.store(expires_at, Ordering::SeqCst),
+                        "signer_trust_changed_during_lookup" => {
+                            let mut conn = pool.acquire().await.unwrap();
+                            deploy_dispatch::record_capability(&mut conn, &beat, &agent_key, NOW)
+                                .await
+                                .unwrap();
+                        }
+                        "generation_changed_during_lookup" => {
+                            sqlx::query(
+                                "UPDATE deployment_artifacts SET nuid = ? WHERE object_key = ?",
+                            )
+                            .bind("a".repeat(32))
+                            .bind(&key)
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let pause = Arc::new(std::sync::Mutex::new(
+            (case == "success").then_some((entered, blocked)),
+        ));
+        let route = Router::new()
+            .route(
+                "/api/deploy-plans/{plan_id}/dispatch",
+                post(
+                    move |State(state): State<AppState>,
+                          Path(id): Path<String>,
+                          caller: Caller,
+                          Json(req): Json<DispatchRequest>| {
+                        let (catalog, now) = (catalog.clone(), now.clone());
+                        let pause = std::sync::Mutex::new(pause.lock().unwrap().take());
+                        async move {
+                            let reads = AtomicI64::new(0);
+                            deploy_dispatch::dispatch_with(
+                                &state,
+                                id,
+                                caller,
+                                req,
+                                &catalog,
+                                || {
+                                    // Advance only on the fifth sample, after writing the outbox.
+                                    let sample = reads.fetch_add(1, Ordering::SeqCst);
+                                    if sample == 0
+                                        && let Some((entered, blocked)) =
+                                            pause.lock().unwrap().take()
+                                    {
+                                        tokio::task::block_in_place(|| {
+                                            // Park after the initial lookup, before reading capability.
+                                            entered.send(()).unwrap();
+                                            blocked
+                                                .recv_timeout(std::time::Duration::from_secs(10))
+                                                .unwrap();
+                                        });
+                                    }
+                                    let after_writes = sample >= 4;
+                                    let at = match (case, after_writes) {
+                                        ("expired_at_commit", true) => expires_at,
+                                        ("stale_at_commit", true) => {
+                                            NOW + MAX_CAPABILITY_EVIDENCE_AGE_SECS + 1
+                                        }
+                                        _ => now.load(Ordering::SeqCst),
+                                    };
+                                    DateTime::<Utc>::from_timestamp(at, 0).unwrap()
+                                },
+                            )
+                            .await
+                        }
+                    },
+                ),
+            )
+            .with_state(state.clone());
+        let send = move |router: Router| async move {
+            plans::call(
+                &router, plans::operator("op"), "POST", &format!("/api/deploy-plans/{case}/dispatch"),
+                Some(serde_json::json!({"plan_digest": req.plan_digest, "revision": 1, "targets": ["PC-a"]})),
+            ).await
+        };
+        let retry = if case == "success" {
+            let retry = tokio::spawn(send(route.clone()));
+            tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+                .await
+                .unwrap()
+                .unwrap();
+            Some(retry)
+        } else {
+            None
+        };
+        let (status, body) = send(route).await;
+        assert_eq!(status, expected, "{case}: {body}");
+        if let Some(retry) = retry {
+            let mut conn = fx.pool.acquire().await.unwrap();
+            let mut withdrew = beat.clone();
+            withdrew.at -= chrono::Duration::seconds(1);
+            withdrew.deploy_capabilities = None;
+            deploy_dispatch::record_capability(&mut conn, &withdrew, &agent_key, NOW)
+                .await
+                .unwrap();
+            drop(conn);
+            resume.send(()).unwrap();
+            assert_eq!(retry.await.unwrap(), (status, body.clone()));
+        }
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM deploy_plan_applications WHERE plan_id = ?1),
+                    (SELECT count(*) FROM deploy_dispatches WHERE plan_id = ?1),
+                    (SELECT count(*) FROM deploy_dispatch_targets WHERE plan_id = ?1)",
+        )
+        .bind(case)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            counts,
+            if case == "success" {
+                (1, 1, 1)
+            } else {
+                (0, 0, 0)
+            },
+            "{case}: {body}"
+        );
+
+        if case == "success" {
+            let (body, stored_key): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+                "SELECT body, result_key FROM deploy_dispatch_targets WHERE plan_id = ?",
+            )
+            .bind(case)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+            let envelope: kanade_shared::wire::CommandEnvelope<kanade_shared::wire::TypedCommand> =
+                serde_json::from_slice(&body).unwrap();
+            let expected = envelope
+                .command
+                .deploy_evidence
+                .unwrap()
+                .result_key
+                .unwrap();
+            assert!(expected == agent_key && stored_key == expected);
+        }
+
+        if case == "generation_changed_during_lookup" {
+            sqlx::query("UPDATE deployment_artifacts SET nuid = ? WHERE object_key = ?")
+                .bind(delivery.nuid)
+                .bind(&object_key)
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+        }
     }
 }
 

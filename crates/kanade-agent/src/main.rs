@@ -819,13 +819,27 @@ pub(crate) async fn run_agent() -> Result<()> {
         obs_outbox::default_dir(),
     ));
 
-    tokio::spawn(heartbeat::heartbeat_loop(
+    // Keep identity independent of deployment eligibility: an Agent with
+    // intake disabled can still withdraw its prior advertisement and report
+    // already durable outcomes.
+    let identity = typed_deploy::load_identity().map(std::sync::Arc::new);
+    let (ready_tx, ready_rx) = tokio::sync::watch::channel(deploy_handlers::State::default());
+    let readiness = identity.as_ref().map(|_| ready_tx);
+    let (stop_heartbeat, heartbeat_stop) = tokio::sync::oneshot::channel();
+    let heartbeat = tokio::spawn(heartbeat::heartbeat_loop(
         client.clone(),
         pc_id.clone(),
         AGENT_VERSION.to_string(),
         cfg_rx.clone(),
         verifier.clone(),
+        heartbeat::DeployHeartbeat {
+            identity: identity.clone(),
+            readiness: ready_rx,
+        },
+        heartbeat_stop,
     ));
+    #[cfg(not(unix))]
+    let _heartbeat = (stop_heartbeat, heartbeat);
     // v0.40 Part 1: host-wide perf snapshot publisher. Runs on its
     // own cadence (default 60 s) so the slightly heavier host-wide
     // sysinfo refresh stays out of the 30 s heartbeat loop. Pre-0.40
@@ -1042,6 +1056,7 @@ pub(crate) async fn run_agent() -> Result<()> {
         default_paths::data_dir().join("outbox"),
         obs_outbox::default_dir(),
         pc_id.clone(),
+        admission_ledger::TypedReportIdentity::configured(identity.clone()),
     );
 
     // #210: OBJECT_SCRIPTS-backed manifest scripts. Constructed
@@ -1073,7 +1088,16 @@ pub(crate) async fn run_agent() -> Result<()> {
         );
         // Before any intake path starts, so a typed command is never seen
         // with the gate half-installed.
-        start_typed_deploy(&cfg, &client, &pc_id, &verifier, recovery.typed);
+        if !recovery.typed_blocked {
+            start_typed_deploy(
+                &cfg,
+                &client,
+                &pc_id,
+                &verifier,
+                recovery.typed,
+                readiness.clone(),
+            );
+        }
         tokio::spawn(command_intake::run_recovered(
             recovery.pending,
             client.clone(),
@@ -1137,7 +1161,7 @@ pub(crate) async fn run_agent() -> Result<()> {
     // deletes on PubAck. Survives agent crashes + broker-down
     // periods longer than the async-nats client buffer.
     let outbox_dir = default_paths::data_dir().join("outbox");
-    let _outbox_handle = outbox::spawn_drain(client.clone(), outbox_dir.clone());
+    let _outbox_handle = outbox::spawn_drain(client.clone(), outbox_dir.clone(), ledger.clone());
     // v0.30 / PR α' unified: parallel outbox for `EventStarted`
     // lifecycle events (script-spawn time). Same atomic write +
     // drain pattern as the ExecResult outbox; separate directory so
@@ -1224,6 +1248,7 @@ pub(crate) async fn run_agent() -> Result<()> {
                 script_cache.clone(),
                 check_sink.clone(),
                 verifier.clone(),
+                None,
             ),
             commands::command_loop(
                 client.clone(),
@@ -1234,6 +1259,7 @@ pub(crate) async fn run_agent() -> Result<()> {
                 script_cache.clone(),
                 check_sink.clone(),
                 verifier.clone(),
+                readiness,
             ),
         );
     };
@@ -1246,6 +1272,17 @@ pub(crate) async fn run_agent() -> Result<()> {
             _ = loops => false,
             _ = shutdown_signal() => true,
         };
+        if identity.is_some() && stop_heartbeat.send(()).is_ok() {
+            // Best effort: never delay shutdown indefinitely for an offline
+            // broker. The last ready report will expire at the Backend.
+            let mut heartbeat = heartbeat;
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut heartbeat)
+                .await
+                .is_err()
+            {
+                heartbeat.abort();
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(worker) = trust_sync {
             worker.shutdown().await;
@@ -1292,6 +1329,7 @@ fn start_typed_deploy(
     pc_id: &str,
     verifier: &std::sync::Arc<command_verify::Verifier>,
     recovered: Vec<admission_ledger::RecoveredTyped>,
+    readiness: Option<deploy_handlers::Readiness>,
 ) {
     let settings = typed_deploy::settings(cfg);
     #[cfg(unix)]
@@ -1303,10 +1341,11 @@ fn start_typed_deploy(
             verifier.clone(),
             &default_paths::data_dir(),
             recovered,
+            readiness,
         );
         return;
     }
-    let _ = (settings, client, pc_id, verifier);
+    let _ = (settings, client, pc_id, verifier, readiness);
     typed_deploy::settle_disabled(recovered);
 }
 

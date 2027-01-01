@@ -38,7 +38,11 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 /// at once) can't grow the buffer unboundedly within one window.
 const FLUSH_MAX_BUFFERED: usize = 1000;
 
-pub async fn run(client: async_nats::Client, pool: SqlitePool) -> Result<()> {
+pub async fn run(
+    client: async_nats::Client,
+    pool: SqlitePool,
+    settings: Option<std::sync::Arc<crate::deploy_dispatch::Settings>>,
+) -> Result<()> {
     let mut sub = client
         .subscribe("heartbeat.>")
         .await
@@ -47,6 +51,7 @@ pub async fn run(client: async_nats::Client, pool: SqlitePool) -> Result<()> {
 
     // Newest heartbeat per pc_id within the current window.
     let mut buf: HashMap<String, Heartbeat> = HashMap::new();
+    let mut reports = Vec::new();
     let mut tick = tokio::time::interval(FLUSH_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -56,9 +61,15 @@ pub async fn run(client: async_nats::Client, pool: SqlitePool) -> Result<()> {
                 Some(msg) => {
                     match serde_json::from_slice::<Heartbeat>(&msg.payload) {
                         Ok(hb) => {
+                            if let Some(settings) = &settings {
+                                let seen_at = chrono::Utc::now().timestamp();
+                                if let Some(key) = settings.capability_report_key(&hb, &msg, seen_at) {
+                                    reports.push((hb.clone(), key, seen_at));
+                                }
+                            }
                             buf.insert(hb.pc_id.clone(), hb);
-                            if buf.len() >= FLUSH_MAX_BUFFERED {
-                                flush(&pool, &mut buf).await;
+                            if buf.len().max(reports.len()) >= FLUSH_MAX_BUFFERED {
+                                flush(&pool, &mut buf, &mut reports).await;
                             }
                         }
                         Err(e) => {
@@ -67,7 +78,7 @@ pub async fn run(client: async_nats::Client, pool: SqlitePool) -> Result<()> {
                     }
                 }
                 None => {
-                    flush(&pool, &mut buf).await;
+                    flush(&pool, &mut buf, &mut reports).await;
                     return Ok(());
                 }
             },
@@ -79,18 +90,24 @@ pub async fn run(client: async_nats::Client, pool: SqlitePool) -> Result<()> {
             // tick unconditionally; skip the no-op flush inside.
             _ = tick.tick() => {
                 if !buf.is_empty() {
-                    flush(&pool, &mut buf).await;
+                    flush(&pool, &mut buf, &mut reports).await;
                 }
             }
         }
     }
 }
 
+type CapabilityReport = (Heartbeat, [u8; 32], i64);
+
 /// Write every buffered heartbeat in one transaction. Heartbeats are
 /// lossy by design (core NATS, no JetStream durability), so a failed
 /// flush warns and drops the window — the next 30 s cadence delivers
 /// fresher data anyway.
-async fn flush(pool: &SqlitePool, buf: &mut HashMap<String, Heartbeat>) {
+async fn flush(
+    pool: &SqlitePool,
+    buf: &mut HashMap<String, Heartbeat>,
+    reports: &mut Vec<CapabilityReport>,
+) {
     if buf.is_empty() {
         return;
     }
@@ -100,6 +117,10 @@ async fn flush(pool: &SqlitePool, buf: &mut HashMap<String, Heartbeat>) {
         for hb in buf.values() {
             upsert_baseline(&mut *tx, hb).await?;
         }
+        // Preserve receipt order: the Agent's clock can go backwards.
+        for (hb, key, seen_at) in reports.iter() {
+            crate::deploy_dispatch::record_capability(&mut tx, hb, key, *seen_at).await?;
+        }
         tx.commit().await.context("commit heartbeat flush tx")
     }
     .await;
@@ -107,6 +128,78 @@ async fn flush(pool: &SqlitePool, buf: &mut HashMap<String, Heartbeat>) {
         warn!(error = %e, buffered = n, "heartbeat flush failed; dropping window");
     }
     buf.clear();
+    reports.clear();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_withdrawal_wins_the_same_millisecond_in_either_batch_order() {
+    let pool = crate::api::deploy_plans::test_support::pool().await;
+    let mut advertised: Heartbeat = serde_json::from_value(serde_json::json!({
+        "pc_id": "PC-a", "agent_version": "1.0.0", "at": "2026-01-01T00:00:00.123999Z",
+        "deploy_capabilities": crate::deploy_gate::tests::supporting()
+    }))
+    .unwrap();
+    let mut withdrawn = advertised.clone();
+    withdrawn.at -= chrono::Duration::microseconds(999);
+    withdrawn.deploy_capabilities = None;
+    for reverse in [false, true] {
+        let mut baseline = HashMap::from([(advertised.pc_id.clone(), advertised.clone())]);
+        let order = if reverse {
+            [&withdrawn, &advertised]
+        } else {
+            [&advertised, &withdrawn]
+        };
+        let mut reports = order
+            .into_iter()
+            .map(|report| (report.clone(), [1; 32], 1))
+            .collect();
+        flush(&pool, &mut baseline, &mut reports).await;
+        let stored: String =
+            sqlx::query_scalar("SELECT heartbeat FROM deploy_capability_reports WHERE pc_id = ?")
+                .bind(&advertised.pc_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let stored: Heartbeat = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored.at, withdrawn.at);
+        assert!(stored.deploy_capabilities.is_none());
+        advertised.at += chrono::Duration::milliseconds(1);
+        withdrawn.at += chrono::Duration::milliseconds(1);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_rollback_withdrawal_keeps_the_advertisement_replay_watermark() {
+    let pool = crate::api::deploy_plans::test_support::pool().await;
+    let advertised: Heartbeat = serde_json::from_value(serde_json::json!({
+        "pc_id": "PC-a", "agent_version": "1.0.0", "at": "2026-01-01T00:00:10Z",
+        "deploy_capabilities": crate::deploy_gate::tests::supporting()
+    }))
+    .unwrap();
+    let mut withdrawn = advertised.clone();
+    withdrawn.at -= chrono::Duration::seconds(1);
+    withdrawn.deploy_capabilities =
+        Some(kanade_shared::wire::DeployCapabilities::from_handlers(&[]));
+    let mut baseline = HashMap::from([(advertised.pc_id.clone(), advertised.clone())]);
+    let mut reports = vec![
+        (advertised.clone(), [1; 32], 10),
+        (withdrawn, [1; 32], 11),
+        (advertised.clone(), [1; 32], 12),
+    ];
+    flush(&pool, &mut baseline, &mut reports).await;
+    let (watermark, seen, raw): (i64, i64, String) = sqlx::query_as(
+        "SELECT report_at, seen_at, heartbeat FROM deploy_capability_reports WHERE pc_id = 'PC-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(watermark, advertised.at.timestamp_millis());
+    assert_eq!(seen, 11);
+    assert!(crate::deploy_dispatch::capability_withdrawn(
+        &serde_json::from_str(&raw).unwrap()
+    ));
 }
 
 /// `agent_version` of a heartbeat that carries capability evidence; `None`

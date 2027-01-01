@@ -33,8 +33,8 @@
 //! envelope or the plan expires, unless this Agent receives the existing kill
 //! signal for the exec or the job's `script_status` revocation first.
 //!
-//! The Backend still publishes no typed command and no deploy capability is
-//! advertised (`deploy_handlers::END_TO_END_DEPLOY_READY` stays false).
+//! Production intake requires its separately provisioned telemetry identity.
+//! Only a live production worker and PC-specific receiver advertise support.
 //! The installer works in the fixed production roots of the platform
 //! (`/usr/local/bin/kanade`, SPEC §2.13.6.4) and only for a root Agent; no
 //! path comes from a command, an environment variable, a config key or the
@@ -48,7 +48,10 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use ed25519_dalek::SigningKey;
+use kanade_shared::artifact::ArtifactSha256;
 use kanade_shared::config::{AgentConfig, PublisherTrustDeliverySection, TypedDeploySection};
+use kanade_shared::deploy_identity::{self, Domain};
 use kanade_shared::wire::{ExecResult, TypedCommand};
 use serde_json::json;
 use tracing::{error, info, warn};
@@ -58,6 +61,34 @@ use crate::native_install::acquire::binding::check_command;
 
 /// `schema` of every typed deployment report (Accepted and terminal).
 pub const RESULT_SCHEMA: &str = "kanade.typed_deploy.v1";
+
+pub(crate) fn load_identity() -> Option<SigningKey> {
+    let path = std::env::var_os("KANADE_TYPED_DEPLOY_IDENTITY")?;
+    match deploy_identity::load_signer(PathBuf::from(path).as_path()) {
+        Ok(signer) => Some(signer),
+        Err(_) => {
+            warn!("deployment telemetry identity could not be loaded");
+            None
+        }
+    }
+}
+
+pub(crate) fn identity_headers(
+    signer: &SigningKey,
+    domain: Domain,
+    payload: &[u8],
+) -> async_nats::HeaderMap {
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert(
+        deploy_identity::HEADER,
+        deploy_identity::sign(signer, domain, payload),
+    );
+    headers
+}
+
+pub(crate) fn allows_unsigned_test_reports() -> bool {
+    test_root().is_some_and(|path| path.is_absolute())
+}
 
 /// Debug builds only: run the installer against this disposable root
 /// (`<root>/bin` and `<root>/deploy`), which must be a temporary directory.
@@ -193,7 +224,7 @@ static GATE: OnceLock<Gate> = OnceLock::new();
 
 /// `None` means typed deployment is off: callers keep today's refusal.
 pub(crate) fn gate() -> Option<&'static Gate> {
-    GATE.get()
+    GATE.get().filter(|gate| !gate.tx.is_closed())
 }
 
 impl Gate {
@@ -412,6 +443,7 @@ pub(crate) struct Outcome {
     pub status: Status,
     pub code: &'static str,
     pub version: Option<String>,
+    pub artifact_sha256: Option<ArtifactSha256>,
     pub binary_sha256: Option<String>,
     pub execution: Option<String>,
     pub recovered: bool,
@@ -423,6 +455,7 @@ impl Outcome {
             status: Status::of_code(code),
             code,
             version: None,
+            artifact_sha256: None,
             binary_sha256: None,
             execution: None,
             recovered: false,
@@ -453,6 +486,7 @@ pub(crate) fn render(
             "installed_verified": verified,
             "plan_digest": job.plan_digest,
             "version": outcome.version,
+            "artifact_sha256": outcome.artifact_sha256,
             "binary_sha256": outcome.binary_sha256,
             "execution": outcome.execution,
             "recovered": outcome.recovered,
@@ -548,13 +582,13 @@ mod worker {
     use std::time::Duration;
 
     use chrono::Utc;
-    use kanade_shared::artifact::ArtifactSha256;
     use kanade_shared::publisher_trust::PublisherTrustStore;
     use tracing::{info, warn};
 
     use super::*;
     use crate::admission_ledger::LedgerError;
     use crate::command_verify::Verifier;
+    use crate::deploy_handlers::{Part, Readiness};
     use crate::native_install::acquire::binding::{CommandKeys, SignedDeployment};
     use crate::native_install::acquire::source::PackageSource;
     use crate::native_install::acquire::source::nats::NatsSource;
@@ -600,7 +634,17 @@ mod worker {
         verifier: Arc<Verifier>,
         data_dir: &Path,
         recovered: Vec<RecoveredTyped>,
+        readiness: Option<Readiness>,
     ) {
+        let readiness = match &settings.root {
+            Root::Disposable(_) => None,
+            Root::Production if readiness.is_none() => {
+                warn!(reason = "identity_required", "typed deployment disabled");
+                settle_disabled(recovered);
+                return;
+            }
+            Root::Production => readiness,
+        };
         let stage_dir = data_dir.join("typed-deploy");
         if let Err(e) = private_dir(&stage_dir) {
             warn!(error = %e, reason = "stage_dir", "typed deployment disabled");
@@ -649,6 +693,7 @@ mod worker {
         }
         info!("typed deployment enabled (admin CLI, {scope})");
         tokio::spawn(async move {
+            let _working = readiness.map(|state| Part::Worker.activate(state));
             // Recovered work first (settled `Launching` before any `Pending`,
             // as the ledger orders it), each with its kill listener armed
             // before the first one runs. One deployment at a time: the
@@ -863,6 +908,7 @@ mod worker {
                     InstallOutcome::NoOp => "no_op_not_observed",
                 });
                 outcome.version = Some(report.receipt.body.identity.version().as_str().to_owned());
+                outcome.artifact_sha256 = Some(report.receipt.body.artifact_sha256);
                 outcome.binary_sha256 = Some(report.receipt.body.binary_sha256.into());
                 outcome.execution = match &report.execution {
                     crate::native_install::model::ExecutionObservation::VersionObserved {
@@ -886,6 +932,7 @@ mod worker {
             Ok(Resolved::Committed(receipt)) => {
                 let mut o = Outcome::code("installed");
                 o.version = Some(receipt.body.identity.version().as_str().to_owned());
+                o.artifact_sha256 = Some(receipt.body.artifact_sha256);
                 o.binary_sha256 = Some(receipt.body.binary_sha256.into());
                 o
             }

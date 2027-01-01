@@ -22,9 +22,11 @@
 //!     as whole words (catching a data-modifying CTE like
 //!     `WITH x AS (…) DELETE …` that slips past the leading-keyword check,
 //!     and `ATTACH`, which a read-only connection wouldn't fully contain).
-//!     The check ignores string literals / quoted identifiers / comments,
-//!     so it's belt-and-suspenders on top of the read-only pool, not a
-//!     parser.
+//!     The keyword check ignores literals, quoted identifiers, and comments.
+//!   * **Private dispatch targets** — the read-only pool's SQLite authorizer
+//!     denies reads of signed commands and result-authentication keys even
+//!     through schema views. The validator also reserves raw-page and
+//!     extension-loading names.
 //!   * **Row cap** — results stream and stop at `limit` (+1 to flag
 //!     truncation), so a `SELECT * FROM big_table` can't balloon memory.
 //!   * **Wall-clock timeout** — the whole fetch is wrapped in a
@@ -44,6 +46,55 @@ use sqlx::{AssertSqlSafe, Column, Executor, Row, SqlSafeStr, SqlitePool, TypeInf
 use tracing::warn;
 
 use super::AppState;
+
+pub(crate) async fn protect_dispatch_outbox(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<(), sqlx::Error> {
+    use libsqlite3_sys::{SQLITE_DENY, SQLITE_OK, SQLITE_READ, sqlite3_set_authorizer};
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    unsafe extern "C" fn authorize(
+        _: *mut c_void,
+        action: c_int,
+        table: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+    ) -> c_int {
+        if action == SQLITE_READ && !table.is_null() {
+            // SQLite supplies a NUL-terminated name valid for this callback.
+            let name = unsafe { CStr::from_ptr(table) }.to_bytes();
+            if [
+                &b"deploy_dispatch_targets"[..],
+                b"sqlite_dbpage",
+                b"sqlite_dbdata",
+                b"sqlite_dbptr",
+            ]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+            {
+                return SQLITE_DENY;
+            }
+        }
+        SQLITE_OK
+    }
+
+    let mut handle = conn.lock_handle().await?;
+    // The lock excludes sqlx's worker; the static callback borrows no state.
+    let rc = unsafe {
+        sqlite3_set_authorizer(
+            handle.as_raw_handle().as_ptr(),
+            Some(authorize),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != SQLITE_OK {
+        return Err(sqlx::Error::Protocol(
+            "could not protect dispatch outbox".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Default cap on returned rows when the caller doesn't specify one.
 const DEFAULT_LIMIT: usize = 1_000;
@@ -110,7 +161,7 @@ pub fn validate_read_only(sql: &str) -> Result<(), String> {
     // INSIDE a string (`WHERE notes LIKE '%;%'`, `WHERE action = 'delete'`)
     // or a quoted identifier (`"delete"`) can't trip a false positive
     // (claude / gemini #899).
-    let stripped = strip_sql_noise(trimmed).to_ascii_lowercase();
+    let stripped = strip_sql_noise(trimmed)?.to_ascii_lowercase();
 
     // Block stacked statements: a `;` anywhere but a single trailing one
     // is a second statement.
@@ -137,54 +188,92 @@ pub fn validate_read_only(sql: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Replace string literals (`'…'`), quoted identifiers (`"…"`), and SQL
-/// comments (`-- …`, `/* … */`) with spaces, leaving structural SQL
-/// intact. The keyword + `;` scans in [`validate_read_only`] run on the
-/// result so a literal `;` / `delete` inside a string or a `"delete"`
-/// identifier doesn't read as the SQL token. Doubled quotes (`''`, `""`)
-/// are SQL escapes and stay inside the literal.
-fn strip_sql_noise(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' | '"' => {
-                let quote = c;
-                while let Some(d) = chars.next() {
-                    if d == quote {
-                        // Doubled quote = escaped; consume it and stay inside.
-                        if chars.peek() == Some(&quote) {
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                out.push(' ');
-            }
-            '-' if chars.peek() == Some(&'-') => {
-                for d in chars.by_ref() {
-                    if d == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next(); // consume '*'
-                let mut prev = ' ';
-                for d in chars.by_ref() {
-                    if prev == '*' && d == '/' {
-                        break;
-                    }
-                    prev = d;
-                }
-                out.push(' ');
-            }
-            _ => out.push(c),
-        }
+/// Check reserved SQLite names *before* removing quoted tokens and comments
+/// for the write-keyword and statement-boundary checks. SQLite permits four
+/// forms of quoted identifiers, including single quotes in table positions.
+fn strip_sql_noise(mut sql: &str) -> Result<String, String> {
+    fn identifier_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
     }
-    out
+
+    fn check_name(name: &str) -> Result<(), String> {
+        for reserved in [
+            "deploy_dispatch_targets",
+            "sqlite_dbpage",
+            "sqlite_dbdata",
+            "sqlite_dbptr",
+            "readfile",
+            "load_extension",
+        ] {
+            if name.eq_ignore_ascii_case(reserved) {
+                return Err(format!("'{reserved}' is not available in ad-hoc queries"));
+            }
+        }
+        Ok(())
+    }
+
+    if sql.contains('\0') {
+        return Err("NUL is not allowed in a query".into());
+    }
+    let mut out = String::with_capacity(sql.len());
+    while let Some((&first, rest)) = sql.as_bytes().split_first() {
+        let len = match first {
+            b'\'' | b'"' | b'`' | b'[' => {
+                let close = if first == b'[' { b']' } else { first };
+                let mut end = 1;
+                loop {
+                    let Some(offset) = sql.as_bytes()[end..].iter().position(|&b| b == close)
+                    else {
+                        return Err("unterminated quoted SQL token".into());
+                    };
+                    end += offset;
+                    // Brackets terminate at the first `]`; other quote styles
+                    // allow doubled delimiters. An escaped delimiter cannot
+                    // decode to any of the reserved names.
+                    if first == b'[' || sql.as_bytes().get(end + 1) != Some(&close) {
+                        break;
+                    }
+                    end += 2;
+                }
+                check_name(&sql[1..end])?;
+                out.push(' ');
+                end + 1
+            }
+            b'-' if rest.starts_with(b"-") => sql.find('\n').unwrap_or(sql.len()),
+            b'/' if rest.starts_with(b"*") => {
+                out.push(' ');
+                sql[2..].find("*/").map_or(sql.len(), |i| i + 4)
+            }
+            b'\xef' if sql.starts_with('\u{feff}') => {
+                out.push(' ');
+                3
+            }
+            b'$' | b':' | b'@' | b'#' => {
+                let end = 1 + rest.iter().take_while(|&&b| identifier_byte(b)).count();
+                // SQLite's Tcl-style named parameters can consume quotes or
+                // comment delimiters inside a suffix. The query surfaces only
+                // need positional parameters and simple names like `:pc_id`.
+                if sql[end..].starts_with("::") || (end > 1 && sql[end..].starts_with('(')) {
+                    return Err("extended SQL parameter names are not allowed".into());
+                }
+                out.push(' ');
+                end
+            }
+            b if identifier_byte(b) => {
+                let end = 1 + rest.iter().take_while(|&&b| identifier_byte(b)).count();
+                let name = &sql[..end];
+                check_name(name)?;
+                out.push_str(name);
+                end
+            }
+            b => {
+                out.push(char::from(b));
+                1
+            }
+        };
+        sql = &sql[len..];
+    }
+    Ok(out)
 }
 
 /// True if `needle` appears in `haystack` bounded by non-word characters
@@ -298,7 +387,6 @@ pub(crate) async fn run_read_only(
     limit: usize,
     pc_id: Option<&str>,
 ) -> Result<ReadOnlyResult, ReadOnlyError> {
-    validate_read_only(sql).map_err(ReadOnlyError::Rejected)?;
     let limit = limit.clamp(1, MAX_LIMIT);
     // Rewrite the per-PC token to positional placeholders. `bind_count` is the
     // number of `?` we must bind `pc_id` to. The shared, literal-aware scanner
@@ -309,6 +397,7 @@ pub(crate) async fn run_read_only(
         Some(_) => kanade_shared::manifest::rewrite_pc_id_param(sql),
         None => (sql.to_string(), 0),
     };
+    validate_read_only(&effective_sql).map_err(ReadOnlyError::Rejected)?;
     let fetch = async {
         // Column names from `describe` (prepares without running), so a
         // zero-row result still reports its columns instead of an empty
@@ -394,6 +483,48 @@ mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
 
+    #[tokio::test]
+    async fn authorizer_protects_dispatch_targets_through_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projector.db");
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(path);
+        let writer = SqlitePoolOptions::new()
+            .connect_with(opts.clone().create_if_missing(true))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE deploy_dispatch_targets (body BLOB);
+             INSERT INTO deploy_dispatch_targets VALUES (x'00');
+             CREATE VIEW status_export AS SELECT hex(body) AS value FROM deploy_dispatch_targets;
+             CREATE VIEW public_status AS SELECT 1 AS value;",
+        )
+        .execute(&writer)
+        .await
+        .unwrap();
+        let reader = SqlitePoolOptions::new()
+            .after_connect(|conn, _| Box::pin(protect_dispatch_outbox(conn)))
+            .connect_with(opts.read_only(true))
+            .await
+            .unwrap();
+        let result = run_read_only(&reader, "SELECT value FROM public_status", 1, None)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![serde_json::json!(1)]]);
+        assert!(matches!(
+            run_read_only(&reader, "SELECT value FROM status_export", 1, None).await,
+            Err(ReadOnlyError::Sql(message)) if message.contains("prohibited")
+        ));
+        assert!(
+            sqlx::query("SELECT body FROM deploy_dispatch_targets")
+                .fetch_one(&reader)
+                .await
+                .is_err()
+        );
+        reader.close().await;
+        writer.close().await;
+    }
+
     #[test]
     fn accepts_select_and_with() {
         validate_read_only("SELECT 1").unwrap();
@@ -456,12 +587,34 @@ mod tests {
 
     #[test]
     fn strip_sql_noise_removes_strings_idents_comments() {
-        assert_eq!(strip_sql_noise("a 'b;c' d"), "a   d");
-        assert_eq!(strip_sql_noise("a \"x;y\" d"), "a   d");
-        assert_eq!(strip_sql_noise("a -- b;c\nd"), "a \nd");
-        assert_eq!(strip_sql_noise("a /* b;c */ d"), "a   d");
+        assert_eq!(strip_sql_noise("a 'b;c' d").unwrap(), "a   d");
+        assert_eq!(strip_sql_noise("a \"x;y\" d").unwrap(), "a   d");
+        assert_eq!(strip_sql_noise("a -- b;c\nd").unwrap(), "a \nd");
+        assert_eq!(strip_sql_noise("a /* b;c */ d").unwrap(), "a   d");
         // Doubled quote is an escape — stays one logical literal.
-        assert_eq!(strip_sql_noise("'it''s' x"), "  x");
+        assert_eq!(strip_sql_noise("'it''s' x").unwrap(), "  x");
+    }
+
+    #[test]
+    fn does_not_accept_private_targets_or_raw_page_readers() {
+        for sql in [
+            "SELECT hex(body) FROM deploy_dispatch_targets",
+            "SELECT headers FROM main.\"DePloY_Dispatch_Targets\"",
+            "WITH t AS (SELECT headers FROM [deploy_dispatch_targets]) SELECT * FROM t",
+            "SELECT 1 UNION SELECT hex(result_key) FROM /* audit */ `deploy_dispatch_targets`",
+            "SELECT headers FROM 'deploy_dispatch_targets'",
+            "SELECT headers FROM \u{feff}deploy_dispatch_targets",
+            "SELECT $p(') FROM deploy_dispatch_targets",
+            "SELECT data FROM \"sqlite_dbpage\"",
+            "SELECT * FROM sqlite_dbdata('main')",
+            "SELECT * FROM [sqlite_dbptr]('main')",
+            "SELECT readfile('projector.db')",
+        ] {
+            assert!(validate_read_only(sql).is_err(), "should reject: {sql}");
+        }
+        validate_read_only("SELECT count(*) FROM deploy_dispatches").unwrap();
+        validate_read_only("SELECT `from`, [delete] FROM t").unwrap();
+        validate_read_only("SELECT 1 /* deploy_dispatch_targets */").unwrap();
     }
 
     #[tokio::test]

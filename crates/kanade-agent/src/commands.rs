@@ -146,6 +146,7 @@ pub async fn command_loop(
     script_cache: ScriptCache,
     check_sink: crate::check_cache::CheckSink,
     verifier: std::sync::Arc<crate::command_verify::Verifier>,
+    readiness: Option<crate::deploy_handlers::Readiness>,
 ) {
     let jetstream = async_nats::jetstream::new(client.clone());
     let script_current = jetstream.get_key_value(BUCKET_SCRIPT_CURRENT).await.ok();
@@ -163,6 +164,9 @@ pub async fn command_loop(
         );
     }
 
+    // Only the PC-specific receiver counts. Hold the readiness guard across
+    // the receive loop, not the subscription's earlier startup setup.
+    let _receiving = readiness.map(|state| crate::deploy_handlers::Part::Receiver.activate(state));
     while let Some(msg) = sub.next().await {
         // Verify, admit to the durable ledger, then launch. A core
         // subscription has nothing to acknowledge; the replay consumer shares

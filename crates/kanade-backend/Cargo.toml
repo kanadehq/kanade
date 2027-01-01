@@ -52,6 +52,8 @@ hyper      = { version = "1.11.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.20", features = ["client-legacy", "http1", "tokio"] }
 jsonwebtoken = { workspace = true }
 lettre     = { workspace = true }
+# Match sqlx-sqlite's ABI for the read-only pool's authorizer.
+libsqlite3-sys = "0.37"
 mime_guess = { workspace = true }
 rand       = { workspace = true }
 regex      = { workspace = true }

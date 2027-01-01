@@ -753,6 +753,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// single memory-mapped read.
 type Loader = Box<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 
+/// Shell and typed trust from the same refreshed command ring.
+pub struct KeyReport {
+    pub command_keys: Vec<String>,
+    pub typed_command_keys: Vec<String>,
+    pub enforcing: bool,
+}
+
 /// Verifies commands and reports when the fleet's signing state changes.
 pub struct Verifier {
     /// Behind a lock because an `UnknownKid` replaces it in place — see the
@@ -1286,19 +1293,20 @@ impl Verifier {
                 now,
             ) {
                 Err(EnvelopeError::Signature(VerifyError::UnknownKid { kid })) => Err(kid),
-                other => Ok(other),
+                other => Ok(other.map(|v| {
+                    let allowed = ring
+                        .get(&v.kid)
+                        .is_some_and(|(_, _, policy)| policy.allows_typed_commands());
+                    (v, allowed)
+                })),
             }
         });
         let (outcome, verified) = match result {
             Err(missing) => (missing, None),
-            Ok(Ok(v)) => {
-                // A break-glass key is for an operator's own emergency
-                // commands; it never stands in for the Backend's approval of
-                // a deployment. Every such attempt is recorded.
-                if lock(&self.ring)
-                    .get(&v.kid)
-                    .is_none_or(|(_, _, p)| p.audit_every_use)
-                {
+            Ok(Ok((v, allowed))) => {
+                // Check the policy of the same key that verified the signature,
+                // not the entry a concurrent reload might have installed.
+                if !allowed {
                     warn!(
                         kid = %v.kid,
                         request_id = %v.command.request_id,
@@ -1457,13 +1465,21 @@ impl Verifier {
     /// coupling is deliberate but worth knowing: an operator who widens
     /// `heartbeat_interval` for bandwidth also widens the window in which a
     /// revoked key keeps working.
-    pub fn refresh_and_report(&self) -> (Vec<String>, bool) {
+    pub fn refresh_and_report(&self) -> KeyReport {
         self.pull();
         let ring = lock(&self.ring);
-        (
-            ring.kid_fingerprints().collect(),
-            self.enforcing_with(&ring),
-        )
+        let mut report = KeyReport {
+            command_keys: Vec::new(),
+            typed_command_keys: Vec::new(),
+            enforcing: self.enforcing_with(&ring),
+        };
+        for (entry, policy) in ring.kid_fingerprints_with_policy() {
+            if policy.allows_typed_commands() {
+                report.typed_command_keys.push(entry.clone());
+            }
+            report.command_keys.push(entry);
+        }
+        report
     }
 
     /// Emit an obs event when the class changes, so the fleet view shows which
@@ -1663,6 +1679,7 @@ mod tests {
                     None => serde_json::json!({
                         "kid": kid,
                         "public_key": kanade_shared::signing::encode_public(vk),
+                        "audit_every_use": policy.audit_every_use,
                     }),
                 }
             })
@@ -2392,8 +2409,8 @@ mod tests {
         );
 
         // The heartbeat refresh is what closes it.
-        let (kids, _) = v.refresh_and_report();
-        assert_eq!(kids, vec![reported("backend-1", &backend)]);
+        let report = v.refresh_and_report();
+        assert_eq!(report.command_keys, vec![reported("backend-1", &backend)]);
         assert_eq!(
             v.classify(b"payload", &signed, "r3", now, t),
             Outcome::UnknownKid,
@@ -2436,9 +2453,9 @@ mod tests {
         store.provision(backend_ring("backend-1", &sk));
         let v = Verifier::with_loader("PC1".into(), test_dir(), store.loader());
 
-        let (first, _) = v.refresh_and_report();
+        let first = v.refresh_and_report().command_keys;
         assert_eq!(v.pull(), Reload::Unchanged);
-        assert_eq!(v.refresh_and_report().0, first);
+        assert_eq!(v.refresh_and_report().command_keys, first);
         assert_eq!(first, vec![reported("backend-1", &sk)]);
     }
 
@@ -2451,9 +2468,31 @@ mod tests {
         store.provision(backend_ring("backend-1", &sk));
         let v = Verifier::with_loader("PC1".into(), test_dir(), store.loader());
 
-        let (keys, enforcing) = v.refresh_and_report();
-        assert_eq!(keys, vec![reported("backend-1", &sk)]);
-        assert!(!enforcing, "with_loader does not request enforcement");
+        let report = v.refresh_and_report();
+        assert_eq!(report.command_keys, vec![reported("backend-1", &sk)]);
+        assert!(
+            !report.enforcing,
+            "with_loader does not request enforcement"
+        );
+    }
+
+    #[test]
+    fn reporting_excludes_audited_keys_only_from_typed_commands() {
+        let sk = SigningKey::from_bytes(&[76u8; 32]);
+        let store = Store::default();
+        store.provision(backend_ring("backend-1", &sk));
+        let v = Verifier::with_loader("PC1".into(), test_dir(), store.loader());
+        let before = v.refresh_and_report();
+        assert_eq!(before.typed_command_keys, vec![reported("backend-1", &sk)]);
+
+        let mut audited = KeyPolicy::backend("backend-1");
+        audited.audit_every_use = true;
+        let mut ring = KeyRing::new();
+        ring.insert("backend-1", sk.verifying_key(), audited);
+        store.provision(ring);
+        let after = v.refresh_and_report();
+        assert_eq!(after.command_keys, before.command_keys);
+        assert!(after.typed_command_keys.is_empty());
     }
 
     #[test]
@@ -2466,14 +2505,16 @@ mod tests {
         store.provision(backend_ring("backend-1", &sk));
         let v = Verifier::with_loader_and_policy("PC1".into(), test_dir(), store.loader(), true);
 
-        let (_, enforcing) = v.refresh_and_report();
-        assert!(enforcing, "a requested, populated ring enforces");
+        assert!(
+            v.refresh_and_report().enforcing,
+            "a requested, populated ring enforces"
+        );
 
         store.provision(KeyRing::new());
-        let (keys, enforcing) = v.refresh_and_report();
-        assert!(keys.is_empty());
+        let report = v.refresh_and_report();
+        assert!(report.command_keys.is_empty());
         assert!(
-            enforcing,
+            report.enforcing,
             "an empty ring fails closed, so it still enforces"
         );
     }
@@ -2489,7 +2530,7 @@ mod tests {
         let v = Verifier::with_loader_and_policy("PC1".into(), test_dir(), store.loader(), true);
 
         for _ in 0..3 {
-            assert!(v.refresh_and_report().1);
+            assert!(v.refresh_and_report().enforcing);
         }
         assert!(
             !v.empty_ring_warned
@@ -2952,13 +2993,12 @@ mod tests {
         assert_eq!(v.trusted_keys().len(), 2);
 
         std::fs::write(&path, ring_json("backend-1", &backend)).unwrap();
-        let (kids, _) = v.refresh_and_report();
-        assert_eq!(kids, vec![reported("backend-1", &backend)]);
+        let report = v.refresh_and_report();
+        assert_eq!(report.command_keys, vec![reported("backend-1", &backend)]);
 
         // Removing the file is a deliberate revocation of everything.
         std::fs::remove_file(&path).unwrap();
-        let (kids, _) = v.refresh_and_report();
-        assert!(kids.is_empty());
+        assert!(v.refresh_and_report().command_keys.is_empty());
     }
 
     #[test]
@@ -2970,8 +3010,10 @@ mod tests {
         let v = Verifier::with_loader("PC1".into(), test_dir(), file_loader(path.clone()));
 
         std::fs::write(&path, "[{\"kid\":\"half-writ").unwrap();
-        let (kids, _) = v.refresh_and_report();
-        assert_eq!(kids, vec![reported("backend-1", &sk)]);
+        assert_eq!(
+            v.refresh_and_report().command_keys,
+            vec![reported("backend-1", &sk)]
+        );
     }
 
     #[test]

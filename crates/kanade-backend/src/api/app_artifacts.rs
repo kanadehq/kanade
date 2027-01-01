@@ -344,7 +344,7 @@ pub(crate) async fn read_object_info(js: &Context, key: &str) -> Result<Option<O
         Err(e) => Err(internal(e)),
     }
 }
-async fn verify(
+pub(crate) async fn verify(
     reader: &mut (impl AsyncRead + Unpin),
     expected: &ArtifactIntegrity,
 ) -> Result<(), Error> {

@@ -146,6 +146,22 @@ impl CommandPublisher {
         keyring_entry_of(self.signer.as_ref())
     }
 
+    pub(crate) fn sign_deployment(
+        &self,
+        pc_id: &str,
+        expires: chrono::DateTime<chrono::Utc>,
+        command: kanade_shared::wire::TypedCommand,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<(Vec<u8>, signing::SigHeaders)> {
+        let signer = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no command signer"))?;
+        Ok(kanade_shared::wire::sign_typed_envelope(
+            signer, pc_id, expires, command, now,
+        )?)
+    }
+
     /// Publish a serialized `Command` to `subject`, signed if possible.
     pub async fn publish(&self, subject: String, payload: Bytes) -> Result<(), PublishError> {
         validate_delivery_payload(&payload).map_err(|e| {

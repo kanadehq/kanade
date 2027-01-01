@@ -64,6 +64,7 @@ impl Run {
         let AdmitOutcome::Admitted(ticket) = self
             .ledger
             .admit_typed(NewTypedAdmission {
+                result_key: None,
                 request_id: request_id.into(),
                 job_id: "job-1".into(),
                 exec_id: "exec-1".into(),
@@ -163,6 +164,10 @@ async fn a_verified_install_is_the_only_success_and_never_runs_twice() {
         .await;
     assert_eq!(outcome.status, Status::InstalledVerified, "{outcome:?}");
     assert_eq!(outcome.version.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        outcome.artifact_sha256,
+        Some(ArtifactSha256::of(&pkg.archive))
+    );
     assert_eq!(r.fx.exe().unwrap(), pkg.binary);
     // The record went to `Launching` before the installer was entered.
     let recovered = r.restart();
@@ -260,6 +265,7 @@ async fn the_signed_job_timeout_bounds_the_acquisition() {
     let AdmitOutcome::Admitted(ticket) = r
         .ledger
         .admit_typed(NewTypedAdmission {
+            result_key: None,
             request_id: "req-1".into(),
             job_id: "job-1".into(),
             exec_id: "exec-1".into(),
@@ -373,6 +379,10 @@ async fn a_crash_inside_the_installer_is_settled_from_its_journal() {
         assert!(settled.recovered);
         if expected == Status::InstalledVerified {
             assert_eq!(settled.version.as_deref(), Some("1.0.0"));
+            assert_eq!(
+                settled.artifact_sha256,
+                Some(ArtifactSha256::of(&pkg.archive))
+            );
             assert_eq!(r.fx.exe().unwrap(), pkg.binary, "{point:?}");
         } else {
             assert!(r.fx.exe().is_none(), "{point:?}");

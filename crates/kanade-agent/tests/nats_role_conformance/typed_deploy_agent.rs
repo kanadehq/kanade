@@ -2,14 +2,13 @@
 //! through a disposable NATS 2.14.3 broker running the installer-rendered
 //! users configuration, fetches the package from the deployment artifact
 //! store through its own Agent connection and installs it into a disposable
-//! root. The command is built with the shared Manifest → Command conversion
-//! and signer, exactly as the Backend dispatch slice will; the Backend itself
-//! still publishes none.
+//! root. This rig builds the command with the shared Manifest → Command
+//! conversion and signer, without spawning the Backend.
 //!
 //! The package carries a native executable whose `--version` the real
 //! installer probe executes: a static ELF built here (Linux only). The Agent
 //! of the tests below is a debug build, the only kind that honours the
-//! disposable root and keyring overrides; `typed_deploy_production` runs the
+//! disposable root and keyring overrides. `typed_deploy_production` runs the
 //! same rig against a release Agent in the fixed production roots, with two
 //! unmodified official CLI releases instead ([`package_from`]).
 
@@ -31,7 +30,7 @@ use kanade_shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_
 use kanade_shared::publisher_trust::{
     PublisherEntry, PublisherTrustStore, TrustRoot, TrustStateClaims, sign_trust_state,
 };
-use kanade_shared::signing::{Signer, encode_public, generate_keypair};
+use kanade_shared::signing::{Signer, encode_public, encode_secret, generate_keypair};
 use kanade_shared::typed_operation::{DeployCliSpec, TypedOperation};
 #[cfg(target_os = "linux")]
 use kanade_shared::wire::EXIT_TYPED_ACCEPTED;
@@ -55,9 +54,10 @@ const ARCH: TargetArch = TargetArch::X86_64;
 #[cfg(target_arch = "aarch64")]
 const ARCH: TargetArch = TargetArch::Aarch64;
 
-/// The users configuration the installer renders with the deployment
-/// artifact grant enabled. Required in CI; the template stands in locally.
-fn users_conf() -> String {
+/// The users configuration the installer renders with the deployment artifact
+/// grant enabled. A local template may stand in only for a disposable-root
+/// debug run outside CI.
+pub(super) fn users_conf(placement: Placement) -> String {
     const MARKER: &str = "# DEPLOYMENT_ARTIFACTS: ";
     if let Some(dir) = std::env::var_os("KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES") {
         let path = PathBuf::from(dir).join("deployment-enabled.conf");
@@ -65,8 +65,8 @@ fn users_conf() -> String {
             .unwrap_or_else(|e| panic!("cannot read installer fixture {}: {e}", path.display()));
     }
     assert!(
-        !in_ci(),
-        "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES is required in CI"
+        placement == Placement::Disposable && !in_ci(),
+        "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES is required in CI and production-root tests"
     );
     assert_eq!(USERS_CONF.matches(MARKER).count(), 1);
     USERS_CONF.replace(MARKER, "")
@@ -146,10 +146,10 @@ fn archive(binary: &[u8]) -> Vec<u8> {
 
 pub(super) struct Package {
     pub(super) spec: DeployCliSpec,
-    manifest: Vec<u8>,
+    pub(super) manifest: Vec<u8>,
     archive: Vec<u8>,
     pub(super) binary: Vec<u8>,
-    publisher: PublisherSigningKey,
+    pub(super) publisher: PublisherSigningKey,
 }
 
 #[cfg(target_os = "linux")]
@@ -206,7 +206,7 @@ pub(super) fn package_from(version: &str, archive: Vec<u8>, binary: Vec<u8>) -> 
 
 /// The Agent's local publisher trust: a pinned root and a current state
 /// that names the package publisher.
-fn provision_trust(store_dir: &Path, publisher: &PublisherSigningKey) {
+pub(super) fn provision_trust(store_dir: &Path, publisher: &PublisherSigningKey) {
     let root = PublisherSigningKey::from_seed([8; 32]);
     let store = PublisherTrustStore::open_system(store_dir);
     store
@@ -231,14 +231,14 @@ fn signed_command(signer: &Signer, spec: &DeployCliSpec) -> (Vec<u8>, async_nats
     signed_command_for(signer, spec, "e2e")
 }
 
-/// As [`signed_command`], with its plan, request and exec ids made from `tag`.
-pub(super) fn signed_command_for(
-    signer: &Signer,
+/// Create the digest-bound job and plan shared by the local command and API
+/// fixtures. The Backend independently checks the bindings at registration.
+pub(super) fn cli_plan(
     spec: &DeployCliSpec,
-    tag: &str,
-) -> (Vec<u8>, async_nats::HeaderMap) {
-    let now = Utc::now();
-    let plan_id = format!("plan-{tag}");
+    plan_id: &str,
+    target: &str,
+    now: i64,
+) -> (Manifest, PlanContent) {
     let operation = TypedOperation::DeployCli(spec.clone());
     let mut job: Manifest = serde_json::from_value(serde_json::json!({
         "id": "deploy-cli", "version": "1", "require_approval": true,
@@ -249,7 +249,7 @@ pub(super) fn signed_command_for(
     .unwrap();
     let plan = PlanContent {
         record_version: PLAN_RECORD_VERSION,
-        plan_id: plan_id.clone(),
+        plan_id: plan_id.into(),
         job_id: job.id.clone(),
         job_manifest_digest: job_manifest_digest(&job).unwrap(),
         role: operation.expected_role(),
@@ -262,12 +262,23 @@ pub(super) fn signed_command_for(
             manifest_sha256: spec.manifest_sha256,
         },
         operation,
-        targets: vec![PC_ID.into()],
-        not_before: now.timestamp() - 5,
-        expires_at: now.timestamp() + 900,
+        targets: vec![target.into()],
+        not_before: now - 5,
+        expires_at: now + 900,
         execution_policy: ExecutionPolicy::SingleUsePerTarget,
     };
     job.deploy_authorization.as_mut().unwrap().plan_digest = plan.digest();
+    (job, plan)
+}
+
+/// As [`signed_command`], with its plan, request and exec ids made from `tag`.
+pub(super) fn signed_command_for(
+    signer: &Signer,
+    spec: &DeployCliSpec,
+    tag: &str,
+) -> (Vec<u8>, async_nats::HeaderMap) {
+    let now = Utc::now();
+    let (job, plan) = cli_plan(spec, &format!("plan-{tag}"), PC_ID, now.timestamp());
     let evidence = DeployEvidence {
         job: serde_json::to_value(&job).unwrap(),
         approval: ApprovalFacts {
@@ -275,6 +286,7 @@ pub(super) fn signed_command_for(
             revision: 2,
         },
         adoption: None,
+        result_key: None,
         plan,
     };
     let command = TypedCommand::from_manifest(
@@ -340,7 +352,7 @@ pub(super) enum Placement {
 }
 
 /// The fixed command keyring path a release Agent reads.
-const PRODUCTION_KEYRING: &str = "/etc/kanade/command-keys.json";
+pub(super) const PRODUCTION_KEYRING: &str = "/etc/kanade/command-keys.json";
 
 /// Where a production rig keeps its own state (trust store, config, log).
 /// The publisher trust store refuses an ancestor that is neither root's nor
@@ -349,9 +361,25 @@ const PRODUCTION_KEYRING: &str = "/etc/kanade/command-keys.json";
 /// The system scratch directory is root's and sticky on both platforms;
 /// macOS names it without the `/tmp` link, which the store also refuses.
 #[cfg(target_os = "macos")]
-const PRODUCTION_SCRATCH: &str = "/private/tmp";
+pub(super) const PRODUCTION_SCRATCH: &str = "/private/tmp";
 #[cfg(not(target_os = "macos"))]
-const PRODUCTION_SCRATCH: &str = "/tmp";
+pub(super) const PRODUCTION_SCRATCH: &str = "/tmp";
+
+/// Write a disposable Agent's telemetry seed and return the corresponding
+/// public key for provisioning on the Backend.
+pub(super) fn provision_telemetry_identity(path: &Path) -> String {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let key = generate_keypair().unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, encode_secret(&key).as_bytes()).unwrap();
+    encode_public(&key.verifying_key())
+}
 
 /// Store `pkg` in the delivery store exactly as the opt-in Backend worker lays
 /// it out.
@@ -399,7 +427,7 @@ impl Rig {
             eprintln!("skipping: nats-server not in PATH");
             return None;
         }
-        let broker = Broker::start_with_users_conf(Auth::Users, &users_conf()).await;
+        let broker = Broker::start_with_users_conf(Auth::Users, &users_conf(placement)).await;
         assert_eq!(broker.monitor("/varz").await["version"], "2.14.3");
         let backend = RoleClient::open_with(&broker.url(), Role::Backend, None, false).await;
         kanade_shared::bootstrap::ensure_jetstream_resources(&backend.js)
@@ -426,6 +454,9 @@ impl Rig {
         .unwrap();
         let trust_dir = dir.path().join("trust");
         provision_trust(&trust_dir, &pkg.publisher);
+        if placement == Placement::Production {
+            provision_telemetry_identity(&dir.path().join("telemetry.key"));
+        }
         let signer = Signer::new(generate_keypair().unwrap(), "backend-e2e");
         let keyring = match placement {
             Placement::Disposable => dir.path().join("command-keys.json"),
@@ -500,6 +531,11 @@ impl Rig {
         if self.placement == Placement::Disposable {
             cmd.env("KANADE_TEST_TYPED_DEPLOY_ROOT", &self.root)
                 .env("KANADE_TEST_COMMAND_KEYRING", &self.keyring);
+        } else {
+            cmd.env(
+                "KANADE_TYPED_DEPLOY_IDENTITY",
+                self.dir.path().join("telemetry.key"),
+            );
         }
         cmd.env("RUST_LOG", "info").env("NO_COLOR", "1");
         creds_env(&mut cmd, Role::Agent, false);

@@ -5,7 +5,10 @@ mod auth;
 mod cleanup;
 mod command_publisher;
 mod controller;
+mod deploy_dispatch;
 mod deploy_gate;
+mod deploy_preservation;
+mod deploy_results;
 mod deployment_artifacts;
 mod http_error;
 mod login_throttle;
@@ -203,8 +206,8 @@ enum Command {
     },
     /// Rebuild the projector SQLite DB from JetStream replay on next boot,
     /// preserving accounts, permission groups, passkeys and permanent job
-    /// completions. Snapshots durable rows, deletes the DB (+ sidecars),
-    /// migrates and restores. Resolves the DB using the service's --config.
+    /// completions and typed deployment state. Rebuilds and restores in one
+    /// transaction. Resolves the DB using the service's --config.
     /// `deploy-backend.ps1 -WipeDb` delegates here; raw DB deletion loses
     /// durable data that stream replay cannot reconstruct.
     WipeProjector,
@@ -407,6 +410,7 @@ struct DurableSnapshot {
     groups: Vec<PermGroupRow>,
     passkeys: Vec<PasskeyRow>,
     completions: Vec<JobCompletionRow>,
+    deployments: deploy_preservation::Snapshot,
 }
 
 /// Decide the `kid` for a generate run, and refuse the two ways it can wreck
@@ -786,104 +790,97 @@ fn wipe_projector(config: Option<&Path>) -> Result<()> {
         .context("build current-thread runtime")?;
     let (users, groups) = runtime.block_on(wipe_projector_at(&db_path))?;
     eprintln!(
-        "wipe-projector: wiped projector DB at {db_path}; preserved {users} user account(s), {groups} permission group(s), passkeys and permanent job completions"
+        "wipe-projector: rebuilt projector DB at {db_path}; preserved {users} user account(s), {groups} permission group(s), passkeys, permanent job completions and typed deployment state"
     );
     Ok(())
 }
 
-/// Core of `wipe-projector`, split out so it can be unit-tested against a
-/// throwaway DB path: snapshot durable tables (accounts, permission groups, passkeys, job completions)
-/// → delete the DB + sidecars → re-create the schema via migrations → restore
-/// them. Returns `(accounts, groups)` restored.
+/// Rebuild atomically so a migration or restore failure cannot discard the
+/// original projection and its non-replayable authorization state.
 async fn wipe_projector_at(db_path: &str) -> Result<(usize, usize)> {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(shutdown::sqlite_options(db_path)?.foreign_keys(false))
+        .await
+        .context("open projector DB")?;
+    // The reservation stabilizes all durable reads, including those using
+    // the second connection, until schema replacement and restore commit.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let DurableSnapshot {
         users,
         groups,
         passkeys,
         completions,
-    } = snapshot_durable(db_path)
+        deployments,
+    } = snapshot_durable(&pool)
         .await
         .context("snapshot durable tables")?;
-    remove_db_files(db_path).context("remove projector DB files")?;
 
-    // Re-create with the SAME pragmas the service uses (WAL etc.) so the
-    // sidecars it leaves match what the backend expects on next open.
-    let opts = shutdown::sqlite_options(db_path)?;
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .context("open fresh sqlite pool")?;
+    let objects: Vec<(String, String)> = sqlx::query_as(
+        "SELECT type, name FROM main.sqlite_schema
+         WHERE type IN ('view', 'trigger', 'table') AND name NOT GLOB 'sqlite_*'
+         ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 ELSE 2 END",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (kind, name) in objects {
+        let quoted = name.replace('"', "\"\"");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP {kind} main.\"{quoted}\""
+        )))
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::migrate!("./migrations")
-        .run(&pool)
+        .run(&mut *tx)
         .await
-        .context("run migrations on fresh DB")?;
-    // Restore groups first, then users — no FK is enforced (the pool doesn't
-    // run with `PRAGMA foreign_keys = ON`), but this keeps a member's
-    // `permission_group` pointing at an already-present group.
-    let groups_restored = restore_permission_groups(&pool, &groups)
+        .context("rebuild projector schema")?;
+
+    let groups_restored = restore_permission_groups(&mut tx, &groups)
         .await
         .context("restore permission groups")?;
-    let users_restored = restore_users(&pool, &users)
+    let users_restored = restore_users(&mut tx, &users)
         .await
         .context("restore users")?;
-    restore_passkeys(&pool, &passkeys)
+    restore_passkeys(&mut tx, &passkeys)
         .await
         .context("restore passkeys")?;
-    restore_job_completions(&pool, &completions)
+    restore_job_completions(&mut tx, &completions)
         .await
         .context("restore permanent job completions")?;
+    deployments
+        .restore(&mut tx)
+        .await
+        .context("restore deployment authorization and dispatches")?;
+    anyhow::ensure!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_none(),
+        "restored database has dangling foreign keys; refusing to wipe"
+    );
+    tx.commit().await.context("commit projector rebuild")?;
     pool.close().await;
     Ok((users_restored, groups_restored))
 }
 
-/// Read every durable (SQLite-only, not projector-derived) row worth
-/// preserving across a wipe: `users` **and** `permission_groups` (#1008
-/// Phase 3), passkeys and permanent job completions, from a single read-only open of the DB. Tolerates a missing DB
-/// file (fresh box) and missing tables (older / partially-migrated DB) by
-/// returning an empty snapshot — both mean "nothing to preserve", not an error.
-async fn snapshot_durable(db_path: &str) -> Result<DurableSnapshot> {
-    if !Path::new(db_path).exists() {
-        return Ok(DurableSnapshot::default());
-    }
-    // Open read-only — we only read here, and the file is about to be
-    // deleted; no need to create or migrate it.
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{db_path}"))
-        .with_context(|| format!("parse sqlite path {db_path}"))?
-        .read_only(true)
-        .busy_timeout(std::time::Duration::from_secs(30));
-    // The file EXISTS but we can't open it: do NOT swallow this and
-    // proceed to wipe with an empty snapshot — a transient lock (a still-
-    // running backend, a stray SQLite client, an antivirus scan) would
-    // then cause silent account loss and re-lock the operator out, the
-    // exact failure this code exists to prevent. Abort instead, so the
-    // wipe is re-runnable once the DB is unlocked. (A genuinely corrupt
-    // DB the operator wants to discard can be deleted by hand first.)
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .with_context(|| {
-            format!(
-                "open existing projector DB at {db_path} to preserve accounts — refusing to wipe \
-                 rather than risk silent account loss. Stop the service and close any SQLite \
-                 client holding it open, then re-run (or, if the DB is corrupt and you accept \
-                 losing accounts, delete it by hand first)."
-            )
-        })?;
-
-    let completions = snapshot_job_completions(&pool)
+/// Read SQLite-only state; older databases may not have every table yet.
+async fn snapshot_durable(pool: &sqlx::SqlitePool) -> Result<DurableSnapshot> {
+    let completions = snapshot_job_completions(pool)
         .await
         .context("snapshot permanent job completions")?;
+    let deployments = deploy_preservation::Snapshot::read(pool)
+        .await
+        .context("snapshot deployment authorization and dispatches")?;
     let has_users: Option<String> =
         sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type='table' AND name='users'")
-            .fetch_optional(&pool)
+            .fetch_optional(pool)
             .await
             .context("probe for users table")?;
     if has_users.is_none() {
-        pool.close().await;
         return Ok(DurableSnapshot {
             completions,
+            deployments,
             ..Default::default()
         });
     }
@@ -943,24 +940,23 @@ async fn snapshot_durable(db_path: &str) -> Result<DurableSnapshot> {
     );
 
     let users = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(select))
-        .fetch_all(&pool)
+        .fetch_all(pool)
         .await
         .context("select users")?;
 
-    // Same read-only session captures the groups accounts reference.
-    let groups = snapshot_permission_groups(&pool).await?;
-    let passkeys = snapshot_passkeys(&pool).await?;
-    pool.close().await;
+    let groups = snapshot_permission_groups(pool).await?;
+    let passkeys = snapshot_passkeys(pool).await?;
     Ok(DurableSnapshot {
         users,
         groups,
         passkeys,
         completions,
+        deployments,
     })
 }
 
 /// Preserve permanent successes even when history and stream replay have expired.
-/// On a pre-ledger DB, salvage retained history before deleting the source.
+/// On a pre-ledger DB, salvage retained history before rebuilding.
 async fn snapshot_job_completions(pool: &sqlx::SqlitePool) -> Result<Vec<JobCompletionRow>> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_completions')",
@@ -981,13 +977,15 @@ async fn snapshot_job_completions(pool: &sqlx::SqlitePool) -> Result<Vec<JobComp
 }
 
 /// Merge snapshots with backfilled or restored rows without regressing success times.
-async fn restore_job_completions(pool: &sqlx::SqlitePool, rows: &[JobCompletionRow]) -> Result<()> {
-    let mut tx = pool.begin().await?;
+async fn restore_job_completions(
+    conn: &mut sqlx::SqliteConnection,
+    rows: &[JobCompletionRow],
+) -> Result<()> {
     for row in rows {
         if let Some(version) = &row.version {
             sqlx::query("INSERT INTO job_version_completions (job_id, pc_id, version, last_success_at) VALUES (?, ?, ?, ?) ON CONFLICT (job_id, version, pc_id) DO UPDATE SET last_success_at = MAX(last_success_at, excluded.last_success_at)")
                 .bind(&row.job_id).bind(&row.pc_id).bind(version).bind(&row.last_success_at)
-                .execute(&mut *tx).await?;
+                .execute(&mut *conn).await?;
         } else {
             sqlx::query(
                 "INSERT INTO job_completions (job_id, pc_id, last_success_at) VALUES (?, ?, ?) ON CONFLICT (job_id, pc_id) DO UPDATE SET last_success_at = MAX(last_success_at, excluded.last_success_at)",
@@ -995,11 +993,10 @@ async fn restore_job_completions(pool: &sqlx::SqlitePool, rows: &[JobCompletionR
             .bind(&row.job_id)
             .bind(&row.pc_id)
             .bind(&row.last_success_at)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
-    tx.commit().await?;
     Ok(())
 }
 
@@ -1017,16 +1014,18 @@ async fn snapshot_passkeys(pool: &sqlx::SqlitePool) -> Result<Vec<PasskeyRow>> {
 
 /// Restore after users: the insert-time account cleanup trigger must never
 /// run after keys have been restored. Preserve IDs, counters and timestamps.
-async fn restore_passkeys(pool: &sqlx::SqlitePool, passkeys: &[PasskeyRow]) -> Result<()> {
-    let mut tx = pool.begin().await.context("begin passkey restore")?;
+async fn restore_passkeys(
+    conn: &mut sqlx::SqliteConnection,
+    passkeys: &[PasskeyRow],
+) -> Result<()> {
     for key in passkeys {
         sqlx::query("INSERT INTO user_passkeys (id, username, user_uuid, credential_id, passkey, name, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(key.id).bind(&key.username).bind(&key.user_uuid)
             .bind(&key.credential_id).bind(&key.passkey).bind(&key.name)
             .bind(&key.created_at).bind(&key.last_used_at)
-            .execute(&mut *tx).await.context("restore user passkey")?;
+            .execute(&mut *conn).await.context("restore user passkey")?;
     }
-    tx.commit().await.context("commit passkey restore")
+    Ok(())
 }
 
 /// Read every `permission_groups` row (#1008 Phase 3) from an existing
@@ -1063,10 +1062,9 @@ async fn snapshot_permission_groups(pool: &sqlx::SqlitePool) -> Result<Vec<PermG
 /// preserving their original timestamps. Same single-transaction discipline
 /// as [`restore_users`].
 async fn restore_permission_groups(
-    pool: &sqlx::SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     groups: &[PermGroupRow],
 ) -> Result<usize> {
-    let mut tx = pool.begin().await.context("begin group restore")?;
     for g in groups {
         sqlx::query(
             "INSERT INTO permission_groups (name, features, created_at, updated_at) \
@@ -1076,24 +1074,16 @@ async fn restore_permission_groups(
         .bind(&g.features)
         .bind(&g.created_at)
         .bind(&g.updated_at)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .with_context(|| format!("restore group {}", g.name))?;
     }
-    tx.commit().await.context("commit group restore")?;
     Ok(groups.len())
 }
 
 /// Re-insert the snapshotted accounts into a freshly-migrated DB,
 /// preserving their original timestamps. Returns how many were restored.
-///
-/// All inserts run in a single transaction: a mid-restore failure (a
-/// constraint violation, or a schema-incompatible column from a squash
-/// migration) rolls the whole thing back rather than committing a
-/// partial set and silently dropping some accounts. The error then
-/// propagates and aborts the deploy so the operator sees it.
-async fn restore_users(pool: &sqlx::SqlitePool, users: &[UserRow]) -> Result<usize> {
-    let mut tx = pool.begin().await.context("begin restore transaction")?;
+async fn restore_users(conn: &mut sqlx::SqliteConnection, users: &[UserRow]) -> Result<usize> {
     for u in users {
         sqlx::query(
             "INSERT INTO users \
@@ -1112,25 +1102,15 @@ async fn restore_users(pool: &sqlx::SqlitePool, users: &[UserRow]) -> Result<usi
         .bind(&u.permission_group)
         .bind(&u.totp_secret)
         .bind(&u.passkey_enrollment_epoch)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .with_context(|| format!("restore user {}", u.username))?;
     }
-    tx.commit().await.context("commit restore transaction")?;
     Ok(users.len())
 }
 
-/// Delete the SQLite DB and its WAL/SHM sidecars. A missing file is fine
-/// (nothing to wipe). Only these three exact paths are touched — never a
-/// `data/*.db` glob — so a co-located agent `state.db` is never clobbered.
-///
-/// Order matters: the sidecars go FIRST and the main DB file LAST. The
-/// caller has already snapshotted `users` into memory, so if a delete
-/// fails (a lock / permission error) and aborts the wipe, we must not
-/// have already destroyed the on-disk DB — otherwise the in-memory
-/// snapshot dies with the process and the accounts are gone (the very
-/// lockout this code prevents). Deleting the main DB last means any
-/// failure leaves it (and its accounts) intact and the wipe re-runnable.
+/// Remove a disposable test database after its connections close.
+#[cfg(test)]
 fn remove_db_files(db_path: &str) -> Result<()> {
     for path in [
         format!("{db_path}-wal"),
@@ -1302,9 +1282,10 @@ async fn run_backend_inner(
     //     which is the actual shape of this workload (8-conn pool:
     //     projectors writing while the API/scheduler read).
     //   * synchronous=NORMAL — safe with WAL (power loss can drop the
-    //     last commit(s) but never corrupts), and this DB is a
-    //     projection that re-derives from JetStream anyway (#389
-    //     WipeDb replay), so FULL's per-commit fsync tax buys nothing.
+    //     last commit(s) but never corrupts). Ordinary projections can
+    //     be rebuilt from JetStream (#389 WipeDb replay), so they do not
+    //     pay FULL's per-commit fsync cost. Deployment consumption and
+    //     result writes use a separate FULL connection.
     //   * busy_timeout 30 s — headroom over the worst observed stall
     //     so residual writer-writer contention waits instead of
     //     erroring into the redelivery path.
@@ -1335,6 +1316,7 @@ async fn run_backend_inner(
             .busy_timeout(std::time::Duration::from_secs(30));
     let query_pool = SqlitePoolOptions::new()
         .max_connections(4)
+        .after_connect(|conn, _| Box::pin(api::query::protect_dispatch_outbox(conn)))
         .connect_with(query_pool_opts)
         .await
         .context("open sqlite read-only pool")?;
@@ -1368,6 +1350,12 @@ async fn run_backend_inner(
     info!("connected to NATS");
     kanade_shared::nats_client::exit_on_dead(kanade_shared::nats_client::NatsRole::Backend, &nats);
     let jetstream = async_nats::jetstream::new(nats.clone());
+    let commands =
+        std::sync::Arc::new(command_publisher::CommandPublisher::from_host(nats.clone()));
+    let delivery = deployment_artifacts::settings_from_env();
+    let typed_dispatch =
+        deploy_dispatch::Settings::from_env(commands.identity(), matches!(&delivery, Ok(Some(_))))
+            .context("typed deployment dispatch configuration")?;
 
     // Self-bootstrap every JetStream resource the fleet expects.
     // Idempotent — re-running just re-acks existing resources —
@@ -1608,8 +1596,9 @@ async fn run_backend_inner(
     {
         let pool = pool.clone();
         let nats_client = nats.clone();
+        let settings = typed_dispatch.clone();
         spawn_retrying_projector(resources, "heartbeat", move || {
-            projector::heartbeat::run(nats_client.clone(), pool.clone())
+            projector::heartbeat::run(nats_client.clone(), pool.clone(), settings.clone())
         });
     }
     // v0.40 Part 1: host-wide perf time-series projector. Same core-
@@ -1753,7 +1742,7 @@ async fn run_backend_inner(
     // delivery store. Off unless explicitly enabled. Invalid settings leave
     // delivery off and say why; an unavailable broker or an unsafe store is
     // retried in the background until the worker can start.
-    match deployment_artifacts::settings_from_env() {
+    match delivery {
         Ok(None) => {}
         Ok(Some(settings)) => resources.spawn(deployment_artifacts::start_and_run(
             jetstream.clone(),
@@ -1775,7 +1764,8 @@ async fn run_backend_inner(
         // through this, signed when the host holds a key. Built before the
         // bare `nats` handle moves into the state so the two share one
         // connection.
-        commands: std::sync::Arc::new(command_publisher::CommandPublisher::from_host(nats.clone())),
+        commands,
+        typed_dispatch,
         query_pool,
         nats,
         jetstream,
@@ -1792,6 +1782,8 @@ async fn run_backend_inner(
             )
         }),
     };
+
+    resources.spawn(deploy_dispatch::run(app_state.clone()));
 
     // Scheduler runs alongside the projectors; if it can't init (no
     // schedules KV, bad cron, etc.) the backend keeps serving HTTP.
@@ -2099,10 +2091,12 @@ mod tests {
         let older = snapshot_job_completions(&pool).await.unwrap();
         assert_eq!(older.len(), 2);
         assert!(older.iter().all(|row| row.last_success_at == "1234"));
-        restore_job_completions(&pool, &latest).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        restore_job_completions(&mut tx, &latest).await.unwrap();
         // Repeated snapshots and a stale restore may overlap backfilled rows.
-        restore_job_completions(&pool, &latest).await.unwrap();
-        restore_job_completions(&pool, &older).await.unwrap();
+        restore_job_completions(&mut tx, &latest).await.unwrap();
+        restore_job_completions(&mut tx, &older).await.unwrap();
+        tx.commit().await.unwrap();
         let after = snapshot_job_completions(&pool).await.unwrap();
         assert_eq!(after.len(), latest.len());
         for row in latest {
@@ -2374,6 +2368,44 @@ mod tests {
         );
         pool.close().await;
         remove_db_files(&db_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wipe_restore_failure_preserves_original_authorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("projector.db");
+        let db_path = db_path.to_str().unwrap();
+        let pool = open(db_path).await;
+        sqlx::raw_sql(
+            "INSERT INTO deploy_plans (
+                plan_id, record_version, plan_digest, content, job_manifest, job_id, role,
+                not_before, expires_at, state, revision, created_by, created_at, approved_by, approved_at
+             ) VALUES ('plan', 1, lower(hex(zeroblob(32))), '{}', '{}', 'job', 'cli',
+                       10, 90, 'approved', 1, 'author', 8, 'reviewer', 9);
+             INSERT INTO deploy_plan_applications VALUES ('plan', 'pc', 'exec', 12);
+             ALTER TABLE deploy_plan_applications ADD COLUMN future_proof TEXT DEFAULT 'retained';",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let err = wipe_projector_at(db_path).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("restore deploy_plan_applications"),
+            "{err:#}"
+        );
+        let pool = open(db_path).await;
+        let row: (String, String, String) = sqlx::query_as(
+            "SELECT state, exec_id, future_proof
+             FROM deploy_plans JOIN deploy_plan_applications USING(plan_id)
+             WHERE plan_id = 'plan' AND pc_id = 'pc'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, ("approved".into(), "exec".into(), "retained".into()));
+        pool.close().await;
     }
 
     #[tokio::test]

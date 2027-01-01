@@ -78,6 +78,10 @@ impl DeployHandler {
 pub struct DeployCapabilities {
     pub schema_version: u32,
     pub handlers: Vec<DeployHandler>,
+    /// `kid:fingerprint` entries this agent accepts for typed deployment.
+    /// Absent on older reports; ordinary shell command keys are not evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_command_keys: Option<Vec<String>>,
 }
 
 impl DeployCapabilities {
@@ -87,6 +91,7 @@ impl DeployCapabilities {
         Self {
             schema_version: DEPLOY_CAPABILITIES_VERSION,
             handlers: handlers.to_vec(),
+            typed_command_keys: None,
         }
     }
 
@@ -148,7 +153,7 @@ mod tests {
         assert!(!future.supports(OPERATION_DEPLOY_CLI, TargetOs::Linux, TargetArch::X86_64));
         let newer = DeployCapabilities {
             schema_version: 2,
-            handlers: vec![handler()],
+            ..DeployCapabilities::from_handlers(&[handler()])
         };
         assert!(!newer.supports(OPERATION_DEPLOY_CLI, TargetOs::Linux, TargetArch::X86_64));
     }

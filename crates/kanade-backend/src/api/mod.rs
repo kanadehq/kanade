@@ -116,6 +116,7 @@ pub struct AppState {
     /// other plane (results, kill, audit, notifications), none of which a
     /// signature covers. `Arc` keeps `AppState`'s per-request `Clone` cheap.
     pub commands: std::sync::Arc<crate::command_publisher::CommandPublisher>,
+    pub(crate) typed_dispatch: Option<std::sync::Arc<crate::deploy_dispatch::Settings>>,
     pub jetstream: async_nats::jetstream::Context,
     /// v0.35 / #88: explode-spec lookup cache, kept fresh by a KV
     /// `watch_all()` on BUCKET_JOBS. The /inventory/.../search/...
@@ -694,7 +695,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/query", post(query::execute))
         .route_layer(axum::middleware::from_fn(crate::auth::require_admin));
 
+    let deploy_dispatch = Router::new()
+        .route(
+            "/api/deploy-plans/{plan_id}/dispatch",
+            post(crate::deploy_dispatch::dispatch),
+        )
+        .route_layer(axum::middleware::from_fn(crate::auth::require_operator));
     base.merge(deploy_plans::routes())
+        .merge(deploy_dispatch)
         .route(
             "/api/install-reports/{id}",
             post(install_attempts::report).layer(axum::extract::DefaultBodyLimit::max(1024)),
@@ -908,7 +916,8 @@ pub fn feature_for_path(path: &str) -> Option<Feature> {
         | "/api/deploy-plans"
         | "/api/deploy-plans/{plan_id}"
         | "/api/deploy-plans/{plan_id}/approve"
-        | "/api/deploy-plans/{plan_id}/revoke" => Feature::Exec,
+        | "/api/deploy-plans/{plan_id}/revoke"
+        | "/api/deploy-plans/{plan_id}/dispatch" => Feature::Exec,
 
         // --- Settings (server settings + support codes + backend restart) ---
         //

@@ -262,6 +262,14 @@ async fn typed_intake(
     acker: &dyn Acker,
     gate: &Gate,
 ) -> Intake {
+    if d.subject.strip_prefix("commands.pc.") != Some(ledger.pc_id()) {
+        warn!(
+            subject = d.subject,
+            "REFUSED: typed deployment needs the exact PC subject"
+        );
+        acker.ack().await;
+        return Intake::Settled(Settled::Refused);
+    }
     let now = chrono::Utc::now();
     let Some(verified) = verifier.admit_typed(d.payload, &d.headers, d.subject, now) else {
         acker.ack().await;
@@ -286,6 +294,10 @@ async fn typed_intake(
     let request_id = cmd.request_id.clone();
     let plan_digest = String::from(cmd.deploy_authorization.plan_digest);
     let new = NewTypedAdmission {
+        result_key: cmd
+            .deploy_evidence
+            .as_ref()
+            .and_then(|evidence| evidence.result_key),
         request_id: request_id.clone(),
         job_id: cmd.id.clone(),
         exec_id: exec_id.clone(),
@@ -362,6 +374,10 @@ async fn typed_intake(
             );
             acker.ack().await;
             Intake::Settled(Settled::Conflict)
+        }
+        Err(LedgerError::TypedIdentity(reason)) => {
+            warn!(%request_id, reason, "typed deployment admission held");
+            Intake::Held
         }
         Err(e) => {
             ledger.report_failure(&request_id, &e);

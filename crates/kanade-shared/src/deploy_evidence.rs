@@ -80,6 +80,9 @@ pub struct DeployEvidence {
     /// The approved adoption observation, only for an adopting CLI plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adoption: Option<ExistingObservation>,
+    /// Per-target telemetry key pinned by the dispatch. Absent in older envelopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_key: Option<[u8; 32]>,
 }
 
 /// Why signed evidence was not accepted. Each has a fixed reason code.
@@ -290,6 +293,7 @@ pub(crate) mod tests_support {
                 revision: 2,
             },
             adoption: None,
+            result_key: None,
             plan,
         };
         let cmd = TypedCommand::from_manifest(

@@ -341,6 +341,7 @@ async fn apply_delta(
                     script_cache.clone(),
                     check_sink.clone(),
                     verifier.clone(),
+                    None,
                 ));
                 subs.insert(g.clone(), handle);
                 info!(group = %g, "subscribed to group");

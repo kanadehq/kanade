@@ -283,16 +283,103 @@ enabled = true
   （下の「固定の本番配置先」）。debug build だけが読む
   `KANADE_TEST_TYPED_DEPLOY_ROOT`（一時ディレクトリに限る）は試験用で、release
   build では選べない。オフライン・試験用の installer 入口は本番 root を拒否する。
-- **plan 失効の限界**: 署名後に Backend で失効された plan は、Agent が kill または
-  `script_status` の失効を受け取らない限り、envelope か plan の期限まで実行
-  できる。配送ストアから写しが消えることも失効の保証ではない。
+- **plan 失効の限界**: 既に署名・送信された envelope は回収できない。Agent が
+  kill または `script_status` の失効を受け取らなければ、envelope または plan の
+  期限まで実行され得る。配送ストアから写しが消えても、取得済みなら停止の保証はない。
 - downgrade した旧 Agent は typed の ledger 記録を読めず、壊れた記録として保持
   する（fail closed）。旧 Agent は新しいコマンドも拒否する。
 
-**未実装**: Backend からの typed コマンドの発行（dispatch 障壁、plan 消費、
-`deploy apply` は変更なし）、heartbeat での deploy capability の広告
-（`END_TO_END_DEPLOY_READY` は false のまま）、Windows、Client、Backend、
-Agent role。
+## 型付き Admin CLI 配信（既定無効）
+
+成果物のコピーとコマンドの発行は別の opt-in である。Linux x86_64 / aarch64 と
+macOS arm64 の Admin CLI 向けに限り、次の条件をすべて満たす必要がある。
+
+| 場所 | 設定 |
+| --- | --- |
+| Backend | `KANADE_TYPED_DEPLOY_DISPATCH=enabled`。HTTP 認証、上記の成果物配送設定、有効な Backend コマンド署名鍵を設定する |
+| Backend | `KANADE_TYPED_DEPLOY_AGENT_KEYS` に、完全一致する `pc_id` をキー、32 バイトの Ed25519 公開鍵を標準 Base64 にした文字列を値とする JSON オブジェクトのファイルパスを指定する |
+| Agent | `[typed_deploy] enabled = true` とローカル publisher trust を設定し、`KANADE_TYPED_DEPLOY_IDENTITY` に 32 バイトの Ed25519 seed を標準 Base64 にしたファイルのパスを指定する。seed ファイルの読み取りは Agent に必要な最小限に制限する |
+| Broker | 上記の専用ストア読取の opt-in。dispatch のための追加 grant は不要 |
+
+Backend は対象端末の署名済み heartbeat を capability の証拠として検査する。
+鍵を失って起動した Agent の明示的な空の報告は、署名がなくても同じ端末の
+古い広告を無効にできる。署名のない報告で新たに配信を許可することはない。
+Agent の時計が戻っても撤回を適用する。撤回後に再び配信可能になるには、
+撤回前の広告より新しい時刻の署名済み広告が必要である。
+対象 Agent は現在の Backend コマンド署名鍵を型付き配備に利用できる鍵として信頼する必要がある。
+監査専用（break-glass）の鍵は型付き配備には使えない。これは端末ごとのテレメトリー鍵とは別の設定である。
+Agent の heartbeat と結果は各 payload の正確なバイト列に対する別添署名を持ち、
+共有 broker role だけでは対象 `pc_id` からの報告とみなさない。
+Agent のテレメトリー鍵を交換する前に、新規 dispatch を止め、旧鍵を固定した発行済み
+コマンド（未受理を含む）の終端を確認する。署名済みの結果は outbox に残っていても
+交換前の署名で送信し、Backend も dispatch 時点の公開鍵で検証する。
+未受理のコマンドは一致する鍵がないと実行されない。有効期限内に旧鍵を設定し直して
+Agent を再起動するか、旧 plan を失効させ、新しい鍵が反映された後に新しい plan を承認する。
+受理済みの実行が残っている場合は、旧鍵を設定し直して Agent を再起動し、結果を確定させる。
+受理時の鍵との対応が保存されていない開発版の未完了記録があれば、
+更新前に旧 Agent で終端まで進めて outbox を空にする。公開済み Backend は
+この形式の配備を発行していない。該当する記録を残した場合、新 Agent は
+鍵を推測せず記録を保持し、その端末の型付き受信を停止する。
+
+認可された operator は、承認済み plan に対して
+`POST /api/deploy-plans/{plan_id}/dispatch` に
+`{plan_digest, revision, targets}` を送る。macOS の明示採用では承認した digest に対応する
+観測値を `adoption` として添える。`targets` は plan と完全一致する
+`pc_id` の集合である。plan の承認、期限、成果物の配信準備、各端末の preflight
+が必要で、plan 登録や承認だけでは実行されない。Backend は配送ストアの実データの
+サイズと SHA-256 を確認し、同じ配送世代のままの場合にのみ plan を消費する。
+`wipe-projector` は再構築と認可・配送記録の復元を一括で確定するため、復元に失敗しても
+元の記録が残る。plan は対象ごとに単回適用である。
+この経路は Windows、Client、Backend、Agent self-update、汎用ジョブ実行や
+Scheduler には適用されない。**`kanade deploy apply` は未提供で、I/O の前に必ず失敗する。**
+CLI の `deploy apply` を有効にするには、オーナーの明示的な承認が必要である。
+
+### 状況と終端
+
+dispatch の `202 Accepted` 応答、および `GET /api/deploy-plans/{plan_id}` に dispatch
+記録がある場合の `dispatch` に、`exec_id`、全体の `status`、対象ごとの `targets` がある。
+`kanade deploy status <plan-id>`（`--json` にも対応）はこれを承認、有効期間、
+消費記録とは別に表示する。
+取得した plan が整合性検査を通れば、配備が未完了・失敗でも終了コードは 0 である。
+自動化は終了コードだけで成功とせず、`--json` の `dispatch.status` が `installed_verified` かを確認する。
+
+全体の `status` は `pending`、`running`、`installed_verified`、`failed`、
+`revoked` のいずれか。発行・受理・終端は各対象の独立した記録であり、次のように読む。
+
+| 状況 | 確認する記録 |
+| --- | --- |
+| `pending`（発行待ち） | `published_at` がなく、`delivery_ended` が `null` |
+| `dispatched`（発行済み） | `published_at` がある。受理や実行の確認ではない |
+| `accepted`（受理済み） | `accepted_at` がある。インストール成功ではない |
+| `installed_verified`（検証済み成功） | `terminal.status` が `installed_verified` かつ `terminal.late` が false。全体の成功には全対象が必要 |
+| `failed`（失敗） | 成功以外の終端結果は `terminal.status` / `terminal.code` を確認する |
+| `no_answer`（期限内の終端応答なし） | `no_answer_before_deadline` が true |
+| `delivery_unconfirmed`（配送 ACK 未確認） | `delivery_ended` が `"delivery_unconfirmed"`。受理や終端の報告と併存しうる |
+| `revoked`（失効） | plan または全体の dispatch が失効。未実行とは限らない |
+
+`installed_verified` だけが検証済み成功である。応答が失われた場合や、Agent の
+outbox から結果が遅れて届いた場合も、`terminal.late` の報告は記録されるが、
+期限内の終端応答なしという判定を覆さず、検証済み成功にもならない。
+`no_answer`、`delivery_unconfirmed`、`revoked` は実行されなかった証拠ではない。
+再試行を決める前に、plan と対象ごとの状態、必要なら端末の配置状態を確認する。
+成果物の準備前に断られた場合は、同じ plan・承認 revision で再要求できる。
+消費後にやり直す場合は新しい plan を作成して承認を取り直す。
+検証済みなら追加操作は不要、拒否や失敗なら `terminal.code` の原因を解消する。
+`rolled_back` は以前の版を確認し、`recovery_required`・`interrupted` では再発行より先に
+端末の receipt・journal と実ファイルを確認する。
+
+### 停止
+
+個別の配信を止めるには `POST /api/deploy-plans/{plan_id}/revoke` で plan を失効
+させる（本文は `{}`、または `reason` を指定）。新たな dispatch を阻止し、既に
+配信した実行には既存の kill 経路で可能な限り停止を通知する。通知が届くとは
+限らず、Agent が installer を開始済みなら処理が完了または rollback することも
+ある。失効は取り消しやロールバックの確認ではない。
+
+新規発行を全体で止めるには Backend の `KANADE_TYPED_DEPLOY_DISPATCH` を外して再起動する。
+受信も無効にするには Agent の `[typed_deploy] enabled = false` を設定して再起動する。
+成果物のコピーと読取りも止める場合は、別途「配送の停止」の手順を行う。これらの
+操作は発行済みコマンドや取得済みバイト列を回収しない。
 
 ## 固定の本番配置先（#1726）
 
