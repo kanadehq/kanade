@@ -38,7 +38,11 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 /// at once) can't grow the buffer unboundedly within one window.
 const FLUSH_MAX_BUFFERED: usize = 1000;
 
-pub async fn run(client: async_nats::Client, pool: SqlitePool) -> Result<()> {
+pub async fn run(
+    client: async_nats::Client,
+    pool: SqlitePool,
+    settings: Option<std::sync::Arc<crate::deploy_dispatch::Settings>>,
+) -> Result<()> {
     let mut sub = client
         .subscribe("heartbeat.>")
         .await
@@ -47,6 +51,7 @@ pub async fn run(client: async_nats::Client, pool: SqlitePool) -> Result<()> {
 
     // Newest heartbeat per pc_id within the current window.
     let mut buf: HashMap<String, Heartbeat> = HashMap::new();
+    let mut verified: Verified = HashMap::new();
     let mut tick = tokio::time::interval(FLUSH_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -56,9 +61,14 @@ pub async fn run(client: async_nats::Client, pool: SqlitePool) -> Result<()> {
                 Some(msg) => {
                     match serde_json::from_slice::<Heartbeat>(&msg.payload) {
                         Ok(hb) => {
+                            if let Some(key) = settings.as_ref().and_then(|s| s.authenticate_heartbeat(&hb, &msg))
+                                && verified.get(&hb.pc_id).is_none_or(|(last, _, _)| last.at < hb.at)
+                            {
+                                verified.insert(hb.pc_id.clone(), (hb.clone(), key, chrono::Utc::now().timestamp()));
+                            }
                             buf.insert(hb.pc_id.clone(), hb);
                             if buf.len() >= FLUSH_MAX_BUFFERED {
-                                flush(&pool, &mut buf).await;
+                                flush(&pool, &mut buf, &mut verified).await;
                             }
                         }
                         Err(e) => {
@@ -67,7 +77,7 @@ pub async fn run(client: async_nats::Client, pool: SqlitePool) -> Result<()> {
                     }
                 }
                 None => {
-                    flush(&pool, &mut buf).await;
+                    flush(&pool, &mut buf, &mut verified).await;
                     return Ok(());
                 }
             },
@@ -79,7 +89,7 @@ pub async fn run(client: async_nats::Client, pool: SqlitePool) -> Result<()> {
             // tick unconditionally; skip the no-op flush inside.
             _ = tick.tick() => {
                 if !buf.is_empty() {
-                    flush(&pool, &mut buf).await;
+                    flush(&pool, &mut buf, &mut verified).await;
                 }
             }
         }
@@ -90,7 +100,9 @@ pub async fn run(client: async_nats::Client, pool: SqlitePool) -> Result<()> {
 /// lossy by design (core NATS, no JetStream durability), so a failed
 /// flush warns and drops the window — the next 30 s cadence delivers
 /// fresher data anyway.
-async fn flush(pool: &SqlitePool, buf: &mut HashMap<String, Heartbeat>) {
+type Verified = HashMap<String, (Heartbeat, [u8; 32], i64)>;
+
+async fn flush(pool: &SqlitePool, buf: &mut HashMap<String, Heartbeat>, verified: &mut Verified) {
     if buf.is_empty() {
         return;
     }
@@ -100,6 +112,9 @@ async fn flush(pool: &SqlitePool, buf: &mut HashMap<String, Heartbeat>) {
         for hb in buf.values() {
             upsert_baseline(&mut *tx, hb).await?;
         }
+        for (hb, key, seen_at) in verified.values() {
+            crate::deploy_dispatch::record_capability(&mut tx, hb, key, *seen_at).await?;
+        }
         tx.commit().await.context("commit heartbeat flush tx")
     }
     .await;
@@ -107,6 +122,7 @@ async fn flush(pool: &SqlitePool, buf: &mut HashMap<String, Heartbeat>) {
         warn!(error = %e, buffered = n, "heartbeat flush failed; dropping window");
     }
     buf.clear();
+    verified.clear();
 }
 
 /// `agent_version` of a heartbeat that carries capability evidence; `None`

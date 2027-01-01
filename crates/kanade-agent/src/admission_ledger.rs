@@ -768,6 +768,39 @@ impl Ledger {
         }
     }
 
+    /// Confirm that the published bytes of a typed outbox file came from the
+    /// ledger, not from an ordinary script that printed a similar report.
+    /// This also works for files recovered after a restart or an upgrade.
+    pub(crate) fn authenticates_typed_report(
+        &self,
+        result: &ExecResult,
+        payload: &[u8],
+    ) -> Result<bool, LedgerError> {
+        if result.pc_id != self.pc_id
+            || !result.stdout.starts_with('{')
+            || !result.stdout.contains(crate::typed_deploy::RESULT_SCHEMA)
+        {
+            return Ok(false);
+        }
+        let _stats = lock(&self.inner);
+        let Some(record) = self.read(&self.path_for(&result.request_id))? else {
+            return Ok(false);
+        };
+        let Some(typed) = &record.typed else {
+            return Ok(false);
+        };
+        let matches = |expected: &ExecResult| {
+            serde_json::to_vec(expected).is_ok_and(|expected| expected == payload)
+        };
+        if result.result_id == typed_accepted_result_id(&record.request_id, &self.pc_id) {
+            return Ok(matches(&self.accepted_result(&record, typed)));
+        }
+        Ok(
+            matches!(&record.state, State::Finished { result: expected, .. }
+            if matches(expected)),
+        )
+    }
+
     /// Queue a typed record's Accepted report if it is not queued yet.
     fn queue_accepted_locked(
         &self,

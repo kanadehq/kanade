@@ -1,7 +1,5 @@
-//! `GET /api/executions` and `GET /api/executions/{exec_id}` — surfaces
-//! the `executions` table. Added in v0.29 / Issue #19 once the results
-//! projector started incrementing `success_count` / `failure_count`
-//! per result instead of leaving them at 0.
+//! `GET /api/executions` and `GET /api/executions/{exec_id}` — shell
+//! executions and authenticated typed deployment dispatches.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -10,9 +8,13 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use tracing::warn;
 
+use crate::deploy_results::{self, DispatchView};
+
 #[derive(Serialize)]
 pub struct ExecutionRow {
     pub exec_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
     /// `Manifest.id` of the job that was fired (= `jobs.{id}`).
     pub job_id: String,
     pub version: String,
@@ -21,8 +23,8 @@ pub struct ExecutionRow {
     pub target_count: i64,
     pub success_count: i64,
     pub failure_count: i64,
-    /// pending → running → completed. Maintained by the results
-    /// projector's CASE-driven UPDATE (v0.29 / Issue #19).
+    /// Shell status comes from the projector; deployment status reflects
+    /// authenticated reports and the dispatch deadline.
     pub status: String,
 }
 
@@ -33,9 +35,7 @@ pub struct ListParams {
     /// Optional filter on `executions.job_id` (the cmd id, not the
     /// exec_id) — lets the SPA show only fires of one job.
     pub job_id: Option<String>,
-    /// Optional filter on `executions.status` ('pending' / 'running'
-    /// / 'completed'). No validation — unknown values just match
-    /// nothing.
+    /// Optional execution status filter. Unknown values match nothing.
     pub status: Option<String>,
 }
 
@@ -51,24 +51,33 @@ pub async fn list(
     State(pool): State<SqlitePool>,
     Query(params): Query<ListParams>,
 ) -> Result<Json<Vec<ExecutionRow>>, StatusCode> {
-    // Explicit column list (not `SELECT *`) — keeps the projection
-    // stable across future `executions` schema additions and makes
-    // the row-decoder contract obvious.
-    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-        "SELECT exec_id, job_id, version, initiated_by, initiated_at, \
-                target_count, success_count, failure_count, status \
-           FROM executions",
+    let job_id = params.job_id.as_deref().filter(|s| !s.is_empty());
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("WITH typed AS (");
+    deploy_results::push_execution_summary(
+        &mut qb,
+        chrono::Utc::now().timestamp(),
+        job_id.map(|id| ("p.job_id", id)),
+    );
+    qb.push(
+        ") SELECT * FROM (\
+             SELECT exec_id, job_id, version, initiated_by, initiated_at, \
+                    target_count, success_count, failure_count, status, NULL AS plan_id \
+               FROM executions \
+             UNION ALL \
+             SELECT exec_id, job_id, version, initiated_by, initiated_at, \
+                    target_count, success_count, failure_count, status, plan_id \
+               FROM typed\
+             )",
     );
     let mut sep = " WHERE ";
-    if let Some(jid) = params.job_id.as_deref().filter(|s| !s.is_empty()) {
-        qb.push(sep).push("job_id = ").push_bind(jid.to_owned());
+    if let Some(jid) = job_id {
+        qb.push(sep).push("job_id = ").push_bind(jid);
         sep = " AND ";
     }
     if let Some(st) = params.status.as_deref().filter(|s| !s.is_empty()) {
-        qb.push(sep).push("status = ").push_bind(st.to_owned());
-        let _ = sep;
+        qb.push(sep).push("status = ").push_bind(st);
     }
-    qb.push(" ORDER BY initiated_at DESC LIMIT ")
+    qb.push(" ORDER BY julianday(initiated_at) DESC, exec_id LIMIT ")
         .push_bind(params.limit as i64);
 
     let rows = qb.build().fetch_all(&pool).await.map_err(|e| {
@@ -78,16 +87,39 @@ pub async fn list(
     Ok(Json(rows.into_iter().map(row_to_execution).collect()))
 }
 
-/// `GET /api/executions/{exec_id}` — one deployment + its per-PC
-/// ExecResult rows. The SPA's upcoming Activity Running tab uses this
-/// to show "exec X fired against N PCs, here's who reported back".
+/// `GET /api/executions/{exec_id}` — a shell run and its results, or a
+/// deployment dispatch with its authenticated per-target reports.
 pub async fn detail(
     State(pool): State<SqlitePool>,
     Path(exec_id): Path<String>,
 ) -> Result<Json<ExecutionDetail>, StatusCode> {
+    if let Some(dispatch) = deploy_results::by_exec(&pool, &exec_id, chrono::Utc::now().timestamp())
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "detail deployment execution");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+    {
+        return Ok(Json(ExecutionDetail {
+            execution: ExecutionRow {
+                exec_id,
+                plan_id: Some(dispatch.plan_id.clone()),
+                job_id: dispatch.job_id.clone(),
+                version: dispatch.version.clone(),
+                initiated_by: dispatch.initiated_by.clone(),
+                initiated_at: chrono::DateTime::from_timestamp(dispatch.created_at, 0),
+                target_count: dispatch.target_count,
+                success_count: dispatch.success_count,
+                failure_count: dispatch.failure_count,
+                status: dispatch.status.clone(),
+            },
+            results: Vec::new(),
+            dispatch: Some(dispatch),
+        }));
+    }
     let row = sqlx::query(
         "SELECT exec_id, job_id, version, initiated_by, initiated_at, \
-                target_count, success_count, failure_count, status \
+                target_count, success_count, failure_count, status, NULL AS plan_id \
            FROM executions WHERE exec_id = ?",
     )
     .bind(&exec_id)
@@ -127,13 +159,19 @@ pub async fn detail(
             finished_at: r.try_get("finished_at").ok(),
         })
         .collect();
-    Ok(Json(ExecutionDetail { execution, results }))
+    Ok(Json(ExecutionDetail {
+        execution,
+        results,
+        dispatch: None,
+    }))
 }
 
 #[derive(Serialize)]
 pub struct ExecutionDetail {
     pub execution: ExecutionRow,
     pub results: Vec<ExecutionResultSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch: Option<DispatchView>,
 }
 
 /// Trimmed projection of `execution_results` — stdout / stderr are
@@ -156,6 +194,7 @@ pub struct ExecutionResultSummary {
 fn row_to_execution(r: sqlx::sqlite::SqliteRow) -> ExecutionRow {
     ExecutionRow {
         exec_id: r.try_get("exec_id").unwrap_or_default(),
+        plan_id: r.try_get("plan_id").unwrap_or_default(),
         job_id: r.try_get("job_id").unwrap_or_default(),
         version: r.try_get("version").unwrap_or_default(),
         initiated_by: r.try_get("initiated_by").unwrap_or_default(),

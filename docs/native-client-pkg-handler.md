@@ -9,9 +9,8 @@ primitives, without reusing the CLI's executable swaps or rollback logic.
 
 ローカルの `NativeSystem::managed_host` と Client の起動前処理に、macOS の
 launch exclusion、認証済み session helper、管理対象だけの停止・復帰を実装した。
-本番 backend の typed dispatch、deploy CLI、heartbeat handler registry、
-`HandlerUnavailable` と `END_TO_END_DEPLOY_READY = false` は維持する。
-認証済み command・承認・replay・結果送信の接続を完了したとは主張しない。
+Client の型付き配信は `HandlerUnavailable` のままで、capability も広告しない。
+管理 CLI 専用の dispatch 経路は Client の実行承認にはならない。
 汎用 shell install の過去の受入は、この handler の実行承認にもならない。
 
 pkg は引き続き app だけの payload であり、root script や LaunchAgent を追加しない。

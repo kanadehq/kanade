@@ -969,8 +969,9 @@ mise を使わない環境では、子プロセスまで Python 3.11 以上が�
   Unix admin CLI installer. It is off unless `[typed_deploy] enabled = true`
   and `[publisher_trust_sync] store_dir` is absolute; with it off, every
   typed envelope must keep taking the existing refusal path, recording,
-  fetching and reporting nothing. Keep the Backend dispatch barrier and
-  `deploy_handlers::END_TO_END_DEPLOY_READY = false` untouched here.
+  fetching and reporting nothing. Production intake requires a separate
+  per-PC telemetry signing key. Backend opt-in opens only the authenticated
+  plan dispatch route; ordinary exec and schedules must still refuse typed jobs.
 - Authority is the Backend command signature over self-contained evidence
   (`kanade_shared::deploy_evidence`). The Agent re-digests the plan and job
   and checks only what it can observe (`verify_signed_evidence`); never feed

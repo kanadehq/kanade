@@ -4,9 +4,11 @@ name: Typed deploy in the production roots
 # unmanaged file and recovers the admin CLI in the real `/usr/local/bin` of a
 # throwaway runner, through a disposable NATS 2.14.3 broker with the
 # installer-rendered users configuration and test-only keys. The CLI it installs
-# is two pinned, unmodified official releases. Nothing here is a
-# production host, key or broker, and the Backend still publishes no typed
-# command. The harness refuses to run anywhere but a GitHub-hosted runner.
+# is two pinned, unmodified official releases. Linux x86_64 and macOS arm64
+# also run the release Backend's opt-in API through signed publication, plan
+# approval and dispatch, refusing a registered target without a trusted key.
+# Nothing here is a production host, key or broker. The harness refuses to
+# run anywhere but a GitHub-hosted runner.
 #
 # Its own workflow, so the kata-managed ci.yml is untouched.
 
@@ -14,11 +16,15 @@ on:
   pull_request:
     paths:
       - .github/workflows/typed-deploy-production.yml
-      - crates/kanade-agent/src/native_install/**
-      - crates/kanade-agent/src/typed_deploy.rs
-      - crates/kanade-agent/src/typed_deploy/**
+      - crates/kanade-agent/src/**
       - crates/kanade-agent/tests/nats_role_conformance.rs
       - crates/kanade-agent/tests/nats_role_conformance/typed_deploy_*.rs
+      - crates/kanade-backend/src/**
+      - crates/kanade-backend/migrations/**
+      - crates/kanade-shared/src/**
+      - Cargo.lock
+      - configs/nats-server.users.conf
+      - deploy/linux/setup.sh
       - scripts/ci/typed_deploy_production.py
       - scripts/ci/test_typed_deploy_production.py
       - scripts/ci/cli_acceptance_release.py
@@ -53,12 +59,15 @@ jobs:
           - name: linux x86_64
             runner: ubuntu-24.04
             nats: linux-amd64
+            release_api: true
           - name: linux arm64
             runner: ubuntu-24.04-arm
             nats: linux-arm64
+            release_api: false
           - name: macos arm64
             runner: macos-15
             nats: darwin-arm64
+            release_api: true
     defaults:
       run:
         shell: bash
@@ -96,7 +105,10 @@ jobs:
         run: |
           cargo build --locked --release -p kanade-agent
           cargo test --locked --release -p kanade-agent --test nats_role_conformance --no-run
-      - name: Install, update, refuse an unmanaged file and recover, as root
+      - name: Build the release Backend for API dispatch
+        if: matrix.release_api
+        run: cargo build --locked --release -p kanade-backend
+      - name: Install, update, refuse, recover and exercise production API dispatch as root
         env:
           # Read-only release API lookups for the two pinned CLI releases.
           GH_TOKEN: ${{ github.token }}
@@ -114,4 +126,4 @@ jobs:
         with:
           name: typed-deploy-production-${{ matrix.nats }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/typed-deploy-evidence/
-          if-no-files-found: warn
+          if-no-files-found: error

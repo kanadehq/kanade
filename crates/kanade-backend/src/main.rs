@@ -5,7 +5,10 @@ mod auth;
 mod cleanup;
 mod command_publisher;
 mod controller;
+mod deploy_dispatch;
 mod deploy_gate;
+mod deploy_preservation;
+mod deploy_results;
 mod deployment_artifacts;
 mod http_error;
 mod login_throttle;
@@ -407,6 +410,7 @@ struct DurableSnapshot {
     groups: Vec<PermGroupRow>,
     passkeys: Vec<PasskeyRow>,
     completions: Vec<JobCompletionRow>,
+    deployments: deploy_preservation::Snapshot,
 }
 
 /// Decide the `kid` for a generate run, and refuse the two ways it can wreck
@@ -801,6 +805,7 @@ async fn wipe_projector_at(db_path: &str) -> Result<(usize, usize)> {
         groups,
         passkeys,
         completions,
+        deployments,
     } = snapshot_durable(db_path)
         .await
         .context("snapshot durable tables")?;
@@ -833,6 +838,10 @@ async fn wipe_projector_at(db_path: &str) -> Result<(usize, usize)> {
     restore_job_completions(&pool, &completions)
         .await
         .context("restore permanent job completions")?;
+    deployments
+        .restore(&pool)
+        .await
+        .context("restore deployment authorization and dispatches")?;
     pool.close().await;
     Ok((users_restored, groups_restored))
 }
@@ -875,6 +884,9 @@ async fn snapshot_durable(db_path: &str) -> Result<DurableSnapshot> {
     let completions = snapshot_job_completions(&pool)
         .await
         .context("snapshot permanent job completions")?;
+    let deployments = deploy_preservation::Snapshot::read(&pool)
+        .await
+        .context("snapshot deployment authorization and dispatches")?;
     let has_users: Option<String> =
         sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type='table' AND name='users'")
             .fetch_optional(&pool)
@@ -884,6 +896,7 @@ async fn snapshot_durable(db_path: &str) -> Result<DurableSnapshot> {
         pool.close().await;
         return Ok(DurableSnapshot {
             completions,
+            deployments,
             ..Default::default()
         });
     }
@@ -956,6 +969,7 @@ async fn snapshot_durable(db_path: &str) -> Result<DurableSnapshot> {
         groups,
         passkeys,
         completions,
+        deployments,
     })
 }
 
@@ -1368,6 +1382,12 @@ async fn run_backend_inner(
     info!("connected to NATS");
     kanade_shared::nats_client::exit_on_dead(kanade_shared::nats_client::NatsRole::Backend, &nats);
     let jetstream = async_nats::jetstream::new(nats.clone());
+    let commands =
+        std::sync::Arc::new(command_publisher::CommandPublisher::from_host(nats.clone()));
+    let delivery = deployment_artifacts::settings_from_env();
+    let typed_dispatch =
+        deploy_dispatch::Settings::from_env(commands.identity(), matches!(&delivery, Ok(Some(_))))
+            .context("typed deployment dispatch configuration")?;
 
     // Self-bootstrap every JetStream resource the fleet expects.
     // Idempotent — re-running just re-acks existing resources —
@@ -1608,8 +1628,9 @@ async fn run_backend_inner(
     {
         let pool = pool.clone();
         let nats_client = nats.clone();
+        let settings = typed_dispatch.clone();
         spawn_retrying_projector(resources, "heartbeat", move || {
-            projector::heartbeat::run(nats_client.clone(), pool.clone())
+            projector::heartbeat::run(nats_client.clone(), pool.clone(), settings.clone())
         });
     }
     // v0.40 Part 1: host-wide perf time-series projector. Same core-
@@ -1753,7 +1774,7 @@ async fn run_backend_inner(
     // delivery store. Off unless explicitly enabled. Invalid settings leave
     // delivery off and say why; an unavailable broker or an unsafe store is
     // retried in the background until the worker can start.
-    match deployment_artifacts::settings_from_env() {
+    match delivery {
         Ok(None) => {}
         Ok(Some(settings)) => resources.spawn(deployment_artifacts::start_and_run(
             jetstream.clone(),
@@ -1775,7 +1796,8 @@ async fn run_backend_inner(
         // through this, signed when the host holds a key. Built before the
         // bare `nats` handle moves into the state so the two share one
         // connection.
-        commands: std::sync::Arc::new(command_publisher::CommandPublisher::from_host(nats.clone())),
+        commands,
+        typed_dispatch,
         query_pool,
         nats,
         jetstream,
@@ -1792,6 +1814,8 @@ async fn run_backend_inner(
             )
         }),
     };
+
+    resources.spawn(deploy_dispatch::run(app_state.clone()));
 
     // Scheduler runs alongside the projectors; if it can't init (no
     // schedules KV, bad cron, etc.) the backend keeps serving HTTP.

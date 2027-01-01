@@ -510,6 +510,7 @@ mod tests {
             .await
             .expect("an unconnected client is still a client");
         let state = AppState {
+            typed_dispatch: None,
             pool: pool.clone(),
             query_pool: pool.clone(),
             commands: std::sync::Arc::new(crate::command_publisher::CommandPublisher::new(

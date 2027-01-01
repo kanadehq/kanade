@@ -293,6 +293,7 @@ mod tests {
                 .unwrap();
         }
         let state = AppState {
+            typed_dispatch: None,
             passkeys: Default::default(),
             pool: pool.clone(),
             query_pool: pool.clone(),

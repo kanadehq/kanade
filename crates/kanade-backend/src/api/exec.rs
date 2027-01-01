@@ -789,6 +789,7 @@ mod typed_gate_e2e {
         .await
         .unwrap();
         let state = AppState {
+            typed_dispatch: None,
             passkeys: Default::default(),
             pool: pool.clone(),
             query_pool: pool.clone(),
@@ -894,6 +895,17 @@ mod typed_gate_e2e {
             .await
             .unwrap();
         let plan = serde_json::json!({"target": {"pcs": ["PC1"]}}).to_string();
+        let (status, _) = call(
+            &app,
+            "/api/deploy-plans/p1/dispatch",
+            "application/json",
+            serde_json::json!({
+                "plan_digest": "1".repeat(64), "revision": 1, "targets": ["PC1"]
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (status, body) = call(
             &app,
             "/api/exec/deploy-cli",

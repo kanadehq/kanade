@@ -1,0 +1,788 @@
+//! Dedicated admin CLI deployment boundary and durable JetStream outbox.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{anyhow, bail};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use chrono::{DateTime, Utc};
+use kanade_shared::{
+    artifact::ArtifactSha256,
+    deploy_evidence::{ApprovalFacts, DeployEvidence, ExistingObservation},
+    deploy_identity::{self, Domain},
+    deploy_plan::{
+        self, CapabilityEvidence, DeployRefusal, DispatchActor, GateInput, PlanRecord,
+        RequestedScope, TargetFacts,
+    },
+    deployment_artifacts::{delivered, read_info},
+    manifest::Manifest,
+    signing::{self, SigHeaders},
+    subject,
+    typed_operation::ExpectedArtifact,
+    wire::{Heartbeat, TypedCommand, TypedCommandRequest},
+};
+use serde::Deserialize;
+use sqlx::{Row, SqliteConnection, SqlitePool};
+use tokio::sync::Notify;
+
+use crate::{
+    api::{
+        AppState,
+        deploy_plans::{self, ArtifactCatalog, ConsumeError},
+    },
+    audit::Caller,
+    deploy_gate::status_of,
+    deploy_results::DispatchView,
+};
+
+const ENABLE: &str = "KANADE_TYPED_DEPLOY_DISPATCH";
+const AGENT_KEYS: &str = "KANADE_TYPED_DEPLOY_AGENT_KEYS";
+static WAKE: Notify = Notify::const_new();
+
+type ApiError = (StatusCode, String);
+type PublicKey = [u8; 32];
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Pins(BTreeMap<String, String>);
+
+impl kanade_shared::strict::StrictSchema for Pins {}
+
+pub(crate) struct Settings {
+    keys: BTreeMap<String, PublicKey>,
+    signer: String,
+}
+
+impl Settings {
+    pub(crate) fn from_env(
+        signer: Option<String>,
+        delivery: bool,
+    ) -> anyhow::Result<Option<Arc<Self>>> {
+        match std::env::var(ENABLE).as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("" | "disabled") => return Ok(None),
+            Ok("enabled") => {}
+            _ => bail!("{ENABLE} must be enabled or disabled"),
+        }
+        if std::env::var(crate::auth::ENV_DISABLE).is_ok() {
+            bail!(
+                "{ENABLE}=enabled requires HTTP authentication (unset {})",
+                crate::auth::ENV_DISABLE
+            );
+        }
+        let signer = signer
+            .ok_or_else(|| anyhow!("{ENABLE}=enabled requires a usable Backend command signer"))?;
+        if !delivery {
+            bail!("{ENABLE}=enabled requires configured deployment artifact delivery");
+        }
+        let path = std::env::var_os(AGENT_KEYS)
+            .ok_or_else(|| anyhow!("{ENABLE}=enabled requires {AGENT_KEYS}"))?;
+        let bytes = std::fs::read(path).map_err(|_| anyhow!("cannot read {AGENT_KEYS}"))?;
+        let Pins(raw) = kanade_shared::strict::from_json_slice(&bytes)
+            .map_err(|_| anyhow!("{AGENT_KEYS} must be a JSON object of PC IDs to public keys"))?;
+        let mut keys = BTreeMap::new();
+        let mut distinct = BTreeSet::new();
+        for (pc, value) in raw {
+            let key = deploy_identity::decode_public_key(&value)
+                .ok_or_else(|| anyhow!("{AGENT_KEYS} contains an invalid public key"))?;
+            if subject::validate_pc_id(&pc).is_err() || !distinct.insert(key) {
+                bail!("{AGENT_KEYS} requires valid PC IDs and distinct public keys");
+            }
+            keys.insert(pc, key);
+        }
+        if keys.is_empty() {
+            bail!("{AGENT_KEYS} contains no PC public keys");
+        }
+        Ok(Some(Arc::new(Self { keys, signer })))
+    }
+
+    pub(crate) fn authenticate_heartbeat(
+        &self,
+        hb: &Heartbeat,
+        msg: &async_nats::Message,
+    ) -> Option<PublicKey> {
+        let key = self.keys.get(&hb.pc_id)?;
+        let signature = msg.headers.as_ref()?.get(deploy_identity::HEADER)?.as_str();
+        let now = Utc::now().timestamp();
+        let at = hb.at.timestamp();
+        (msg.subject.as_str() == subject::heartbeat(&hb.pc_id)
+            && at <= now
+            && now.saturating_sub(at) <= deploy_plan::MAX_CAPABILITY_EVIDENCE_AGE_SECS
+            && deploy_identity::verify(key, Domain::Heartbeat, &msg.payload, signature))
+        .then_some(*key)
+    }
+}
+
+pub(crate) async fn record_capability(
+    conn: &mut SqliteConnection,
+    hb: &Heartbeat,
+    key: &PublicKey,
+    seen_at: i64,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO deploy_capability_reports (pc_id, report_at, seen_at, public_key, heartbeat) VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT(pc_id) DO UPDATE SET report_at = excluded.report_at, seen_at = excluded.seen_at, \
+                 public_key = excluded.public_key, heartbeat = excluded.heartbeat \
+                 WHERE excluded.public_key <> deploy_capability_reports.public_key OR excluded.report_at > deploy_capability_reports.report_at")
+        .bind(&hb.pc_id).bind(hb.at.timestamp_millis()).bind(seen_at).bind(key.as_slice())
+        .bind(serde_json::to_string(hb)?).execute(conn).await?;
+    Ok(())
+}
+
+async fn facts(
+    conn: &mut SqliteConnection,
+    settings: &Settings,
+    pcs: &[String],
+) -> Result<Vec<TargetFacts>, ApiError> {
+    let mut targets = Vec::with_capacity(pcs.len());
+    for pc in pcs {
+        let row = sqlx::query("SELECT a.agent_version, a.os_family, a.agent_arch, c.heartbeat, c.report_at, c.seen_at, c.public_key \
+                   FROM agents a LEFT JOIN deploy_capability_reports c USING(pc_id) WHERE a.pc_id = ?")
+            .bind(pc).fetch_optional(&mut *conn).await.map_err(deploy_plans::db_error)?;
+        let Some(row) = row else { continue };
+        let mut evidence = CapabilityEvidence::default();
+        if let Some(key) = settings.keys.get(pc)
+            && row.get::<Option<Vec<u8>>, _>("public_key").as_deref() == Some(key.as_slice())
+            && let Some(raw) = row.get::<Option<String>, _>("heartbeat")
+            && let Ok(hb) = serde_json::from_str::<Heartbeat>(&raw)
+        {
+            evidence = CapabilityEvidence {
+                capabilities: hb.deploy_capabilities,
+                agent_version: Some(hb.agent_version),
+                protocols: hb.command_protocols,
+                keys: hb.command_keys,
+                os_family: hb.os_family,
+                agent_arch: hb.agent_arch,
+                reported_at_ms: row.get("report_at"),
+                received_at: row.get("seen_at"),
+            };
+        }
+        targets.push(TargetFacts {
+            pc_id: pc.clone(),
+            registered: true,
+            current_agent_version: row.get("agent_version"),
+            current_os_family: row.get("os_family"),
+            current_agent_arch: row.get("agent_arch"),
+            evidence,
+        });
+    }
+    Ok(targets)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DispatchRequest {
+    plan_digest: ArtifactSha256,
+    revision: i64,
+    targets: Vec<String>,
+    // The approved job binds this by digest; it cannot change the plan.
+    adoption: Option<ExistingObservation>,
+}
+
+fn refused(r: DeployRefusal) -> ApiError {
+    (status_of(&r), r.to_string())
+}
+
+fn conflict() -> ApiError {
+    (
+        StatusCode::CONFLICT,
+        "the request does not match the approved plan digest or revision".into(),
+    )
+}
+
+fn unavailable() -> ApiError {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "deployment artifact is not ready; retry with the same plan".into(),
+    )
+}
+
+async fn generation(conn: &mut SqliteConnection, key: &str) -> Result<Option<String>, ApiError> {
+    sqlx::query_scalar(
+        "SELECT nuid FROM deployment_artifacts WHERE object_key = ? AND state = 'ready'",
+    )
+    .bind(key)
+    .fetch_optional(conn)
+    .await
+    .map_err(deploy_plans::db_error)
+}
+
+async fn prior(
+    conn: &mut SqliteConnection,
+    plan: &PlanRecord,
+    req: &DispatchRequest,
+    scope: &RequestedScope,
+) -> Result<bool, ApiError> {
+    let revision = sqlx::query_scalar::<_, i64>(
+        "SELECT approval_revision FROM deploy_dispatches WHERE plan_id = ?",
+    )
+    .bind(&plan.content.plan_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(deploy_plans::db_error)?;
+    if plan.stored_digest != req.plan_digest || revision.is_some_and(|r| r != req.revision) {
+        return Err(conflict());
+    }
+    if revision.is_some() && plan.content.targets != scope.pcs {
+        return Err(refused(DeployRefusal::TargetMismatch(
+            "the requested PC set differs from the original dispatch".into(),
+        )));
+    }
+    Ok(revision.is_some())
+}
+
+fn read_job(row: &deploy_plans::Row_) -> Result<Manifest, ApiError> {
+    kanade_shared::strict::from_json_slice(row.job_manifest.as_bytes()).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stored deploy job is unreadable".into(),
+        )
+    })
+}
+
+fn check_adoption(job: &Manifest, req: &DispatchRequest) -> Result<(), ApiError> {
+    let expected = match job.execute.typed().map(|t| &t.operation) {
+        Some(kanade_shared::typed_operation::TypedOperation::DeployCli(spec)) => {
+            spec.adoption_observation_sha256
+        }
+        _ => None,
+    };
+    if req.adoption.as_ref().map(ExistingObservation::digest) != expected {
+        return Err(refused(DeployRefusal::JobMismatch(
+            "the adoption observation does not match the approved job".into(),
+        )));
+    }
+    Ok(())
+}
+
+async fn view(
+    pool: &SqlitePool,
+    plan_id: &str,
+) -> Result<(StatusCode, Json<DispatchView>), ApiError> {
+    let view = crate::deploy_results::by_plan(pool, plan_id, Utc::now().timestamp())
+        .await
+        .map_err(deploy_plans::db_error)?
+        .ok_or_else(conflict)?;
+    Ok((StatusCode::ACCEPTED, Json(view)))
+}
+
+pub(crate) async fn dispatch(
+    State(state): State<AppState>,
+    Path(plan_id): Path<String>,
+    caller: Caller,
+    Json(req): Json<DispatchRequest>,
+) -> Result<(StatusCode, Json<DispatchView>), ApiError> {
+    let principal = caller
+        .principal()
+        .filter(|p| p.operator && p.exec_feature)
+        .ok_or_else(|| refused(DeployRefusal::NotAuthorized))?;
+    let who = principal.subject.clone();
+    let actor = DispatchActor::Operator(principal);
+    let pcs = deploy_plan::PlanContent::normalize_targets(&req.targets)
+        .map_err(|e| refused(DeployRefusal::TargetMismatch(e)))?;
+    let scope = RequestedScope {
+        pcs,
+        ..Default::default()
+    };
+    let settings = state
+        .typed_dispatch
+        .as_deref()
+        .ok_or_else(|| refused(DeployRefusal::HandlerUnavailable))?;
+    let mut conn = state.pool.acquire().await.map_err(deploy_plans::db_error)?;
+    let (plan, row) = deploy_plans::load_full_on(&mut conn, &plan_id)
+        .await
+        .map_err(deploy_plans::load_error)?;
+    let job = read_job(&row)?;
+    check_adoption(&job, &req)?;
+    if prior(&mut conn, &plan, &req, &scope).await? {
+        drop(conn);
+        return view(&state.pool, &plan_id).await;
+    }
+    if row.revision != req.revision {
+        return Err(conflict());
+    }
+    let current = facts(&mut conn, settings, &scope.pcs).await?;
+    let input = GateInput {
+        manifest: &job,
+        plan: Some(&plan),
+        actor: &actor,
+        scope: &scope,
+        targets: &current,
+        signer: Some(&settings.signer),
+        now: Utc::now().timestamp(),
+    };
+    deploy_plan::dispatch_admin_cli(&input, Ok(()), true).map_err(refused)?;
+    let artifact = &plan.content.artifact;
+    let key = artifact
+        .identity
+        .app_package_key()
+        .map_err(|_| unavailable())?;
+    let nuid = generation(&mut conn, &key).await?;
+    drop(conn);
+
+    // Admission and inspection can wait on JetStream; neither runs under a DB write lock.
+    let remaining = plan.content.expires_at.saturating_sub(input.now);
+    let catalog = ArtifactCatalog::Store(Box::new(state.jetstream.clone()));
+    let readiness = async {
+        deploy_plans::admit_within_validity(
+            &catalog,
+            artifact,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            remaining,
+        )
+        .await
+        .map_err(|(status, message)| {
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                unavailable()
+            } else {
+                (status, message)
+            }
+        })?;
+        let nuid = nuid.ok_or_else(unavailable)?;
+        let info = tokio::time::timeout(Duration::from_secs(5), read_info(&state.nats, &key))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .ok_or_else(unavailable)?;
+        let record = delivered(&info, &key).map_err(|_| unavailable())?;
+        if info.nuid != nuid
+            || record.identity != artifact.identity
+            || record.integrity != artifact.integrity
+            || record.signed.manifest_sha256 != artifact.manifest_sha256
+        {
+            return Err(unavailable());
+        }
+        Ok(nuid)
+    }
+    .await;
+
+    let exec_id = uuid::Uuid::new_v4().to_string();
+    let sign_at = Utc::now();
+    let expiry = DateTime::from_timestamp(plan.content.expires_at, 0).ok_or_else(conflict)?;
+    let prepared = readiness
+        .as_ref()
+        .ok()
+        .filter(|_| sign_at < expiry)
+        .map(|_| {
+            let approval_revision = u64::try_from(req.revision).map_err(|_| conflict())?;
+            let evidence = DeployEvidence {
+                plan: plan.content.clone(),
+                job: serde_json::to_value(&job).map_err(|_| conflict())?,
+                approval: ApprovalFacts {
+                    approved_by: plan.approved_by.clone().ok_or_else(conflict)?,
+                    revision: approval_revision,
+                },
+                adoption: req.adoption.clone(),
+            };
+            let mut rows = Vec::with_capacity(scope.pcs.len());
+            for pc in &scope.pcs {
+                let request_id = uuid::Uuid::new_v4().to_string();
+                let command = TypedCommand::from_manifest(
+                    &job,
+                    TypedCommandRequest {
+                        request_id: request_id.clone(),
+                        exec_id: Some(exec_id.clone()),
+                        deadline_at: Some(expiry),
+                        job_manifest_digest: plan.content.job_manifest_digest,
+                        expected: ExpectedArtifact {
+                            identity: &artifact.identity,
+                            integrity: &artifact.integrity,
+                            manifest_sha256: &artifact.manifest_sha256,
+                        },
+                    },
+                )
+                .and_then(|cmd| cmd.with_evidence(evidence.clone()))
+                .map_err(|_| {
+                    refused(DeployRefusal::JobMismatch(
+                        "cannot build the approved typed job".into(),
+                    ))
+                })?;
+                let (body, headers) = state
+                    .commands
+                    .sign_deployment(pc, expiry, command, sign_at)
+                    .map_err(|_| {
+                        refused(DeployRefusal::JobMismatch(
+                            "cannot sign the approved typed job".into(),
+                        ))
+                    })?;
+                let headers = serde_json::to_string(&[
+                    headers.sig_b64,
+                    headers.kid,
+                    headers.alg,
+                    headers.at_ms,
+                ])
+                .map_err(|_| conflict())?;
+                rows.push((pc, request_id, body, headers));
+            }
+            Ok::<_, ApiError>(rows)
+        })
+        .transpose();
+
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(deploy_plans::db_error)?;
+    let (latest, row) = deploy_plans::load_full_on(&mut tx, &plan_id)
+        .await
+        .map_err(deploy_plans::load_error)?;
+    if prior(&mut tx, &latest, &req, &scope).await? {
+        drop(tx);
+        return view(&state.pool, &plan_id).await;
+    }
+    let current = facts(&mut tx, settings, &scope.pcs).await?;
+    let now = Utc::now().timestamp();
+    let latest_input = GateInput {
+        plan: Some(&latest),
+        targets: &current,
+        now,
+        ..input
+    };
+    // Run the shared gate on current approval and authenticated evidence before propagating a store failure.
+    deploy_plan::dispatch_admin_cli(&latest_input, Ok(()), true).map_err(refused)?;
+    if row.revision != req.revision {
+        return Err(conflict());
+    }
+    let nuid = readiness?;
+    if generation(&mut tx, &key).await?.as_deref() != Some(&nuid) {
+        return Err(unavailable());
+    }
+    let prepared = prepared?.ok_or_else(|| refused(DeployRefusal::Expired))?;
+    deploy_plans::consume_plan_on(
+        &mut tx,
+        &plan_id,
+        &req.plan_digest,
+        req.revision,
+        &exec_id,
+        now,
+    )
+    .await
+    .map_err(|e| match e {
+        ConsumeError::NotConsumable | ConsumeError::Replay => conflict(),
+        ConsumeError::Storage => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot consume deployment plan".into(),
+        ),
+    })?;
+    sqlx::query("INSERT INTO deploy_dispatches (plan_id, exec_id, approval_revision, signer, initiated_by, created_at, deadline) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .bind(&plan_id).bind(&exec_id).bind(req.revision).bind(&settings.signer).bind(&who).bind(now).bind(expiry.timestamp())
+        .execute(&mut *tx).await.map_err(deploy_plans::db_error)?;
+    for (pc, request_id, body, headers) in prepared {
+        sqlx::query("INSERT INTO deploy_dispatch_targets (plan_id, pc_id, request_id, subject, body, headers, result_key) VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .bind(&plan_id).bind(pc).bind(request_id).bind(subject::commands_pc(pc)).bind(body).bind(headers)
+            .bind(settings.keys[pc].as_slice()).execute(&mut *tx).await.map_err(deploy_plans::db_error)?;
+    }
+    tx.commit().await.map_err(deploy_plans::db_error)?;
+    wake();
+    crate::audit::record(
+        &state.nats, &who, "deploy_plan.dispatch", Some(&plan_id), Some(&caller),
+        serde_json::json!({"exec_id": exec_id, "plan_digest": req.plan_digest, "targets": scope.pcs}),
+    ).await;
+    view(&state.pool, &plan_id).await
+}
+
+pub(crate) fn wake() {
+    WAKE.notify_one();
+}
+
+pub(crate) async fn run(state: AppState) {
+    loop {
+        if pump(&state).await.is_err() {
+            tracing::warn!("typed deployment outbox pass failed; retrying");
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+            _ = WAKE.notified() => {},
+        }
+    }
+}
+
+async fn pump(state: &AppState) -> anyhow::Result<()> {
+    let now = Utc::now().timestamp();
+    let signer = state.typed_dispatch.as_ref().map(|s| s.signer.as_str());
+    const ENDED: &str = "published_at IS NULL AND delivery_ended IS NULL AND accepted_at IS NULL \
+        AND terminal_at IS NULL AND plan_id IN (SELECT plan_id FROM deploy_dispatches \
+        WHERE deadline <= ? OR (? IS NOT NULL AND signer <> ?))";
+    let any_ended: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM deploy_dispatch_targets WHERE {ENDED})"
+    )))
+    .bind(now)
+    .bind(signer)
+    .bind(signer)
+    .fetch_one(&state.pool)
+    .await?;
+    if any_ended {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE deploy_dispatch_targets SET delivery_ended = 'delivery_unconfirmed' WHERE {ENDED}"
+        )))
+        .bind(now).bind(signer).bind(signer).execute(&state.pool).await?;
+    }
+
+    // Core kill is deliberately best effort. Flushing means it reached the broker,
+    // not that a subscriber saw it or that a running installer was interrupted.
+    let kills: Vec<String> = sqlx::query_scalar("SELECT exec_id FROM deploy_dispatches WHERE revoked_at IS NOT NULL AND kill_sent_at IS NULL LIMIT 32")
+        .fetch_all(&state.pool).await?;
+    for exec_id in kills {
+        if tokio::time::timeout(Duration::from_secs(2), async {
+            state
+                .nats
+                .publish(subject::kill(&exec_id), bytes::Bytes::new())
+                .await?;
+            state.nats.flush().await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .is_ok_and(|res| res.is_ok())
+        {
+            sqlx::query("UPDATE deploy_dispatches SET kill_sent_at = ? WHERE exec_id = ?")
+                .bind(Utc::now().timestamp())
+                .bind(exec_id)
+                .execute(&state.pool)
+                .await?;
+        }
+    }
+    let Some(signer) = signer else { return Ok(()) };
+    let candidates: Vec<String> = sqlx::query_scalar("SELECT t.request_id FROM deploy_dispatch_targets t JOIN deploy_dispatches d USING(plan_id) \
+        WHERE t.published_at IS NULL AND t.delivery_ended IS NULL AND t.accepted_at IS NULL AND t.terminal_at IS NULL \
+        AND d.revoked_at IS NULL AND d.deadline > ? AND d.signer = ? \
+        AND (t.attempted_at IS NULL OR t.attempted_at <= ? - 2) ORDER BY t.attempted_at, t.request_id LIMIT 32")
+        .bind(now).bind(signer).bind(now).fetch_all(&state.pool).await?;
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    // Don't let an offline driver's reconnect buffer send a command after the
+    // outbox has stopped trying. Connect outside any SQLite transaction.
+    let link = tokio::time::timeout(
+        Duration::from_secs(3),
+        kanade_shared::nats_client::connect_once(
+            kanade_shared::nats_client::NatsRole::Backend,
+            &state.nats_url,
+        ),
+    )
+    .await??;
+    let js = async_nats::jetstream::new(link);
+    for request_id in candidates {
+        publish_one(&state.pool, &js, signer, &request_id).await?;
+    }
+    Ok(())
+}
+
+async fn publish_one(
+    pool: &SqlitePool,
+    js: &async_nats::jetstream::Context,
+    signer: &str,
+    request_id: &str,
+) -> anyhow::Result<()> {
+    // Committing the attempt orders it against revoke. The network call may
+    // already be in flight when a subsequent revocation commits.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let now = Utc::now().timestamp();
+    let row = sqlx::query("UPDATE deploy_dispatch_targets SET attempted_at = ? WHERE request_id = ? \
+        AND published_at IS NULL AND delivery_ended IS NULL AND accepted_at IS NULL AND terminal_at IS NULL \
+        AND plan_id IN (SELECT d.plan_id FROM deploy_dispatches d JOIN deploy_plans p USING(plan_id) \
+        WHERE d.revoked_at IS NULL AND d.signer = ? AND d.deadline > ? \
+        AND p.state = 'approved' AND p.expires_at > ? AND p.not_before <= ?) \
+        RETURNING subject, body, headers, (SELECT deadline FROM deploy_dispatches d WHERE d.plan_id = deploy_dispatch_targets.plan_id) AS deadline")
+        .bind(now).bind(request_id).bind(signer).bind(now).bind(now).bind(now).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    let Some(row) = row else { return Ok(()) };
+    let [sig_b64, kid, alg, at_ms]: [Option<String>; 4] = serde_json::from_str(row.get("headers"))
+        .map_err(|_| anyhow!("invalid stored deployment headers"))?;
+    let h = SigHeaders {
+        sig_b64,
+        kid,
+        alg,
+        at_ms,
+    };
+    let mut headers = async_nats::HeaderMap::new();
+    for (name, value) in [
+        (signing::SIG, h.sig_b64),
+        (signing::SIG_KID, h.kid),
+        (signing::SIG_ALG, h.alg),
+        (signing::SIG_AT, h.at_ms),
+    ] {
+        headers.insert(
+            name,
+            value.ok_or_else(|| anyhow!("missing stored deployment header"))?,
+        );
+    }
+    headers.insert("Nats-Msg-Id", request_id);
+    headers.insert("Nats-Expected-Stream", kanade_shared::kv::STREAM_EXEC);
+    let subject: String = row.get("subject");
+    let body: Vec<u8> = row.get("body");
+    let deadline: i64 = row.get("deadline");
+    let budget = deadline
+        .saturating_mul(1000)
+        .saturating_sub(Utc::now().timestamp_millis());
+    if budget <= 0 {
+        return Ok(());
+    }
+    let sent = tokio::time::timeout(Duration::from_millis(budget.min(3000) as u64), async {
+        js.publish_with_headers(subject, headers, body.into())
+            .await?
+            .await
+    })
+    .await;
+    if sent.is_ok_and(|result| result.is_ok_and(|ack| ack.stream == kanade_shared::kv::STREAM_EXEC))
+    {
+        sqlx::query("UPDATE deploy_dispatch_targets SET published_at = COALESCE(published_at, ?) WHERE request_id = ?")
+            .bind(Utc::now().timestamp()).bind(request_id).execute(pool).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::deploy_plans::test_support as plans;
+
+    #[tokio::test]
+    async fn withdrawn_evidence_cannot_be_replaced_or_refreshed_by_replay() {
+        let pool = plans::pool().await;
+        let mut conn = pool.acquire().await.unwrap();
+        let now = Utc::now();
+        let key = kanade_shared::signing::generate_keypair().unwrap();
+        let public = key.verifying_key().to_bytes();
+        let settings = Settings {
+            keys: BTreeMap::from([("PC-a".into(), public)]),
+            signer: "backend:signer".into(),
+        };
+        let beat: Heartbeat = serde_json::from_value(serde_json::json!({
+            "pc_id": "PC-a", "at": now - chrono::Duration::seconds(1), "agent_version": "1.0.0",
+            "deploy_capabilities": crate::deploy_gate::tests::supporting()
+        }))
+        .unwrap();
+        let body = serde_json::to_vec(&beat).unwrap();
+        let mut hdr = async_nats::HeaderMap::new();
+        hdr.insert(
+            deploy_identity::HEADER,
+            deploy_identity::sign(&key, Domain::Heartbeat, &body),
+        );
+        let mut msg = async_nats::Message {
+            subject: subject::heartbeat("PC-a").into(),
+            reply: None,
+            payload: body.into(),
+            headers: Some(hdr),
+            status: None,
+            description: None,
+            length: 0,
+        };
+        assert_eq!(settings.authenticate_heartbeat(&beat, &msg), Some(public));
+        msg.subject = subject::heartbeat("pc-A").into();
+        assert_eq!(settings.authenticate_heartbeat(&beat, &msg), None);
+        crate::projector::heartbeat::upsert_baseline(&mut *conn, &beat)
+            .await
+            .unwrap();
+        record_capability(&mut conn, &beat, &public, now.timestamp() - 1)
+            .await
+            .unwrap();
+        let mut withdrew = beat.clone();
+        withdrew.at = now;
+        withdrew.deploy_capabilities = None;
+        record_capability(&mut conn, &withdrew, &public, now.timestamp())
+            .await
+            .unwrap();
+        record_capability(&mut conn, &beat, &public, now.timestamp() + 1)
+            .await
+            .unwrap();
+        record_capability(&mut conn, &withdrew, &public, now.timestamp() + 2)
+            .await
+            .unwrap();
+        let facts = facts(&mut conn, &settings, &["PC-a".into()]).await.unwrap();
+        assert!(facts[0].evidence.capabilities.is_none());
+        assert_eq!(facts[0].evidence.received_at, Some(now.timestamp()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable nats-server on PATH"]
+    async fn publish_retry_reuses_committed_bytes_and_stops_on_revoke_expiry_and_rotation() {
+        use crate::api::{deploy_plans::ApprovePlan, test_broker::TestBroker};
+        let (nats, _broker) = TestBroker::start().await;
+        let js = async_nats::jetstream::new(nats);
+        let mut stream = js
+            .create_stream(async_nats::jetstream::stream::Config {
+                name: kanade_shared::kv::STREAM_EXEC.into(),
+                subjects: vec!["commands.>".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let now = Utc::now().timestamp();
+        let pool = plans::pool().await;
+        let catalog = plans::catalog();
+        for id in ["retry", "revoke", "expire"] {
+            let req = plans::create_request(plans::request(id, &["PC-a"], now));
+            let plan = deploy_plans::create_plan(&pool, &catalog, "author", &req, now)
+                .await
+                .unwrap();
+            let digest = ArtifactSha256::try_from(plan.plan_digest).unwrap();
+            deploy_plans::approve_plan(
+                &pool,
+                &catalog,
+                id,
+                "approver",
+                &ApprovePlan {
+                    plan_digest: digest,
+                    revision: 0,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            deploy_plans::consume_plan_on(&mut tx, id, &digest, 1, id, now)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO deploy_dispatches (plan_id,exec_id,approval_revision,signer,initiated_by,created_at,deadline) VALUES (?,?,1,'signer','op',?,?)")
+                .bind(id).bind(id).bind(now).bind(if id == "expire" { now } else { now + 60 })
+                .execute(&mut *tx).await.unwrap();
+            sqlx::query("INSERT INTO deploy_dispatch_targets (plan_id,pc_id,request_id,subject,body,headers,result_key) VALUES (?,'PC-a',?,?,?,?,zeroblob(32))")
+                .bind(id).bind(id).bind("commands.pc.PC-a").bind(id.as_bytes())
+                .bind(r#"["stored-signature","signer","Ed25519","7"]"#).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        publish_one(&pool, &js, "changed", "retry").await.unwrap();
+        assert_eq!(stream.info().await.unwrap().state.messages, 0);
+        publish_one(&pool, &js, "signer", "retry").await.unwrap();
+        let stored = stream
+            .get_last_raw_message_by_subject("commands.pc.PC-a")
+            .await
+            .unwrap();
+        assert!(stored.payload.as_ref() == b"retry");
+        assert!(
+            stored
+                .headers
+                .get(signing::SIG)
+                .is_some_and(|v| v.as_str() == "stored-signature")
+        );
+        // The broker stored the message but the local acknowledgement was lost.
+        sqlx::query(
+            "UPDATE deploy_dispatch_targets SET published_at = NULL WHERE request_id = 'retry'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        publish_one(&pool, &js, "signer", "retry").await.unwrap();
+        let ack: Option<i64> = sqlx::query_scalar(
+            "SELECT published_at FROM deploy_dispatch_targets WHERE request_id = 'retry'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(ack.is_some());
+
+        deploy_plans::revoke_plan(&pool, "revoke", "operator", None, now)
+            .await
+            .unwrap();
+        publish_one(&pool, &js, "signer", "revoke").await.unwrap();
+        publish_one(&pool, &js, "signer", "expire").await.unwrap();
+        assert_eq!(stream.info().await.unwrap().state.messages, 1);
+    }
+}

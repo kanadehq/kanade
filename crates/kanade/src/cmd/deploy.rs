@@ -8,12 +8,12 @@
 //!   `--register` is given, and a registered plan is only `pending`: it gives
 //!   no delivery authority.
 //! - `status` reads a stored plan, re-verifies its digest / job binding, and
-//!   shows approval, validity and consumption as independent facts.
+//!   shows approval, validity, consumption and recorded dispatch as independent facts.
 //!
 //! Nothing here delivers, dispatches or executes. `apply` is accepted by the
 //! parser only so that it can refuse, before any I/O, with a clear error.
-//! Delivery and verification are reported as unavailable / not performed in
-//! every output: no code path can express "deployed" or "verified".
+//! Dispatch and verification status, if present, are reported by the backend,
+//! not independently verified by the CLI.
 
 use crate::term;
 use anyhow::{Context, Result, bail};
@@ -24,15 +24,14 @@ use kanade_shared::deploy_plan::{
     PlanState, job_manifest_digest,
 };
 use kanade_shared::manifest::Manifest;
-use kanade_shared::typed_operation::{DeployAuthorizationRef, TYPED_DEPLOY_DISABLED};
-use serde::Deserialize;
+use kanade_shared::typed_operation::DeployAuthorizationRef;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
 /// Error `apply` returns. It is the whole behaviour of the command.
-pub const APPLY_UNAVAILABLE: &str = "`kanade deploy apply` is not available yet: plan consumption, \
-delivery, dispatch and result verification are not implemented, so nothing can be applied. \
-`deploy plan` and `deploy status` are read-only; existing rollout paths are unchanged";
+pub const APPLY_UNAVAILABLE: &str = "`kanade deploy apply` is not available yet: this command \
+cannot dispatch a deployment. Use `deploy plan` to prepare a plan and `deploy status` to inspect it";
 
 #[derive(Args, Debug)]
 pub struct DeployArgs {
@@ -46,9 +45,8 @@ pub enum DeploySub {
     /// `--register` the plan is stored as `pending`; that grants no delivery
     /// authority and nothing is delivered.
     Plan(PlanArgs),
-    /// Show a stored plan: approval, validity, recorded consumption, and the
-    /// result of re-verifying its digest. Never reports a deployment as
-    /// successful or verified.
+    /// Show a stored plan: digest verification, approval, validity, recorded
+    /// consumption, and any dispatch status reported by the backend.
     Status(StatusArgs),
     /// Not available yet: always fails before any request is made.
     Apply(ApplyArgs),
@@ -88,7 +86,7 @@ pub struct PlanArgs {
 
 #[derive(Args, Debug)]
 pub struct StatusArgs {
-    /// Plan id. Execution ids are not tracked yet.
+    /// Plan id, not an execution id.
     pub plan_id: String,
     /// Machine-readable output.
     #[arg(long)]
@@ -298,7 +296,7 @@ const UNVERIFIED_BY_CLI: [&str; 4] = [
     "targets are registered agents (checked by the backend at registration)",
     "committed publication matches the planned identity, artifact digest and size, and signed manifest digest (checked by the backend at registration, approval and the execution gate)",
     "current publisher authorization (requires Agent-side package admission)",
-    "targets' capability / liveness (not checked; typed deployment is disabled)",
+    "targets' capability / liveness (checked by the backend at dispatch, not when planning)",
 ];
 
 fn plan_json(b: &BuiltPlan, now: i64) -> Value {
@@ -348,9 +346,7 @@ fn plan_text(b: &BuiltPlan) -> String {
     for u in UNVERIFIED_BY_CLI {
         s.push_str(&format!("UNVERIFIED  : {u}\n"));
     }
-    s.push_str(&format!(
-        "delivery    : unavailable — {TYPED_DEPLOY_DISABLED}\n"
-    ));
+    s.push_str("delivery    : unavailable — planning does not dispatch a deployment\n");
     s
 }
 
@@ -377,6 +373,14 @@ pub struct PlanView {
     pub revoked_at: Option<i64>,
     pub revoke_reason: Option<String>,
     pub applied_targets: Vec<String>,
+    dispatch: Option<DispatchView>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+struct DispatchView {
+    exec_id: String,
+    status: String,
+    targets: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,8 +410,8 @@ pub enum Consumption {
     AllRecorded,
 }
 
-/// Independent facts about a stored plan. There is deliberately no field for
-/// delivery or verification success: neither can be established here.
+/// Independently checked facts about a stored plan. Dispatch outcomes are
+/// reported separately as backend observations.
 #[derive(Debug)]
 pub struct Assessment {
     pub approval: PlanState,
@@ -510,7 +514,7 @@ fn consumption_json(c: Consumption) -> Value {
 }
 
 fn delivery_json() -> Value {
-    json!({"state": "unavailable", "detail": TYPED_DEPLOY_DISABLED})
+    json!({"state": "unavailable", "detail": "no dispatch is recorded in this view"})
 }
 
 fn operation_type(c: &PlanContent) -> String {
@@ -521,7 +525,7 @@ fn operation_type(c: &PlanContent) -> String {
 }
 
 fn status_json(v: &PlanView, a: &Assessment, now: i64) -> Value {
-    json!({
+    let mut out = json!({
         "plan_id": v.plan_id,
         "plan_digest": v.plan_digest,
         "revision": v.revision,
@@ -548,7 +552,14 @@ fn status_json(v: &PlanView, a: &Assessment, now: i64) -> Value {
         "evaluated_at": now,
         "delivery": delivery_json(),
         "deployment_verified": false,
-    })
+    });
+    if let Some(dispatch) = &v.dispatch {
+        out["delivery"] = json!({"state": dispatch.status});
+        out["deployment_verified"] =
+            json!(a.problems.is_empty() && dispatch.status == "installed_verified");
+        out["dispatch"] = json!(dispatch);
+    }
+    out
 }
 
 fn status_text(v: &PlanView, a: &Assessment, now: i64) -> String {
@@ -603,12 +614,20 @@ fn status_text(v: &PlanView, a: &Assessment, now: i64) -> String {
     if !v.applied_targets.is_empty() {
         s.push_str(&format!("  recorded  : {}\n", v.applied_targets.join(", ")));
     }
-    s.push_str(&format!(
-        "delivery    : unavailable — {TYPED_DEPLOY_DISABLED}\n"
-    ));
-    s.push_str(
-        "verification: not performed — a record or an HTTP 200 is not a successful deployment\n",
-    );
+    if let Some(dispatch) = &v.dispatch {
+        s.push_str(&format!(
+            "dispatch    : {} (exec_id: {})\n",
+            dispatch.status, dispatch.exec_id
+        ));
+        for target in &dispatch.targets {
+            s.push_str(&format!("  target    : {target}\n"));
+        }
+    } else {
+        s.push_str(
+            "delivery    : unavailable — no dispatch is recorded in this view\n\
+             verification: not performed — a record or an HTTP 200 is not a successful deployment\n",
+        );
+    }
     for p in &a.problems {
         s.push_str(&format!("INTEGRITY   : {p}\n"));
     }
@@ -856,6 +875,41 @@ mod tests {
         assert_eq!(a.validity, Validity::NotYetValid);
         let a = assess(&view(view_json(&b, "revoked", &[])), "plan-1", NOW);
         assert_eq!(a.approval, PlanState::Revoked);
+    }
+
+    #[test]
+    fn status_distinguishes_acceptance_from_verified_dispatch() {
+        let b = built(&["PC-a"]);
+        let mut stored = view_json(&b, "approved", &["PC-a"]);
+        for verified in [false, true] {
+            let state = if verified {
+                "installed_verified"
+            } else {
+                "running"
+            };
+            stored["dispatch"] = json!({
+                "exec_id": "exec-1",
+                "status": state,
+                "targets": [{
+                    "pc_id": "PC-a",
+                    "published_at": NOW,
+                    "accepted_at": NOW * 1000,
+                    "terminal": verified.then(|| json!({
+                        "status": "installed_verified", "late": false,
+                    })),
+                }],
+            });
+            let v = view(stored.clone());
+            let a = assess(&v, "plan-1", NOW);
+            let out = status_json(&v, &a, NOW);
+            assert_eq!(out["dispatch"], stored["dispatch"]);
+            assert_eq!(out["delivery"]["state"], state);
+            assert_eq!(out["deployment_verified"], verified);
+            let text = status_text(&v, &a, NOW);
+            assert!(text.contains(&format!("{state} (exec_id: exec-1)")));
+            assert!(text.contains(&stored["dispatch"]["targets"][0].to_string()));
+            assert!(!text.contains("unavailable"));
+        }
     }
 
     #[test]

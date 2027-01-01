@@ -9,10 +9,12 @@ anywhere but a GitHub-hosted disposable runner, on a host with none of the
 paths it uses, and removes whatever it created. It is not a production check:
 no production host, key or broker is involved.
 
-The test binary and the release Agent are built beforehand by the workflow
-(`cargo test --release --no-run`), so this runs them rather than building as
-root. A run where nothing matched, a test stayed ignored, or a required test
-did not pass fails.
+The workflow builds the test binary and release Agent beforehand. On Linux
+x86_64 and macOS arm64 it also builds the release Backend and requires the
+API case: an untrusted target is refused without consuming its approval,
+and a signed deployment to the trusted target completes in the fixed roots.
+A run where nothing matched, a test stayed ignored, or a required test did
+not pass fails.
 
 The CLI the Agent installs is real: the two official releases pinned for the
 offline acceptance (`linux_cli_acceptance_lifecycle_pins.json`,
@@ -69,6 +71,10 @@ REQUIRED = (
     "typed_deploy_production::an_unmanaged_cli_is_refused_and_left_byte_for_byte",
     "typed_deploy_production::a_killed_agent_leaves_a_whole_pair_and_the_ledger_reports_the_real_outcome",
 )
+API_REQUIRED = (
+    "typed_deploy_production::api::"
+    "the_release_api_refuses_an_untrusted_target_and_verifies_a_real_install"
+)
 FIXTURE = "deployment-enabled.conf"
 # The install directory and its parent, which a managed host keeps root-owned
 # and not writable by group or others.
@@ -82,6 +88,7 @@ OWNED_PATHS = {
         "/usr/local/bin/.kanade-deploy-staging",
         "/var/lib/kanade-agent",
         "/run/kanade",
+        "/etc/kanade/command-keys.json",
         "/etc/kanade",
     ),
     "darwin": (
@@ -89,6 +96,7 @@ OWNED_PATHS = {
         "/usr/local/bin/.kanade-deploy-staging",
         "/Library/Application Support/Kanade",
         "/var/run/kanade",
+        "/etc/kanade/command-keys.json",
         "/etc/kanade",
     ),
 }
@@ -160,16 +168,22 @@ def executed_tests(output):
     )
 
 
-def missing_tests(output, required=REQUIRED):
+def required_tests(key, machine):
+    if (key, machine) in (("linux", "x86_64"), ("darwin", "arm64")):
+        return (*REQUIRED, API_REQUIRED)
+    return REQUIRED
+
+
+def missing_tests(output, required):
     output = re.sub(r"\x1b\[[0-9;]*m", "", output)
     passed = set(re.findall(r"^test (\S+) \.\.\. ok\s*$", output, re.MULTILINE))
     return [name for name in required if name not in passed]
 
 
-def verify_output(output):
+def verify_output(output, required=REQUIRED):
     if not executed_tests(output):
         return "no test ran, a test was ignored, or the counts disagree"
-    missing = missing_tests(output)
+    missing = missing_tests(output, required)
     if missing:
         return "required tests did not pass: " + ", ".join(missing)
     return None
@@ -404,7 +418,7 @@ def main(env=None, euid=None, platform=sys.platform, argv=()):
             (evidence / "production.log").write_text(result.stdout, encoding="utf-8")
         if result.returncode:
             return max(1, result.returncode)
-        problem = verify_output(result.stdout)
+        problem = verify_output(result.stdout, required_tests(key, machine))
         if problem:
             print(f"ERROR: {problem}", file=sys.stderr)
             return 1

@@ -25,13 +25,18 @@
 //! the same result on agent restart is harmless.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use ed25519_dalek::SigningKey;
 use kanade_shared::ExecResult;
+use kanade_shared::deploy_identity::Domain;
 use kanade_shared::kv::{OBJECT_RESULT_OUTPUT, STDOUT_INLINE_THRESHOLD};
 use kanade_shared::subject;
 use tracing::{debug, info, warn};
+
+use crate::admission_ledger::Ledger;
 
 /// Drain-loop poll interval. Aggressive on purpose so a result
 /// published to disk reaches the broker within ~ a second when
@@ -103,9 +108,15 @@ pub(crate) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
 /// `js.publish().await` (JetStream PubAck waited on), and deletes
 /// each that succeeds. Failures (broker down, publish error) just
 /// leave the file in place.
-pub fn spawn_drain(client: async_nats::Client, outbox_dir: PathBuf) -> tokio::task::JoinHandle<()> {
+pub fn spawn_drain(
+    client: async_nats::Client,
+    outbox_dir: PathBuf,
+    admissions: Arc<Ledger>,
+    identity: Option<Arc<SigningKey>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let js = async_nats::jetstream::new(client);
+        let unsigned_test = crate::typed_deploy::allows_unsigned_test_reports();
         // Mirroring events_outbox::spawn_drain (Gemini #73 high fix):
         // retry mkdir on each loop iteration instead of dying forever.
         // The original "die on mkdir failure" was a startup
@@ -128,7 +139,15 @@ pub fn spawn_drain(client: async_nats::Client, outbox_dir: PathBuf) -> tokio::ta
                 tokio::time::sleep(DRAIN_INTERVAL).await;
                 continue;
             }
-            drain_once(&js, &outbox_dir, &mut ledger).await;
+            drain_once(
+                &js,
+                &outbox_dir,
+                &mut ledger,
+                &admissions,
+                identity.as_deref(),
+                unsigned_test,
+            )
+            .await;
             tokio::time::sleep(DRAIN_INTERVAL).await;
         }
     })
@@ -138,6 +157,9 @@ async fn drain_once(
     js: &async_nats::jetstream::Context,
     outbox_dir: &Path,
     ledger: &mut crate::outbox_retry::RetryLedger,
+    admissions: &Ledger,
+    identity: Option<&SigningKey>,
+    unsigned_test: bool,
 ) {
     let entries = match std::fs::read_dir(outbox_dir) {
         Ok(e) => e,
@@ -180,7 +202,7 @@ async fn drain_once(
         if !ledger.is_due(&path, now) {
             continue;
         }
-        match publish_one(js, &path).await {
+        match publish_one(js, &path, admissions, identity, unsigned_test).await {
             Ok(()) => ledger.record_success(&path),
             Err(e) => {
                 let outcome = ledger.record_failure(&path, now);
@@ -199,6 +221,7 @@ async fn drain_once(
                     );
                 }
                 if outcome == crate::outbox_retry::AfterFailure::Quarantine
+                    && !e.is::<MissingDeployIdentity>()
                     && crate::outbox_retry::quarantine(&path, "outbox")
                 {
                     // Only once the file has actually left the directory.
@@ -222,7 +245,17 @@ async fn drain_once(
 /// iteration tries again.
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn publish_one(js: &async_nats::jetstream::Context, path: &Path) -> Result<()> {
+#[derive(Debug, thiserror::Error)]
+#[error("deployment result held until the Agent has a telemetry identity")]
+struct MissingDeployIdentity;
+
+async fn publish_one(
+    js: &async_nats::jetstream::Context,
+    path: &Path,
+    admissions: &Ledger,
+    identity: Option<&SigningKey>,
+    unsigned_test: bool,
+) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("read {path:?}"))?;
     // #499: treat parse failure as "drop the corrupted file and
     // continue" rather than propagating Err — mirroring
@@ -244,6 +277,15 @@ async fn publish_one(js: &async_nats::jetstream::Context, path: &Path) -> Result
         }
     };
 
+    let signer = if admissions.authenticates_typed_report(&result, &bytes)? {
+        if identity.is_none() && !unsigned_test {
+            return Err(MissingDeployIdentity.into());
+        }
+        identity
+    } else {
+        None
+    };
+
     // #227: offload stdout / stderr > 256 KB to OBJECT_RESULT_OUTPUT
     // BEFORE the NATS publish — the inline ExecResult would otherwise
     // breach the broker's default 1 MB max_payload and lock the
@@ -260,10 +302,14 @@ async fn publish_one(js: &async_nats::jetstream::Context, path: &Path) -> Result
     };
 
     let subj = subject::results(&result.request_id);
-    let ack_future = js
-        .publish(subj.clone(), publish_bytes.into())
-        .await
-        .with_context(|| format!("publish {subj}"))?;
+    let published = if let Some(signer) = signer {
+        let headers = crate::typed_deploy::identity_headers(signer, Domain::Result, &publish_bytes);
+        js.publish_with_headers(subj.clone(), headers, publish_bytes.into())
+            .await
+    } else {
+        js.publish(subj.clone(), publish_bytes.into()).await
+    };
+    let ack_future = published.with_context(|| format!("publish {subj}"))?;
     // ack_future resolves with the PubAck when the broker has the
     // message durably; awaiting blocks while the broker is
     // unreachable. That blocking IS the point — we don't want to

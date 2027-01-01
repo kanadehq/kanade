@@ -1065,7 +1065,7 @@ async fn http_request(
 ) -> (u16, String) {
     tokio::time::timeout(
         OPERATION.bound(),
-        http_request_inner(port, method, path, content_type, body),
+        http_request_inner(port, method, path, content_type, body, None),
     )
     .await
     .unwrap_or((0, "no answer within the operation bound".to_string()))
@@ -1077,6 +1077,7 @@ async fn http_request_inner(
     path: &str,
     content_type: Option<&str>,
     body: &str,
+    bearer: Option<&str>,
 ) -> (u16, String) {
     // 0 means "nothing answered", so a caller polling for readiness can retry.
     let Ok(mut s) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
@@ -1085,8 +1086,11 @@ async fn http_request_inner(
     let ct = content_type
         .map(|c| format!("Content-Type: {c}\r\n"))
         .unwrap_or_default();
+    let auth = bearer
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
     let req = format!(
-        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n{ct}Content-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n{ct}{auth}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).await.expect("http write");
@@ -1270,6 +1274,7 @@ fn creds_env(cmd: &mut Command, role: Role, with_token: bool) {
 
 /// One whole fleet slice: a broker, the real backend, one real agent.
 struct Fleet {
+    api_token: Option<String>,
     broker: Broker,
     /// URL the processes dial. The broker's, unless a proxy sits in between.
     dial_url: String,
@@ -1299,6 +1304,7 @@ impl Fleet {
             with_token,
             backend: None,
             agent: None,
+            api_token: None,
             backend_dir: TempDir::new().expect("backend dir"),
             agent_dir: TempDir::new().expect("agent dir"),
             http_port: std::net::TcpListener::bind("127.0.0.1:0")
@@ -1357,8 +1363,13 @@ impl Fleet {
             // A throwaway data dir keeps the boot sentinel and key material
             // off the developer's real install.
             .env("KANADE_AGENT_DATA_DIR", dir.join("data"))
-            .env("KANADE_AUTH_DISABLE", "1")
             .env("RUST_LOG", "info");
+        if let Some(token) = &self.api_token {
+            cmd.env_remove("KANADE_AUTH_DISABLE")
+                .env("KANADE_AUTH_STATIC_TOKEN", token);
+        } else {
+            cmd.env("KANADE_AUTH_DISABLE", "1");
+        }
         creds_env(&mut cmd, Role::Backend, self.with_token);
         cmd
     }
@@ -1375,10 +1386,14 @@ impl Fleet {
         let spawned = Instant::now();
         self.backend = Some(process);
         let port = self.http_port;
+        let token = self.api_token.as_deref();
         wait_until(
             Waiter::new(&BACKEND_READY, "backend HTTP answers", self.watch()).since(spawned),
             || async move {
-                match http_request(port, "GET", "/api/jobs", None, "").await.0 {
+                match http_request_inner(port, "GET", "/api/jobs", None, "", token)
+                    .await
+                    .0
+                {
                     200 => Ok(()),
                     st => Err(format!("GET /api/jobs gave status {st}")),
                 }
@@ -1497,7 +1512,14 @@ impl Fleet {
             &OPERATION,
             &step,
             self.watch(),
-            http_request(self.http_port, method, path, content_type, body),
+            http_request_inner(
+                self.http_port,
+                method,
+                path,
+                content_type,
+                body,
+                self.api_token.as_deref(),
+            ),
         )
         .await
     }

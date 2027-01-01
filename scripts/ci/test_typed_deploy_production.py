@@ -66,6 +66,15 @@ class Counts(unittest.TestCase):
     def test_a_required_test_that_did_not_pass_fails(self):
         self.assertIn("required tests", harness.verify_output(output((2, 2, 0), ok=harness.REQUIRED[:2])))
 
+    def test_missing_api_case_fails_on_both_required_hosts(self):
+        for key, machine in [("linux", "x86_64"), ("darwin", "arm64")]:
+            required = harness.required_tests(key, machine)
+            self.assertIn(harness.API_REQUIRED,
+                          harness.verify_output(output((3, 3, 0)), required))
+            self.assertIsNone(harness.verify_output(output((4, 4, 0), ok=required), required))
+        self.assertIsNone(harness.verify_output(
+            output((3, 3, 0)), harness.required_tests("linux", "aarch64")))
+
 
 class Releases(unittest.TestCase):
     def test_two_distinct_pinned_releases_per_supported_host(self):
@@ -164,12 +173,14 @@ class Cleanup(unittest.TestCase):
         # Kept, so the evidence of what the run claimed survives the failure.
         self.assertTrue(self.claim.exists())
 
-    def test_leftovers_are_only_what_the_run_created(self):
-        present = {"/usr/local/bin/kanade", "/etc/kanade"}
-        self.assertEqual(
-            harness.leftovers("linux", {"/etc/kanade"}, exists=present.__contains__),
-            ["/usr/local/bin/kanade"],
-        )
+    def test_leftovers_include_a_test_keyring_in_a_preexisting_directory(self):
+        keyring = "/etc/kanade/command-keys.json"
+        present = {"/usr/local/bin/kanade", "/etc/kanade", keyring}
+        for key in ("linux", "darwin"):
+            self.assertEqual(
+                harness.leftovers(key, {"/etc/kanade"}, exists=present.__contains__),
+                ["/usr/local/bin/kanade", keyring],
+            )
 
 
 if __name__ == "__main__":

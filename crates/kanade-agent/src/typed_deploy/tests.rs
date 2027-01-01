@@ -172,6 +172,29 @@ async fn with_the_opt_in_off_every_typed_envelope_is_refused_and_nothing_is_reco
 }
 
 #[tokio::test]
+async fn typed_deploy_refuses_broadcasts_and_wrong_pc_subjects() {
+    let mut w = world(false);
+    let (body, headers) = envelope(&w, "req-1", "plan-1");
+    for subject in ["commands.all", "commands.group.ops", "commands.pc.pc1"] {
+        let result = process_delivery_with(
+            &Delivery {
+                subject,
+                payload: &body,
+                headers: headers.clone(),
+                addressed: true,
+            },
+            &w.verifier,
+            &w.ledger,
+            &NoAck,
+            Some(&w.gate),
+        )
+        .await;
+        assert_eq!(settled(result), Settled::Refused);
+        nothing_recorded(&mut w, subject);
+    }
+}
+
+#[tokio::test]
 async fn a_break_glass_key_never_approves_a_deployment() {
     let mut w = world(false);
     let raw = serde_json::to_string(&[kanade_shared::signing::break_glass_keyring_entry(
@@ -869,6 +892,58 @@ fn accepted_and_terminal_reports_survive_an_unwritable_outbox() {
     assert_eq!(stdout(&files[0])["status"], "refused");
     assert_eq!(stdout(&files[0])["code"], "trust_revoked");
     assert_eq!(files[0].result_id, ticket.result_id());
+}
+
+#[test]
+fn recovered_typed_reports_are_signable_but_copied_script_output_is_not() {
+    use kanade_shared::deploy_identity::{HEADER, verify};
+
+    let fx = Fixture::new();
+    let ledger = fx.open();
+    let ticket = admit(&ledger, "req-1", "plan-1");
+    let job = job_for(ticket, "exec-1");
+    let now = Utc::now();
+    job.ticket
+        .finish_durable(render(&job, &Outcome::code("trust_revoked"), now, now))
+        .unwrap();
+    drop((job, ledger));
+
+    let restarted = fx.open();
+    restarted.recover();
+    let signer = SigningKey::from_bytes(&[24; 32]);
+    let public = signer.verifying_key().to_bytes();
+    for file in ["req-1.accepted.json", "req-1.json"] {
+        let bytes = std::fs::read(fx.outbox_dir().join(file)).unwrap();
+        let mut result: ExecResult = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            restarted
+                .authenticates_typed_report(&result, &bytes)
+                .unwrap()
+        );
+        let headers = identity_headers(&signer, Domain::Result, &bytes);
+        let signature = headers.get(HEADER).unwrap().as_str();
+        assert!(verify(&public, Domain::Result, &bytes, signature));
+        assert!(!verify(&public, Domain::Heartbeat, &bytes, signature));
+
+        // The same stdout, request id and result id do not authenticate a
+        // different result; the detached signature covers the whole report.
+        result.exit_code = 7;
+        let tampered = serde_json::to_vec(&result).unwrap();
+        assert!(
+            !restarted
+                .authenticates_typed_report(&result, &tampered)
+                .unwrap()
+        );
+        assert!(!verify(&public, Domain::Result, &tampered, signature));
+
+        result.request_id = "ordinary-script".into();
+        let copied = serde_json::to_vec(&result).unwrap();
+        assert!(
+            !restarted
+                .authenticates_typed_report(&result, &copied)
+                .unwrap()
+        );
+    }
 }
 
 #[test]

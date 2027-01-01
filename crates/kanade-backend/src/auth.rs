@@ -144,7 +144,7 @@ impl Claims {
     }
 }
 
-const ENV_DISABLE: &str = "KANADE_AUTH_DISABLE";
+pub(crate) const ENV_DISABLE: &str = "KANADE_AUTH_DISABLE";
 const ENV_STATIC_TOKEN: &str = "KANADE_AUTH_STATIC_TOKEN";
 const ENV_SECRET: &str = "KANADE_JWT_SECRET";
 const REG_SUBKEY: &str = r"SOFTWARE\kanade\backend";

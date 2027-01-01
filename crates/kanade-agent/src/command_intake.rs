@@ -262,6 +262,14 @@ async fn typed_intake(
     acker: &dyn Acker,
     gate: &Gate,
 ) -> Intake {
+    if d.subject.strip_prefix("commands.pc.") != Some(ledger.pc_id()) {
+        warn!(
+            subject = d.subject,
+            "REFUSED: typed deployment needs the exact PC subject"
+        );
+        acker.ack().await;
+        return Intake::Settled(Settled::Refused);
+    }
     let now = chrono::Utc::now();
     let Some(verified) = verifier.admit_typed(d.payload, &d.headers, d.subject, now) else {
         acker.ack().await;

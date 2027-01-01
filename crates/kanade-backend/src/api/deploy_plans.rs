@@ -8,10 +8,9 @@
 //! the plan's artifact identity, integrity and digest of the exact signed
 //! manifest. The committed signature is historical publication evidence, not
 //! a check of live chunk bytes or of current Agent-side trust. Neither publisher
-//! trust nor package admission proves a human approved the rollout. Approval alone also
-//! does not make a typed job deliverable: the dispatch gate
-//! (`crate::deploy_gate`) re-checks everything and ends in the
-//! handler-unavailable barrier.
+//! trust nor package admission proves a human approved the rollout. Approval
+//! alone does not make a typed job deliverable: the dedicated dispatch route
+//! re-checks authorization, capability and artifact readiness before consuming it.
 //!
 //! Rules enforced here:
 //!
@@ -264,7 +263,7 @@ fn err(status: StatusCode, msg: impl Into<String>) -> Error {
     (status, msg.into())
 }
 
-fn db_error(e: sqlx::Error) -> Error {
+pub(crate) fn db_error(e: sqlx::Error) -> Error {
     tracing::warn!(error = %e, "deploy plan storage error");
     err(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -340,23 +339,25 @@ pub struct PlanView {
     pub revoked_at: Option<i64>,
     pub revoke_reason: Option<String>,
     pub applied_targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<crate::deploy_results::DispatchView>,
 }
 
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
 
-struct Row_ {
+pub(crate) struct Row_ {
     record_version: i64,
     plan_digest: String,
     content: String,
-    job_manifest: String,
+    pub(crate) job_manifest: String,
     job_id: String,
     role: String,
     not_before: i64,
     expires_at: i64,
     state: String,
-    revision: i64,
+    pub(crate) revision: i64,
     created_by: String,
     created_at: i64,
     approved_by: Option<String>,
@@ -413,12 +414,15 @@ pub async fn load_record(pool: &SqlitePool, plan_id: &str) -> Result<PlanRecord,
     Ok(record)
 }
 
-async fn load_full(pool: &SqlitePool, plan_id: &str) -> Result<(PlanRecord, Row_), LoadError> {
+pub(crate) async fn load_full(
+    pool: &SqlitePool,
+    plan_id: &str,
+) -> Result<(PlanRecord, Row_), LoadError> {
     let mut conn = pool.acquire().await.map_err(|_| LoadError::Storage)?;
     load_full_on(&mut conn, plan_id).await
 }
 
-async fn load_full_on(
+pub(crate) async fn load_full_on(
     conn: &mut sqlx::SqliteConnection,
     plan_id: &str,
 ) -> Result<(PlanRecord, Row_), LoadError> {
@@ -548,11 +552,12 @@ fn view_of(record: PlanRecord, r: Row_, now: i64) -> PlanView {
         revoked_at: r.revoked_at,
         revoke_reason: r.revoke_reason,
         applied_targets: record.applied_targets,
+        dispatch: None,
         content: record.content,
     }
 }
 
-fn load_error(e: LoadError) -> Error {
+pub(crate) fn load_error(e: LoadError) -> Error {
     match e {
         LoadError::Missing => err(StatusCode::NOT_FOUND, "deploy plan not found"),
         LoadError::Corrupt(m) => err(
@@ -858,6 +863,7 @@ pub async fn revoke_plan(
     reason: Option<&str>,
     now: i64,
 ) -> Result<PlanView, Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
     let res = sqlx::query(
         "UPDATE deploy_plans SET state = 'revoked', revoked_by = ?, revoked_at = ?, \
          revoke_reason = ?, revision = revision + 1 \
@@ -867,19 +873,39 @@ pub async fn revoke_plan(
     .bind(now)
     .bind(reason)
     .bind(plan_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(db_error)?;
-    let (record, row) = load_full(pool, plan_id).await.map_err(load_error)?;
-    if res.rows_affected() == 1 {
-        Ok(view_of(record, row, now))
-    } else {
-        Err(err(StatusCode::CONFLICT, "the plan was already revoked"))
+    if res.rows_affected() != 1 {
+        load_full_on(&mut tx, plan_id).await.map_err(load_error)?;
+        return Err(err(StatusCode::CONFLICT, "the plan was already revoked"));
     }
+    let revoked = sqlx::query("UPDATE deploy_dispatches SET revoked_at = ? WHERE plan_id = ?")
+        .bind(now)
+        .bind(plan_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+    if revoked.rows_affected() != 0 {
+        sqlx::query(
+            "UPDATE deploy_dispatch_targets SET delivery_ended = 'revoked' \
+                     WHERE plan_id = ? AND published_at IS NULL AND delivery_ended IS NULL \
+                     AND accepted_at IS NULL AND terminal_at IS NULL",
+        )
+        .bind(plan_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+    }
+    let (record, row) = load_full_on(&mut tx, plan_id).await.map_err(load_error)?;
+    tx.commit().await.map_err(db_error)?;
+    if revoked.rows_affected() != 0 {
+        crate::deploy_dispatch::wake();
+    }
+    with_dispatch(pool, record, row, now).await
 }
 
 /// Why a consume attempt failed.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConsumeError {
     /// Not approved / revoked / outside its window / digest or revision moved.
@@ -894,10 +920,7 @@ pub enum ConsumeError {
 /// write lock; the ledger's primary key makes a second application of any
 /// (plan, target) pair impossible. Everything rolls back on any failure.
 ///
-/// Nothing in production calls this: dispatch ends in the handler-unavailable
-/// barrier before it. It exists, and is tested, so that the single-use and race
-/// semantics are settled before a real handler is attached.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub async fn consume_plan(
     pool: &SqlitePool,
     plan_id: &str,
@@ -906,7 +929,32 @@ pub async fn consume_plan(
     exec_id: &str,
     now: i64,
 ) -> Result<Vec<String>, ConsumeError> {
-    let mut tx = pool.begin().await.map_err(|_| ConsumeError::Storage)?;
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| ConsumeError::Storage)?;
+    let targets = consume_plan_on(
+        &mut tx,
+        plan_id,
+        expected_digest,
+        expected_revision,
+        exec_id,
+        now,
+    )
+    .await?;
+    tx.commit().await.map_err(|_| ConsumeError::Storage)?;
+    Ok(targets)
+}
+
+/// The caller owns the transaction; its outbox and this ledger commit together.
+pub(crate) async fn consume_plan_on(
+    conn: &mut sqlx::SqliteConnection,
+    plan_id: &str,
+    expected_digest: &ArtifactSha256,
+    expected_revision: i64,
+    exec_id: &str,
+    now: i64,
+) -> Result<Vec<String>, ConsumeError> {
     let res = sqlx::query(
         "UPDATE deploy_plans SET revision = revision + 1 \
          WHERE plan_id = ? AND state = 'approved' AND plan_digest = ? AND revision = ? \
@@ -917,7 +965,7 @@ pub async fn consume_plan(
     .bind(expected_revision)
     .bind(now)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ConsumeError::Storage)?;
     if res.rows_affected() != 1 {
@@ -925,7 +973,7 @@ pub async fn consume_plan(
     }
     let content: String = sqlx::query_scalar("SELECT content FROM deploy_plans WHERE plan_id = ?")
         .bind(plan_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|_| ConsumeError::Storage)?;
     let content: PlanContent =
@@ -942,7 +990,7 @@ pub async fn consume_plan(
         .bind(pc)
         .bind(exec_id)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await;
         match r {
             Ok(_) => {}
@@ -952,7 +1000,6 @@ pub async fn consume_plan(
             Err(_) => return Err(ConsumeError::Storage),
         }
     }
-    tx.commit().await.map_err(|_| ConsumeError::Storage)?;
     Ok(content.targets)
 }
 
@@ -998,6 +1045,21 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
+async fn with_dispatch(
+    pool: &SqlitePool,
+    record: PlanRecord,
+    row: Row_,
+    now: i64,
+) -> Result<PlanView, Error> {
+    let mut view = view_of(record, row, now);
+    if !view.applied_targets.is_empty() {
+        view.dispatch = crate::deploy_results::by_plan(pool, &view.plan_id, now)
+            .await
+            .map_err(db_error)?;
+    }
+    Ok(view)
+}
+
 pub async fn list(State(pool): State<SqlitePool>) -> Result<Json<Vec<PlanView>>, Error> {
     let ids: Vec<String> =
         sqlx::query_scalar("SELECT plan_id FROM deploy_plans ORDER BY created_at DESC, plan_id")
@@ -1008,7 +1070,7 @@ pub async fn list(State(pool): State<SqlitePool>) -> Result<Json<Vec<PlanView>>,
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let (record, row) = load_full(&pool, &id).await.map_err(load_error)?;
-        out.push(view_of(record, row, n));
+        out.push(with_dispatch(&pool, record, row, n).await?);
     }
     Ok(Json(out))
 }
@@ -1018,7 +1080,7 @@ pub async fn read(
     Path(plan_id): Path<String>,
 ) -> Result<Json<PlanView>, Error> {
     let (record, row) = load_full(&pool, &plan_id).await.map_err(load_error)?;
-    Ok(Json(view_of(record, row, now())))
+    Ok(Json(with_dispatch(&pool, record, row, now()).await?))
 }
 
 pub async fn approve(

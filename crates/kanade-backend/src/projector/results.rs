@@ -85,12 +85,14 @@ pub async fn run(
                 continue;
             }
         };
-        // #398: recorded_at = the message's JetStream publish time,
-        // so a -WipeDb re-projection (#389) reproduces the original
-        // arrival times instead of stamping everything "now".
-        let recorded_at = super::publish_time(&msg);
         match serde_json::from_slice::<ExecResult>(&msg.payload) {
             Ok(mut r) => {
+                if !is_shell_result(&pool, &msg, &r).await {
+                    continue;
+                }
+                // JetStream publish time reproduces arrival time when
+                // rebuilding projections. Only the shell path can fall back.
+                let recorded_at = super::publish_time(&msg);
                 // #227: deref overflow pointers BEFORE projection.
                 // Agent uploads stdout / stderr > 256 KB into
                 // OBJECT_RESULT_OUTPUT and clears the inline field;
@@ -110,6 +112,13 @@ pub async fn run(
                     // pin the consumer behind one broken row. The
                     // operator can re-fetch via the Object Store
                     // directly if the row needs to be re-projected.
+                }
+
+                if r.stdout_object.is_some() && crate::deploy_results::has_typed_schema(&r.stdout) {
+                    if let Err(e) = msg.ack().await {
+                        warn!(error = ?e, "ack deployment result");
+                    }
+                    continue;
                 }
 
                 // Resolve once and reuse for log + insert. For v0.29+
@@ -193,13 +202,43 @@ pub async fn run(
                     warn!(error = ?e, result_id = %resolved_id, "check status projection failed");
                 }
             }
-            Err(e) => warn!(error = %e, subject = %msg.subject, "deserialize ExecResult"),
+            // Do not log deserializer details from an untrusted payload.
+            Err(_) => warn!("discarding malformed execution result"),
         }
         if let Err(e) = msg.ack().await {
             warn!(error = ?e, "ack results message");
         }
     }
     Ok(())
+}
+
+async fn is_shell_result(pool: &SqlitePool, msg: &jetstream::Message, result: &ExecResult) -> bool {
+    let recorded_at_ms = || {
+        let published = msg.info().ok()?.published.unix_timestamp_nanos();
+        i64::try_from(published.div_euclid(1_000_000)).ok()
+    };
+    match crate::deploy_results::intercept(
+        pool,
+        msg.subject.as_str(),
+        msg.headers.as_ref(),
+        &msg.payload,
+        result,
+        recorded_at_ms,
+    )
+    .await
+    {
+        Ok(false) => true,
+        Ok(true) => {
+            if let Err(e) = msg.ack().await {
+                warn!(error = ?e, "ack deployment result");
+            }
+            false
+        }
+        Err(e) => {
+            warn!(error = %e, "deployment result projection failed; leaving unacked");
+            false
+        }
+    }
 }
 
 /// Project one ExecResult: the `execution_results` row write and the

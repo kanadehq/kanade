@@ -1,53 +1,74 @@
-//! Registry of typed native-deployment handlers this agent build can run.
-//!
-//! The heartbeat's `deploy_capabilities` is generated from [`implemented`] and
-//! from nothing else, so an advertised capability always has a working handler
-//! behind it. No native handler exists yet (SPEC §2.13 Task 5), so the
-//! registry is empty and the agent reports an explicit "supports nothing
-//! typed" — distinct from the `None` an old agent or a ping reply sends.
-//! There is deliberately no switch, config value or feature flag that adds an
-//! entry: a handler is registered by the change that implements and verifies
-//! it.
+//! Runtime readiness for authenticated native deployment.
 
-use kanade_shared::wire::{DeployCapabilities, DeployHandler};
+use kanade_shared::wire::{
+    DeployCapabilities, DeployHandler, OPERATION_DEPLOY_CLI, TYPED_DEPLOY_CONTRACT_V1,
+};
+use tokio::sync::watch;
 
-/// Handlers with a real, verified implementation in this build.
-fn implemented() -> &'static [DeployHandler] {
-    &[]
+#[derive(Default)]
+pub(crate) struct State {
+    worker: bool,
+    receiver: bool,
 }
 
-/// Handlers whose installer code exists and is tested in this build, but
-/// that are **not** wired to any delivery path (SPEC §2.13 Task 5, stage 5a:
-/// the macOS arm64 admin CLI). This is distinct from [`implemented`]: the
-/// heartbeat reports only the latter, so no remote deploy capability is
-/// advertised until the signed-command / replay / approval / result path is
-/// integrated and a later change moves the entry across.
-#[allow(dead_code)]
-pub fn tested_but_not_dispatch_ready() -> Vec<DeployHandler> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        use kanade_shared::artifact::{TargetArch, TargetOs};
-        use kanade_shared::wire::{OPERATION_DEPLOY_CLI, TYPED_DEPLOY_CONTRACT_V1};
-        vec![DeployHandler::new(
+impl State {
+    pub(crate) fn ready(&self) -> bool {
+        self.worker && self.receiver
+    }
+}
+
+pub(crate) type Readiness = watch::Sender<State>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Part {
+    #[cfg(any(unix, test))]
+    Worker,
+    Receiver,
+}
+
+impl Part {
+    pub(crate) fn activate(self, state: Readiness) -> Active {
+        self.set(&state, true);
+        Active { part: self, state }
+    }
+
+    fn set(self, state: &Readiness, active: bool) {
+        state.send_if_modified(|state| {
+            let was_ready = state.ready();
+            match self {
+                #[cfg(any(unix, test))]
+                Self::Worker => state.worker = active,
+                Self::Receiver => state.receiver = active,
+            }
+            state.ready() != was_ready
+        });
+    }
+}
+
+/// Losing either task (including cancellation or panic) withdraws readiness.
+pub(crate) struct Active {
+    part: Part,
+    state: Readiness,
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.part.set(&self.state, false);
+    }
+}
+
+pub(crate) fn capabilities(ready: bool) -> DeployCapabilities {
+    let mut report = DeployCapabilities::from_handlers(&[]);
+    if ready && let Some(target) = crate::native_install::acquire::host_target() {
+        let (os, arch, _) = target.platform();
+        report.handlers.push(DeployHandler::new(
             TYPED_DEPLOY_CONTRACT_V1,
             OPERATION_DEPLOY_CLI,
-            TargetOs::Macos,
-            TargetArch::Aarch64,
-        )]
+            os,
+            arch,
+        ));
     }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    {
-        Vec::new()
-    }
-}
-
-/// End-to-end deploy readiness. Always `false` in this build.
-#[allow(dead_code)]
-pub const END_TO_END_DEPLOY_READY: bool = false;
-
-/// The capability report for the heartbeat.
-pub fn capabilities() -> DeployCapabilities {
-    DeployCapabilities::from_handlers(implemented())
+    report
 }
 
 #[cfg(test)]
@@ -55,24 +76,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_handler_is_implemented_so_nothing_is_advertised() {
-        let caps = capabilities();
-        assert!(
-            caps.handlers.is_empty(),
-            "advertised a handler without an implementation"
-        );
-        let json = serde_json::to_value(&caps).unwrap();
-        assert_eq!(json["handlers"], serde_json::json!([]));
-    }
+    fn readiness_appears_only_with_both_live_tasks_and_is_withdrawn_on_drop() {
+        let (tx, mut rx) = watch::channel(State::default());
+        let worker = Part::Worker.activate(tx.clone());
+        assert!(!rx.borrow().ready());
+        assert!(!rx.has_changed().unwrap());
 
-    #[test]
-    fn tested_installer_support_is_not_advertised_or_dispatch_ready() {
-        const { assert!(!END_TO_END_DEPLOY_READY) };
-        for h in tested_but_not_dispatch_ready() {
-            assert!(!implemented().contains(&h));
-            assert!(!capabilities().handlers.contains(&h));
+        let receiver = Part::Receiver.activate(tx.clone());
+        assert!(rx.has_changed().unwrap());
+        let report = capabilities(rx.borrow_and_update().ready());
+        if let Some(host) = crate::native_install::acquire::host_target() {
+            let (os, arch, _) = host.platform();
+            assert_eq!(report.handlers.len(), 1);
+            assert!(report.supports(OPERATION_DEPLOY_CLI, os, arch));
+        } else {
+            assert!(report.handlers.is_empty());
         }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        assert_eq!(tested_but_not_dispatch_ready().len(), 1);
+
+        drop(worker);
+        assert!(rx.has_changed().unwrap());
+        assert!(
+            capabilities(rx.borrow_and_update().ready())
+                .handlers
+                .is_empty()
+        );
+        let _worker = Part::Worker.activate(tx);
+        assert!(rx.borrow_and_update().ready());
+        drop(receiver);
+        assert!(rx.has_changed().unwrap());
+        assert!(!rx.borrow_and_update().ready());
     }
 }
