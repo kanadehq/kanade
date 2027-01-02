@@ -1,7 +1,5 @@
-//! Authenticated deployment results are durable dispatch state, not shell output.
+//! Deployment results are durable dispatch state, not shell output.
 
-use async_nats::HeaderMap;
-use kanade_shared::deploy_identity::{Domain, HEADER, verify};
 use kanade_shared::wire::{EXIT_TYPED_ACCEPTED, ExecResult, typed_accepted_result_id};
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
@@ -141,34 +139,24 @@ fn is_binary_digest(s: &str) -> bool {
 pub(crate) async fn intercept(
     pool: &SqlitePool,
     subject: &str,
-    headers: Option<&HeaderMap>,
-    payload: &[u8],
     result: &ExecResult,
     recorded_at_ms: impl FnOnce() -> Option<i64>,
 ) -> Result<bool, sqlx::Error> {
-    let mut auth = headers.iter().flat_map(|h| h.iter()).filter(|(name, _)| {
-        let name: &str = name.as_ref();
-        name.eq_ignore_ascii_case(HEADER)
-    });
     let subject_request = subject.strip_prefix("results.");
-    let Some((_, values)) = auth.next() else {
-        return sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM deploy_dispatch_targets WHERE request_id = ?) \
-                 OR EXISTS (SELECT 1 FROM deploy_dispatch_targets WHERE request_id = ?) \
-                 OR EXISTS (SELECT 1 FROM deploy_dispatches WHERE exec_id = ?)",
-        )
-        .bind(&result.request_id)
-        .bind(subject_request.filter(|&request| request != result.request_id))
-        .bind(&result.exec_id)
-        .fetch_one(pool)
-        .await;
-    };
-    let ([tag], None, Some(ms), Some(exec_id)) = (
-        values.as_slice(),
-        auth.next(),
-        recorded_at_ms(),
-        result.exec_id.as_deref(),
-    ) else {
+    let reserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM deploy_dispatch_targets WHERE request_id = ?) \
+             OR EXISTS (SELECT 1 FROM deploy_dispatch_targets WHERE request_id = ?) \
+             OR EXISTS (SELECT 1 FROM deploy_dispatches WHERE exec_id = ?)",
+    )
+    .bind(&result.request_id)
+    .bind(subject_request.filter(|&request| request != result.request_id))
+    .bind(&result.exec_id)
+    .fetch_one(pool)
+    .await?;
+    if !reserved {
+        return Ok(false);
+    }
+    let (Some(ms), Some(exec_id)) = (recorded_at_ms(), result.exec_id.as_deref()) else {
         return Ok(true);
     };
     if subject_request != Some(result.request_id.as_str())
@@ -180,9 +168,10 @@ pub(crate) async fn intercept(
         return Ok(true);
     }
 
-    // Dispatch targets and their identity keys never change after creation.
+    // Dispatch targets never change after creation. Only the PC a target was
+    // dispatched to can report on it, and only for that request and exec.
     let Some(row) = sqlx::query(
-        "SELECT d.plan_id, t.result_key, p.plan_digest, p.job_id, \
+        "SELECT d.plan_id, p.plan_digest, p.job_id, \
                 json_extract(p.content, '$.artifact.integrity.sha256') AS artifact_sha256, \
                 json_extract(p.content, '$.artifact.identity.version') AS version \
            FROM deploy_dispatch_targets t \
@@ -198,13 +187,6 @@ pub(crate) async fn intercept(
     else {
         return Ok(true);
     };
-    let key: &[u8] = row.try_get("result_key")?;
-    let Ok(key) = <&[u8; 32]>::try_from(key) else {
-        return Ok(true);
-    };
-    if !verify(key, Domain::Result, payload, tag.as_str()) {
-        return Ok(true);
-    }
     let job_id: &str = row.try_get("job_id")?;
     if result.manifest_id.as_deref() != Some(job_id) {
         return Ok(true);
@@ -537,7 +519,6 @@ async fn by(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanade_shared::{deploy_identity::sign, signing::decode_secret};
     use serde_json::{Value, json};
     use sqlx::sqlite::SqlitePoolOptions;
 
@@ -547,20 +528,18 @@ mod tests {
     const UUID: &str = "70df8583-94ad-4c90-8688-4d48e090418a";
     const WRONG_UUID: &str = "70df8583-94ad-4c90-8688-4d48e090418b";
 
-    async fn fixture() -> (SqlitePool, impl Fn(Domain, &[u8]) -> String) {
+    async fn fixture() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        let sign = seed_dispatch(&pool).await;
-        (pool, sign)
+        seed_dispatch(&pool).await;
+        pool
     }
 
-    async fn seed_dispatch(pool: &SqlitePool) -> impl Fn(Domain, &[u8]) -> String + use<> {
+    async fn seed_dispatch(pool: &SqlitePool) {
         sqlx::migrate!("./migrations").run(pool).await.unwrap();
-        let key = decode_secret("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=").unwrap();
-        let public_key = key.verifying_key().to_bytes();
         sqlx::query(
             "INSERT INTO deploy_plans (
                  plan_id, record_version, plan_digest, content, job_manifest, job_id, role,
@@ -581,18 +560,16 @@ mod tests {
         .unwrap();
         for (pc, request_id) in [("pc-a", "request-a"), ("pc-b", "request-b")] {
             sqlx::query(
-                "INSERT INTO deploy_dispatch_targets (plan_id, pc_id, request_id, subject, body, headers, result_key)
-                 VALUES ('plan', ?, ?, ?, X'00', 'command-header-hidden', ?)",
+                "INSERT INTO deploy_dispatch_targets (plan_id, pc_id, request_id, subject, body, headers)
+                 VALUES ('plan', ?, ?, ?, X'00', 'command-header-hidden')",
             )
             .bind(pc)
             .bind(request_id)
             .bind(format!("commands.pc.{pc}"))
-            .bind(public_key.as_slice())
             .execute(pool)
             .await
             .unwrap();
         }
-        move |domain, body| sign(&key, domain, body)
     }
 
     fn success(pc_id: &str, request_id: &str, id: &str) -> ExecResult {
@@ -646,34 +623,20 @@ mod tests {
         r
     }
 
-    async fn send(
-        pool: &SqlitePool,
-        r: &ExecResult,
-        sign: &impl Fn(Domain, &[u8]) -> String,
-        subject: &str,
-        ms: Option<i64>,
-    ) {
-        let bytes = serde_json::to_vec(r).unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(HEADER, sign(Domain::Result, &bytes).as_str());
-        assert!(
-            intercept(pool, subject, Some(&headers), &bytes, r, || ms)
-                .await
-                .unwrap()
-        );
+    async fn send(pool: &SqlitePool, r: &ExecResult, subject: &str, ms: Option<i64>) {
+        assert!(intercept(pool, subject, r, || ms).await.unwrap());
     }
 
     #[tokio::test]
     async fn terminal_and_acceptance_replay_independently_and_only_on_time_success_counts() {
-        let (pool, sign) = fixture().await;
+        let pool = fixture().await;
         let a = success("pc-a", "request-a", UUID);
         let b = success("pc-b", "request-b", WRONG_UUID);
-        send(&pool, &a, &sign, "results.request-a", Some(100_000)).await;
-        send(&pool, &b, &sign, "results.request-b", Some(92_000)).await;
+        send(&pool, &a, "results.request-a", Some(100_000)).await;
+        send(&pool, &b, "results.request-b", Some(92_000)).await;
         send(
             &pool,
             &accepted(&a, WRONG_UUID),
-            &sign,
             "results.request-a",
             Some(90_000),
         )
@@ -688,10 +651,10 @@ mod tests {
 
         let accepted_a = accepted(&a, UUID);
         for ms in [100_010, 89_000, 90_000] {
-            send(&pool, &accepted_a, &sign, "results.request-a", Some(ms)).await;
+            send(&pool, &accepted_a, "results.request-a", Some(ms)).await;
         }
         for ms in [99_999, 100_010] {
-            send(&pool, &a, &sign, "results.request-a", Some(ms)).await;
+            send(&pool, &a, "results.request-a", Some(ms)).await;
         }
 
         let view = by_exec(&pool, "exec", 101).await.unwrap().unwrap();
@@ -708,24 +671,15 @@ mod tests {
         let json = serde_json::to_string(&view).unwrap();
         assert!(!json.contains("command-header-hidden"));
         assert!(!json.contains("kanade 1.2.3"));
-        assert!(!json.contains("result_key"));
     }
 
     #[tokio::test]
-    async fn wrong_auth_identity_and_terminal_facts_do_not_project() {
-        let (pool, sign) = fixture().await;
+    async fn wrong_target_and_terminal_facts_do_not_project() {
+        let pool = fixture().await;
         let valid = success("pc-a", "request-a", UUID);
         let subject = "results.request-a";
-        send(
-            &pool,
-            &valid,
-            &|_, body| sign(Domain::Heartbeat, body),
-            subject,
-            Some(9_000),
-        )
-        .await;
-        send(&pool, &valid, &sign, "results.wrong", Some(9_000)).await;
-        send(&pool, &valid, &sign, subject, None).await;
+        send(&pool, &valid, "results.wrong", Some(9_000)).await;
+        send(&pool, &valid, subject, None).await;
         for (field, value) in [
             ("version", json!("9.0.0")),
             ("artifact_sha256", json!(BINARY)),
@@ -739,7 +693,7 @@ mod tests {
             let mut stdout: Value = serde_json::from_str(&r.stdout).unwrap();
             stdout[field] = value;
             r.stdout = stdout.to_string();
-            send(&pool, &r, &sign, subject, Some(9_000)).await;
+            send(&pool, &r, subject, Some(9_000)).await;
         }
         for r in [
             ExecResult {
@@ -763,7 +717,7 @@ mod tests {
                 ..valid.clone()
             },
         ] {
-            send(&pool, &r, &sign, subject, Some(9_000)).await;
+            send(&pool, &r, subject, Some(9_000)).await;
         }
         let view = by_exec(&pool, "exec", 99).await.unwrap().unwrap();
         assert_eq!(view.status, "pending");
@@ -782,9 +736,9 @@ mod tests {
         noop.stdout = stdout.to_string();
         noop.stderr = "no_op_not_observed".into();
         noop.exit_code = 1;
-        send(&pool, &noop, &sign, subject, Some(10_000)).await;
+        send(&pool, &noop, subject, Some(10_000)).await;
         let b = success("pc-b", "request-b", WRONG_UUID);
-        send(&pool, &b, &sign, "results.request-b", Some(11_000)).await;
+        send(&pool, &b, "results.request-b", Some(11_000)).await;
         let view = by_exec(&pool, "exec", 99).await.unwrap().unwrap();
         assert_eq!(view.status, "failed");
         assert_eq!((view.success_count, view.failure_count), (1, 1));
@@ -797,7 +751,7 @@ mod tests {
 
     #[tokio::test]
     async fn acknowledgement_and_unconfirmed_delivery_are_not_installations() {
-        let (pool, _) = fixture().await;
+        let pool = fixture().await;
         sqlx::query(
             "UPDATE deploy_dispatch_targets SET published_at = 90 WHERE request_id = 'request-a'",
         )
@@ -872,7 +826,7 @@ mod tests {
         let path = db.path().join("kanade.db");
         let options = crate::shutdown::sqlite_options(path.to_str().unwrap()).unwrap();
         let pool = SqlitePool::connect_with(options.clone()).await.unwrap();
-        let sign = seed_dispatch(&pool).await;
+        seed_dispatch(&pool).await;
         // Start at the persisted PubAck boundary. The separate outbox test
         // exercises the real publisher up to this boundary.
         sqlx::query("UPDATE deploy_dispatch_targets SET published_at = 3 WHERE pc_id = 'pc-a'")
@@ -890,19 +844,16 @@ mod tests {
         shell.request_id = "ordinary-request".into();
         shell.exec_id = None;
         shell.manifest_id = None;
-        for (result, auth) in [
-            (&terminal, true),
-            (&terminal, true),
-            (&success("pc-b", "request-b", WRONG_UUID), false),
-            (&shell, false),
-        ] {
+        // Another PC's report on this target's request is not its report.
+        let foreign = ExecResult {
+            pc_id: "pc-b".into(),
+            result_id: WRONG_UUID.into(),
+            ..terminal.clone()
+        };
+        for result in [&terminal, &terminal, &foreign, &shell] {
             let bytes = serde_json::to_vec(result).unwrap();
-            let mut headers = HeaderMap::new();
-            if auth {
-                headers.insert(HEADER, sign(Domain::Result, &bytes).as_str());
-            }
             last_sequence = js
-                .publish_with_headers(subject::results(&result.request_id), headers, bytes.into())
+                .publish(subject::results(&result.request_id), bytes.into())
                 .await
                 .unwrap()
                 .await
@@ -968,56 +919,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_header_or_reserved_ids_intercept_shell_projection() {
-        let (pool, _) = fixture().await;
+    async fn only_reserved_ids_intercept_shell_projection() {
+        let pool = fixture().await;
         let mut r = success("pc-a", "request-a", UUID);
         r.stdout.clear();
         assert!(
-            intercept(&pool, "results.request-a", None, b"", &r, || None)
+            intercept(&pool, "results.request-a", &r, || None)
                 .await
                 .unwrap()
         );
         r.exec_id = Some("ordinary-exec".into());
         assert!(
-            intercept(&pool, "results.request-a", None, b"", &r, || None)
+            intercept(&pool, "results.request-a", &r, || None)
                 .await
                 .unwrap()
         );
         r.request_id = "ordinary-request".into();
         assert!(
-            intercept(&pool, "results.request-a", None, b"", &r, || None)
+            intercept(&pool, "results.request-a", &r, || None)
                 .await
                 .unwrap()
         );
         r.exec_id = Some("exec".into());
         assert!(
-            intercept(&pool, "results.ordinary-request", None, b"", &r, || None)
+            intercept(&pool, "results.ordinary-request", &r, || None)
                 .await
                 .unwrap()
         );
         r.exec_id = Some("ordinary-exec".into());
-
-        let mut headers = HeaderMap::new();
-        headers.insert(HEADER, "invalid");
-        assert!(
-            intercept(
-                &pool,
-                "results.ordinary-request",
-                Some(&headers),
-                b"",
-                &r,
-                || None
-            )
-            .await
-            .unwrap()
-        );
         for stdout in [
             r#"{"schema":"kanade.typed_deploy.v1"}"#,
             r#"{"schema":"ordinary"}"#,
         ] {
             r.stdout = stdout.into();
             assert!(
-                !intercept(&pool, "results.ordinary-request", None, b"", &r, || None)
+                !intercept(&pool, "results.ordinary-request", &r, || None)
                     .await
                     .unwrap()
             );

@@ -24,7 +24,7 @@ pub struct ExecutionRow {
     pub success_count: i64,
     pub failure_count: i64,
     /// Shell status comes from the projector; deployment status reflects
-    /// authenticated reports and the dispatch deadline.
+    /// correlated reports and the dispatch deadline.
     pub status: String,
 }
 
@@ -280,8 +280,8 @@ mod tests {
             .unwrap();
             sqlx::query(
                 "INSERT INTO deploy_dispatch_targets
-                     (plan_id, pc_id, request_id, subject, body, headers, result_key, terminal_at, terminal_status)
-                 VALUES (?, 'pc', ?, 'commands.pc.pc', X'00', '{}', zeroblob(32), ?, ?)",
+                     (plan_id, pc_id, request_id, subject, body, headers, terminal_at, terminal_status)
+                 VALUES (?, 'pc', ?, 'commands.pc.pc', X'00', '{}', ?, ?)",
             )
             .bind(plan_id)
             .bind(exec_id)

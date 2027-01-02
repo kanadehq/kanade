@@ -3005,9 +3005,8 @@ kanade deploy status cli-0-80-0
 **現行の型付き配信（既定無効）**: 認可された operator は、承認済み plan に対し
 `POST /api/deploy-plans/{plan_id}/dispatch` に `{plan_digest, revision, targets}` を
 送る。対象は plan と完全一致しなければならない。Backend は
-`KANADE_TYPED_DEPLOY_DISPATCH=enabled`、`KANADE_TYPED_DEPLOY_AGENT_KEYS` および
-成果物配送の opt-in を必要とし、Agent は `[typed_deploy] enabled = true`、
-ローカル publisher trust、`KANADE_TYPED_DEPLOY_IDENTITY` を必要とする。
+`KANADE_TYPED_DEPLOY_DISPATCH=enabled` と成果物配送の opt-in を必要とし、
+Agent は `[typed_deploy] enabled = true` とローカル publisher trust を必要とする。
 broker の権限は既存の専用ストア読取 opt-in の範囲内である。設定の形式・停止手順は
 [型付き Admin CLI 配信](deployment-artifact-delivery.md#型付き-admin-cli-配信既定無効)を参照。
 
@@ -3021,6 +3020,12 @@ plan 詳細の `dispatch` は任意であり、存在する場合は `exec_id`�
 記録されても成功に数えない。`POST /api/deploy-plans/{plan_id}/revoke` は新たな発行
 を止め、発行済み実行には可能な限り取消を通知するが、未実行の証拠ではない。
 全体で発行を止めるには Backend の dispatch opt-in を外して再起動する。
+
+Agent の報告を認証する端末ごとの鍵はない。受理・終端の報告は、発行済みの対象の
+`pc_id`、`request_id`、`exec_id` と一致する場合にだけ一度記録する。capability は端末自身の
+heartbeat subject に届いた新しい報告だけを使う。このため侵害された端末は、通常のジョブ結果と
+同じく、ほかの端末の配備結果や capability を偽れる。どの端末にも何かを導入させることは
+できない（コマンドは Backend のコマンド署名鍵で検証される）。端末ごとの認証は #1162 で扱う。
 
 #### 2.13.5.2 ターゲット指定とケースセンシティブ整合性
 - ターゲットは以下のいずれか一つを厳格に指定する（相互排他）。

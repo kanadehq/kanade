@@ -496,7 +496,6 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
         Some(Signer::new(generate_keypair().unwrap(), "dispatch-test")),
     );
     let signer = publisher.identity().unwrap();
-    let agent_key = generate_keypair().unwrap().verifying_key().to_bytes();
     let mut caps = DeployCapabilities::from_handlers(&[DeployHandler::new(
         TYPED_DEPLOY_CONTRACT_V1,
         OPERATION_DEPLOY_CLI,
@@ -510,8 +509,6 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
     caps.typed_command_keys = Some(vec![signer.clone(), other_key.clone()]);
     let state = AppState {
         typed_dispatch: Some(Arc::new(deploy_dispatch::Settings::for_test(
-            "PC-a",
-            agent_key,
             signer.clone(),
         ))),
         passkeys: Default::default(),
@@ -534,7 +531,7 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
     for (case, expected) in [
         ("success", StatusCode::ACCEPTED),
         ("wrong_package_id", StatusCode::UNPROCESSABLE_ENTITY),
-        ("unsigned_withdrawal", StatusCode::UNPROCESSABLE_ENTITY),
+        ("withdrawal", StatusCode::UNPROCESSABLE_ENTITY),
         ("typed_keys_unreported", StatusCode::UNPROCESSABLE_ENTITY),
         ("audited_signer", StatusCode::UNPROCESSABLE_ENTITY),
         ("revoked_during_lookup", StatusCode::CONFLICT),
@@ -582,26 +579,13 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
         crate::projector::heartbeat::upsert_baseline(&mut *conn, &beat)
             .await
             .unwrap();
-        deploy_dispatch::record_capability(&mut conn, &beat, &agent_key, NOW)
+        deploy_dispatch::record_capability(&mut conn, &beat, NOW)
             .await
             .unwrap();
-        if case == "unsigned_withdrawal" {
+        if case == "withdrawal" {
             let mut withdrawn = beat.clone();
             withdrawn.deploy_capabilities = Some(DeployCapabilities::from_handlers(&[]));
-            let msg = async_nats::Message {
-                subject: kanade_shared::subject::heartbeat(&withdrawn.pc_id).into(),
-                reply: None,
-                payload: serde_json::to_vec(&withdrawn).unwrap().into(),
-                headers: None,
-                status: None,
-                description: None,
-                length: 0,
-            };
-            let settings = state.typed_dispatch.as_ref().unwrap();
-            let key = settings
-                .capability_report_key(&withdrawn, &msg, NOW)
-                .unwrap();
-            deploy_dispatch::record_capability(&mut conn, &withdrawn, &key, NOW)
+            deploy_dispatch::record_capability(&mut conn, &withdrawn, NOW)
                 .await
                 .unwrap();
             // The startup withdrawal can share the preceding report's millisecond.
@@ -647,7 +631,7 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
                 let (pool, now, key, beat) = (pool.clone(), now.clone(), key.clone(), beat.clone());
                 async move {
                     match case {
-                        "typed_keys_unreported" | "audited_signer" | "unsigned_withdrawal" => {
+                        "typed_keys_unreported" | "audited_signer" | "withdrawal" => {
                             panic!("{case}: refused capability evidence reached artifact lookup");
                         }
                         "revoked_during_lookup" => {
@@ -658,7 +642,7 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
                         "expired_during_lookup" => now.store(expires_at, Ordering::SeqCst),
                         "signer_trust_changed_during_lookup" => {
                             let mut conn = pool.acquire().await.unwrap();
-                            deploy_dispatch::record_capability(&mut conn, &beat, &agent_key, NOW)
+                            deploy_dispatch::record_capability(&mut conn, &beat, NOW)
                                 .await
                                 .unwrap();
                         }
@@ -755,7 +739,7 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
             let mut withdrew = beat.clone();
             withdrew.at -= chrono::Duration::seconds(1);
             withdrew.deploy_capabilities = None;
-            deploy_dispatch::record_capability(&mut conn, &withdrew, &agent_key, NOW)
+            deploy_dispatch::record_capability(&mut conn, &withdrew, NOW)
                 .await
                 .unwrap();
             drop(conn);
@@ -782,22 +766,15 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
         );
 
         if case == "success" {
-            let (body, stored_key): (Vec<u8>, Vec<u8>) = sqlx::query_as(
-                "SELECT body, result_key FROM deploy_dispatch_targets WHERE plan_id = ?",
-            )
-            .bind(case)
-            .fetch_one(&fx.pool)
-            .await
-            .unwrap();
+            let body: Vec<u8> =
+                sqlx::query_scalar("SELECT body FROM deploy_dispatch_targets WHERE plan_id = ?")
+                    .bind(case)
+                    .fetch_one(&fx.pool)
+                    .await
+                    .unwrap();
             let envelope: kanade_shared::wire::CommandEnvelope<kanade_shared::wire::TypedCommand> =
                 serde_json::from_slice(&body).unwrap();
-            let expected = envelope
-                .command
-                .deploy_evidence
-                .unwrap()
-                .result_key
-                .unwrap();
-            assert!(expected == agent_key && stored_key == expected);
+            assert!(envelope.command.deploy_evidence.is_some());
         }
 
         if case == "generation_changed_during_lookup" {

@@ -307,29 +307,18 @@ macOS arm64 の Admin CLI 向けに限り、次の条件をすべて満たす必
 | 場所 | 設定 |
 | --- | --- |
 | Backend | `KANADE_TYPED_DEPLOY_DISPATCH=enabled`。HTTP 認証、上記の成果物配送設定、有効な Backend コマンド署名鍵を設定する |
-| Backend | `KANADE_TYPED_DEPLOY_AGENT_KEYS` に、完全一致する `pc_id` をキー、32 バイトの Ed25519 公開鍵を標準 Base64 にした文字列を値とする JSON オブジェクトのファイルパスを指定する |
-| Agent | `[typed_deploy] enabled = true` とローカル publisher trust を設定し、`KANADE_TYPED_DEPLOY_IDENTITY` に 32 バイトの Ed25519 seed を標準 Base64 にしたファイルのパスを指定する。seed ファイルの読み取りは Agent に必要な最小限に制限する |
+| Agent | `[typed_deploy] enabled = true` とローカル publisher trust を設定する |
 | Broker | 上記の専用ストア読取の opt-in。dispatch のための追加 grant は不要 |
 
-Backend は対象端末の署名済み heartbeat を capability の証拠として検査する。
-鍵を失って起動した Agent の明示的な空の報告は、署名がなくても同じ端末の
-古い広告を無効にできる。署名のない報告で新たに配信を許可することはない。
+Backend は対象端末が自分の `heartbeat.<pc_id>` に送った新しい heartbeat を
+capability の証拠として使う。明示的な空の報告は同じ端末の古い広告を無効にする。
 Agent の時計が戻っても撤回を適用する。撤回後に再び配信可能になるには、
-撤回前の広告より新しい時刻の署名済み広告が必要である。
+撤回前の広告より新しい時刻の広告が必要である。
 対象 Agent は現在の Backend コマンド署名鍵を型付き配備に利用できる鍵として信頼する必要がある。
-監査専用（break-glass）の鍵は型付き配備には使えない。これは端末ごとのテレメトリー鍵とは別の設定である。
-Agent の heartbeat と結果は各 payload の正確なバイト列に対する別添署名を持ち、
-共有 broker role だけでは対象 `pc_id` からの報告とみなさない。
-Agent のテレメトリー鍵を交換する前に、新規 dispatch を止め、旧鍵を固定した発行済み
-コマンド（未受理を含む）の終端を確認する。署名済みの結果は outbox に残っていても
-交換前の署名で送信し、Backend も dispatch 時点の公開鍵で検証する。
-未受理のコマンドは一致する鍵がないと実行されない。有効期限内に旧鍵を設定し直して
-Agent を再起動するか、旧 plan を失効させ、新しい鍵が反映された後に新しい plan を承認する。
-受理済みの実行が残っている場合は、旧鍵を設定し直して Agent を再起動し、結果を確定させる。
-受理時の鍵との対応が保存されていない開発版の未完了記録があれば、
-更新前に旧 Agent で終端まで進めて outbox を空にする。公開済み Backend は
-この形式の配備を発行していない。該当する記録を残した場合、新 Agent は
-鍵を推測せず記録を保持し、その端末の型付き受信を停止する。
+監査専用（break-glass）の鍵は型付き配備には使えない。
+Backend は受理と終端の報告を、発行済みの対象にある `pc_id`・`request_id`・`exec_id` と
+照合して一度だけ記録する。報告そのものに端末の署名はない。その限界は
+[SPEC](SPEC.md) の型付き配信の節を参照。
 
 認可された operator は、承認済み plan に対して
 `POST /api/deploy-plans/{plan_id}/dispatch` に
@@ -368,35 +357,8 @@ distribution の版ではないため、`22.04` のような Ubuntu の版を書
 
 ### macOS での有効化
 
-macOS の Agent は launchd の system daemon（`/Library/LaunchDaemons/com.kanade.agent.plist`）
-として動くので、`KANADE_TYPED_DEPLOY_IDENTITY` は plist の `EnvironmentVariables` に
-書く（既存の 2 つのキーはそのまま残す。seed ファイルは通常の読み取りなので `/var/...` で
-よい）。
-
-```xml
-<key>EnvironmentVariables</key>
-<dict>
-    <key>KANADE_AGENT_CONFIG</key>
-    <string>/etc/kanade/agent.toml</string>
-    <key>KANADE_AGENT_DATA_DIR</key>
-    <string>/var/lib/kanade-agent</string>
-    <key>KANADE_TYPED_DEPLOY_IDENTITY</key>
-    <string>/var/lib/kanade-agent/telemetry.key</string>
-</dict>
-```
-
-編集後、plist を読み直させるために service を一度外して登録し直す。
-
-```sh
-sudo launchctl bootout system/com.kanade.agent
-sudo launchctl bootstrap system /Library/LaunchDaemons/com.kanade.agent.plist
-```
-
-`launchctl kickstart -k` は process を再起動するだけで plist を読み直さないため、
-追加した環境変数は反映されない。system ドメインでの `launchctl setenv` は SIP に
-拒否される。`deploy/macos/setup-agent.sh` を再実行すると plist が置き換わるので、
-その後はキーを追加し直す。`agent.toml` の `[publisher_trust_sync] store_dir` は上記の
-とおり `/private/var/...` で書く。
+macOS の Agent は追加の環境変数を必要としない。`agent.toml` の
+`[publisher_trust_sync] store_dir` は上記のとおり `/private/var/...` で書く。
 
 実機確認（関連: #1726、#1730）: 2027-01-02 に、テスト鍵を使って Ubuntu 24.04 x86_64 と
 macOS arm64 の実機で install と update を確認した。macOS は、この修正の前の Agent に対して

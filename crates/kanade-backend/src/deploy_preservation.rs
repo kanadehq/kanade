@@ -158,6 +158,8 @@ mod tests {
             include_str!("../migrations/20261231000000_deployment_artifacts.sql"),
             "\n",
             include_str!("../migrations/20270101000000_deploy_dispatches.sql"),
+            "\n",
+            include_str!("../migrations/20270102000000_deploy_report_keys_removed.sql"),
         ))
         .execute(pool)
         .await
@@ -242,16 +244,13 @@ mod tests {
             .unwrap();
         let body = [0, 0xff, 2];
         let headers = r#"{"signature":"first/last='"}"#;
-        let key = [0x81; 32];
         sqlx::query(
             "INSERT INTO deploy_dispatch_targets (
-                plan_id, pc_id, request_id, subject, body, headers, result_key, published_at,
-                accepted_at
-             ) VALUES ('plan', 'pc', 'request', 'subject', ?, ?, ?, 13, 14)",
+                plan_id, pc_id, request_id, subject, body, headers, published_at, accepted_at
+             ) VALUES ('plan', 'pc', 'request', 'subject', ?, ?, 13, 14)",
         )
         .bind(body.as_slice())
         .bind(headers)
-        .bind(key.as_slice())
         .execute(&old)
         .await
         .unwrap();
@@ -264,23 +263,22 @@ mod tests {
         snapshot.restore(&mut tx).await.unwrap();
         tx.commit().await.unwrap();
 
-        let (restored_body, restored_headers, restored_key, exec_id, published_at, accepted_at): (
+        let (restored_body, restored_headers, exec_id, published_at, accepted_at): (
             Vec<u8>,
             String,
-            Vec<u8>,
             String,
             i64,
             i64,
         ) = sqlx::query_as(
-            "SELECT t.body, t.headers, t.result_key, d.exec_id, t.published_at, t.accepted_at
+            "SELECT t.body, t.headers, d.exec_id, t.published_at, t.accepted_at
              FROM deploy_dispatch_targets t JOIN deploy_dispatches d USING (plan_id)
              WHERE t.request_id = 'request'",
         )
         .fetch_one(&rebuilt)
         .await
         .unwrap();
-        // Avoid emitting body/header/key contents even if this test fails.
-        assert!(restored_body == body && restored_headers == headers && restored_key == key);
+        // Avoid emitting body/header contents even if this test fails.
+        assert!(restored_body == body && restored_headers == headers);
         assert_eq!(
             (exec_id.as_str(), published_at, accepted_at),
             ("exec", 13, 14)

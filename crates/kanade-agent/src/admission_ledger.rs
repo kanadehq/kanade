@@ -49,13 +49,6 @@
 //! ([`Ticket::cancel_pending`]) before it is acted on, so a restart never
 //! runs a deployment the operator cancelled.
 //!
-//! Typed reports are signed when they become durable, not when the outbox
-//! sends them. Already-signed reports can drain after rotation. Finish active
-//! plans before changing the Agent key. If an active signed record remains,
-//! restore its admission key and restart to recover it. Legacy records lack
-//! a key binding: finish plans and drain the legacy queue on the old Agent
-//! before upgrading; this Agent won't re-sign them under an unbound key.
-//!
 //! # What this is not
 //!
 //! Durable duplicate suppression, not exactly-once side effects. Recording
@@ -71,10 +64,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
-use ed25519_dalek::SigningKey;
 use kanade_shared::ExecResult;
 use kanade_shared::bootstrap::COMMAND_STREAM_MAX_AGE;
-use kanade_shared::deploy_identity::{self, Domain};
 use kanade_shared::signing::SigHeaders;
 use kanade_shared::wire::{
     Command, EXIT_RESTARTED_OUTCOME_UNKNOWN, EXIT_TYPED_ACCEPTED, typed_accepted_result_id,
@@ -129,9 +120,6 @@ pub enum LedgerError {
     /// A kill for this record arrived and is not durable yet: it may not be
     /// launched meanwhile.
     KillPending,
-    /// A typed report cannot be authenticated. Keep it out of the publish
-    /// path (and retryable in the live outbox) rather than downgrade it.
-    TypedIdentity(&'static str),
 }
 
 impl std::fmt::Display for LedgerError {
@@ -145,7 +133,6 @@ impl std::fmt::Display for LedgerError {
             Self::Corrupt(e) => write!(f, "admission ledger record is unreadable: {e}"),
             Self::State(e) => write!(f, "admission ledger state error: {e}"),
             Self::KillPending => write!(f, "a kill for this command is being recorded"),
-            Self::TypedIdentity(reason) => write!(f, "typed deployment held: {reason}"),
         }
     }
 }
@@ -235,41 +222,7 @@ struct TypedMeta {
     plan_digest: String,
     /// Whether the Accepted report has reached the outbox.
     accepted_queued: bool,
-    /// Absent only in pre-binding records, which cannot be attributed to
-    /// either the current key or the debug-only unsigned path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    authentication: Option<TypedAuthentication>,
 }
-
-#[derive(Serialize, Deserialize, Clone)]
-enum TypedAuthentication {
-    Signed {
-        public_key: [u8; 32],
-        accepted: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        terminal: Option<String>,
-    },
-    UnsignedTest,
-}
-
-pub(crate) enum TypedReportIdentity {
-    Signed(Arc<SigningKey>),
-    UnsignedTest,
-    Unavailable,
-}
-
-impl TypedReportIdentity {
-    pub(crate) fn configured(identity: Option<Arc<SigningKey>>) -> Self {
-        match identity {
-            Some(key) => Self::Signed(key),
-            None if crate::typed_deploy::allows_unsigned_test_reports() => Self::UnsignedTest,
-            None => Self::Unavailable,
-        }
-    }
-}
-
-const LEGACY_TYPED_IDENTITY: LedgerError =
-    LedgerError::TypedIdentity("legacy record has no telemetry identity binding");
 
 /// The one-install-per-plan claim, kept beside the records.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -287,7 +240,6 @@ const PLAN_CLAIMS: &str = "typed-plans";
 
 /// What the typed intake hands the ledger for a verified typed deployment.
 pub struct NewTypedAdmission {
-    pub result_key: Option<[u8; 32]>,
     pub request_id: String,
     pub job_id: String,
     pub exec_id: String,
@@ -358,9 +310,6 @@ pub struct Recovery {
     pub pending: Vec<RecoveredPending>,
     /// Typed deployments without an outcome, oldest first.
     pub typed: Vec<RecoveredTyped>,
-    /// An active plan cannot be authenticated with the current Agent key.
-    /// Don't start the worker: a later plan could overwrite its journal.
-    pub typed_blocked: bool,
     /// `Launching` records reported as "outcome unknown".
     pub unknown_reported: usize,
     /// Finished records whose outcome was re-queued for upload.
@@ -383,7 +332,6 @@ pub struct Ledger {
     outbox_dir: PathBuf,
     obs_dir: PathBuf,
     pc_id: String,
-    typed_identity: TypedReportIdentity,
     /// Serialises every read-modify-write, which is what makes concurrent
     /// arrival of one id from the live and replay paths yield one admission.
     /// Also owns the size accounting.
@@ -437,19 +385,12 @@ impl Ledger {
     /// down with it, and every later admission attempt against it fails
     /// visibly instead — which is the fail-safe direction, since a failed
     /// admission neither launches nor acknowledges.
-    pub fn open(
-        dir: PathBuf,
-        outbox_dir: PathBuf,
-        obs_dir: PathBuf,
-        pc_id: String,
-        typed_identity: TypedReportIdentity,
-    ) -> Arc<Self> {
+    pub fn open(dir: PathBuf, outbox_dir: PathBuf, obs_dir: PathBuf, pc_id: String) -> Arc<Self> {
         Self::open_with(
             dir,
             outbox_dir,
             obs_dir,
             pc_id,
-            typed_identity,
             Limits {
                 max_entries: MAX_ENTRIES,
                 max_bytes: MAX_BYTES,
@@ -463,7 +404,6 @@ impl Ledger {
         outbox_dir: PathBuf,
         obs_dir: PathBuf,
         pc_id: String,
-        typed_identity: TypedReportIdentity,
         limits: Limits,
         clock: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     ) -> Arc<Self> {
@@ -481,7 +421,6 @@ impl Ledger {
             outbox_dir,
             obs_dir,
             pc_id,
-            typed_identity,
             inner: Mutex::new(stats),
             limits,
             clock,
@@ -768,41 +707,13 @@ impl Ledger {
             state: State::Pending,
             typed: None,
         };
-        let mut typed = TypedMeta {
+        let typed = TypedMeta {
             job_id: new.job_id,
             exec_id: new.exec_id,
             plan_id: new.plan_id,
             plan_digest: new.plan_digest,
             accepted_queued: false,
-            authentication: None,
         };
-        typed.authentication = Some(match &self.typed_identity {
-            TypedReportIdentity::Signed(key)
-                if new
-                    .result_key
-                    .as_ref()
-                    .is_none_or(|expected| key.verifying_key().as_bytes() == expected) =>
-            {
-                TypedAuthentication::Signed {
-                    public_key: key.verifying_key().to_bytes(),
-                    accepted: Self::sign_result(key, &self.accepted_result(&rec, &typed))?,
-                    terminal: None,
-                }
-            }
-            TypedReportIdentity::UnsignedTest if new.result_key.is_none() => {
-                TypedAuthentication::UnsignedTest
-            }
-            TypedReportIdentity::Signed(_) | TypedReportIdentity::UnsignedTest => {
-                return Err(LedgerError::TypedIdentity(
-                    "restore the telemetry key pinned by the deployment before admitting it",
-                ));
-            }
-            TypedReportIdentity::Unavailable => {
-                return Err(LedgerError::TypedIdentity(
-                    "configure an Agent telemetry identity",
-                ));
-            }
-        });
         if claim.is_none() {
             self.write_claim(
                 &claim_path,
@@ -857,112 +768,6 @@ impl Ledger {
             manifest_id: Some(typed.job_id.clone()),
             collect_object: None,
         }
-    }
-
-    fn sign_result(key: &SigningKey, result: &ExecResult) -> Result<String, LedgerError> {
-        let payload =
-            serde_json::to_vec(result).map_err(|e| io_err("serialise typed report", e))?;
-        Ok(deploy_identity::sign(key, Domain::Result, &payload))
-    }
-
-    /// Match a report against its ledger record, not just its stdout. Only
-    /// the detached signature committed with that exact payload can go out.
-    /// `None` denotes an ordinary result; an empty map is debug-only.
-    pub(crate) fn typed_report_headers(
-        &self,
-        result: &ExecResult,
-        payload: &[u8],
-    ) -> Result<Option<async_nats::HeaderMap>, LedgerError> {
-        if result.pc_id != self.pc_id
-            || !result.stdout.starts_with('{')
-            || !result.stdout.contains(crate::typed_deploy::RESULT_SCHEMA)
-        {
-            return Ok(None);
-        }
-        let _stats = lock(&self.inner);
-        let Some(record) = self.read(&self.path_for(&result.request_id))? else {
-            return Ok(None);
-        };
-        let Some(typed) = &record.typed else {
-            return Ok(None);
-        };
-        let accepted =
-            result.result_id == typed_accepted_result_id(&record.request_id, &self.pc_id);
-        if !accepted && result.result_id != record.result_id {
-            return Ok(None);
-        }
-        let mut headers = async_nats::HeaderMap::new();
-        match typed.authentication.as_ref().ok_or(LEGACY_TYPED_IDENTITY)? {
-            TypedAuthentication::Signed {
-                public_key,
-                accepted: accepted_signature,
-                terminal,
-            } => {
-                let signature = if accepted {
-                    accepted_signature
-                } else {
-                    terminal.as_ref().ok_or(LedgerError::TypedIdentity(
-                        "terminal signature has not been recorded",
-                    ))?
-                };
-                // This also holds the report if reserialization ever changes
-                // its bytes, rather than letting the Backend consume a bad signature.
-                if !deploy_identity::verify(public_key, Domain::Result, payload, signature) {
-                    return Err(LedgerError::TypedIdentity(
-                        "queued report does not match its detached signature",
-                    ));
-                }
-                headers.insert(deploy_identity::HEADER, signature.as_str());
-            }
-            TypedAuthentication::UnsignedTest => {
-                self.active_typed_signer(typed)?;
-                let expected = if accepted {
-                    serde_json::to_vec(&self.accepted_result(&record, typed))
-                } else if let State::Finished { result, .. } = &record.state {
-                    serde_json::to_vec(result)
-                } else {
-                    return Err(LedgerError::TypedIdentity("terminal report is not durable"));
-                };
-                if !expected.is_ok_and(|expected| expected == payload) {
-                    return Err(LedgerError::TypedIdentity(
-                        "unsigned test report does not match the ledger",
-                    ));
-                }
-            }
-        }
-        Ok(Some(headers))
-    }
-
-    /// Check that the still-active plan can produce a terminal report under
-    /// the same identity that signed its Accepted report.
-    fn active_typed_signer(&self, typed: &TypedMeta) -> Result<Option<&SigningKey>, LedgerError> {
-        match (
-            typed.authentication.as_ref().ok_or(LEGACY_TYPED_IDENTITY)?,
-            &self.typed_identity,
-        ) {
-            (TypedAuthentication::Signed { public_key, .. }, TypedReportIdentity::Signed(key))
-                if key.verifying_key().as_bytes() == public_key =>
-            {
-                Ok(Some(key))
-            }
-            (TypedAuthentication::Signed { .. }, _) => Err(LedgerError::TypedIdentity(
-                "restore the admission telemetry key and restart to finish the active plan",
-            )),
-            (TypedAuthentication::UnsignedTest, TypedReportIdentity::UnsignedTest) => Ok(None),
-            (TypedAuthentication::UnsignedTest, _) => Err(LedgerError::TypedIdentity(
-                "unsigned test record requires the unsigned debug configuration",
-            )),
-        }
-    }
-
-    fn sign_terminal(&self, rec: &mut Record, result: &ExecResult) -> Result<(), LedgerError> {
-        if let Some(typed) = &mut rec.typed
-            && let Some(key) = self.active_typed_signer(typed)?
-            && let Some(TypedAuthentication::Signed { terminal, .. }) = &mut typed.authentication
-        {
-            *terminal = Some(Self::sign_result(key, result)?);
-        }
-        Ok(())
     }
 
     /// Queue a typed record's Accepted report if it is not queued yet.
@@ -1167,12 +972,8 @@ impl Ledger {
         out.pending = pending.into_iter().map(|(_, p)| p).collect();
         // Every interrupted installation is settled from the installer
         // journal before any pending one may run and overwrite that journal.
-        if out.typed_blocked {
-            out.typed.clear();
-        } else {
-            out.typed
-                .sort_by_key(|t| (!t.launched, t.ticket.admitted_at));
-        }
+        out.typed
+            .sort_by_key(|t| (!t.launched, t.ticket.admitted_at));
         self.gc(self.now());
         out
     }
@@ -1212,11 +1013,6 @@ impl Ledger {
             State::Launching { .. } => true,
         };
         let typed = rec.typed.expect("typed recovery");
-        if let Err(e) = self.active_typed_signer(&typed) {
-            error!(request_id = %rec.request_id, error = %e, "typed deployment worker disabled to preserve the active plan");
-            out.typed_blocked = true;
-            return;
-        }
         out.typed.push(RecoveredTyped {
             ticket: Ticket {
                 ledger: self.clone(),
@@ -1294,7 +1090,6 @@ impl Ledger {
                     rec.request_id
                 )));
             }
-            self.sign_terminal(rec, result)?;
             rec.state = State::Finished {
                 result: Box::new(result.clone()),
                 outbox_enqueued: false,
@@ -1724,9 +1519,6 @@ impl Ticket {
                     Err(LedgerError::KillPending)
                 }
                 State::Pending => {
-                    if let Some(typed) = &rec.typed {
-                        self.ledger.active_typed_signer(typed)?;
-                    }
                     rec.state = State::Launching { at };
                     Ok(())
                 }
@@ -1799,7 +1591,6 @@ impl Ticket {
             .ledger
             .transition(&self.request_id, |rec| match rec.state {
                 State::Pending => {
-                    self.ledger.sign_terminal(rec, &result)?;
                     rec.state = State::Finished {
                         result: Box::new(result),
                         outbox_enqueued: false,
@@ -1919,15 +1710,11 @@ pub(crate) mod tests_support {
             self.root.path().join("obs")
         }
         pub fn open(&self) -> Arc<Ledger> {
-            self.open_with_identity(TypedReportIdentity::UnsignedTest)
-        }
-        pub(crate) fn open_with_identity(&self, identity: TypedReportIdentity) -> Arc<Ledger> {
             Ledger::open(
                 self.ledger_dir(),
                 self.outbox_dir(),
                 self.obs_dir(),
                 "PC1".into(),
-                identity,
             )
         }
         pub fn open_at(&self, now: DateTime<Utc>) -> Arc<Ledger> {
@@ -1936,7 +1723,6 @@ pub(crate) mod tests_support {
                 self.outbox_dir(),
                 self.obs_dir(),
                 "PC1".into(),
-                TypedReportIdentity::UnsignedTest,
                 Limits {
                     max_entries: MAX_ENTRIES,
                     max_bytes: MAX_BYTES,
@@ -2284,7 +2070,6 @@ mod tests {
             fx.outbox_dir(),
             fx.obs_dir(),
             "PC1".into(),
-            TypedReportIdentity::UnsignedTest,
             Limits {
                 max_entries: 2,
                 max_bytes: MAX_BYTES,
