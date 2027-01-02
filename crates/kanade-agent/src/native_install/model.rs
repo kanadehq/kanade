@@ -325,9 +325,6 @@ pub struct ReceiptBody {
     pub artifact_sha256: ArtifactSha256,
     pub artifact_size_bytes: u64,
     pub manifest_sha256: ArtifactSha256,
-    pub publisher_key_id: String,
-    pub trust_set_id: String,
-    pub trust_sequence: u64,
     pub binary_sha256: ArtifactSha256,
     pub binary_size_bytes: u64,
     pub mode: u32,
@@ -344,7 +341,7 @@ pub struct ReceiptBody {
     pub installed_at_unix: i64,
 }
 
-pub const RECEIPT_SCHEMA: u32 = 1;
+pub const RECEIPT_SCHEMA: u32 = 2;
 
 fn body_digest<T: Serialize>(body: &T) -> ArtifactSha256 {
     ArtifactSha256::of(&serde_json::to_vec(body).expect("plain structs serialize"))
@@ -490,7 +487,7 @@ pub(super) struct LinuxSwap {
     pub new_receipt: FileEvidence,
 }
 
-pub const JOURNAL_SCHEMA: u32 = 1;
+pub const JOURNAL_SCHEMA: u32 = 2;
 /// Recovery acts on one interrupted transaction at most this many times.
 pub const MAX_RECOVERY_ATTEMPTS: u32 = 2;
 
@@ -534,40 +531,20 @@ pub enum FailureClass {
     RecoveryRequired,
 }
 
-/// Fixed diagnostic codes only: trust storage errors can contain local paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TrustRefusal(&'static str);
-
-impl From<kanade_shared::publisher_trust::TrustError> for TrustRefusal {
-    fn from(err: kanade_shared::publisher_trust::TrustError) -> Self {
-        use kanade_shared::publisher_trust::TrustError::*;
-        Self(match err {
-            NoRoot | NoState => "trust_missing",
-            Rollback(_) => "trust_stale",
-            Expired => "trust_expired",
-            NotYetValid(_) => "trust_not_yet_valid",
-            PublisherRevoked => "trust_revoked",
-            UnknownPublisher => "trust_unknown_publisher",
-            PublisherOutsideWindow => "trust_publisher_outside_window",
-            ClockUncertain(_) => "trust_clock_uncertain",
-            Storage(_) => "trust_storage",
-            Broken(_)
-            | Malformed(_)
-            | UnsupportedVersion(_)
-            | NonCanonical
-            | Invalid(_)
-            | RootMismatch
-            | SignatureInvalid
-            | Conflict(_)
-            | RootAlreadyPinned
-            | Trust(_) => "trust_corrupt",
-        })
-    }
+/// Wall-clock seconds for approval deadlines. Tests substitute fixed or
+/// moving clocks.
+pub trait WallClock: Send + Sync {
+    fn unix_now(&self) -> u64;
 }
 
-impl std::fmt::Display for TrustRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+pub struct SystemClock;
+
+impl WallClock for SystemClock {
+    fn unix_now(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
     }
 }
 
@@ -577,8 +554,6 @@ pub enum InstallError {
     Unsupported(String),
     #[error("admission refused: {0}")]
     Admission(String),
-    #[error("publisher trust refused: {0}")]
-    ManagedTrust(TrustRefusal),
     #[error("command start deadline passed")]
     StartDeadline,
     #[error("package acquisition cancelled before installation")]
@@ -641,13 +616,6 @@ pub enum InstallError {
 }
 
 impl InstallError {
-    /// A publisher trust refusal. The reported reason stays the fixed code;
-    /// the detail, which can name a local path, goes only to the Agent log.
-    pub fn managed_trust(err: kanade_shared::publisher_trust::TrustError) -> Self {
-        tracing::warn!(error = %err, "publisher trust refused");
-        Self::ManagedTrust(err.into())
-    }
-
     pub fn class(&self) -> FailureClass {
         match self {
             InstallError::RolledBack { .. } => FailureClass::RolledBack,
@@ -666,7 +634,6 @@ impl InstallError {
         match self {
             InstallError::Unsupported(_) => "unsupported",
             InstallError::Admission(_) => "admission_refused",
-            InstallError::ManagedTrust(reason) => reason.0,
             InstallError::StartDeadline => "start_deadline_passed",
             InstallError::AcquisitionCancelled => "cancelled",
             InstallError::AcquisitionTimeout => "package_timeout",

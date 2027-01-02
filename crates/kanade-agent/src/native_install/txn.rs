@@ -24,13 +24,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kanade_shared::artifact::ArtifactSha256;
-use kanade_shared::publisher_trust::{
-    AcquisitionTrust, PublisherTrustStore, SystemClock, WallClock,
-};
 
-use super::admit::{
-    InstallInputs, VerifiedPackage, acquired_error, admit_inputs, offline_error, verify_for_target,
-};
+use super::admit::{InstallInputs, VerifiedPackage, admit_inputs, verify_for_target};
 use super::archive::MAX_STREAM_BYTES;
 use super::fs::{Dir, FileLock, Kind, Owner, RenameMode, Stat};
 use super::macho;
@@ -56,17 +51,13 @@ const BACKUP_RECEIPT: &str = "cli.receipt.prev.json";
 /// Default bounded wait for another installer.
 pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(30);
 
-/// Verify signed evidence before reading trust, then check the live deadlines
-/// and cancellation once more at the journal boundary.
+/// Where an acquired handoff re-verifies the signed command and checks the
+/// live deadlines and cancellation: before waiting for the installer lock,
+/// and again once it is held, before journal recovery.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HandoffCheck {
-    BeforeTrust,
-    AfterTrust,
-}
-
-struct AcquiredHandoff<'a> {
-    trust: &'a AcquisitionTrust<'a>,
-    guard: &'a mut dyn FnMut(HandoffCheck) -> R<()>,
+    BeforeLock,
+    AfterLock,
 }
 
 /// A point where a test harness may inject a failure or a crash.
@@ -217,7 +208,7 @@ impl Installer {
             probe,
             faults: Box::new(NoFaults),
             lock_wait: DEFAULT_LOCK_WAIT,
-            clock: Box::new(SystemClock::new()),
+            clock: Box::new(SystemClock),
         }
     }
 
@@ -305,96 +296,68 @@ impl Installer {
     /// whether anything was changed and whether an operator is needed.
     pub fn install(
         &self,
-        store: &PublisherTrustStore,
         inputs: &InstallInputs<'_>,
         approval: &Approval,
         exec: &ExecContext,
     ) -> R<InstallReport> {
-        let pkg = self.prepare(store, inputs, exec, offline_error)?;
-        self.install_verified(store, inputs, pkg, approval, exec, None)
+        let pkg = self.prepare(inputs, exec)?;
+        self.install_verified(inputs, pkg, approval, exec, None)
     }
 
-    /// Handoff of completed acquisition bytes. The guard checks cancellation
-    /// and deadlines, including after lock wait and before journal recovery.
+    /// Handoff of completed acquisition bytes. The guard re-verifies the
+    /// signed command and checks cancellation and deadlines before the lock
+    /// wait and again after it, before journal recovery.
     pub(crate) fn install_acquired(
         &self,
-        trust: &AcquisitionTrust<'_>,
         inputs: &InstallInputs<'_>,
         approval: &Approval,
         exec: &ExecContext,
         mut guard: impl FnMut(HandoffCheck) -> R<()>,
     ) -> R<InstallReport> {
-        let store = trust.store();
-        let pkg = self.prepare(store, inputs, exec, acquired_error)?;
-        let handoff = AcquiredHandoff {
-            trust,
-            guard: &mut guard,
-        };
-        self.install_verified(store, inputs, pkg, approval, exec, Some(handoff))
+        let pkg = self.prepare(inputs, exec)?;
+        self.install_verified(inputs, pkg, approval, exec, Some(&mut guard))
     }
 
-    fn prepare(
-        &self,
-        store: &PublisherTrustStore,
-        inputs: &InstallInputs<'_>,
-        exec: &ExecContext,
-        admission_error: fn(kanade_shared::package_admission::AdmissionError) -> InstallError,
-    ) -> R<VerifiedPackage> {
+    fn prepare(&self, inputs: &InstallInputs<'_>, exec: &ExecContext) -> R<VerifiedPackage> {
         self.validate_roots()?;
         exec.validate()?;
-        verify_for_target(store, inputs, self.target, admission_error)
+        verify_for_target(inputs, self.target)
     }
 
     fn install_verified(
         &self,
-        store: &PublisherTrustStore,
         inputs: &InstallInputs<'_>,
         mut pkg: VerifiedPackage,
         approval: &Approval,
         exec: &ExecContext,
-        mut handoff: Option<AcquiredHandoff<'_>>,
+        mut guard: Option<&mut dyn FnMut(HandoffCheck) -> R<()>>,
     ) -> R<InstallReport> {
-        let admission_error = if handoff.is_some() {
-            acquired_error
-        } else {
-            offline_error
-        };
-        // Read current trust after verifying signed evidence, which can run
-        // long enough for a trust update to land.
-        let mut check_handoff = |pkg: &VerifiedPackage| -> R<()> {
-            if let Some(handoff) = handoff.as_mut() {
-                (handoff.guard)(HandoffCheck::BeforeTrust)?;
-                handoff
-                    .trust
-                    .authorize(pkg.admitted.publisher().as_str())
-                    .map_err(InstallError::managed_trust)?;
+        let mut check_handoff = |point: HandoffCheck| -> R<()> {
+            match guard.as_mut() {
+                Some(guard) => guard(point),
+                None => Ok(()),
             }
-            Ok(())
         };
-        check_handoff(&pkg)?;
+        check_handoff(HandoffCheck::BeforeLock)?;
         approval.validate(inputs.operation, exec, self.clock.unix_now() as i64)?;
         check_adoption_flag(&pkg, approval)?;
         let deploy = self
             .open_deploy(Some(0o700))
             .map_err(|e| dir_error("deploy directory", e))?;
         let _lock = self.lock(&deploy)?;
-        // Trust and admission are re-evaluated while holding the lock, so a
-        // revocation that landed while we waited is honoured.
-        // The authenticated input slices are immutable; there is no need to
-        // decompress and parse the same archive a second time.
-        pkg.admitted = admit_inputs(store, inputs, self.target, admission_error)?.1;
+        // Admission is re-evaluated while holding the lock. The authenticated
+        // input slices are immutable; there is no need to decompress and parse
+        // the same archive a second time.
+        pkg.admitted = admit_inputs(inputs, self.target)?.1;
         approval.validate(inputs.operation, exec, self.clock.unix_now() as i64)?;
-        check_handoff(&pkg)?;
+        // The lock wait can be long: re-verify the signed command and honour
+        // cancellation or a deadline that passed while waiting.
+        check_handoff(HandoffCheck::AfterLock)?;
         enum Dirs<'a> {
             Live(Dir),
             All(Ctx<'a>),
         }
 
-        // Trust storage can block. Honour cancellation or a deadline that
-        // passed there, without repeating signed-evidence verification.
-        if let Some(handoff) = handoff.as_mut() {
-            (handoff.guard)(HandoffCheck::AfterTrust)?;
-        }
         let journal = self.read_journal(&deploy)?;
         let (recovered, cleanup, plan, dirs) = if self.target.is_linux() {
             let orphaned = journal.is_none();
@@ -409,7 +372,25 @@ impl Installer {
             (recovered, cleanup, plan, Dirs::Live(install))
         } else {
             let ctx = self.open_ctx(&deploy, true)?;
-            let recovered = self.recover(&ctx, journal)?;
+            // Only this run's verified command authorizes completing an
+            // interrupted transaction: it is re-verified above. Another
+            // command's journal is restored instead, since nothing here can
+            // re-verify the command that wrote it.
+            let ours = journal.as_ref().is_some_and(|j| {
+                j.job_id == exec.job_id
+                    && j.exec_id == exec.exec_id
+                    && j.new_receipt.plan_digest == *approval.plan_digest()
+            });
+            let mut reverify = || {
+                if ours {
+                    Ok(())
+                } else {
+                    Err(InstallError::Approval(
+                        "the interrupted install belongs to another command".into(),
+                    ))
+                }
+            };
+            let recovered = self.recover(&ctx, journal, &mut reverify)?;
             self.clean_staging(&ctx)?;
             let plan = self.plan(&ctx.install, &deploy, &pkg, approval)?;
             (recovered, Ok(()), plan, Dirs::All(ctx))
@@ -485,11 +466,21 @@ impl Installer {
     /// "launching" record names, without accepting new input or retrying it.
     /// Holds the installer lock. An interrupted transaction is first taken
     /// through the installer's own journal recovery (Linux only ever restores
-    /// the previous pair; macOS completes or restores as at the next install),
+    /// the previous pair; macOS completes it only after `reverify`),
     /// then the outcome is read back from the journal **and** the live
     /// receipt and executable. Only a committed journal whose receipt and
     /// executable still match it counts as installed.
-    pub(crate) fn resolve(&self, exec: &ExecContext, plan_digest: &ArtifactSha256) -> R<Resolved> {
+    ///
+    /// `reverify` runs only before recovery would complete the interrupted
+    /// transaction to a new commit (macOS roll-forward); an error restores the
+    /// previous pair instead. Restoring and reading back an outcome never
+    /// call it.
+    pub(crate) fn resolve(
+        &self,
+        exec: &ExecContext,
+        plan_digest: &ArtifactSha256,
+        reverify: impl FnOnce() -> R<()>,
+    ) -> R<Resolved> {
         self.validate_roots()?;
         let deploy = match self.open_deploy(None) {
             Ok(deploy) => deploy,
@@ -519,7 +510,9 @@ impl Installer {
             let ctx = self
                 .open_ctx(&deploy, false)
                 .map_err(|e| InstallError::RecoveryRequired(e.to_string()))?;
-            self.recover(&ctx, journal)?;
+            let mut reverify = Some(reverify);
+            let mut reverify = || reverify.take().map_or(Ok(()), |f| f());
+            self.recover(&ctx, journal, &mut reverify)?;
         }
         let j = self
             .read_journal(&deploy)?
@@ -989,9 +982,6 @@ impl Installer {
             artifact_sha256: pkg.spec.artifact_sha256,
             artifact_size_bytes: pkg.spec.artifact_size_bytes,
             manifest_sha256: pkg.spec.manifest_sha256,
-            publisher_key_id: pkg.admitted.publisher().as_str().to_owned(),
-            trust_set_id: pkg.admitted.trust_set_id().to_owned(),
-            trust_sequence: pkg.admitted.trust_sequence(),
             binary_sha256: pkg.binary_sha256,
             binary_size_bytes: pkg.binary.len() as u64,
             mode: INSTALL_MODE,
@@ -1729,8 +1719,14 @@ impl Installer {
 
     /// Resolve whatever an earlier, interrupted run left behind. Returns a
     /// note when it acted. Never retries more than `MAX_RECOVERY_ATTEMPTS`
-    /// times and never touches a frozen journal.
-    fn recover(&self, ctx: &Ctx, journal: Option<JournalBody>) -> R<Option<String>> {
+    /// times and never touches a frozen journal. `reverify` must pass before
+    /// a roll-forward; otherwise the previous pair is restored.
+    fn recover(
+        &self,
+        ctx: &Ctx,
+        journal: Option<JournalBody>,
+        reverify: &mut dyn FnMut() -> R<()>,
+    ) -> R<Option<String>> {
         let Some(mut j) = journal else {
             return Ok(None);
         };
@@ -1852,7 +1848,7 @@ impl Installer {
         }
         // Roll forward: the new executable is in place. Re-verify it and
         // finish the receipt from the journalled body, or restore on failure.
-        let forward = self.roll_forward(ctx, &j, &rcpt);
+        let forward = reverify().and_then(|()| self.roll_forward(ctx, &j, &rcpt));
         match forward {
             Ok(()) => {
                 self.persist(ctx, &mut j, Phase::Committed)?;

@@ -7,8 +7,10 @@ Agent は NATS だけを使う。HTTP クライアント、Backend URL、ダウ�
 Agent はこの専用ストアだけを読む。
 
 **写しは配送経路であって、権限ではない。** Agent はインストール前に、#1820 の
-経路で署名済み envelope、承認済み plan、現在のローカル publisher trust、
-manifest、digest、size をすべて検証する。専用ストアに置かれたことは、
+経路で署名済み envelope（その時点で保持する command key による検証）、承認済み
+plan、manifest、digest、size をすべて検証する。署名済みコマンドは成果物の
+SHA-256 と size、package manifest の SHA-256 を運ぶので、インストールするのは
+この組織の Backend が承認したバイト列だけである。専用ストアに置かれたことは、
 インストールしてよい根拠にならない。
 
 ## 全 Agent が読める
@@ -42,13 +44,14 @@ worker は単一で直列に動く。起動時、承認・失効の直後、承�
 有効にしているのは CLI だけ。Agent の self-update は従来の経路のまま。
 
 - **写す**: plan が確定済み成果物に束縛されていること（identity、integrity、
-  署名付き manifest の digest）を確認する。台帳 `deployment_artifacts` に新しい
+  manifest の digest）を確認する。台帳 `deployment_artifacts` に新しい
   nuid を `copying` として記録してから、digest と size を検証しつつチャンクを
   書く。32 チャンク（4 MiB）ごとに plan を読み直し、束縛する plan が
   なくなっていればコピーを最後まで続けずに中断して、チャンクを削除する。
   次に書き込みトランザクション内で plan を再確認し、ObjectInfo を
   expected-last-subject-sequence=0 で一度だけ公開する。ObjectInfo には
-  確定レコード `kanade.artifact.v1`（manifest 原文を含む）をそのまま写す。
+  確定レコード `kanade.artifact.v2`（`manifest.document` に manifest 原文、
+  `manifest.sha256` にその digest を含む）をそのまま写す。
   再確認時点で plan が失効・期限切れなら何も公開せず、チャンクを削除する。
   公開の直前に時計を読み直し、残りの有効期間が公開の待ち時間の上限
   （下記の書き込みロックの予算、20 秒）以下なら公開しない。
@@ -128,8 +131,6 @@ direct GET、`OBJ_app_packages` の読取はすべて拒否される
 （`deployment_artifact_acl_is_an_exact_one_grant_opt_in`）。
 token モード、breakglass、既存の grant は変更しない。
 
-切替の規則は publisher trust（#1806 / #1808）と同じで、設定は独立している。
-
 | 操作 | Linux バンドル | Windows フォルダ配備 |
 | --- | --- | --- |
 | 有効化 | users モードで `KANADE_NATS_DEPLOYMENT_ARTIFACTS=enabled` を付けて `setup.sh` | `deploy-nats.ps1 -UseNatsUsers -DeploymentArtifacts enabled` |
@@ -181,27 +182,25 @@ Admin CLI。各 part は同じ ObjectInfo から取り出し、最初に読ん�
 超えてはならない。size、idle、全体時間、取消の各上限は既存の `fetch` が
 課す。Windows は取得や書込みの前に `unsupported_platform` で拒否する。
 
-## Agent での受信（#1724、既定無効）
+## Agent での受信（#1724）
 
-稼働中の Agent は、`agent.toml` に次を明示したときだけ、署名済みの
-`deploy_cli` コマンドを受け付ける。
+対応 platform（Linux x86_64 / aarch64、macOS arm64）の root の Agent は、typed
+コマンドを検証できる command key を保持していれば、設定なしで署名済みの
+`deploy_cli` コマンドを受け付ける。受け付けない端末は `agent.toml` で明示的に断る。
 
 ```toml
-[publisher_trust_sync]
-store_dir = "/var/lib/kanade-agent/publisher-trust"   # 絶対パス。同期の有効化は別
-
 [typed_deploy]
-enabled = true
+enabled = false
 ```
 
-`store_dir` はどの祖先にも symlink を含まない実パスで書く。macOS の `/var` は
-`private/var` への symlink なので、macOS では `/var/...` ではなく `/private/var/...`
-（例: `/private/var/lib/kanade-agent/publisher-trust`）を指定する。`/var/...` のままでは
-ストアが symlink の祖先として拒否し（この検査は緩めない）、Agent のログには起動時の
-警告と、拒否した祖先のパスと `/private/var/...` を指定するよう求める理由が残る。
+受け付けるかどうかと heartbeat での広告は、どちらもその時点の command keyring で
+決まる。typed コマンドを検証できる鍵（監査専用の break-glass 鍵は除く）が一つも
+なければ、Agent は広告せず、届いた typed コマンドも記録せずに拒否し、何も取得しない。
+鍵が実行中に追加・削除されれば、次の heartbeat の広告と次のコマンドの検証に反映される。
+
 Agent 自身のデータディレクトリ（`KANADE_AGENT_DATA_DIR`、macOS の
-標準は `/var/lib/kanade-agent`）はこの対象ではない。Agent は配下の取得用
-staging ディレクトリ `typed-deploy` を作成した後に一度だけ実パスへ解決して使うため、
+標準は `/var/lib/kanade-agent`）は `/var` の symlink を経由してよい。Agent は配下の
+取得用 staging ディレクトリ `typed-deploy` を作成した後に一度だけ実パスへ解決して使うため、
 plist を変える必要はない。
 
 **配線済みの範囲**
@@ -209,8 +208,7 @@ plist を変える必要はない。
 - コマンドは自己完結している。`kanade.command.v2` の署名済み bytes が、
   承認済み plan の内容、plan が承認した job manifest、承認者と revision を
   `deploy_evidence` として運ぶ。Agent は plan と job の digest を再計算し、
-  `deploy_authorization` と照合する。broker 権限、HTTP、新しい trust root は
-  追加していない。
+  `deploy_authorization` と照合する。broker 権限、HTTP、新しい鍵は追加していない。
 - Agent が自分で確かめること: 署名（通常コマンドの署名強制設定に関係なく必須）、
   宛先がこのホストの pc_id と完全一致すること、envelope の期限と鍵の年齢、
   plan の構造・digest・job との束縛、plan の有効期間、plan の対象にこのホストの
@@ -228,10 +226,10 @@ plist を変える必要はない。
   するには新しい plan が必要になる。記録が確定してから Accepted を結果 outbox
   に入れ、配信を ack する。
 - 実行は専用の 1 worker で直列化し、heartbeat と他のコマンド処理を止めない。
-  #1830 の `NatsSource` で取得し、ローカルの publisher trust store
-  （`[publisher_trust_sync] store_dir`）と固定 platform installer に渡す。
-  installer に入る直前に ledger を `Launching` にする。各 handoff で、その時点の
-  command keyring による envelope、plan 期限、現在の trust、取消を再確認する。
+  #1830 の `NatsSource` で取得し、固定 platform installer に渡す。
+  installer に入る直前に ledger を `Launching` にする。各 handoff（installer の lock
+  を待つ前と取った後）で、その時点の command keyring による envelope、plan 期限、
+  取消を再確認する。
 - 結果は既存の result outbox を通るので、切断中も失われない。Accepted は
   `<request_id>.accepted.json`（終了コード 120、`skipped: true`、決定的な
   result id）で、終端結果とは別の行になる。終端結果の stdout は
@@ -243,12 +241,18 @@ plist を変える必要はない。
   終了コード 0 は `installed_verified` だけ。既に同じ版が導入済みの no-op は
   CLI を実行しないので版が観測されておらず、`unverified`（理由コード
   `no_op_not_observed`）として成功と区別する。
-- 再起動時は、ledger の `Pending` を現在の鍵・trust・plan 期限で再検証して
+- 再起動時は、ledger の `Pending` を現在の鍵・plan 期限で再検証して
   再実行する。`Launching` は再取得も再インストールもしない。installer の lock
   を取り、installer 自身の journal 復旧を通してから、journal と実際の receipt・
   executable を照合して結果を出す（committed で一致すれば `installed_verified`、
   復元済みなら `rolled_back`、この実行の journal がなければ `interrupted`、
   それ以外は `recovery_required`）。ledger だけを根拠に成功を出さない。
+  journal 復旧が中断した transaction を完了（新しい対の commit）させる場合
+  （macOS）だけ、その前に ledger の署名済みコマンドを現在の鍵で再検証する。
+  envelope と plan の期限は、transaction を始めた時点で満たしていたため、署名時刻
+  で判定する。再検証できなければ完了させずに巻き戻す（`rolled_back`、巻き戻せなければ
+  `recovery_required`）。旧い対への
+  復元と、commit 済みの結果の読み戻しはこの再検証を必要としない。
 - 既存の kill（`kill.<exec_id>`）は ledger への記録と Accepted の送出より前に購読してラッチするので、
   前のデプロイの後ろで待っている間に送られた kill も取りこぼさない。記録がまだ
   `Pending`（installer に入る前）の間に届いた kill は、まず `cancelled` の結果として
@@ -280,11 +284,12 @@ plist を変える必要はない。
   （break-glass）鍵で署名された typed コマンドは記録して拒否する
   （`audited_key_refused`）。
 
-**既定で無効なもの、制約**
+**無効になる条件、制約**
 
-- `[typed_deploy]` が無い・不正・`false`、Windows、非対応 platform、
-  `store_dir` 未設定または相対パスのいずれかなら無効で、typed envelope は
-  これまでどおり全て拒否する。無効のまま再起動すると、残った typed 記録は
+- `[typed_deploy] enabled = false`、`[typed_deploy]` の不正な値、Windows、
+  非対応 platform のいずれかなら無効で、typed envelope はすべて拒否する。
+  command key を保持しない Agent も、上記のとおり typed envelope をすべて拒否する。
+  無効のまま再起動すると、残った typed 記録は
   未開始なら `typed_deploy_disabled`（`refused`）、開始済みなら
   `disabled_after_launch`（`recovery_required`）で閉じる。
 - **root の Agent だけ**が有効にできる。root でなければ起動時に `root_required`
@@ -299,15 +304,15 @@ plist を変える必要はない。
 - downgrade した旧 Agent は typed の ledger 記録を読めず、壊れた記録として保持
   する（fail closed）。旧 Agent は新しいコマンドも拒否する。
 
-## 型付き Admin CLI 配信（既定無効）
+## 型付き Admin CLI 配信（Backend は既定無効）
 
-成果物のコピーとコマンドの発行は別の opt-in である。Linux x86_64 / aarch64 と
+成果物のコピーとコマンドの発行は Backend の別々の設定である。Linux x86_64 / aarch64 と
 macOS arm64 の Admin CLI 向けに限り、次の条件をすべて満たす必要がある。
 
 | 場所 | 設定 |
 | --- | --- |
 | Backend | `KANADE_TYPED_DEPLOY_DISPATCH=enabled`。HTTP 認証、上記の成果物配送設定、有効な Backend コマンド署名鍵を設定する |
-| Agent | `[typed_deploy] enabled = true` とローカル publisher trust を設定する |
+| Agent | root で動き、Backend のコマンド署名鍵を command key として保持する。追加の設定は不要（`[typed_deploy] enabled = false` で断る） |
 | Broker | 上記の専用ストア読取の opt-in。dispatch のための追加 grant は不要 |
 
 Backend は対象端末が自分の `heartbeat.<pc_id>` に送った新しい heartbeat を
@@ -357,8 +362,7 @@ distribution の版ではないため、`22.04` のような Ubuntu の版を書
 
 ### macOS での有効化
 
-macOS の Agent は追加の環境変数を必要としない。`agent.toml` の
-`[publisher_trust_sync] store_dir` は上記のとおり `/private/var/...` で書く。
+macOS の Agent は追加の環境変数も設定も必要としない。
 
 実機確認（関連: #1726、#1730）: 2027-01-02 に、テスト鍵を使って Ubuntu 24.04 x86_64 と
 macOS arm64 の実機で install と update を確認した。macOS は、この修正の前の Agent に対して
@@ -562,7 +566,7 @@ group/other 書込み可能になっている Mac では、Agent は `unsafe_ins
 | 実 release Agent（root）による本番 root への install・update・非管理ファイルの拒否・SIGKILL 後の復旧（使い捨て hosted runner のみ） | `.github/workflows/typed-deploy-production.yml`（`scripts/ci/typed_deploy_production.py`） |
 | 本番 root の検証・lock・fault 注入（一時 layout） | `cargo test -p kanade-agent --bin kanade-agent -- native_install::production native_install::tests::linux::production_policy native_install::fs::tests native_install::txn::lock_tests` |
 | broker 権限 | `cargo test -p kanade-agent --test nats_role_conformance deployment_artifact_acl_is_an_exact_one_grant_opt_in -- --ignored` |
-| 配備スクリプト（publisher trust との独立性を両方向で含む） | `bash deploy/test-nats-auth-mode.sh`、`pwsh scripts/deploy/nats-users.Tests.ps1` |
+| 配備スクリプト | `bash deploy/test-nats-auth-mode.sh`、`pwsh scripts/deploy/nats-users.Tests.ps1` |
 
 broker を使うテストには、固定版 nats-server 2.14.3 が PATH 上に必要。
 CI（`CI` が設定された環境）では

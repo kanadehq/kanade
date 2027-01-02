@@ -166,11 +166,12 @@ sudo KANADE_DOMAIN=kanade.example.com bash ./setup.sh
 5. installs the NATS conf, Caddyfile (with your domain) and the three
    systemd units, then enables and starts everything.
 
-For the separate publisher-trust Agent read ACL, see the
-[broker opt-in procedure](../../docs/publisher-trust-delivery.md#broker-側の明示-opt-in).
-`KANADE_NATS_DEPLOYMENT_ARTIFACTS=enabled|disabled` is a second, independent
-opt-in with the same recording rules (`/etc/kanade/nats-deployment-artifacts`):
-one exact direct GET grant on the dedicated deployment artifact store. All
+`KANADE_NATS_DEPLOYMENT_ARTIFACTS=enabled|disabled` is an explicit opt-in
+(users mode only) for one exact direct GET grant on the dedicated deployment
+artifact store. The choice is recorded in `/etc/kanade/nats-deployment-artifacts`
+(root, `0600`); a redeploy without the variable keeps it, the default is
+`disabled`, and switching an enabled broker to `token` needs
+`KANADE_NATS_DEPLOYMENT_ARTIFACTS=disabled` in the same run. All
 Agents share one broker role, so every Agent can read every approved artifact
 delivered there; plan targeting decides who installs it. See
 [deployment artifact delivery](../../docs/deployment-artifact-delivery.md).

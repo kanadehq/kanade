@@ -3,16 +3,15 @@
 //!
 //! Agents speak only NATS and hold no read grant on the committed store
 //! (`OBJ_app_packages`). When explicitly enabled, this worker copies the
-//! committed, signed record and bytes of every artifact an approved,
+//! committed record and bytes of every artifact an approved,
 //! unexpired plan references into the dedicated `OBJ_deployment_artifacts`
 //! store, and removes each copy once no such plan references it. Agents read
 //! that store alone, with one exact direct GET grant.
 //!
 //! The copy is transport, never authority: the Agent re-verifies the signed
-//! envelope, the plan, current local publisher trust, the manifest, the
-//! digest and the size before installing. Every Agent shares one broker
-//! role, so every delivered artifact is readable by every Agent; plan
-//! targeting decides who installs it.
+//! command, the plan, the manifest, the digest and the size before
+//! installing. Every Agent shares one broker role, so every delivered artifact
+//! is readable by every Agent; plan targeting decides who installs it.
 //!
 //! Invariants:
 //!
@@ -1150,7 +1149,7 @@ impl<O: Objects> Worker<O> {
         };
         self.step(Step::Rechecked, key).await;
         // Read the clock again immediately before publishing: re-reading the
-        // plans and admitting the signed record take time, and the SQLite
+        // plans and admitting the committed record take time, and the SQLite
         // lock orders revocations but not expiry nor the Agents' direct GETs.
         // The margin covers the bounded publication wait itself.
         let valid_until = valid_until.filter(|until| *until > clock() + PUBLISH_MARGIN_SECS);

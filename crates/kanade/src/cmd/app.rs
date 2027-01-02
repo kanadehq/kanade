@@ -39,35 +39,14 @@ pub struct AppArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum AppSub {
-    /// Offline: build and Ed25519-sign `package.manifest.json` for a local
-    /// artifact. The private key comes from a hidden prompt or `--secret-stdin`,
-    /// never argv/env. Publishes nothing.
-    SignArtifact(super::app_manifest::SignArgs),
-    /// Offline: verify a manifest + artifact against an independently supplied
-    /// trusted publisher key and expected identity. Signature + integrity only;
-    /// not publisher authorization, freshness or revocation.
+    /// Offline: write the canonical `package.manifest.json` for a local
+    /// artifact and print its SHA-256. Publishes nothing.
+    CreateManifest(super::app_manifest::CreateArgs),
+    /// Offline: verify that a manifest describes a local artifact and the
+    /// expected identity. Prints the manifest SHA-256.
     VerifyArtifact(super::app_manifest::VerifyArgs),
-    /// Offline: print the public trust record (no secret) for a publisher
-    /// private key, to be distributed to verifiers out of band.
-    PublisherTrust(super::app_manifest::TrustArgs),
-    /// Offline: print the public trust-root record for a trust-root private
-    /// key (hidden prompt / `--secret-stdin`). The root key is distinct from
-    /// every publisher and command-signing key.
-    TrustRootRecord(super::app_trust::SecretArgs),
-    /// Offline: sign a publisher trust-state snapshot (active/revoked keys,
-    /// sequence, expiry) with the trust-root key. Writes nothing live.
-    TrustStateSign(super::app_trust::StateSignArgs),
-    /// Local, explicit administrator step: pin the trust root in the agent's
-    /// trust directory. Refuses to replace a different pinned root.
-    TrustStoreProvision(super::app_trust::ProvisionArgs),
-    /// Local: verify a signed trust state against the pinned root and
-    /// persist it atomically (rejects stale, rollback, unauthenticated).
-    TrustStoreApply(super::app_trust::ApplyArgs),
-    /// Local: show the pinned root, applied state and health (public data only).
-    TrustStoreStatus(super::app_trust::StatusArgs),
     /// Publish an immutable identity-addressed artifact and verify HTTP read-back.
     /// Identity JSON must explicitly declare role/version/os/arch/distro_abi/format.
-    /// Integrity checking does not establish publisher trust or deploy readiness.
     PublishArtifact {
         #[arg(long)]
         identity: PathBuf,
@@ -75,7 +54,7 @@ pub enum AppSub {
     },
     /// Fetch an identity-addressed artifact: look up its committed metadata,
     /// stream the bytes and refuse to keep them unless size and SHA-256 match.
-    /// Integrity only: this does not establish publisher trust.
+    /// Integrity only.
     FetchArtifact {
         #[arg(long)]
         identity: PathBuf,
@@ -119,31 +98,15 @@ pub enum AppSub {
 impl AppSub {
     /// Local-only operations: no backend, no NATS, no background update check.
     pub fn is_offline(&self) -> bool {
-        matches!(
-            self,
-            Self::SignArtifact(_)
-                | Self::VerifyArtifact(_)
-                | Self::PublisherTrust(_)
-                | Self::TrustRootRecord(_)
-                | Self::TrustStateSign(_)
-                | Self::TrustStoreProvision(_)
-                | Self::TrustStoreApply(_)
-                | Self::TrustStoreStatus(_)
-        )
+        matches!(self, Self::CreateManifest(_) | Self::VerifyArtifact(_))
     }
 }
 
 pub async fn execute(backend_url: &str, args: AppArgs) -> Result<()> {
     let base = backend_url.trim_end_matches('/');
     match args.sub {
-        AppSub::SignArtifact(a) => super::app_manifest::sign(a),
+        AppSub::CreateManifest(a) => super::app_manifest::create(a),
         AppSub::VerifyArtifact(a) => super::app_manifest::verify(a),
-        AppSub::PublisherTrust(a) => super::app_manifest::publisher_trust(a),
-        AppSub::TrustRootRecord(a) => super::app_trust::root_record(a),
-        AppSub::TrustStateSign(a) => super::app_trust::state_sign(a),
-        AppSub::TrustStoreProvision(a) => super::app_trust::provision(a),
-        AppSub::TrustStoreApply(a) => super::app_trust::apply(a),
-        AppSub::TrustStoreStatus(a) => super::app_trust::status(a),
         AppSub::PublishArtifact { identity, binary } => {
             publish_artifact(base, identity, binary).await
         }
@@ -248,7 +211,7 @@ async fn publish_artifact(base: &str, identity_path: PathBuf, binary: PathBuf) -
         integrity.size_bytes,
     )
     .await?;
-    println!("Published integrity-checked artifact {key} (publisher trust not verified)");
+    println!("Published integrity-checked artifact {key}");
     Ok(())
 }
 
@@ -328,7 +291,7 @@ async fn fetch_artifact(base: &str, identity_path: PathBuf, output: PathBuf) -> 
     }
     drop(file);
     finish_artifact_download(&partial, &output, outcome).await?;
-    println!("Fetched integrity-checked artifact {key} (publisher trust not verified)");
+    println!("Fetched integrity-checked artifact {key}");
     Ok(())
 }
 

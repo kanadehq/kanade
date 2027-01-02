@@ -1522,7 +1522,6 @@ mod tests {
             public_url: None,
             nats_url: String::new(),
             login_throttle: Default::default(),
-            app_artifact_publisher_trust: None,
         };
         (state, broker)
     }

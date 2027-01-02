@@ -1,4 +1,4 @@
-//! Real no-follow filesystem/lock/trust/plan code, deterministic installer,
+//! Real no-follow filesystem/lock/admission/plan code, deterministic installer,
 //! receipt, clock and launch-gate adapters. No test installs into the host OS.
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -16,8 +16,7 @@ use flate2::{
 use kanade_shared::artifact::*;
 use kanade_shared::deploy_plan::*;
 use kanade_shared::manifest::Manifest;
-use kanade_shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest};
-use kanade_shared::publisher_trust::*;
+use kanade_shared::package_manifest::ManifestClaims;
 use kanade_shared::typed_operation::{DeployClientSpec, OptOutPolicy, TypedOperation};
 use kanade_shared::wire::*;
 
@@ -27,7 +26,7 @@ use super::transaction::Boundary;
 use super::transaction::*;
 use super::{Error, Result};
 use crate::native_install::fs::{Dir, FileLock, Owner};
-use crate::native_install::model::{Approval, ExecContext, HostInfo, Roots};
+use crate::native_install::model::{Approval, ExecContext, HostInfo, Roots, WallClock};
 
 const T0: u64 = 1_800_000_000;
 const DIST: &str = include_str!("fixtures/Distribution.xml");
@@ -37,9 +36,6 @@ struct Clock(AtomicU64);
 impl WallClock for Clock {
     fn unix_now(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
-    }
-    fn monotonic(&self) -> Duration {
-        Duration::ZERO
     }
 }
 fn compressed(bytes: &[u8], gzip: bool) -> Vec<u8> {
@@ -513,9 +509,6 @@ struct Fx {
     _temp: tempfile::TempDir,
     roots: Roots,
     clock: Arc<Clock>,
-    trust: Arc<PublisherTrustStore>,
-    root: PublisherSigningKey,
-    publisher: PublisherSigningKey,
     auth: Auth,
     sys: Fake,
     host: HostInfo,
@@ -526,14 +519,8 @@ impl Fx {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         let clock = Arc::new(Clock(AtomicU64::new(T0)));
-        let trust = Arc::new(PublisherTrustStore::open(base.join("trust"), clock.clone()));
-        let root = PublisherSigningKey::from_seed([11; 32]);
-        let publisher = PublisherSigningKey::from_seed([12; 32]);
-        trust
-            .provision_root(&TrustRoot::from_signing_key(&root).to_root_json())
-            .unwrap();
         let apps = base.join("Applications");
-        let fx = Self {
+        Self {
             _temp: temp,
             roots: Roots {
                 install_dir: apps.clone(),
@@ -541,9 +528,6 @@ impl Fx {
                 owner: Owner::current(),
             },
             clock: clock.clone(),
-            trust,
-            root,
-            publisher,
             auth: Auth {
                 gates: RefCell::new(vec![]),
                 clock,
@@ -579,28 +563,7 @@ impl Fx {
                 job_id: "client-job".into(),
                 exec_id: "client-exec".into(),
             },
-        };
-        fx.trust_state(false, 1);
-        fx
-    }
-    fn trust_state(&self, revoked: bool, sequence: u64) {
-        let entries = if revoked {
-            vec![]
-        } else {
-            vec![PublisherEntry::new(self.publisher.trusted_key(), T0 - 100, T0 + 86400).unwrap()]
-        };
-        let rev = if revoked {
-            vec![self.publisher.trusted_key().key_id().as_str().into()]
-        } else {
-            vec![]
-        };
-        self.trust
-            .apply(&sign_trust_state(
-                &TrustStateClaims::new("test-trust".into(), sequence, T0, T0 + 86400, entries, rev)
-                    .unwrap(),
-                &self.root,
-            ))
-            .unwrap();
+        }
     }
     fn pkg(&self, version: &str) -> Pkg {
         self.pkg_bytes(version, xar(&members(version), false))
@@ -615,15 +578,15 @@ impl Fx {
             PackageFormat::Pkg,
         )
         .unwrap();
-        let claims = ManifestClaims::new(
+        let manifest = ManifestClaims::new(
             id.clone(),
             COMPONENT.into(),
             "14.0".into(),
             vec![],
             ArtifactIntegrity::of(&pkg),
         )
-        .unwrap();
-        let manifest = sign_manifest(claims, &self.publisher).to_canonical_bytes();
+        .unwrap()
+        .to_canonical_bytes();
         let op = TypedOperation::DeployClient(DeployClientSpec {
             package_object_key: id.app_package_key().unwrap(),
             artifact_identity: id,
@@ -649,7 +612,6 @@ impl Fx {
             roots: self.roots.clone(),
             system: &self.sys,
             authorization: &self.auth,
-            trust: &self.trust,
             clock: self.clock.as_ref(),
             lock_wait: Duration::from_millis(20),
         }
@@ -727,12 +689,7 @@ fn current_plan_revocation_and_expiry_are_not_hidden_by_copied_approval() {
     assert_eq!(f.sys.calls.get(), 0);
 }
 #[test]
-fn independent_publisher_and_exact_bytes_metadata_binding() {
-    let f = Fx::new();
-    let p = f.pkg("0.97.0");
-    f.trust_state(true, 2);
-    assert!(f.run(&p).is_err());
-    assert_eq!(f.sys.calls.get(), 0);
+fn exact_bytes_metadata_binding() {
     for field in ["digest", "manifest", "object", "package_id"] {
         let f = Fx::new();
         let mut p = f.pkg("0.97.0");
@@ -757,7 +714,7 @@ fn independent_publisher_and_exact_bytes_metadata_binding() {
     }
 }
 #[test]
-fn structurally_wrong_but_publisher_signed_packages_are_refused() {
+fn structurally_wrong_but_admitted_packages_are_refused() {
     for kind in [
         "signed_pkg",
         "scripts",
@@ -1130,45 +1087,19 @@ fn real_productbuild_fixture_shared_with_python_passes_native_readonly_validatio
 }
 
 #[test]
-fn publisher_revocation_at_installer_and_recovery_boundaries_is_rechecked() {
-    for phase in [Phase::Installing, Phase::RollingBack] {
-        let f = Fx::new();
-        let p = f.pkg("0.97.0");
-        let q = f.pkg("0.98.0");
-        f.run(&p).unwrap();
-        if phase == Phase::RollingBack {
-            f.sys
-                .exits
-                .borrow_mut()
-                .push_back(InstallerExit::FailedQuiescent("failed".into()));
-        }
-        let revoked = sign_trust_state(
-            &TrustStateClaims::new(
-                "test-trust".into(),
-                2,
-                T0,
-                T0 + 86400,
-                vec![],
-                vec![f.publisher.trusted_key().key_id().as_str().into()],
-            )
-            .unwrap(),
-            &f.root,
-        );
-        let trust = f.trust.clone();
-        *f.sys.checkpoint_hook.borrow_mut() = Some(Box::new(move |p| {
-            if p == phase {
-                trust.apply(&revoked).unwrap();
-            }
-        }));
-        assert!(f.run(&q).is_err());
-        assert_eq!(
-            f.sys.calls.get(),
-            if phase == Phase::Installing { 1 } else { 2 }
-        );
-        if phase == Phase::RollingBack {
-            assert_eq!(f.journal_phase(), "recovery_required");
-        }
-    }
+fn current_approval_is_rechecked_before_rollback() {
+    let f = Fx::new();
+    let p = f.pkg("0.97.0");
+    let q = f.pkg("0.98.0");
+    f.run(&p).unwrap();
+    f.sys
+        .exits
+        .borrow_mut()
+        .push_back(InstallerExit::FailedQuiescent("failed".into()));
+    f.auth.refuse.set(Some(Boundary::BeforeRollback));
+    assert!(f.run(&q).is_err());
+    assert_eq!(f.sys.calls.get(), 2);
+    assert_eq!(f.journal_phase(), "recovery_required");
 }
 #[test]
 fn launch_path_and_staged_pkg_races_are_refused_before_installer() {
@@ -1214,7 +1145,7 @@ fn post_installer_plan_expiry_and_restart_revocation_freeze_evidence() {
     let p = f.pkg("0.97.0");
     f.sys.crash.set(Some(Phase::InstallerReturned));
     assert!(f.run(&p).is_err());
-    f.trust_state(true, 2);
+    f.auth.refuse.set(Some(Boundary::Reconcile));
     assert!(matches!(
         f.installer().recover(&f.host),
         Err(Error::RecoveryRequired(_))
@@ -1259,18 +1190,18 @@ fn real_metadata_fixtures_and_carrier_bom_are_validated_with_no_install() {
     }
 }
 #[test]
-fn signed_manifest_package_id_must_equal_real_component_id() {
+fn manifest_package_id_must_equal_real_component_id() {
     let f = Fx::new();
     let mut p = f.pkg("0.97.0");
-    let claims = ManifestClaims::new(
+    p.manifest = ManifestClaims::new(
         p.op.artifact_identity().clone(),
         "com.example.other".into(),
         "14.0".into(),
         vec![],
         ArtifactIntegrity::of(&p.pkg),
     )
-    .unwrap();
-    p.manifest = sign_manifest(claims, &f.publisher).to_canonical_bytes();
+    .unwrap()
+    .to_canonical_bytes();
     let TypedOperation::DeployClient(spec) = &mut p.op else {
         unreachable!()
     };

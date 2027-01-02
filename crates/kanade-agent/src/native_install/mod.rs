@@ -7,8 +7,8 @@
 //!
 //! The Client lifecycle and the Windows CLI APIs are **local and offline**.
 //! The Unix admin CLI installer is reached from the daemon only through
-//! `crate::typed_deploy`, behind its local opt-in, for a verified signed
-//! command whose carried plan evidence names this host; that path brings the
+//! `crate::typed_deploy`, for a command signed by a key this Agent holds whose
+//! carried plan evidence names this host; that path brings the
 //! admission ledger, the acquisition in [`acquire`] and the result outbox.
 //! The handler registry that feeds the heartbeat stays empty, the backend's
 //! typed-delivery barrier is untouched, and there is no scheduler hook or

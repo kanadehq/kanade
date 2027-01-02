@@ -5,9 +5,11 @@ name: Typed deploy in the production roots
 # throwaway runner, through a disposable NATS 2.14.3 broker with the
 # installer-rendered users configuration and test-only keys. The CLI it installs
 # is two pinned, unmodified official releases. Linux x86_64 and macOS arm64
-# also run the release Backend's opt-in API through signed publication, plan
-# approval and dispatch (through the release `kanade deploy apply`), refusing a
-# registered target that does not advertise typed deployment.
+# also run the release Backend's opt-in API through publication, plan approval
+# and dispatch (through the release `kanade deploy apply`) to a keyed Agent with
+# no typed deployment configuration, refusing registered targets that do not
+# advertise typed deployment: an Agent without a command key and one with
+# `[typed_deploy] enabled = false`.
 # Nothing here is a production host, key or broker. The harness refuses to
 # run anywhere but a GitHub-hosted runner. On macOS the Agent's data dir is
 # named below /var (the /var -> private/var link), as a real install names

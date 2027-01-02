@@ -2,7 +2,7 @@
 
 Rust gate は `magi.toml` の既存の 5 コマンドを維持する。e2e は
 `python3 scripts/ci/magi-e2e.py` で、既存の publication/store、manifest、
-trust/admission、CLI テストを実行する。stage 2a/2b は各
+admission、CLI テストを実行する。stage 2a/2b は各
 `module::tests::` を個別指定する。Python 3.11 以上（native package fixture が tomllib を使用）、Rust、CI と同版の
 `nats-server`、loopback の bind/connect 権限が必要。
 Go は .tool-versions と integration.yml に指定した 1.27.2 を使用する。
@@ -190,7 +190,7 @@ doctor はコマンドの発見・合成の検証であり、gate/e2e の成功�
   動かす試験（`native_install::tests::typed_deploy::` と
   `typed_deploy::tests::accepted::`）は Linux x86_64 / aarch64 と macOS arm64
   でだけ build・実行される Unix 限定の試験で、Windows の magi gate では 0 件に
-  なる。Windows では opt-in の fail-closed、refusal、ledger の typed record と
+  なる。Windows では非対応 Agent の fail-closed、refusal、ledger の typed record と
   結果の分類だけを実行する。実 Agent プロセスが固定版 nats-server 2.14.3 と
   installer 生成の権限で署名済みコマンドを受け取り、配信 store から取得して
   使い捨て root に導入する 1 件
@@ -216,7 +216,7 @@ doctor はコマンドの発見・合成の検証であり、gate/e2e の成功�
 runner の unittest は 6 件成功（終了 0）。`git diff --check` も終了 0。
 設定された e2e コマンドは起動したが、`/opt/homebrew/bin/nats-server` が
 2.15.0、CI ピンが 2.14.1 のため版照合で終了 1 になった。Rust の
-publication/store・manifest・trust/admission テストには到達していない。
+publication/store・manifest・admission テストには到達していない。
 当時は launcher 環境に CI ピンと同版の NATS を用意する必要があった。
 上記は過去の失敗記録であり、現在は `integration.yml` と
 `tools/nats-identity/build.py` に固定された 2.14.3 を使用する。

@@ -17,13 +17,12 @@ use kanade_shared::artifact::{
 use kanade_shared::package_admission::{
     AdmissionRequest, AdmittedPackage, CompatibilityPolicy, admit_package,
 };
-use kanade_shared::publisher_trust::{
-    ApplyOutcome, PublisherTrustStore, SystemClock, TrustError, WallClock, WindowsCliTrustStorage,
-};
 use kanade_shared::typed_operation::TypedOperation;
 use uuid::Uuid;
 
-use super::model::{Approval, ExecContext, HostInfo, InstallError, ResultRecord};
+use super::model::{
+    Approval, ExecContext, HostInfo, InstallError, ResultRecord, SystemClock, WallClock,
+};
 use super::probe::VersionProbe;
 use archive::MAX_ARCHIVE_BYTES;
 use fs::{Dir, FileId, Layout};
@@ -32,7 +31,6 @@ const LOCK: &str = "deploy.lock";
 
 pub(super) struct Installer {
     layout: Arc<Layout>,
-    trust: PublisherTrustStore,
     clock: Arc<dyn WallClock>,
     target: String,
     policy: CompatibilityPolicy,
@@ -69,7 +67,7 @@ impl Installer {
             Layout::system()?,
             target,
             host,
-            Arc::new(SystemClock::new()),
+            Arc::new(SystemClock),
             Box::new(probe::WindowsProbe),
         )
     }
@@ -87,14 +85,8 @@ impl Installer {
             host.os_version,
             host.capabilities,
         )?;
-        let layout = Arc::new(layout);
-        let trust = PublisherTrustStore::for_windows_cli(
-            Box::new(TrustFiles(layout.clone())),
-            clock.clone(),
-        );
         Ok(Self {
-            layout,
-            trust,
+            layout: Arc::new(layout),
             clock,
             target,
             policy,
@@ -102,19 +94,6 @@ impl Installer {
             #[cfg(test)]
             interrupt: None,
         })
-    }
-
-    /// Offline administrator bootstrap; a different root cannot replace a pin.
-    pub(super) fn pin_root(&self, root_json: &[u8]) -> Result<()> {
-        let _lock = self.lease()?;
-        self.trust.provision_root(root_json)?;
-        Ok(())
-    }
-
-    /// Offline administrator input, never a distribution or enrollment endpoint.
-    pub(super) fn apply_trust(&self, signed_state: &[u8]) -> Result<ApplyOutcome> {
-        let _lock = self.lease()?;
-        Ok(self.trust.apply(signed_state)?)
     }
 
     /// Obtain current approval evidence under the same local lease as admission
@@ -127,8 +106,8 @@ impl Installer {
         transaction::result_record(self.apply_inner(req, &approval))
     }
 
-    /// Restore an interrupted transaction without depending on publisher trust
-    /// or deployment approval. Never promotes an interrupted new installation.
+    /// Restore an interrupted transaction without depending on deployment
+    /// approval. Never promotes an interrupted new installation.
     pub(super) fn recover(&self) -> Result<Option<String>, InstallError> {
         let _lock = self.lease()?;
         self.recover_locked()
@@ -192,20 +171,17 @@ impl Installer {
         {
             return Err(InstallError::Admission("ZIP exceeds the size limit".into()));
         }
-        let admitted = admit_package(
-            &self.trust,
-            &AdmissionRequest {
-                manifest_bytes: req.manifest,
-                artifact_bytes: req.artifact,
-                expected_identity: id,
-                expected_integrity: &ArtifactIntegrity {
-                    sha256: spec.artifact_sha256,
-                    size_bytes: spec.artifact_size_bytes,
-                },
-                expected_package_id: &spec.package_id,
-                policy: &self.policy,
+        let admitted = admit_package(&AdmissionRequest {
+            manifest_bytes: req.manifest,
+            artifact_bytes: req.artifact,
+            expected_identity: id,
+            expected_integrity: &ArtifactIntegrity {
+                sha256: spec.artifact_sha256,
+                size_bytes: spec.artifact_size_bytes,
             },
-        )
+            expected_package_id: &spec.package_id,
+            policy: &self.policy,
+        })
         .map_err(|e| InstallError::Admission(e.to_string()))?;
         req.operation
             .check_admission(&admitted)
@@ -218,60 +194,12 @@ impl Installer {
         req: &Request<'_>,
         approval: &impl Fn() -> Result<Approval, InstallError>,
         original: &Approval,
-        admitted: &AdmittedPackage,
     ) -> Result<(), InstallError> {
         let current = self.approve(req, approval)?;
         if current.plan_digest() != original.plan_digest() {
             return Err(InstallError::Approval("approved plan changed".into()));
         }
-        // The exact immutable request was admitted above while holding the
-        // lease. Recheck current trust and time, without hashing the ZIP again.
-        let publisher = self
-            .trust
-            .authorize(admitted.publisher().as_str())
-            .map_err(|e| InstallError::Admission(e.to_string()))?;
-        if publisher.trust_set_id() != admitted.trust_set_id()
-            || publisher.trust_sequence() != admitted.trust_sequence()
-        {
-            return Err(InstallError::Admission(
-                "publisher trust changed during apply".into(),
-            ));
-        }
         Ok(())
-    }
-}
-
-// Recovery does not even open the trust subdirectory. Broken trust storage
-// must not prevent restoring a previously managed binary and receipt.
-struct TrustFiles(Arc<Layout>);
-
-impl TrustFiles {
-    fn dir(&self) -> Result<Dir> {
-        self.0.state.child("publisher-trust")
-    }
-}
-
-impl WindowsCliTrustStorage for TrustFiles {
-    fn read(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>, TrustError> {
-        self.dir()
-            .and_then(|dir| dir.read(name, limit))
-            .map(|file| file.map(|(_, bytes)| bytes))
-            .map_err(|e| TrustError::Storage(e.to_string()))
-    }
-
-    fn persist(&self, name: &str, bytes: &[u8], replace: bool) -> Result<(), TrustError> {
-        let persist = || -> Result<()> {
-            let dir = self.dir()?;
-            dir.retry_aborted_writes();
-            let existing = if replace {
-                dir.read(name, 256 * 1024)?.map(|(id, _)| id)
-            } else {
-                None
-            };
-            persist(&dir, name, bytes, existing)?;
-            Ok(())
-        };
-        persist().map_err(|e| TrustError::Storage(e.to_string()))
     }
 }
 

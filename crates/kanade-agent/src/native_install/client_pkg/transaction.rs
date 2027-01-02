@@ -9,7 +9,6 @@ use kanade_shared::artifact::{
     ArtifactIntegrity, ArtifactRole, ArtifactSha256, DistroAbi, PackageFormat, TargetArch, TargetOs,
 };
 use kanade_shared::package_admission::{AdmissionRequest, CompatibilityPolicy, admit_package};
-use kanade_shared::publisher_trust::{PublisherTrustStore, WallClock};
 use kanade_shared::typed_operation::TypedOperation;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +16,7 @@ use super::structure::{self, APP, MAX_BYTES, Payload, require};
 use super::system::{InstallerExit, LaunchLease, System};
 use super::{Error, Result};
 use crate::native_install::fs::{Dir, FileLock, Kind, Owner, RenameMode};
-use crate::native_install::model::{Approval, ExecContext, HostInfo, Roots};
+use crate::native_install::model::{Approval, ExecContext, HostInfo, Roots, WallClock};
 
 const JOURNAL: &str = "client.pkg.journal.json";
 const RECEIPT: &str = "client.pkg.receipt.json";
@@ -31,8 +30,8 @@ pub enum Boundary {
     BeforeRollback,
 }
 /// Must reload CURRENT approval/revocation/expiry/target evidence on every
-/// call, never return a cached Approval. It grants neither package trust nor
-/// transport/replay authorization. Recovery of the prior operation needs its
+/// call, never return a cached Approval. It grants neither package admission
+/// nor transport/replay authorization. Recovery of the prior operation needs its
 /// own currently approved plan; DeployClientSpec has no implicit recovery or
 /// adoption authorization field.
 pub trait Authorization {
@@ -150,7 +149,6 @@ pub struct Installer<'a> {
     pub roots: Roots,
     pub system: &'a dyn System,
     pub authorization: &'a dyn Authorization,
-    pub trust: &'a PublisherTrustStore,
     pub clock: &'a dyn WallClock,
     pub lock_wait: Duration,
 }
@@ -165,7 +163,7 @@ struct Context {
 impl Installer<'_> {
     /// Explicit local restart reconciliation. Does not require an unexpired
     /// copy of the original request in order to record that current approval
-    /// or trust was revoked. Never starts a new installer transaction.
+    /// was revoked. Never starts a new installer transaction.
     pub fn recover(&self, host: &HostInfo) -> Result<()> {
         let ctx = self.open()?;
         let _lock = FileLock::acquire(
@@ -186,7 +184,7 @@ impl Installer<'_> {
         }
         self.recover_journal(&ctx, &mut j, host)
     }
-    /// Offline inspection only: independent publisher admission, fixed package
+    /// Offline inspection only: package admission, fixed package
     /// structure, BOM and OS app-signature verification. Grants no deployment
     /// approval and never reads or writes a system receipt database.
     pub fn inspect(
@@ -307,20 +305,17 @@ impl Installer<'_> {
             host.capabilities.clone(),
         )
         .map_err(|e| Error::Authorization(e.to_string()))?;
-        let admitted = admit_package(
-            self.trust,
-            &AdmissionRequest {
-                manifest_bytes: manifest,
-                artifact_bytes: pkg,
-                expected_identity: id,
-                expected_integrity: &ArtifactIntegrity {
-                    sha256: *operation.artifact_sha256(),
-                    size_bytes: operation.artifact_size_bytes(),
-                },
-                expected_package_id: operation.package_id(),
-                policy: &policy,
+        let admitted = admit_package(&AdmissionRequest {
+            manifest_bytes: manifest,
+            artifact_bytes: pkg,
+            expected_identity: id,
+            expected_integrity: &ArtifactIntegrity {
+                sha256: *operation.artifact_sha256(),
+                size_bytes: operation.artifact_size_bytes(),
             },
-        )
+            expected_package_id: operation.package_id(),
+            policy: &policy,
+        })
         .map_err(|e| Error::Authorization(e.to_string()))?;
         operation
             .check_admission(&admitted)
@@ -813,7 +808,7 @@ impl Installer<'_> {
             "staged pkg content changed",
         )?;
         let approval = self.authorize(r, boundary, pinned)?;
-        // Trust can change during OS validation; admit again at the final edge.
+        // Re-read and admit the cached pkg again at the final edge.
         self.cached(ctx, r, host)?;
         lease.recheck()?;
         Ok(approval)
@@ -858,7 +853,7 @@ impl Installer<'_> {
         j.recovery_plan = Some((approval.plan_id().into(), *approval.plan_digest()));
         j.recovery_attempts += 1;
         self.journal(ctx, j, Phase::RollingBack, why)?;
-        // Recheck CURRENT recovery approval and trust after durable intent.
+        // Recheck CURRENT recovery approval after durable intent.
         let current = match self.boundary(ctx, &prev, host, Boundary::BeforeRollback, lease, false)
         {
             Ok(a) => a,

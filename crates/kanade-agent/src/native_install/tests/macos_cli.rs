@@ -1,4 +1,4 @@
-//! Native lifecycle of unchanged official tarballs with isolated test-only trust.
+//! Native lifecycle of unchanged official tarballs in disposable roots.
 
 use std::ffi::CString;
 use std::fs::File;
@@ -14,7 +14,6 @@ use serde::Deserialize;
 use super::super::probe::{RealProbe, expected_line};
 use super::*;
 
-const TRUST_SET: &str = "test-only-macos-cli-acceptance";
 const DEADLINE: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(10);
 const JOB: &[u8] = b"id: offline-acceptance-smoke\nversion: 1.0.0\nexecute:\n  shell: sh\n  script: echo ok\n  timeout: 30s\n";
@@ -27,13 +26,13 @@ struct Pin {
     sha256: ArtifactSha256,
 }
 
-fn package(fx: &Fx, cache: &Path, pin: &Pin) -> Pkg {
+fn package(cache: &Path, pin: &Pin) -> Pkg {
     let archive = std::fs::read(cache.join(format!("{}-{}", pin.tag, pin.asset_name)))
         .expect("read preflighted official tarball");
     assert_eq!(archive.len() as u64, pin.size);
     assert_eq!(ArtifactSha256::of(&archive), pin.sha256);
     let binary = archive::extract_cli_member(&archive).expect("canonical executable member");
-    let mut builder = B::new(fx, pin.tag.strip_prefix('v').expect("release tag")).archive(archive);
+    let mut builder = B::new(pin.tag.strip_prefix('v').expect("release tag")).archive(archive);
     builder.payload = Some(binary);
     builder.build()
 }
@@ -43,7 +42,7 @@ fn fixture(owned: &Path, os: &str) -> Fx {
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(owned)
         .expect("create disposable installer root");
-    Fx::new_in(temp, os, TRUST_SET)
+    Fx::new_in(temp, os)
 }
 
 fn installer(fx: &Fx) -> Installer {
@@ -59,8 +58,6 @@ fn check_pair(fx: &Fx, pkg: &Pkg) -> Receipt {
     assert_eq!(receipt.body.artifact_sha256, spec.artifact_sha256);
     assert_eq!(receipt.body.artifact_size_bytes, spec.artifact_size_bytes);
     assert_eq!(receipt.body.manifest_sha256, spec.manifest_sha256);
-    assert_eq!(receipt.body.trust_set_id, TRUST_SET);
-    assert_eq!(receipt.body.trust_sequence, 1);
     assert_eq!(receipt.body.binary_size_bytes, pkg.binary.len() as u64);
     assert_eq!(receipt.body.binary_sha256, ArtifactSha256::of(&pkg.binary));
     assert_eq!(fx.exe().expect("read installed executable"), pkg.binary);
@@ -268,7 +265,7 @@ pub(in crate::native_install) fn run() {
 
     println!("KANADE_ACCEPTANCE_BEGIN fresh_install");
     let fx = fixture(&owned, &os);
-    let old = package(&fx, &cache, &old_pin);
+    let old = package(&cache, &old_pin);
     let inst = installer(&fx);
     check_install(
         &fx,
@@ -296,13 +293,12 @@ pub(in crate::native_install) fn run() {
     println!("KANADE_ACCEPTANCE_PASS same_version_noop");
 
     println!("KANADE_ACCEPTANCE_BEGIN update_running_old_cli");
-    let new = package(&fx, &cache, &new_pin);
+    let new = package(&cache, &new_pin);
     check_running_update(&fx, &inst, &new, old_exe_id);
     println!("KANADE_ACCEPTANCE_PASS update_running_old_cli");
 
     println!("KANADE_ACCEPTANCE_BEGIN interrupt_rollback");
     let recovery = fixture(&owned, &os);
-    // Each root provisions the same fixture keys in its own trust store.
     check_install(
         &recovery,
         &old,

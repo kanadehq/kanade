@@ -175,7 +175,7 @@ def run_installer(cache, evidence, runner, record):
             all_scenarios = collect_scenarios(output, record["scenarios"])
         if status or not all_scenarios or not passed_one_test(output):
             raise RuntimeError(f"expected exactly one passing test and all scenario markers: {TEST}")
-        record["lifecycle_status"] = "passed_test_only_trust"
+        record["lifecycle_status"] = "passed_fixture_manifest"
 
 
 def write_json(path, data):
@@ -200,7 +200,7 @@ def main():
     args.evidence_dir.mkdir(parents=True, exist_ok=False)
     record = {
         "target": TARGET, "release_integrity": "not_verified", "lifecycle_status": "not_run",
-        "trust": "test-only signature and publisher trust; not official signed manifests",
+        "manifest": "fixture package manifest over the unchanged archive; not an official manifest",
         "interruption": "synthetic EIO at BeforePhase(Committed), then Crash at AfterPhase(RollingBack)",
         "scenarios": dict.fromkeys(SCENARIOS, "not_run"), "assets": [],
     }

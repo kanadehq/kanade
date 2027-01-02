@@ -1,15 +1,19 @@
 //! Receiving an approved admin CLI deployment (#1724 / #1725, SPEC
-//! §2.13.5.6–7 and §2.13.6). **Off unless `[typed_deploy] enabled = true`.**
+//! §2.13.5.6–7 and §2.13.6). On for a supported root host unless
+//! `[typed_deploy] enabled = false`.
 //!
-//! With the opt-in off — the default, and the only state on Windows — no
-//! [`Gate`] exists and every typed envelope takes the existing path, which
-//! refuses it as before: nothing is fetched, written, reported or advertised.
+//! When it is off — `enabled = false`, a malformed section, an unsupported
+//! platform (always on Windows) or a non-root Agent — no [`Gate`] exists and
+//! every typed envelope takes the existing path, which refuses it as before:
+//! nothing is fetched, written, reported or advertised.
 //!
-//! With it on, a payload that names a typed operation inside a
+//! When it is on, a payload that names a typed operation inside a
 //! `kanade.command.v2` envelope goes through [`crate::command_intake`]:
 //!
-//! 1. the signature, recipient, expiry and key age are verified whatever this
-//!    host's enforcement setting for ordinary commands is;
+//! 1. the signature, recipient, expiry and key age are verified with the
+//!    command keys held at that moment, whatever this host's enforcement
+//!    setting for ordinary commands is. An Agent holding no command key that
+//!    verifies typed commands refuses every one of them and records nothing;
 //! 2. the carried plan, job and approval (`DeployEvidence`) are re-digested and
 //!    bound to `deploy_authorization`; only `deploy_cli` for this host's own
 //!    platform (Linux x86_64 / aarch64, macOS arm64) passes, and only while the
@@ -18,8 +22,8 @@
 //!    plan per host), queues the **Accepted** report and only then
 //!    acknowledges the delivery;
 //! 4. one worker runs it, off the command and heartbeat paths: revocation and
-//!    kill are watched, the bytes are re-verified at every installer handoff
-//!    under the keys and publisher trust in force then, the package comes from
+//!    kill are watched, the signed command is re-verified at every installer
+//!    handoff under the command keys in force then, the package comes from
 //!    the deployment artifact store through the Agent's own connection, and
 //!    the fixed platform installer is marked `Launching` in the ledger before
 //!    it is entered;
@@ -33,13 +37,14 @@
 //! envelope or the plan expires, unless this Agent receives the existing kill
 //! signal for the exec or the job's `script_status` revocation first.
 //!
-//! Only a live production worker and PC-specific receiver advertise support.
+//! Only a live production worker and PC-specific receiver advertise support,
+//! and only while the current command ring holds a key for typed commands.
 //! The installer works in the fixed production roots of the platform
 //! (`/usr/local/bin/kanade`, SPEC §2.13.6.4) and only for a root Agent; no
 //! path comes from a command, an environment variable, a config key or the
 //! plan. A debug build may instead be pointed at a disposable root
-//! ([`TEST_ROOT_ENV`]); a release build cannot. Anything the host does not
-//! satisfy keeps it off, with a fixed reason in the log.
+//! ([`TEST_ROOT_ENV`]); a release build cannot. Anything else the host does
+//! not satisfy keeps it off, with a fixed reason in the log.
 
 // The worker is Unix-only; Windows keeps only the refusal path.
 #![cfg_attr(not(unix), allow(dead_code))]
@@ -48,7 +53,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use kanade_shared::artifact::ArtifactSha256;
-use kanade_shared::config::{AgentConfig, PublisherTrustDeliverySection, TypedDeploySection};
+use kanade_shared::config::{AgentConfig, TypedDeploySection};
 use kanade_shared::wire::{ExecResult, TypedCommand};
 use serde_json::json;
 use tracing::{error, info, warn};
@@ -105,11 +110,9 @@ pub(crate) enum Root {
     Production,
 }
 
-/// What the opt-in resolved to at startup.
+/// What typed deployment resolved to at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
-    /// The publisher trust store `[publisher_trust_sync] store_dir` names.
-    pub store_dir: PathBuf,
     pub root: Root,
 }
 
@@ -127,13 +130,14 @@ fn running_as_root() -> bool {
     }
 }
 
-/// Pure startup eligibility. `Ok(None)`: not requested. `Err(reason)`:
-/// requested but refused, with a fixed reason. Every doubt keeps it off.
+/// Pure startup eligibility. `Ok(None)`: turned off with `enabled = false`.
+/// `Err(reason)`: refused, with a fixed reason. Every doubt keeps it off.
 /// Without a `disposable` root the fixed production roots are meant, which
-/// need a root process.
+/// need a root process. Whether a command key is held is not decided here:
+/// the command ring can change while the Agent runs, so acceptance and
+/// advertisement each read the current one.
 pub(crate) fn eligibility(
     section: &Result<TypedDeploySection, impl std::fmt::Debug>,
-    trust: &Result<PublisherTrustDeliverySection, impl std::fmt::Debug>,
     platform_supported: bool,
     disposable: Option<PathBuf>,
     is_root: bool,
@@ -147,41 +151,32 @@ pub(crate) fn eligibility(
     if !platform_supported {
         return Err("unsupported_platform");
     }
-    let store_dir = match trust {
-        Ok(PublisherTrustDeliverySection {
-            store_dir: Some(dir),
-            ..
-        }) if dir.is_absolute() => dir.clone(),
-        _ => return Err("trust_store_required"),
-    };
     let root = match disposable {
         Some(root) if root.is_absolute() => Root::Disposable(root),
         Some(_) => return Err("absolute_root_required"),
         None if is_root => Root::Production,
         None => return Err("root_required"),
     };
-    Ok(Some(Settings { store_dir, root }))
+    Ok(Some(Settings { root }))
 }
 
-/// The settings for this process, logging why the opt-in stays off.
+/// The settings for this process, logging why typed deployment stays off.
 pub(crate) fn settings(cfg: &AgentConfig) -> Option<Settings> {
     let supported = crate::native_install::acquire::host_target().is_some() && cfg!(unix);
-    match eligibility(
-        &cfg.typed_deploy,
-        &cfg.publisher_trust_sync,
-        supported,
-        test_root(),
-        running_as_root(),
-    ) {
-        Ok(settings) => settings,
+    match eligibility(&cfg.typed_deploy, supported, test_root(), running_as_root()) {
+        Ok(Some(settings)) => Some(settings),
+        Ok(None) => {
+            info!("typed deployment disabled by configuration");
+            None
+        }
         Err(reason) => {
-            warn!(reason, "typed deployment requested but disabled");
+            warn!(reason, "typed deployment disabled");
             None
         }
     }
 }
 
-/// The process-wide intake handle, present only when the opt-in is active.
+/// The process-wide intake handle, present only when typed deployment is on.
 pub(crate) struct Gate {
     tx: tokio::sync::mpsc::UnboundedSender<Job>,
     /// For arming the existing kill listener at admission (`None` in tests:
@@ -522,7 +517,7 @@ async fn finish(job: &Job, outcome: &Outcome, started_at: chrono::DateTime<chron
     }
 }
 
-/// With the opt-in off, settle typed records a previous run left without an
+/// With typed deployment off, settle typed records a previous run left without an
 /// outcome. A pending one never ran (`typed_deploy_disabled`, refused); a
 /// launching one may have been entered and cannot be read back without the
 /// installer, so it needs an operator (`disabled_after_launch`).
@@ -551,19 +546,22 @@ mod worker {
     use std::time::Duration;
 
     use chrono::Utc;
-    use kanade_shared::publisher_trust::PublisherTrustStore;
     use tracing::{info, warn};
 
     use super::*;
     use crate::admission_ledger::LedgerError;
     use crate::command_verify::Verifier;
     use crate::deploy_handlers::{Part, Readiness};
-    use crate::native_install::acquire::binding::{CommandKeys, SignedDeployment};
+    use crate::native_install::acquire::binding::{
+        BindingError, CommandKeys, SignedDeployment, verify_command,
+    };
     use crate::native_install::acquire::source::PackageSource;
     use crate::native_install::acquire::source::nats::NatsSource;
     use crate::native_install::acquire::{self, Local};
     use crate::native_install::fs::Owner;
-    use crate::native_install::model::{ExecContext, HostInfo, InstallOutcome, Roots};
+    use crate::native_install::model::{
+        ExecContext, HostInfo, InstallError, InstallOutcome, Roots,
+    };
     use crate::native_install::txn::{Installer, Resolved};
 
     /// Permission to work in the fixed production roots. Its field is private
@@ -578,7 +576,6 @@ mod worker {
     pub(crate) struct Ctx<'a> {
         pub pc_id: &'a str,
         pub keys: &'a dyn CommandKeys,
-        pub store: &'a PublisherTrustStore,
         pub installer: &'a Installer,
         pub host: &'a HostInfo,
         pub stage_dir: &'a Path,
@@ -588,7 +585,6 @@ mod worker {
         pc_id: String,
         client: async_nats::Client,
         verifier: Arc<Verifier>,
-        store: PublisherTrustStore,
         installer: Installer,
         host: HostInfo,
         stage_dir: PathBuf,
@@ -623,14 +619,6 @@ mod worker {
                 return;
             }
         };
-        if std::fs::canonicalize(&settings.store_dir).is_ok_and(|real| real != settings.store_dir) {
-            // The store refuses a link anywhere on its path; say so up front.
-            warn!(
-                store_dir = %settings.store_dir.display(),
-                "publisher trust store_dir is reached through a symbolic link and will be \
-                 refused: configure its real path (on macOS /private/var/... rather than /var/...)"
-            );
-        }
         let (installer, scope) = match &settings.root {
             Root::Disposable(root) => (
                 Installer::for_host(Roots {
@@ -654,7 +642,6 @@ mod worker {
             pc_id,
             client,
             verifier,
-            store: PublisherTrustStore::open_system(settings.store_dir),
             installer,
             host: HostInfo {
                 os_version: host_os_version(),
@@ -772,9 +759,22 @@ mod worker {
         let outcome = if job.launched {
             let env = env.clone();
             let (exec, digest) = (exec_of(&job), job.plan_digest.clone());
-            tokio::task::spawn_blocking(move || resolve(&env.installer, &exec, &digest))
-                .await
-                .unwrap_or_else(|_| Outcome::code("recovery_required"))
+            let (payload, headers) = (job.payload.clone(), job.headers.clone());
+            tokio::task::spawn_blocking(move || {
+                let reverify = || {
+                    reverify_recorded(
+                        env.verifier.as_ref(),
+                        &env.pc_id,
+                        &payload,
+                        &headers,
+                        &exec,
+                        &digest,
+                    )
+                };
+                resolve(&env.installer, &exec, &digest, reverify)
+            })
+            .await
+            .unwrap_or_else(|_| Outcome::code("recovery_required"))
         } else {
             let cancel = match job.cancel.take() {
                 Some(cancel) => cancel,
@@ -846,7 +846,6 @@ mod worker {
         let ctx = Ctx {
             pc_id: &env.pc_id,
             keys: env.verifier.as_ref(),
-            store: &env.store,
             installer: &env.installer,
             host: &env.host,
             stage_dir: &env.stage_dir,
@@ -899,7 +898,6 @@ mod worker {
             source,
             Local {
                 stage_dir: ctx.stage_dir,
-                store: ctx.store,
                 installer: ctx.installer,
                 host: ctx.host,
                 launch: &launch,
@@ -934,12 +932,51 @@ mod worker {
         }
     }
 
-    /// Settle a deployment that was `Launching` when the Agent stopped.
-    pub(crate) fn resolve(installer: &Installer, exec: &ExecContext, digest: &str) -> Outcome {
+    /// Re-verify the command a `Launching` record holds with the command keys
+    /// held now, before recovery may complete its interrupted transaction. It
+    /// is checked as of its own signing time: the transaction began inside
+    /// the envelope's and the plan's windows, so only the signature, the key
+    /// that made it, the recipient, the bound evidence and the recorded ids
+    /// can have stopped holding since.
+    pub(crate) fn reverify_recorded(
+        keys: &dyn CommandKeys,
+        pc_id: &str,
+        payload: &[u8],
+        headers: &kanade_shared::signing::SigHeaders,
+        exec: &ExecContext,
+        digest: &str,
+    ) -> Result<(), InstallError> {
+        let refused = |e: BindingError| InstallError::Approval(e.code().into());
+        let signed_at = headers
+            .at_ms
+            .as_deref()
+            .and_then(|at| at.parse::<i64>().ok())
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .ok_or_else(|| refused(BindingError::Envelope))?;
+        let (command, _) =
+            verify_command(keys, pc_id, payload, headers, signed_at).map_err(refused)?;
+        if command.id != exec.job_id
+            || command.exec_id.as_deref() != Some(exec.exec_id.as_str())
+            || String::from(command.deploy_authorization.plan_digest) != digest
+        {
+            return Err(refused(BindingError::Authorization));
+        }
+        Ok(())
+    }
+
+    /// Settle a deployment that was `Launching` when the Agent stopped. It is
+    /// never run again: the installer restores or reads back its journal, and
+    /// `reverify` must pass before recovery may complete the transaction.
+    pub(crate) fn resolve(
+        installer: &Installer,
+        exec: &ExecContext,
+        digest: &str,
+        reverify: impl FnOnce() -> Result<(), InstallError>,
+    ) -> Outcome {
         let Ok(digest) = ArtifactSha256::try_from(digest.to_owned()) else {
             return Outcome::code("journal_corrupt");
         };
-        let mut outcome = match installer.resolve(exec, &digest) {
+        let mut outcome = match installer.resolve(exec, &digest, reverify) {
             Ok(Resolved::Committed(receipt)) => {
                 let mut o = Outcome::code("installed");
                 o.version = Some(receipt.body.identity.version().as_str().to_owned());
@@ -967,7 +1004,9 @@ mod worker {
 }
 
 #[cfg(all(test, unix))]
-pub(crate) use worker::{Ctx, execute, numeric_version, prepare_stage_dir, resolve};
+pub(crate) use worker::{
+    Ctx, execute, numeric_version, prepare_stage_dir, resolve, reverify_recorded,
+};
 
 #[cfg(test)]
 mod tests;

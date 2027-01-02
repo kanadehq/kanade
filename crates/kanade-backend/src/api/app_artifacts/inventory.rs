@@ -161,7 +161,7 @@ mod tests {
             identity: ArtifactIdentity::from_app_package_key("cli/1.2.3/linux-x86_64-musl.tar_gz")
                 .unwrap(),
             integrity: ArtifactIntegrity::of(b"payload"),
-            signed: None,
+            manifest: None,
         };
         let info = serde_json::from_value(serde_json::json!({
             "name": p.identity.app_package_key().unwrap(),
@@ -228,15 +228,10 @@ mod tests {
     }
 
     #[test]
-    fn signed_publication_is_committed_but_tampered_manifest_remains_inconsistent() {
-        use kanade_shared::{
-            artifact::ArtifactSha256,
-            package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest},
-        };
+    fn manifest_publication_is_committed_but_tampered_manifest_remains_inconsistent() {
+        use kanade_shared::{artifact::ArtifactSha256, package_manifest::ManifestClaims};
 
         let (mut info, mut publication) = object();
-        let signer = PublisherSigningKey::from_seed([8; 32]);
-        let key = signer.trusted_key();
         let claims = ManifestClaims::new(
             publication.identity.clone(),
             "cli.test".into(),
@@ -245,21 +240,20 @@ mod tests {
             publication.integrity.clone(),
         )
         .unwrap();
-        let manifest =
-            String::from_utf8(sign_manifest(claims, &signer).to_canonical_bytes()).unwrap();
-        let signed = publication.signed.insert(super::super::SignedPublication {
-            manifest_sha256: ArtifactSha256::of(manifest.as_bytes()),
-            manifest,
-            publisher_key_id: key.key_id().as_str().into(),
-            publisher_key: String::from_utf8(key.to_trust_json()).unwrap(),
-        });
-        let mut tampered = signed.clone();
-        tampered.manifest = tampered.manifest.replace("cli.test", "cli.other");
-        tampered.manifest_sha256 = ArtifactSha256::of(tampered.manifest.as_bytes());
+        let document = String::from_utf8(claims.to_canonical_bytes()).unwrap();
+        let manifest = publication
+            .manifest
+            .insert(super::super::ManifestPublication {
+                sha256: ArtifactSha256::of(document.as_bytes()),
+                document,
+            });
+        let mut tampered = manifest.clone();
+        tampered.document = tampered.document.replace("1.2.3", "1.2.4");
+        tampered.sha256 = ArtifactSha256::of(tampered.document.as_bytes());
         info.metadata
             .insert(RECORD.into(), serde_json::to_string(&publication).unwrap());
         let mut bad = info.clone();
-        publication.signed = Some(tampered);
+        publication.manifest = Some(tampered);
         bad.metadata
             .insert(RECORD.into(), serde_json::to_string(&publication).unwrap());
 

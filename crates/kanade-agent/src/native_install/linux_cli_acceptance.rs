@@ -4,11 +4,10 @@
 //! `scripts/ci/magi-e2e.py`'s strict `0 ignored` filters never observe the opt-in
 //! `#[ignore]` acceptance entrypoints.
 //!
-//! Trust boundary: official Kanade signed `package.manifest.json` artifacts are not
-//! yet published. Both checks sign the **unchanged** archive bytes under isolated
-//! test trust; the lifecycle uses `TRUST_SET_ID = "test-only-linux-cli-acceptance"`.
-//! Passing these checks verifies offline installer mechanics only — never official
-//! publisher trust or production rollout acceptance.
+//! Official Kanade `package.manifest.json` artifacts are not yet published. Both
+//! checks describe the **unchanged** archive bytes with a fixture manifest.
+//! Passing these checks verifies offline installer mechanics only — never
+//! production rollout acceptance.
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -19,7 +18,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kanade_shared::artifact::{
@@ -31,10 +29,7 @@ use kanade_shared::deploy_plan::{
     job_manifest_digest,
 };
 use kanade_shared::manifest::Manifest;
-use kanade_shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest};
-use kanade_shared::publisher_trust::{
-    PublisherEntry, PublisherTrustStore, TrustRoot, TrustStateClaims, WallClock, sign_trust_state,
-};
+use kanade_shared::package_manifest::ManifestClaims;
 use kanade_shared::typed_operation::{DeployCliSpec, TypedOperation};
 use kanade_shared::wire::{
     DeployCapabilities, DeployHandler, OPERATION_DEPLOY_CLI, PROTOCOL_V2, TYPED_DEPLOY_CONTRACT_V1,
@@ -45,14 +40,12 @@ use super::archive;
 use super::fs::Owner;
 use super::model::{
     Approval, CliTarget, ExecContext, ExecutionObservation, HostInfo, INSTALL_NAME, InstallError,
-    InstallOutcome, JournalBody, JournalFile, Phase, Receipt, Roots,
+    InstallOutcome, JournalBody, JournalFile, Phase, Receipt, Roots, WallClock,
 };
 use super::tests::linux::verify_legacy_archive_rejection;
 use super::txn::{Fault, Faults, Installer, JOURNAL_NAME, Point, RECEIPT_NAME, STAGING_DIR};
 
 const T0: u64 = 1_800_000_000;
-const DAY: u64 = 86_400;
-const TRUST_SET_ID: &str = "test-only-linux-cli-acceptance";
 const BIN_TMP: &str = "kanade.new";
 const RCPT_TMP: &str = "cli.receipt.json.tmp";
 const OFFLINE_JOB_YAML: &str = "\
@@ -69,9 +62,6 @@ struct FixedClock;
 impl WallClock for FixedClock {
     fn unix_now(&self) -> u64 {
         T0
-    }
-    fn monotonic(&self) -> Duration {
-        Duration::ZERO
     }
 }
 
@@ -145,7 +135,7 @@ fn identity_for(version: &str, target: CliTarget) -> ArtifactIdentity {
     .expect("valid Linux musl CLI identity")
 }
 
-struct SignedArchive {
+struct AcceptancePackage {
     version: String,
     archive: Vec<u8>,
     manifest: Vec<u8>,
@@ -154,7 +144,7 @@ struct SignedArchive {
     exec_id: String,
 }
 
-impl SignedArchive {
+impl AcceptancePackage {
     fn inputs<'a>(&'a self, host: &'a HostInfo) -> InstallInputs<'a> {
         InstallInputs {
             operation: &self.op,
@@ -274,13 +264,10 @@ impl SignedArchive {
     }
 }
 
-/// Disposable root + isolated test-only publisher trust fixture.
+/// Disposable root fixture.
 struct AcceptanceFx {
     _tmp: tempfile::TempDir,
     roots: Roots,
-    store: PublisherTrustStore,
-    root_key: PublisherSigningKey,
-    publisher_key: PublisherSigningKey,
     host: HostInfo,
 }
 
@@ -289,69 +276,28 @@ impl AcceptanceFx {
         let tmp = tempfile::tempdir().expect("create disposable test root");
         let base = tmp.path().canonicalize().expect("canonicalize test root");
         std::fs::set_permissions(&base, Permissions::from_mode(0o755)).expect("chmod test root");
-        let root_key = PublisherSigningKey::from_seed([0xA1; 32]);
-        let publisher_key = PublisherSigningKey::from_seed([0xB2; 32]);
-        let store = PublisherTrustStore::open(base.join("trust"), Arc::new(FixedClock));
-        store
-            .provision_root(&TrustRoot::from_signing_key(&root_key).to_root_json())
-            .expect("provision test-only trust root");
-        let fx = Self {
+        Self {
             roots: Roots {
                 install_dir: base.join("usr-local-bin"),
                 deploy_dir: base.join("deploy"),
                 owner: Owner::current(),
             },
             _tmp: tmp,
-            store,
-            root_key,
-            publisher_key,
             host: HostInfo {
                 os_version: "6.8.0".into(),
                 capabilities: vec![],
             },
-        };
-        fx.set_trust(&[&fx.publisher_key], &[], 1);
-        fx
+        }
     }
 
-    fn set_trust(
-        &self,
-        active: &[&PublisherSigningKey],
-        revoked: &[&PublisherSigningKey],
-        seq: u64,
-    ) {
-        let mut publishers: Vec<_> = active
-            .iter()
-            .map(|k| PublisherEntry::new(k.trusted_key(), T0 - DAY, T0 + 20 * DAY).unwrap())
-            .collect();
-        publishers.sort_by(|a, b| a.key().key_id().as_str().cmp(b.key().key_id().as_str()));
-        let mut revoked_ids: Vec<String> = revoked
-            .iter()
-            .map(|k| k.trusted_key().key_id().as_str().to_owned())
-            .collect();
-        revoked_ids.sort();
-        let claims = TrustStateClaims::new(
-            TRUST_SET_ID.into(),
-            seq,
-            T0,
-            T0 + 30 * DAY,
-            publishers,
-            revoked_ids,
-        )
-        .expect("trust state claims");
-        self.store
-            .apply(&sign_trust_state(&claims, &self.root_key))
-            .expect("apply test-only trust state");
-    }
-
-    fn sign_unchanged_archive(
+    fn package_unchanged_archive(
         &self,
         target: CliTarget,
         version: &str,
         archive_bytes: Vec<u8>,
         plan_id: &str,
         exec_id: &str,
-    ) -> SignedArchive {
+    ) -> AcceptancePackage {
         let id = identity_for(version, target);
         let claims = ManifestClaims::new(
             id.clone(),
@@ -361,7 +307,7 @@ impl AcceptanceFx {
             ArtifactIntegrity::of(&archive_bytes),
         )
         .expect("manifest claims");
-        let manifest = sign_manifest(claims, &self.publisher_key).to_canonical_bytes();
+        let manifest = claims.to_canonical_bytes();
         let op = TypedOperation::DeployCli(DeployCliSpec {
             package_object_key: id.app_package_key().expect("canonical app package key"),
             artifact_identity: id,
@@ -372,7 +318,7 @@ impl AcceptanceFx {
             adopt_existing_cli: false,
             adoption_observation_sha256: None,
         });
-        SignedArchive {
+        AcceptancePackage {
             version: version.into(),
             archive: archive_bytes,
             manifest,
@@ -561,21 +507,21 @@ fn verify_offline_lifecycle(
     // ---- Disposable root 1: fresh install -> no-op -> update with running old CLI ----
     let fx = AcceptanceFx::new();
     let installer = fx.native_installer();
-    let old_pkg = fx.sign_unchanged_archive(
+    let old_pkg = fx.package_unchanged_archive(
         target,
         old_version,
         old_archive.clone(),
         "plan-old",
         "exec-old-fresh",
     );
-    let old_noop_pkg = fx.sign_unchanged_archive(
+    let old_noop_pkg = fx.package_unchanged_archive(
         target,
         old_version,
         old_archive.clone(),
         "plan-old-noop",
         "exec-old-noop",
     );
-    let new_pkg = fx.sign_unchanged_archive(
+    let new_pkg = fx.package_unchanged_archive(
         target,
         new_version,
         new_archive.clone(),
@@ -585,7 +531,6 @@ fn verify_offline_lifecycle(
 
     let fresh = installer
         .install(
-            &fx.store,
             &old_pkg.inputs(&fx.host),
             &old_pkg.approval(),
             &old_pkg.exec(),
@@ -611,7 +556,6 @@ fn verify_offline_lifecycle(
     let old_receipt_raw = std::fs::read(fx.receipt_path()).expect("read old receipt");
     let old_receipt = Receipt::parse(&old_receipt_raw).expect("parse old receipt");
     assert_eq!(old_receipt.body.identity.version().as_str(), old_version);
-    assert_eq!(old_receipt.body.trust_set_id, TRUST_SET_ID);
     assert_eq!(
         old_receipt.body.artifact_sha256,
         ArtifactSha256::of(&old_archive)
@@ -631,7 +575,6 @@ fn verify_offline_lifecycle(
     let old_receipt_id = dev_ino(&fx.receipt_path());
     let noop = installer
         .install(
-            &fx.store,
             &old_noop_pkg.inputs(&fx.host),
             &old_noop_pkg.approval(),
             &old_noop_pkg.exec(),
@@ -673,7 +616,6 @@ fn verify_offline_lifecycle(
 
     let updated = installer
         .install(
-            &fx.store,
             &new_pkg.inputs(&fx.host),
             &new_pkg.approval(),
             &new_pkg.exec(),
@@ -731,14 +673,14 @@ fn verify_offline_lifecycle(
     // Note: deterministic transaction interruption via Fault::Crash, not real SIGKILL/power loss.
     let recovery_fx = AcceptanceFx::new();
     let recovery_installer = recovery_fx.native_installer();
-    let base_old = recovery_fx.sign_unchanged_archive(
+    let base_old = recovery_fx.package_unchanged_archive(
         target,
         old_version,
         old_archive,
         "plan-recovery-old",
         "exec-recovery-old",
     );
-    let interrupted_new = recovery_fx.sign_unchanged_archive(
+    let interrupted_new = recovery_fx.package_unchanged_archive(
         target,
         new_version,
         new_archive,
@@ -748,7 +690,6 @@ fn verify_offline_lifecycle(
     assert_eq!(
         recovery_installer
             .install(
-                &recovery_fx.store,
                 &base_old.inputs(&recovery_fx.host),
                 &base_old.approval(),
                 &base_old.exec(),
@@ -763,7 +704,6 @@ fn verify_offline_lifecycle(
     let prior_receipt = Receipt::parse(&prior_receipt_bytes).expect("parse prior receipt");
     assert_eq!(prior_exe_bytes, expected_old_bin);
     assert_eq!(prior_receipt.body.identity, old_receipt.body.identity);
-    assert_eq!(prior_receipt.body.trust_set_id, TRUST_SET_ID);
     assert_eq!(
         prior_receipt.body.artifact_sha256,
         old_receipt.body.artifact_sha256
@@ -786,7 +726,6 @@ fn verify_offline_lifecycle(
         }))));
     assert_eq!(
         crashing.install(
-            &recovery_fx.store,
             &interrupted_new.inputs(&recovery_fx.host),
             &interrupted_new.approval(),
             &interrupted_new.exec(),
@@ -805,7 +744,6 @@ fn verify_offline_lifecycle(
     )
     .expect("parse swapped receipt before recovery");
     assert_eq!(swapped_receipt.body.identity, new_receipt.body.identity);
-    assert_eq!(swapped_receipt.body.trust_set_id, TRUST_SET_ID);
     assert_eq!(
         swapped_receipt.body.artifact_sha256,
         new_receipt.body.artifact_sha256
@@ -814,10 +752,6 @@ fn verify_offline_lifecycle(
         swapped_receipt.body.binary_sha256,
         new_receipt.body.binary_sha256
     );
-
-    // Revoke the test-only publisher key before recovery to prove restoration
-    // does not require renewed approval or active publisher trust.
-    recovery_fx.set_trust(&[], &[&recovery_fx.publisher_key], 2);
 
     let recovered = recovery_fx
         .native_installer()

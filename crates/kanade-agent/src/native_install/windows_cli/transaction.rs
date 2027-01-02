@@ -78,9 +78,6 @@ struct Receipt {
     artifact: ArtifactIntegrity,
     manifest_sha256: ArtifactSha256,
     package_id: String,
-    publisher_key_id: String,
-    trust_set_id: String,
-    trust_sequence: u64,
     binary: Stamp,
     plan_id: String,
     plan_digest: ArtifactSha256,
@@ -88,6 +85,9 @@ struct Receipt {
     job_id: String,
     exec_id: String,
 }
+
+/// Receipt and journal record schema.
+const SCHEMA: u32 = 2;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -100,7 +100,7 @@ struct Record<T> {
 fn encode<T: Serialize>(body: &T) -> Result<Vec<u8>> {
     let digest = ArtifactSha256::of(&serde_json::to_vec(body)?);
     Ok(serde_json::to_vec(&Record {
-        schema: 1,
+        schema: SCHEMA,
         body,
         digest,
     })?)
@@ -108,7 +108,7 @@ fn encode<T: Serialize>(body: &T) -> Result<Vec<u8>> {
 
 fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
     let r: Record<T> = serde_json::from_slice(bytes)?;
-    ensure!(r.schema == 1, "unsupported record schema");
+    ensure!(r.schema == SCHEMA, "unsupported record schema");
     ensure!(
         ArtifactSha256::of(&serde_json::to_vec(&r.body)?) == r.digest,
         "record checksum mismatch"
@@ -532,7 +532,7 @@ impl Installer {
             && old.receipt.manifest_sha256 == *req.operation.manifest_sha256()
             && old.receipt.binary.sha256 == ArtifactSha256::of(&binary)
         {
-            self.reauthorize(req, approval, &authorized, &admitted)?;
+            self.reauthorize(req, approval, &authorized)?;
             let line = self.observe(old.receipt.binary, &old.receipt.identity)?;
             old.receipt_stamp
                 .verify(&self.layout.state, RECEIPT, MAX_RECORD)
@@ -573,9 +573,6 @@ impl Installer {
                 artifact: admitted.integrity().clone(),
                 manifest_sha256: *req.operation.manifest_sha256(),
                 package_id: admitted.claims().package_id().into(),
-                publisher_key_id: admitted.publisher().as_str().into(),
-                trust_set_id: admitted.trust_set_id().into(),
-                trust_sequence: admitted.trust_sequence(),
                 binary,
                 plan_id: authorized.plan_id().into(),
                 plan_digest: *authorized.plan_digest(),
@@ -644,7 +641,7 @@ impl Installer {
         self.checkpoint(Phase::Prepared, false)?;
 
         let mut advance = || -> Result<String, InstallError> {
-            self.reauthorize(req, approval, &authorized, &admitted)?;
+            self.reauthorize(req, approval, &authorized)?;
             if let Some(old) = &journal.previous {
                 old.binary
                     .verify(&self.layout.install, EXE, MAX_MEMBER_BYTES)
@@ -660,7 +657,7 @@ impl Installer {
                     })?;
             }
             self.phase(&mut jid, &mut journal, Phase::Retired)?;
-            self.reauthorize(req, approval, &authorized, &admitted)?;
+            self.reauthorize(req, approval, &authorized)?;
             bin_dir
                 .rename(
                     &stage.new_bin,
@@ -672,7 +669,7 @@ impl Installer {
                 .map_err(|e| InstallError::io("promote CLI", e))?;
             self.phase(&mut jid, &mut journal, Phase::Promoted)?;
             let line = self.observe(journal.new.binary, &journal.new.identity)?;
-            self.reauthorize(req, approval, &authorized, &admitted)?;
+            self.reauthorize(req, approval, &authorized)?;
             if let Some(old) = &journal.previous {
                 self.layout
                     .state
@@ -1018,9 +1015,6 @@ mod unit_tests {
                 },
                 manifest_sha256: digest,
                 package_id: "com.kanade.cli".into(),
-                publisher_key_id: "key".into(),
-                trust_set_id: "trust".into(),
-                trust_sequence: 1,
                 binary: stamp,
                 plan_id: String::new(),
                 plan_digest: digest,

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use kanade_shared::config::{PublisherTrustDeliverySection, TypedDeploySection};
+use kanade_shared::config::TypedDeploySection;
 use kanade_shared::signing::{SigHeaders, Signer};
 use kanade_shared::typed_operation::TypedOperation;
 use kanade_shared::wire::{EXIT_TYPED_ACCEPTED, ExecResult, MAX_TYPED_ENVELOPE_BYTES};
@@ -160,7 +160,7 @@ fn nothing_recorded(w: &mut World, name: &str) {
 }
 
 #[tokio::test]
-async fn with_the_opt_in_off_every_typed_envelope_is_refused_and_nothing_is_recorded() {
+async fn with_typed_deployment_off_every_typed_envelope_is_refused_and_nothing_is_recorded() {
     for enforce in [false, true] {
         let mut w = world(enforce);
         let (body, headers) = envelope(&w, "req-1", "plan-1");
@@ -169,7 +169,7 @@ async fn with_the_opt_in_off_every_typed_envelope_is_refused_and_nothing_is_reco
             Settled::Refused,
             "enforce={enforce}"
         );
-        nothing_recorded(&mut w, "opt-in off");
+        nothing_recorded(&mut w, "typed deployment off");
     }
 }
 
@@ -211,6 +211,84 @@ async fn a_break_glass_key_never_approves_a_deployment() {
     let s = settled(deliver(&w, &body, &headers, Some(&w.gate)).await);
     assert_eq!(s, Settled::Refused);
     nothing_recorded(&mut w, "break-glass");
+}
+
+/// An Agent that holds no command key accepts no deployment, even with the
+/// worker running: the envelope is refused before anything is fetched,
+/// recorded, claimed or queued, whatever the enforcement setting.
+#[tokio::test]
+async fn an_agent_without_a_command_key_accepts_no_deployment() {
+    for enforce in [false, true] {
+        let mut w = world(enforce);
+        let (body, headers) = envelope(&w, "req-1", "plan-1");
+        w.verifier = Verifier::from_raw_ring_for_test(PC, w.fx.obs_dir(), "[]".into(), enforce);
+        assert!(
+            w.verifier
+                .refresh_and_report()
+                .typed_command_keys
+                .is_empty()
+        );
+        let s = settled(deliver(&w, &body, &headers, Some(&w.gate)).await);
+        assert_eq!(s, Settled::Refused, "enforce={enforce}");
+        nothing_recorded(&mut w, "no command key");
+    }
+}
+
+/// A command signed by a key this Agent does not hold is refused the same way.
+#[tokio::test]
+async fn a_command_signed_by_an_unknown_key_is_refused() {
+    let mut w = world(true);
+    let (held, _) = backend_signer();
+    w.verifier =
+        Verifier::trusting_for_test(PC, w.fx.obs_dir(), "held-key", &held.verifying_key(), true);
+    let (body, headers) = envelope(&w, "req-1", "plan-1");
+    let s = settled(deliver(&w, &body, &headers, Some(&w.gate)).await);
+    assert_eq!(s, Settled::Refused);
+    nothing_recorded(&mut w, "unknown key");
+}
+
+/// Recovery of a `Launching` record re-verifies its ledgered command with the
+/// keys held now, as of its own signing time: an expired envelope and plan
+/// still verify, a key no longer held or a record that names other ids does
+/// not.
+#[cfg(unix)]
+#[test]
+fn a_recorded_command_is_reverified_with_the_current_keys() {
+    use crate::native_install::model::ExecContext;
+
+    let w = world(true);
+    let signed_at = Utc::now() - TimeDelta::hours(2);
+    let (body, headers) = envelope_at(
+        &w,
+        operation_for(host_target(), "1.2.3"),
+        signed_at,
+        signed_at.timestamp() + 240,
+        "req-1",
+        "plan-1",
+        &[PC],
+        PC,
+    );
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let exec = ExecContext {
+        job_id: v["command"]["id"].as_str().unwrap().to_owned(),
+        exec_id: "exec-1".into(),
+    };
+    let digest = v["command"]["deploy_authorization"]["plan_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    reverify_recorded(&w.verifier, PC, &body, &headers, &exec, &digest).unwrap();
+
+    let empty = Verifier::from_raw_ring_for_test(PC, w.fx.obs_dir(), "[]".into(), true);
+    assert!(reverify_recorded(&empty, PC, &body, &headers, &exec, &digest).is_err());
+    let other = ExecContext {
+        exec_id: "exec-2".into(),
+        ..exec.clone()
+    };
+    assert!(reverify_recorded(&w.verifier, PC, &body, &headers, &other, &digest).is_err());
+    let wrong_digest = "0".repeat(64);
+    assert!(reverify_recorded(&w.verifier, PC, &body, &headers, &exec, &wrong_digest).is_err());
+    assert!(reverify_recorded(&w.verifier, "PC2", &body, &headers, &exec, &digest).is_err());
 }
 
 #[tokio::test]
@@ -676,7 +754,12 @@ fn a_restart_reports_nothing_before_a_first_directory_sync_and_strands_nothing()
     let job = job_for(finished.clone(), "exec-1");
     let now = Utc::now();
     finished
-        .finish_durable(render(&job, &Outcome::code("trust_revoked"), now, now))
+        .finish_durable(render(
+            &job,
+            &Outcome::code("authorization_expired"),
+            now,
+            now,
+        ))
         .unwrap();
     std::fs::remove_file(fx.outbox_dir()).unwrap();
     drop((job, finished, ledger));
@@ -703,7 +786,7 @@ fn a_restart_reports_nothing_before_a_first_directory_sync_and_strands_nothing()
     assert_eq!(restarted.requeue_unsent(), 1);
     assert_eq!(
         terminal_reports(&fx),
-        [("refused".to_owned(), "trust_revoked".to_owned())]
+        [("refused".to_owned(), "authorization_expired".to_owned())]
     );
     ticket.mark_launching().unwrap();
 }
@@ -818,7 +901,12 @@ fn a_finish_that_could_not_be_queued_is_still_durable_and_requeued() {
     std::fs::write(fx.outbox_dir(), b"down").unwrap();
     let now = Utc::now();
     ticket
-        .finish_durable(render(&job, &Outcome::code("trust_revoked"), now, now))
+        .finish_durable(render(
+            &job,
+            &Outcome::code("authorization_expired"),
+            now,
+            now,
+        ))
         .unwrap();
     std::fs::remove_file(fx.outbox_dir()).unwrap();
     assert_eq!(ledger.requeue_unsent(), 1);
@@ -883,7 +971,7 @@ fn accepted_and_terminal_reports_survive_an_unwritable_outbox() {
         cancel: None,
     };
     let now = Utc::now();
-    let outcome = Outcome::code("trust_revoked");
+    let outcome = Outcome::code("authorization_expired");
     assert!(ticket.finish(render(&job, &outcome, now, now)).is_err());
     // ...and is queued once it is back, without a second Accepted report.
     std::fs::remove_file(fx.outbox_dir()).unwrap();
@@ -892,12 +980,12 @@ fn accepted_and_terminal_reports_survive_an_unwritable_outbox() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].exit_code, EXIT_NOT_INSTALLED);
     assert_eq!(stdout(&files[0])["status"], "refused");
-    assert_eq!(stdout(&files[0])["code"], "trust_revoked");
+    assert_eq!(stdout(&files[0])["code"], "authorization_expired");
     assert_eq!(files[0].result_id, ticket.result_id());
 }
 
 #[test]
-fn with_the_opt_in_turned_off_leftover_records_are_settled_without_success() {
+fn with_typed_deployment_turned_off_leftover_records_are_settled_without_success() {
     let fx = Fixture::new();
     let ledger = fx.open();
     admit(&ledger, "req-p", "plan-p");
@@ -952,7 +1040,7 @@ fn only_a_verified_installation_reports_success() {
         ("updated", Status::InstalledVerified),
         ("adopted", Status::InstalledVerified),
         ("no_op_not_observed", Status::Unverified),
-        ("trust_revoked", Status::Refused),
+        ("authorization_expired", Status::Refused),
         ("approval_refused", Status::Refused),
         ("typed_deploy_disabled", Status::Refused),
         ("lock_timeout", Status::Deferred),
@@ -987,15 +1075,7 @@ fn only_a_verified_installation_reports_success() {
 #[test]
 fn startup_eligibility_fails_closed() {
     type Section = Result<TypedDeploySection, ()>;
-    type Trust = Result<PublisherTrustDeliverySection, ()>;
-    let on: Section = Ok(TypedDeploySection { enabled: true });
-    let store = |dir: &str| -> Trust {
-        Ok(PublisherTrustDeliverySection {
-            enabled: false,
-            store_dir: Some(dir.into()),
-        })
-    };
-    let abs = if cfg!(windows) { r"C:\trust" } else { "/trust" };
+    let on: Section = Ok(TypedDeploySection::default());
     let root = || {
         Some(PathBuf::from(if cfg!(windows) {
             r"C:\root"
@@ -1003,70 +1083,66 @@ fn startup_eligibility_fails_closed() {
             "/tmp/root"
         }))
     };
+    // `enabled = false` turns it off; nothing else is needed to turn it on.
     assert_eq!(
         eligibility(
-            &Ok::<_, ()>(TypedDeploySection::default()),
-            &store(abs),
+            &Ok::<_, ()>(TypedDeploySection { enabled: false }),
             true,
             root(),
             true
         ),
         Ok(None)
     );
-    for (section, trust, supported, root, reason) in [
-        (Err(()), store(abs), true, root(), "invalid_settings"),
+    for (section, supported, root, reason) in [
+        (Err(()), true, root(), "invalid_settings"),
+        (on.clone(), false, root(), "unsupported_platform"),
         (
             on.clone(),
-            store(abs),
-            false,
-            root(),
-            "unsupported_platform",
-        ),
-        (
-            on.clone(),
-            Ok(Default::default()),
-            true,
-            root(),
-            "trust_store_required",
-        ),
-        (
-            on.clone(),
-            store("trust"),
-            true,
-            root(),
-            "trust_store_required",
-        ),
-        (on.clone(), Err(()), true, root(), "trust_store_required"),
-        (
-            on.clone(),
-            store(abs),
             true,
             Some(PathBuf::from("rel")),
             "absolute_root_required",
         ),
     ] {
-        assert_eq!(
-            eligibility(&section, &trust, supported, root, true),
-            Err(reason)
-        );
+        assert_eq!(eligibility(&section, supported, root, true), Err(reason));
     }
-    assert!(
-        eligibility(&on, &store(abs), true, root(), true)
-            .unwrap()
-            .is_some()
+    assert_eq!(
+        eligibility(&on, true, root(), true).unwrap().unwrap().root,
+        Root::Disposable(root().unwrap())
     );
     // No disposable root means the fixed production roots, for root only.
     assert_eq!(
-        eligibility(&on, &store(abs), true, None, true)
-            .unwrap()
-            .unwrap()
-            .root,
+        eligibility(&on, true, None, true).unwrap().unwrap().root,
         Root::Production
     );
-    assert_eq!(
-        eligibility(&on, &store(abs), true, None, false),
-        Err("root_required")
-    );
+    assert_eq!(eligibility(&on, true, None, false), Err("root_required"));
+}
+
+/// The `[typed_deploy]` section as an `agent.toml` spells it: absent means
+/// on, `enabled = false` and anything malformed mean off.
+#[test]
+fn only_an_explicit_enabled_false_or_a_malformed_section_turns_it_off() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = temp.path().join("agent.toml");
+    let root = || Some(temp.path().join("root"));
+    for (section, on) in [
+        ("", true),
+        ("[typed_deploy]\n", true),
+        ("[typed_deploy]\nenabled = true\n", true),
+        ("[typed_deploy]\nenabled = false\n", false),
+        ("[typed_deploy]\nenabled = 'yes'\n", false),
+        ("[typed_deploy]\nstore_dir = '/x'\n", false),
+    ] {
+        std::fs::write(
+            &cfg,
+            format!(
+                "[agent]\nid = 'test'\nnats_url = 'nats://localhost'\n[log]\npath = 'test.log'\nlevel = 'info'\n{section}"
+            ),
+        )
+        .unwrap();
+        let config = kanade_shared::config::load_agent_config(&cfg).unwrap();
+        let settings = eligibility(&config.typed_deploy, true, root(), false);
+        assert_eq!(matches!(settings, Ok(Some(_))), on, "{section:?}");
+    }
 }
 
 #[cfg(unix)]

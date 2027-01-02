@@ -207,8 +207,8 @@ jobs:
       # two namespaces carry the same bytes. Enabled only when the repository
       # variable KANADE_ARTIFACT_PUBLICATION is `true` AND the target backend
       # accepts identity publication (its own server-side switch). Publication
-      # only: no deployment plan, delivery or agent update is triggered, and the
-      # integrity check is not a publisher-trust claim. Re-running a tag with
+      # only: no deployment plan, delivery or agent update is triggered.
+      # Re-running a tag with
       # identical bytes is idempotent; different bytes under the same identity
       # fail with the backend's conflict error by design.
       - name: Publish kanade-client.exe through the artifact identity API

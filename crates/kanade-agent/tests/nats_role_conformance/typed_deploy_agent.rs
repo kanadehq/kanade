@@ -26,10 +26,7 @@ use kanade_shared::deploy_plan::{
     ExecutionPolicy, PLAN_RECORD_VERSION, PlanArtifact, PlanContent, job_manifest_digest,
 };
 use kanade_shared::manifest::Manifest;
-use kanade_shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest};
-use kanade_shared::publisher_trust::{
-    PublisherEntry, PublisherTrustStore, TrustRoot, TrustStateClaims, sign_trust_state,
-};
+use kanade_shared::package_manifest::ManifestClaims;
 use kanade_shared::signing::{Signer, encode_public, generate_keypair};
 use kanade_shared::typed_operation::{DeployCliSpec, TypedOperation};
 #[cfg(target_os = "linux")]
@@ -149,7 +146,6 @@ pub(super) struct Package {
     pub(super) manifest: Vec<u8>,
     archive: Vec<u8>,
     pub(super) binary: Vec<u8>,
-    pub(super) publisher: PublisherSigningKey,
 }
 
 #[cfg(target_os = "linux")]
@@ -164,7 +160,7 @@ fn package_of(version: &str) -> Package {
 }
 
 /// A package of `archive` (whose single `kanade` member is `binary`) at
-/// `version`, signed by the test publisher the rig trusts.
+/// `version`, with its canonical package manifest.
 pub(super) fn package_from(version: &str, archive: Vec<u8>, binary: Vec<u8>) -> Package {
     let identity = ArtifactIdentity::new(
         ArtifactRole::Cli,
@@ -176,16 +172,15 @@ pub(super) fn package_from(version: &str, archive: Vec<u8>, binary: Vec<u8>) -> 
     )
     .unwrap();
     let integrity = ArtifactIntegrity::of(&archive);
-    let publisher = PublisherSigningKey::from_seed([7; 32]);
-    let claims = ManifestClaims::new(
+    let manifest = ManifestClaims::new(
         identity.clone(),
         "com.kanade.cli".into(),
         "1.0".into(),
         vec![],
         integrity.clone(),
     )
-    .unwrap();
-    let manifest = sign_manifest(claims, &publisher).to_canonical_bytes();
+    .unwrap()
+    .to_canonical_bytes();
     Package {
         spec: DeployCliSpec {
             package_object_key: identity.app_package_key().unwrap(),
@@ -200,29 +195,7 @@ pub(super) fn package_from(version: &str, archive: Vec<u8>, binary: Vec<u8>) -> 
         manifest,
         archive,
         binary,
-        publisher,
     }
-}
-
-/// The Agent's local publisher trust: a pinned root and a current state
-/// that names the package publisher.
-pub(super) fn provision_trust(store_dir: &Path, publisher: &PublisherSigningKey) {
-    let root = PublisherSigningKey::from_seed([8; 32]);
-    let store = PublisherTrustStore::open_system(store_dir);
-    store
-        .provision_root(&TrustRoot::from_signing_key(&root).to_root_json())
-        .unwrap();
-    let now = Utc::now().timestamp() as u64;
-    let claims = TrustStateClaims::new(
-        "typed-e2e".into(),
-        1,
-        now - 60,
-        now + 86_400,
-        vec![PublisherEntry::new(publisher.trusted_key(), now - 60, now + 86_400).unwrap()],
-        vec![],
-    )
-    .unwrap();
-    store.apply(&sign_trust_state(&claims, &root)).unwrap();
 }
 
 /// One signed, self-contained typed command for this host, as the Backend
@@ -357,12 +330,11 @@ pub(super) enum Placement {
 /// The fixed command keyring path a release Agent reads.
 pub(super) const PRODUCTION_KEYRING: &str = "/etc/kanade/command-keys.json";
 
-/// Where a production rig keeps its own state (trust store, config, log).
-/// The publisher trust store refuses an ancestor that is neither root's nor
-/// sticky, and a root process started through `sudo -E` on macOS inherits the
-/// runner account's `TMPDIR` under `/var/folders`, which is the runner's own.
-/// The system scratch directory is root's and sticky on both platforms;
-/// macOS names it without the `/tmp` link, which the store also refuses.
+/// Where a production rig keeps its own state (config, log, KLP socket): the
+/// system scratch directory, root's and sticky on both platforms, not the
+/// runner account's `TMPDIR` under `/var/folders` that a root process started
+/// through `sudo -E` on macOS inherits. macOS names it without the `/tmp`
+/// link.
 #[cfg(target_os = "macos")]
 pub(super) const PRODUCTION_SCRATCH: &str = "/private/tmp";
 #[cfg(not(target_os = "macos"))]
@@ -393,18 +365,16 @@ pub(super) fn production_data_parent() -> TempDir {
     dir
 }
 
-/// Store `pkg` in the delivery store exactly as the opt-in Backend worker lays
-/// it out.
+/// Store `pkg` in the delivery store exactly as the Backend worker lays it
+/// out.
 async fn put_package(store: &object_store::ObjectStore, pkg: &Package) {
     use kanade_shared::deployment_artifacts::RECORD;
     let record = serde_json::json!({
         "identity": pkg.spec.artifact_identity,
         "integrity": {"sha256": pkg.spec.artifact_sha256, "size_bytes": pkg.spec.artifact_size_bytes},
-        "signed": {
-            "manifest": std::str::from_utf8(&pkg.manifest).unwrap(),
-            "manifest_sha256": pkg.spec.manifest_sha256,
-            "publisher_key_id": kanade_shared::package_manifest::claimed_key_id(&pkg.manifest).unwrap(),
-            "publisher_key": String::from_utf8(pkg.publisher.trusted_key().to_trust_json()).unwrap(),
+        "manifest": {
+            "document": std::str::from_utf8(&pkg.manifest).unwrap(),
+            "sha256": pkg.spec.manifest_sha256,
         }
     });
     let mut meta = object_store::ObjectMetadata {
@@ -422,7 +392,7 @@ impl Rig {
         Self::start_with(Placement::Disposable, package()).await
     }
 
-    /// Another package in the delivery store, signed by the trusted publisher.
+    /// Another package in the delivery store.
     pub(super) async fn put(&self, pkg: &Package) {
         use kanade_shared::deployment_artifacts::BUCKET;
         let store = self.backend.js.get_object_store(BUCKET).await.unwrap();
@@ -446,7 +416,7 @@ impl Rig {
             .await
             .unwrap();
 
-        // The delivery store exactly as the opt-in Backend worker lays it out.
+        // The delivery store exactly as the Backend worker lays it out.
         let store = backend
             .js
             .create_object_store(async_nats::jetstream::object_store::Config {
@@ -458,14 +428,12 @@ impl Rig {
             .unwrap();
         put_package(&store, &pkg).await;
 
-        // The Agent's local state: publisher trust, command keyring, install root.
+        // The Agent's local state: command keyring, install root.
         let dir = match placement {
             Placement::Disposable => TempDir::new(),
             Placement::Production => TempDir::new_in(PRODUCTION_SCRATCH),
         }
         .unwrap();
-        let trust_dir = dir.path().join("trust");
-        provision_trust(&trust_dir, &pkg.publisher);
         let signer = Signer::new(generate_keypair().unwrap(), "backend-e2e");
         let keyring = match placement {
             Placement::Disposable => dir.path().join("command-keys.json"),
@@ -495,17 +463,16 @@ impl Rig {
                 (parent.path().join("data"), Some(parent))
             }
         };
+        // No `[typed_deploy]` section: a keyed Agent accepts typed deployment
+        // without any configuration.
         let config = dir.path().join("agent.toml");
         std::fs::write(
             &config,
             format!(
                 "[agent]\nid = '{PC_ID}'\nnats_url = '{}'\n\
-                 [log]\npath = {:?}\nlevel = 'info'\nkeep_days = 0\n\
-                 [publisher_trust_sync]\nenabled = false\nstore_dir = {:?}\n\
-                 [typed_deploy]\nenabled = true\n",
+                 [log]\npath = {:?}\nlevel = 'info'\nkeep_days = 0\n",
                 broker.url(),
                 dir.path().join("agent.log"),
-                trust_dir,
             ),
         )
         .unwrap();
@@ -848,4 +815,71 @@ async fn a_broker_outage_and_an_agent_restart_neither_lose_nor_repeat_the_report
     assert_eq!(installation(), first_installation);
     assert!(second.alive());
     second.stop().await;
+}
+
+/// An Agent that holds no command key neither advertises typed deployment
+/// nor accepts a signed deployment: nothing is reported, fetched or
+/// installed. With a key and no configuration it does both (the tests above).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires pinned nats-server 2.14.3 in PATH"]
+async fn an_agent_without_a_command_key_neither_advertises_nor_accepts() {
+    let Some(rig) = Rig::start().await else {
+        return;
+    };
+    std::fs::remove_file(&rig.keyring).unwrap();
+    let mut heartbeats = rig
+        .backend
+        .client
+        .subscribe(kanade_shared::subject::heartbeat(PC_ID))
+        .await
+        .unwrap();
+    let mut results = rig
+        .backend
+        .client
+        .subscribe(kanade_shared::subject::results("typed-e2e-request"))
+        .await
+        .unwrap();
+    rig.backend.client.flush().await.unwrap();
+    let mut agent = rig.agent("[agent-keyless]").await;
+
+    // A heartbeat sent once typed deployment is on reports no typed command
+    // key and no deployment handler.
+    let mut w = Waiter::new(
+        &AGENT_FIRST_HEARTBEAT,
+        "a keyless heartbeat",
+        rig.watch(&agent),
+    );
+    let beat: serde_json::Value =
+        serde_json::from_slice(&next_message(&mut w, &mut heartbeats).await.payload).unwrap();
+    w.done();
+    let capabilities = &beat["deploy_capabilities"];
+    assert_eq!(capabilities["typed_command_keys"], serde_json::json!([]));
+    assert_eq!(capabilities["handlers"], serde_json::json!([]));
+
+    let (body, headers) = signed_command(&rig.signer, &rig.pkg.spec);
+    rig.publish(&body, &headers).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), results.next())
+            .await
+            .is_err(),
+        "an Agent without a command key reported a typed deployment"
+    );
+    assert!(rig.stored_results().await.unwrap().is_empty());
+    assert!(!rig.root.join("bin").join("kanade").exists());
+    let staged = std::fs::read_dir(rig.data_dir.join("typed-deploy"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(staged, 0, "a package was fetched");
+    while let Ok(Some(msg)) =
+        tokio::time::timeout(Duration::from_millis(100), heartbeats.next()).await
+    {
+        let beat: serde_json::Value = serde_json::from_slice(&msg.payload).unwrap();
+        assert_eq!(
+            beat["deploy_capabilities"]["handlers"],
+            serde_json::json!([])
+        );
+    }
+    assert!(agent.alive());
+    agent.stop().await;
 }

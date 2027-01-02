@@ -66,35 +66,31 @@ async fn replace_info(app: &fixture::App, info: &ObjectInfo) {
 
 #[tokio::test]
 #[ignore = "requires disposable nats-server and backend-exclusive opt-in"]
-async fn deployment_decisions_reread_exact_historical_signed_publication() {
-    let trust = signed::TrustFixture::new();
-    trust.pin();
-    trust.apply(1, false);
-    let app = trust.app().await;
+async fn deployment_decisions_reread_the_exact_committed_manifest() {
+    let app = fixture::app().await;
     plans::seed_agents(&app.pool).await;
     gate::all_report(&app.pool, gate::supporting()).await;
     let artifact = plans::artifact();
     let p = Publication {
         identity: artifact.identity,
         integrity: artifact.integrity,
-        signed: None,
+        manifest: None,
     };
-    let manifest = trust.manifest(&p);
-    let response = signed::post(&app, &p, &manifest, plans::ARTIFACT_BYTES).await;
+    let manifest = manifest::document(&p);
+    let response = manifest::post(&app, &p, &manifest, plans::ARTIFACT_BYTES).await;
     assert_eq!(response.status(), StatusCode::OK);
     let store = store(&app.js).await.unwrap();
     let original = store
         .info(&p.identity.app_package_key().unwrap())
         .await
         .unwrap();
-    // Both serializations verify offline but have different byte digests.
+    // Both serializations are valid manifests but have different byte digests.
     let alternate = manifest.strip_suffix(b"\n").unwrap();
-    let other = trust.attach(p.clone(), alternate.to_vec()).await;
+    let other = manifest::attach(p.clone(), alternate.to_vec());
     let mut changed = original.clone();
     changed
         .metadata
         .insert(RECORD.into(), serde_json::to_string(&other).unwrap());
-    trust.apply(2, true); // Subsequent decisions use historical evidence only.
 
     let now = || chrono::Utc::now().timestamp();
     let pending = plan("pending", &manifest, now());
@@ -127,13 +123,12 @@ async fn deployment_decisions_reread_exact_historical_signed_publication() {
     };
     assert_eq!(dispatch().await, DeployRefusal::HandlerUnavailable);
 
-    let mut unsigned = original.clone();
-    unsigned
-        .metadata
+    let mut bare = original.clone();
+    bare.metadata
         .insert(RECORD.into(), serde_json::to_string(&p).unwrap());
     let mut corrupt = original.clone();
     let mut bad_record: Value = serde_json::from_str(&original.metadata[RECORD]).unwrap();
-    bad_record["signed"]["manifest_sha256"] = json!(ArtifactSha256::of(b"corrupt"));
+    bad_record["manifest"]["sha256"] = json!(ArtifactSha256::of(b"corrupt"));
     corrupt
         .metadata
         .insert(RECORD.into(), bad_record.to_string());
@@ -141,9 +136,9 @@ async fn deployment_decisions_reread_exact_historical_signed_publication() {
         (&changed, PlanArtifactAdmissionError::ManifestMismatch),
         (
             &corrupt,
-            PlanArtifactAdmissionError::InconsistentSignedRecord,
+            PlanArtifactAdmissionError::InconsistentManifestRecord,
         ),
-        (&unsigned, PlanArtifactAdmissionError::Unsigned),
+        (&bare, PlanArtifactAdmissionError::NoManifest),
     ] {
         replace_info(&app, info).await;
         let registration = api(&app, "", Some(&probe), StatusCode::UNPROCESSABLE_ENTITY).await;
@@ -171,8 +166,8 @@ async fn deployment_decisions_reread_exact_historical_signed_publication() {
         StatusCode::CREATED,
     )
     .await;
-    replace_info(&app, &unsigned).await;
-    let response = signed::get(&app, &p, "").await;
+    replace_info(&app, &bare).await;
+    let response = manifest::get(&app, &p, "").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         axum::body::to_bytes(response.into_body(), 1024)
@@ -225,7 +220,7 @@ async fn deployment_decisions_reread_exact_historical_signed_publication() {
 
 #[tokio::test]
 #[ignore = "requires disposable nats-server"]
-async fn legacy_unsigned_plans_remain_readable_and_revocable() {
+async fn plans_for_an_artifact_without_a_manifest_remain_readable_and_revocable() {
     let app = fixture::app().await;
     plans::seed_agents(&app.pool).await;
     gate::all_report(&app.pool, gate::supporting()).await;
@@ -235,7 +230,7 @@ async fn legacy_unsigned_plans_remain_readable_and_revocable() {
         &Publication {
             identity: artifact.identity,
             integrity: artifact.integrity,
-            signed: None,
+            manifest: None,
         },
         plans::ARTIFACT_BYTES,
     )
@@ -246,16 +241,16 @@ async fn legacy_unsigned_plans_remain_readable_and_revocable() {
     let now = chrono::Utc::now().timestamp();
     let fan = gate::fan(&["PC-a", "pc-A"]);
     let actor = gate::operator_actor();
-    let unsigned = PlanArtifactAdmissionError::Unsigned.to_string();
+    let no_manifest = PlanArtifactAdmissionError::NoManifest.to_string();
     for (state, approver) in [("pending", None), ("approved", Some("bob"))] {
-        let id = format!("legacy-{state}");
+        let id = format!("bare-{state}");
         let content = plans::content(&id, &["PC-a", "pc-A"], now);
         let digest = content.digest();
         let job = plans::job_json(Some((&id, &digest)));
         let expected_content = serde_json::to_value(&content).unwrap();
         let revision = i64::from(approver.is_some());
 
-        // The previous API allowed these rows without signed publication evidence.
+        // Stored directly: the plan API refuses an artifact without a manifest.
         sqlx::query(
             "INSERT INTO deploy_plans (plan_id, record_version, plan_digest, content, job_manifest, \
              job_id, role, not_before, expires_at, state, revision, created_by, created_at, approved_by, approved_at) \
@@ -312,10 +307,10 @@ async fn legacy_unsigned_plans_remain_readable_and_revocable() {
         if approver.is_some() {
             assert!(approval.contains("already approved"), "{approval}");
             assert!(
-                matches!(refusal, DeployRefusal::ArtifactBinding(message) if message.contains(&unsigned))
+                matches!(refusal, DeployRefusal::ArtifactBinding(message) if message.contains(&no_manifest))
             );
         } else {
-            assert!(approval.contains(&unsigned), "{approval}");
+            assert!(approval.contains(&no_manifest), "{approval}");
             assert_eq!(refusal, DeployRefusal::NotApproved);
         }
         let unchanged: Value =

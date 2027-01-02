@@ -19,32 +19,6 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 // Keep below deploy-backend.ps1's 30-second service-stop wait.
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// Windows: how long a stop waits for the publisher trust mirror's local I/O
-/// in flight (a writer-lock wait, a checkpoint or a volume flush). It runs
-/// concurrently with, and well inside, [`CLOSE_TIMEOUT`]; an idle mirror
-/// returns at once.
-#[cfg(windows)]
-pub(crate) const MIRROR_DRAIN_BUDGET: Duration = Duration::from_secs(3);
-
-/// Set when the mirror's blocking I/O outlived [`MIRROR_DRAIN_BUDGET`]. The
-/// runtime owner must then shut down without waiting for blocking tasks:
-/// a normal runtime drop would wait for that I/O without any bound.
-#[cfg(windows)]
-static MIRROR_IO_ABANDONED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Drop `runtime` after [`BackendResources::close`]. Unchanged (a normal
-/// drop) unless the mirror's I/O was abandoned at its drain budget; then the
-/// blocking task is left to process exit instead of being waited for.
-#[cfg(windows)]
-pub(crate) fn drop_runtime(runtime: tokio::runtime::Runtime) {
-    if MIRROR_IO_ABANDONED.load(std::sync::atomic::Ordering::SeqCst) {
-        runtime.shutdown_background();
-    } else {
-        drop(runtime);
-    }
-}
-
 /// Shared writable connection settings, including retention on every connection.
 pub(crate) fn sqlite_options(path: &str) -> Result<SqliteConnectOptions> {
     Ok(SqliteConnectOptions::from_str(&format!("sqlite://{path}"))
@@ -72,7 +46,6 @@ pub(crate) async fn deployment_writer(pool: &SqlitePool) -> Result<SqliteConnect
 pub(crate) struct BackendResources {
     pub writer: Option<SqlitePool>,
     pub reader: Option<SqlitePool>,
-    pub publisher_trust_mirror: Option<crate::publisher_trust_mirror::Worker>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -92,19 +65,6 @@ impl BackendResources {
         for task in &self.tasks {
             task.abort();
         }
-        #[cfg(unix)]
-        let mirror = self
-            .publisher_trust_mirror
-            .take()
-            .map(|worker| worker.stop());
-        // Signal the stop before closing SQLite so a lock wait or a commit
-        // not yet at rename is abandoned while the pools drain.
-        #[cfg(windows)]
-        let drain = drain_publisher_trust_mirror(
-            self.publisher_trust_mirror
-                .take()
-                .map(|worker| worker.stop()),
-        );
         let close = async {
             for task in self.tasks.drain(..) {
                 let _ = task.await;
@@ -120,43 +80,10 @@ impl BackendResources {
                 writer.close().await;
             }
         };
-        #[cfg(windows)]
-        let close = async {
-            tokio::join!(close, drain);
-        };
         if tokio::time::timeout(CLOSE_TIMEOUT, close).await.is_err() {
             tracing::warn!("SQLite shutdown timed out; WAL recovery will run on next open");
         } else {
             tracing::info!("backend tasks stopped and SQLite pools closed");
-        }
-        #[cfg(unix)]
-        if let Some(mirror) = mirror
-            && let Err(error) = mirror.await
-        {
-            tracing::error!(%error, "publisher trust mirror task failed");
-        }
-    }
-}
-
-/// Stop the Windows publisher trust mirror and wait for its local I/O in
-/// flight, for at most [`MIRROR_DRAIN_BUDGET`]. Without the opt-in there is
-/// no worker and nothing to wait for.
-#[cfg(windows)]
-async fn drain_publisher_trust_mirror(task: Option<JoinHandle<()>>) {
-    let Some(task) = task else {
-        return;
-    };
-    match tokio::time::timeout(MIRROR_DRAIN_BUDGET, task).await {
-        Ok(Ok(())) => tracing::info!("publisher trust mirror stopped"),
-        Ok(Err(error)) => tracing::error!(%error, "publisher trust mirror task failed"),
-        // The blocking task keeps running; a rename it already performed
-        // is confirmed by the next start, not by this stop.
-        Err(_) => {
-            MIRROR_IO_ABANDONED.store(true, std::sync::atomic::Ordering::SeqCst);
-            tracing::warn!(
-                "publisher trust mirror local I/O did not finish within its stop budget; \
-                 outcome not confirmed"
-            );
         }
     }
 }

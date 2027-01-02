@@ -5,8 +5,8 @@ Reuses `release_archive.read_binary` to enforce the strict bare `kanade` archive
 contract without repackaging or relaxing admission rules. Downloaded artifact bytes
 are checked against pinned metadata and GitHub Releases API asset metadata (`id`,
 `size`, `digest`, `browser_download_url`, and `state=uploaded`). That API check is independent of local
-hashing, but shares GitHub as the distribution origin and is neither an official
-Kanade publisher signature nor a build-provenance proof.
+hashing, but shares GitHub as the distribution origin and is not a
+build-provenance proof.
 
 Exit 0 = verification/selected harness passed, 1 = verification failed, 2 = usage.
 """
@@ -406,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
                     arch, args.pins_file, args.cache_dir
                 )
                 record["execution"] = linux_execution_host()
-                record["positive_lifecycle_status"] = "passed_test_only_trust"
+                record["positive_lifecycle_status"] = "passed_fixture_manifest"
             else:
                 for pin in (old_pin, new_pin):
                     run_rust_installer(

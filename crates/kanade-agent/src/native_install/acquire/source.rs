@@ -12,7 +12,6 @@ use kanade_shared::artifact::{ArtifactIdentity, ArtifactIntegrity, ArtifactSha25
 #[cfg(any(unix, test))]
 use kanade_shared::{
     artifact::{ArtifactRole, TargetOs},
-    package_manifest::claimed_key_id,
     typed_operation::DeployCliSpec,
 };
 use serde::Deserialize;
@@ -73,21 +72,21 @@ impl FetchError {
     }
 }
 
-// The exact public_metadata shape returned by api::app_artifacts. The signed
-// section is mandatory here even though the backend also serves legacy data.
+// The exact committed publication record. The manifest section is mandatory:
+// a publication registered without one is never deployable.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Committed {
     identity: ArtifactIdentity,
     integrity: ArtifactIntegrity,
-    signed: Signature,
+    manifest: CommittedManifest,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Signature {
-    manifest_sha256: ArtifactSha256,
-    publisher_key_id: String,
+struct CommittedManifest {
+    document: String,
+    sha256: ArtifactSha256,
 }
 
 fn next_deadline(end: Instant) -> Result<Instant, FetchError> {
@@ -243,13 +242,12 @@ pub(super) async fn fetch(
     if committed.integrity.sha256 != spec.artifact_sha256 {
         return Err(FetchError::Digest);
     }
-    if committed.signed.manifest_sha256 != spec.manifest_sha256 {
+    if committed.manifest.sha256 != spec.manifest_sha256 {
         return Err(FetchError::Manifest);
     }
     let manifest = record(source, id, Part::Manifest, end).await?;
     if ArtifactSha256::of(&manifest) != spec.manifest_sha256
-        || claimed_key_id(&manifest).map_err(|_| FetchError::Manifest)?
-            != committed.signed.publisher_key_id
+        || manifest != committed.manifest.document.as_bytes()
     {
         return Err(FetchError::Manifest);
     }
@@ -302,7 +300,7 @@ pub(crate) fn fixture_metadata(spec: &DeployCliSpec, manifest: &[u8]) -> Vec<u8>
     serde_json::to_vec(&serde_json::json!({
         "identity": spec.artifact_identity,
         "integrity": {"sha256": spec.artifact_sha256, "size_bytes": spec.artifact_size_bytes},
-        "signed": {"manifest_sha256": spec.manifest_sha256, "publisher_key_id": claimed_key_id(manifest).unwrap()}
+        "manifest": {"document": std::str::from_utf8(manifest).unwrap(), "sha256": spec.manifest_sha256}
     })).unwrap()
 }
 

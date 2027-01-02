@@ -1,14 +1,10 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use kanade_shared::artifact::{ArtifactIdentity, ArtifactSha256};
 use kanade_shared::deploy_plan::*;
 use kanade_shared::manifest::Manifest;
-use kanade_shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest};
-use kanade_shared::publisher_trust::{
-    PublisherEntry, TrustRoot, TrustStateClaims, sign_trust_state,
-};
+use kanade_shared::package_manifest::ManifestClaims;
 use kanade_shared::typed_operation::DeployCliSpec;
 use kanade_shared::wire::{
     DeployCapabilities, DeployHandler, OPERATION_DEPLOY_CLI, PROTOCOL_V2, TYPED_DEPLOY_CONTRACT_V1,
@@ -31,9 +27,6 @@ impl WallClock for Clock {
     fn unix_now(&self) -> u64 {
         NOW + self.0.load(Ordering::Relaxed)
     }
-    fn monotonic(&self) -> Duration {
-        Duration::from_secs(self.0.load(Ordering::Relaxed))
-    }
 }
 
 struct MarkerProbe;
@@ -52,9 +45,6 @@ impl VersionProbe for MarkerProbe {
 struct Fixture {
     installer: Installer,
     clock: Arc<Clock>,
-    root: PublisherSigningKey,
-    publisher: PublisherSigningKey,
-    trust_set: &'static str,
     temp: tempfile::TempDir,
 }
 
@@ -93,9 +83,6 @@ impl Fixture {
             tempfile::tempdir().unwrap(),
             Box::new(MarkerProbe),
             "10.0.26300".into(),
-            "windows-fleet",
-            [1; 32],
-            [2; 32],
         )
     }
 
@@ -103,9 +90,6 @@ impl Fixture {
         temp: tempfile::TempDir,
         probe: Box<dyn VersionProbe>,
         os_version: String,
-        trust_set: &'static str,
-        root_seed: [u8; 32],
-        publisher_seed: [u8; 32],
     ) -> Self {
         let clock = Arc::new(Clock::default());
         let installer = Self::open_with_probe(
@@ -114,41 +98,11 @@ impl Fixture {
             probe,
             os_version,
         );
-        let root = PublisherSigningKey::from_seed(root_seed);
-        let publisher = PublisherSigningKey::from_seed(publisher_seed);
-        installer
-            .pin_root(&TrustRoot::from_signing_key(&root).to_root_json())
-            .unwrap();
-        let this = Self {
+        Self {
             temp,
             installer,
             clock,
-            root,
-            publisher,
-            trust_set,
-        };
-        this.installer
-            .apply_trust(&this.signed_state(1, false, NOW + 7200))
-            .unwrap();
-        this
-    }
-
-    fn signed_state(&self, seq: u64, revoked: bool, expiry: u64) -> Vec<u8> {
-        let (publishers, revoked) = if revoked {
-            (
-                vec![],
-                vec![self.publisher.trusted_key().key_id().as_str().into()],
-            )
-        } else {
-            (
-                vec![PublisherEntry::new(self.publisher.trusted_key(), NOW - 60, expiry).unwrap()],
-                vec![],
-            )
-        };
-        let claims =
-            TrustStateClaims::new(self.trust_set.into(), seq, NOW, expiry, publishers, revoked)
-                .unwrap();
-        sign_trust_state(&claims, &self.root)
+        }
     }
 
     fn reopen(&self) -> Installer {
@@ -161,7 +115,6 @@ impl Fixture {
 
     fn pkg(&self, version: &str) -> Pkg {
         Pkg::new(
-            self,
             version,
             zip(&amd64(format!("VERSION={version}").as_bytes())),
         )
@@ -182,7 +135,11 @@ struct Pkg {
 }
 
 impl Pkg {
-    fn new(fx: &Fixture, version: &str, artifact: Vec<u8>) -> Self {
+    fn new(version: &str, artifact: Vec<u8>) -> Self {
+        Self::with_min_os(version, artifact, "10.0")
+    }
+
+    fn with_min_os(version: &str, artifact: Vec<u8>, min_os: &str) -> Self {
         let id = ArtifactIdentity::new(
             ArtifactRole::Cli,
             version.parse().unwrap(),
@@ -193,7 +150,7 @@ impl Pkg {
         )
         .unwrap();
         let integrity = ArtifactIntegrity::of(&artifact);
-        let manifest = manifest(&fx.publisher, &id, &integrity, "10.0");
+        let manifest = manifest(&id, &integrity, min_os);
         let op = TypedOperation::DeployCli(DeployCliSpec {
             package_object_key: id.app_package_key().unwrap(),
             artifact_identity: id,
@@ -304,21 +261,16 @@ impl Pkg {
     }
 }
 
-fn manifest(
-    key: &PublisherSigningKey,
-    id: &ArtifactIdentity,
-    integrity: &ArtifactIntegrity,
-    os_version: &str,
-) -> Vec<u8> {
-    let claims = ManifestClaims::new(
+fn manifest(id: &ArtifactIdentity, integrity: &ArtifactIntegrity, os_version: &str) -> Vec<u8> {
+    ManifestClaims::new(
         id.clone(),
         "com.kanade.cli".into(),
         os_version.into(),
         vec![],
         integrity.clone(),
     )
-    .unwrap();
-    sign_manifest(claims, key).to_canonical_bytes()
+    .unwrap()
+    .to_canonical_bytes()
 }
 
 fn exec() -> ExecContext {
@@ -440,7 +392,7 @@ fn rejects_wrong_job_target_plan_and_expired_approval() {
 }
 
 #[test]
-fn rejects_changed_artifact_signature_manifest_and_pe() {
+fn rejects_changed_artifact_manifest_old_os_and_pe() {
     let f = Fixture::new();
     let pkg = f.pkg("1.0.0");
     let exec = exec();
@@ -456,12 +408,7 @@ fn rejects_changed_artifact_signature_manifest_and_pe() {
         "admission_refused",
     );
     let integrity = ArtifactIntegrity::of(&pkg.artifact);
-    let raw = manifest(
-        &f.publisher,
-        pkg.op.artifact_identity(),
-        &integrity,
-        "10.0.0",
-    );
+    let raw = manifest(pkg.op.artifact_identity(), &integrity, "10.0.0");
     let req = Request {
         manifest: &raw,
         ..pkg.request(&exec)
@@ -471,91 +418,17 @@ fn rejects_changed_artifact_signature_manifest_and_pe() {
             .apply(&req, || pkg.approval(PC, NOW + 60, "plan")),
         "admission_refused",
     );
-    let mut forged = f.pkg("1.0.0");
-    let json: serde_json::Value = serde_json::from_slice(&forged.manifest).unwrap();
-    let sig = json["publisher"]["signature"].as_str().unwrap();
-    let (first, rest) = sig.split_at(1);
-    let altered = format!("{}{rest}", if first == "A" { "B" } else { "A" });
-    // Mutate only the signature, preserving canonical JSON order and encoding.
-    forged.manifest = std::str::from_utf8(&forged.manifest)
-        .unwrap()
-        .replace(sig, &altered)
-        .into_bytes();
-    let TypedOperation::DeployCli(spec) = &mut forged.op else {
-        unreachable!()
-    };
-    spec.manifest_sha256 = ArtifactSha256::of(&forged.manifest);
-    let rejected = forged.apply(&f.installer);
-    assert_eq!(rejected.code, "admission_refused");
-    assert!(rejected.detail.contains("signature"), "{rejected:?}");
-    let bad_zip = Pkg::new(&f, "1.0.0", b"not ZIP".to_vec());
+    let too_new = Pkg::with_min_os("1.0.0", pkg.artifact.clone(), "10.0.99999");
+    assert_code(too_new.apply(&f.installer), "admission_refused");
+    let bad_zip = Pkg::new("1.0.0", b"not ZIP".to_vec());
     assert_code(bad_zip.apply(&f.installer), "admission_refused");
-    let bad_pe = Pkg::new(&f, "1.0.0", zip(b"not PE"));
+    let bad_pe = Pkg::new("1.0.0", zip(b"not PE"));
     assert_code(bad_pe.apply(&f.installer), "admission_refused");
     assert_eq!(f.snapshot(), (None, None));
 }
 
 #[test]
-fn trust_pin_revocation_and_anti_rollback_survive_reopen() {
-    let f = Fixture::new();
-    let pkg = f.pkg("1.0.0");
-    assert_eq!(
-        f.installer
-            .apply_trust(&f.signed_state(1, false, NOW + 7200))
-            .unwrap(),
-        ApplyOutcome::Unchanged
-    );
-    f.installer
-        .apply_trust(&f.signed_state(2, true, NOW + 7200))
-        .unwrap();
-    let reopened = f.reopen();
-    let replacement =
-        TrustRoot::from_signing_key(&PublisherSigningKey::from_seed([5; 32])).to_root_json();
-    assert!(matches!(
-        reopened.pin_root(&replacement).unwrap_err().downcast_ref(),
-        Some(TrustError::RootAlreadyPinned)
-    ));
-    assert!(matches!(
-        reopened
-            .apply_trust(&f.signed_state(1, false, NOW + 7200))
-            .unwrap_err()
-            .downcast_ref(),
-        Some(TrustError::Rollback(_))
-    ));
-    assert!(matches!(
-        reopened
-            .apply_trust(&f.signed_state(3, false, NOW + 7200))
-            .unwrap_err()
-            .downcast_ref(),
-        Some(TrustError::Conflict(_))
-    ));
-    assert_code(pkg.apply(&reopened), "admission_refused");
-    assert_eq!(f.snapshot(), (None, None));
-}
-
-#[test]
-fn checks_publisher_expiry_immediately_before_mutation() {
-    let f = Fixture::new();
-    let pkg = f.pkg("1.0.0");
-    f.installer
-        .apply_trust(&f.signed_state(2, false, NOW + 10))
-        .unwrap();
-    let calls = std::cell::Cell::new(0);
-    let exec = exec();
-    assert_code(
-        f.installer.apply(&pkg.request(&exec), || {
-            if calls.replace(calls.get() + 1) == 1 {
-                f.clock.0.store(10, Ordering::Relaxed);
-            }
-            pkg.approval(PC, NOW + 60, "plan")
-        }),
-        "admission_refused",
-    );
-    assert_eq!(f.snapshot(), (None, None));
-}
-
-#[test]
-fn recovers_update_boundaries_without_fresh_approval_or_publisher_trust() {
+fn recovers_update_boundaries_without_fresh_approval() {
     for (phase, before_record) in [
         (Phase::Prepared, false),
         (Phase::Retired, true),
@@ -582,9 +455,6 @@ fn recovers_update_boundaries_without_fresh_approval_or_publisher_trust() {
             assert!(f.snapshot().1.is_none());
         }
         f.clock.0.store(61, Ordering::Relaxed);
-        f.installer
-            .apply_trust(&f.signed_state(2, true, NOW + 7200))
-            .unwrap();
         let reopened = f.reopen();
         assert!(reopened.recover().unwrap().is_some(), "{phase:?}");
         assert_eq!(f.snapshot(), old, "{phase:?}");
@@ -616,7 +486,7 @@ fn failed_version_observation_restores_the_original_binary_and_receipt() {
     let f = Fixture::new();
     assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
     let before = f.snapshot();
-    let bad = Pkg::new(&f, "2.0.0", zip(&amd64(b"VERSION=wrong")));
+    let bad = Pkg::new("2.0.0", zip(&amd64(b"VERSION=wrong")));
     let result = bad.apply(&f.installer);
     assert_eq!(result.status, ResultStatus::RolledBack, "{result:?}");
     assert_eq!(f.snapshot(), before);
@@ -638,11 +508,7 @@ fn running_cli_is_never_killed_and_sharing_conflicts_leave_the_pair_intact() {
     }
 
     let f = Fixture::new();
-    let one = Pkg::new(
-        &f,
-        "1.0.0",
-        zip(&amd64_code(&[0xeb, 0xfe], b"VERSION=1.0.0")),
-    );
+    let one = Pkg::new("1.0.0", zip(&amd64_code(&[0xeb, 0xfe], b"VERSION=1.0.0")));
     assert_code(one.apply(&f.installer), "installed");
     let old = f.snapshot();
     let mut running = Running(
@@ -983,24 +849,6 @@ fn busy_retired_image_does_not_block_no_op_or_next_update() {
 }
 
 #[test]
-fn recovery_does_not_open_unusable_trust_storage() {
-    let mut f = Fixture::new();
-    assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
-    let before = f.snapshot();
-    f.installer.interrupt = Some((Phase::Retired, false));
-    assert_code(f.pkg("2.0.0").apply(&f.installer), "interrupted");
-    let state = &f.installer.layout.state;
-    std::fs::remove_dir_all(state.path("publisher-trust")).unwrap();
-    state
-        .write_new("publisher-trust", b"not a directory")
-        .unwrap();
-    let reopened = f.reopen();
-    assert!(reopened.recover().unwrap().is_some());
-    assert_eq!(f.snapshot(), before);
-    assert_code(f.pkg("2.0.0").apply(&reopened), "admission_refused");
-}
-
-#[test]
 fn unknown_destination_freezes_recovery_and_preserves_both_backups() {
     let mut f = Fixture::new();
     assert_code(f.pkg("1.0.0").apply(&f.installer), "installed");
@@ -1315,16 +1163,8 @@ fn busy_retired_images_are_tracked_across_updates_and_cleaned_after_exit() {
     }
 
     let f = Fixture::new();
-    let one = Pkg::new(
-        &f,
-        "1.0.0",
-        zip(&amd64_code(&[0xeb, 0xfe], b"VERSION=1.0.0")),
-    );
-    let two = Pkg::new(
-        &f,
-        "2.0.0",
-        zip(&amd64_code(&[0xeb, 0xfe], b"VERSION=2.0.0")),
-    );
+    let one = Pkg::new("1.0.0", zip(&amd64_code(&[0xeb, 0xfe], b"VERSION=1.0.0")));
+    let two = Pkg::new("2.0.0", zip(&amd64_code(&[0xeb, 0xfe], b"VERSION=2.0.0")));
     let three = f.pkg("3.0.0");
     let four = f.pkg("4.0.0");
 
@@ -1433,7 +1273,7 @@ fn retired_binary_tracking_survives_rollback_and_preserves_replaced_files() {
     let one = f.pkg("1.0.0");
     let two = f.pkg("2.0.0");
     let three = f.pkg("3.0.0");
-    let bad_four = Pkg::new(&f, "4.0.0", zip(&amd64(b"VERSION=wrong")));
+    let bad_four = Pkg::new("4.0.0", zip(&amd64(b"VERSION=wrong")));
     let five = f.pkg("5.0.0");
 
     assert_code(one.apply(&f.installer), "installed");

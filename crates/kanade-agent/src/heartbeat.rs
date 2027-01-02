@@ -103,6 +103,20 @@ fn refresh_self_perf(sys: &mut System, is_first_tick: bool) -> SelfPerf {
     }
 }
 
+/// What this tick advertises for typed deployment: the handler only while the
+/// worker and receiver are ready **and** the ring read for this tick holds a
+/// key that verifies typed commands, so a key that arrives or leaves while the
+/// Agent runs changes the advertisement at the next heartbeat.
+fn deploy_capabilities(
+    ready: bool,
+    typed_command_keys: Vec<String>,
+) -> kanade_shared::wire::DeployCapabilities {
+    let mut capabilities =
+        crate::deploy_handlers::capabilities(ready && !typed_command_keys.is_empty());
+    capabilities.typed_command_keys = Some(typed_command_keys);
+    capabilities
+}
+
 /// Heartbeat publisher loop. Cadence is taken from
 /// [`EffectiveConfig::heartbeat_duration`] and updates live the
 /// moment the config_supervisor pushes a new value on the watch
@@ -184,10 +198,7 @@ pub(crate) async fn heartbeat_loop(
                 let deploy_ready = !stopping
                     && client.connection_state() == State::Connected
                     && readiness.borrow_and_update().ready();
-                let mut capabilities = crate::deploy_handlers::capabilities(
-                    deploy_ready && !keys.typed_command_keys.is_empty(),
-                );
-                capabilities.typed_command_keys = Some(keys.typed_command_keys);
+                let capabilities = deploy_capabilities(deploy_ready, keys.typed_command_keys);
                 let hb = Heartbeat {
                     agent_arch: Some(std::env::consts::ARCH.into()),
                     remote_viewing: Some(crate::remote_viewing_available()),
@@ -260,6 +271,47 @@ pub(crate) async fn heartbeat_loop(
                     ticker = tokio::time::interval(current_dur);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanade_shared::wire::OPERATION_DEPLOY_CLI;
+
+    #[test]
+    fn typed_deployment_is_advertised_only_with_a_typed_command_key() {
+        let obs = tempfile::tempdir().unwrap();
+        let (signer, _) = crate::native_install::acquire::binding::test_support::backend_signer();
+        let keyed = crate::command_verify::Verifier::trusting_for_test(
+            "PC1",
+            obs.path().to_path_buf(),
+            signer.kid(),
+            &signer.verifying_key(),
+            true,
+        );
+        let keyless = crate::command_verify::Verifier::from_raw_ring_for_test(
+            "PC1",
+            obs.path().to_path_buf(),
+            "[]".into(),
+            true,
+        );
+        let none = deploy_capabilities(true, keyless.refresh_and_report().typed_command_keys);
+        assert!(none.handlers.is_empty());
+        assert_eq!(none.typed_command_keys, Some(vec![]));
+
+        let keys = keyed.refresh_and_report().typed_command_keys;
+        assert_eq!(keys.len(), 1);
+        assert!(deploy_capabilities(false, keys.clone()).handlers.is_empty());
+        let advertised = deploy_capabilities(true, keys.clone());
+        assert_eq!(advertised.typed_command_keys, Some(keys));
+        match crate::native_install::acquire::host_target() {
+            Some(host) => {
+                let (os, arch, _) = host.platform();
+                assert!(advertised.supports(OPERATION_DEPLOY_CLI, os, arch));
+            }
+            None => assert!(advertised.handlers.is_empty()),
         }
     }
 }

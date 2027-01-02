@@ -1,16 +1,15 @@
 //! Deployment plan records: persistence and the authenticated
 //! create / read / approve / revoke API (SPEC §2.13.5.6, migration stage 4).
 //!
-//! A plan is **authorization state**, kept apart from the other two decisions a
-//! deployment needs: who published a package (publisher trust) and whether this
-//! exact package was admitted (package admission). Registering and approving a
+//! A plan is **authorization state**, kept apart from package admission
+//! (whether this exact package fits the Agent). Registering and approving a
 //! plan verify that a committed publication in `OBJECT_APP_PACKAGES` matches
-//! the plan's artifact identity, integrity and digest of the exact signed
-//! manifest. The committed signature is historical publication evidence, not
-//! a check of live chunk bytes or of current Agent-side trust. Neither publisher
-//! trust nor package admission proves a human approved the rollout. Approval
-//! alone does not make a typed job deliverable: the dedicated dispatch route
-//! re-checks authorization, capability and artifact readiness before consuming it.
+//! the plan's artifact identity, integrity and digest of the exact manifest.
+//! This is a check of the committed publication record, not of live chunk
+//! bytes. Package admission does not prove a human approved the rollout.
+//! Approval alone does not make a typed job deliverable: the dedicated dispatch
+//! route re-checks authorization, capability and artifact readiness before
+//! consuming it.
 //!
 //! Rules enforced here:
 //!
@@ -1128,7 +1127,7 @@ pub(crate) mod test_support {
     //! database with the production migrations, the production plan routes with
     //! the production layers, and a valid typed backend plan.
     use super::*;
-    use crate::api::app_artifacts::signed_plan_fixture;
+    use crate::api::app_artifacts::plan_fixture;
     use async_nats::jetstream::object_store::ObjectInfo;
     use axum::body::Body;
     use axum::http::Request;
@@ -1141,7 +1140,7 @@ pub(crate) mod test_support {
 
     static PUBLICATION: std::sync::LazyLock<(PlanArtifact, ObjectInfo)> =
         std::sync::LazyLock::new(|| {
-            signed_plan_fixture(
+            plan_fixture(
                 identity(),
                 ArtifactIntegrity::of(ARTIFACT_BYTES),
                 "committed-backend",
@@ -1363,7 +1362,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
-    use crate::api::app_artifacts::signed_plan_fixture;
+    use crate::api::app_artifacts::plan_fixture;
     use serde_json::json;
 
     #[tokio::test]
@@ -1393,12 +1392,12 @@ mod tests {
                 2 => {
                     let mut wrong = artifact();
                     wrong.integrity.sha256 = ArtifactSha256::of(b"wrong");
-                    catalog.insert(signed_plan_fixture(wrong.identity, wrong.integrity, "wrong").1);
+                    catalog.insert(plan_fixture(wrong.identity, wrong.integrity, "wrong").1);
                 }
                 3 => {
                     let mut wrong = artifact();
                     wrong.integrity.size_bytes += 1;
-                    catalog.insert(signed_plan_fixture(wrong.identity, wrong.integrity, "wrong").1);
+                    catalog.insert(plan_fixture(wrong.identity, wrong.integrity, "wrong").1);
                 }
                 _ => catalog.fail(&key, "unavailable"),
             }
@@ -1469,7 +1468,7 @@ mod tests {
             "arch": "aarch64", "distro_abi": "musl", "format": "tar_gz"
         }))
         .unwrap();
-        let (other, info) = signed_plan_fixture(other.identity, other.integrity, "other-version");
+        let (other, info) = plan_fixture(other.identity, other.integrity, "other-version");
         // The catalog indexes by identity-derived key, so exercise admission
         // directly rather than turning a different identity into a missing lookup.
         assert!(admit_plan_artifact(&other, Some(&info)).is_ok());

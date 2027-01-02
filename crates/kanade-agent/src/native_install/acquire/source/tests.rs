@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use kanade_shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest};
+use kanade_shared::package_manifest::ManifestClaims;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -140,8 +140,7 @@ fn fixture() -> (DeployCliSpec, Source) {
         integrity.clone(),
     )
     .unwrap();
-    let manifest =
-        sign_manifest(claims, &PublisherSigningKey::from_seed([4; 32])).to_canonical_bytes();
+    let manifest = claims.to_canonical_bytes();
     let spec = DeployCliSpec {
         artifact_identity: id,
         package_object_key: key.into(),
@@ -195,7 +194,7 @@ async fn mismatches_stop_at_the_first_uncommitted_part() {
         ("metadata_digest", Digest, 1),
         ("metadata_manifest", Manifest, 1),
         ("oversized_record", Size, 1),
-        ("signer", Manifest, 2),
+        ("document", Manifest, 2),
         ("raw", Manifest, 2),
         ("manifest_limit", Size, 2),
         ("short", Size, 3),
@@ -209,18 +208,18 @@ async fn mismatches_stop_at_the_first_uncommitted_part() {
             "unbounded" => spec.artifact_size_bytes = MAX_ARCHIVE_BYTES + 1,
             "identity" => metadata["identity"]["version"] = json!("2.0.0"),
             "legacy" => {
-                metadata.as_object_mut().unwrap().remove("signed");
+                metadata.as_object_mut().unwrap().remove("manifest");
             }
-            "null" => metadata["signed"] = Value::Null,
+            "null" => metadata["manifest"] = Value::Null,
             "metadata_size" => metadata["integrity"]["size_bytes"] = json!(1),
             "metadata_digest" => {
                 metadata["integrity"]["sha256"] = json!(ArtifactSha256::of(b"other"))
             }
             "metadata_manifest" => {
-                metadata["signed"]["manifest_sha256"] = json!(ArtifactSha256::of(b"other"))
+                metadata["manifest"]["sha256"] = json!(ArtifactSha256::of(b"other"))
             }
             "oversized_record" => metadata["extra"] = json!("a".repeat(RECORD_LIMIT)),
-            "signer" => metadata["signed"]["publisher_key_id"] = json!("substitute"),
+            "document" => metadata["manifest"]["document"] = json!("substitute"),
             "raw" => {
                 s.manifest.pop();
             }

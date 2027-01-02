@@ -20,8 +20,6 @@ pub mod manifest;
 pub mod nats_client;
 pub mod package_admission;
 pub mod package_manifest;
-pub mod publisher_trust;
-pub mod publisher_trust_broker;
 pub mod secrets;
 pub mod signing;
 pub mod strict;

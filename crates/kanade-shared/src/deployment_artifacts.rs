@@ -9,8 +9,8 @@
 //! Agents read with exact direct GET requests on the stream API subject
 //! alone, so their broker role needs no consumer, stream-info or write
 //! grant. The copy is transport, never authority: the Agent still verifies
-//! the signed envelope, the plan, current local publisher trust, the
-//! manifest, the digest and the size before installing. Every Agent shares
+//! the signed envelope, the plan, the manifest, the digest and the size
+//! before installing. Every Agent shares
 //! one broker role, so every Agent can read every artifact delivered here;
 //! plan targeting decides who installs it.
 
@@ -27,7 +27,7 @@ pub const STREAM: &str = "OBJ_deployment_artifacts";
 /// confines it to this stream.
 pub const DIRECT_GET: &str = "$JS.API.DIRECT.GET.OBJ_deployment_artifacts";
 /// The committed publication record, copied verbatim from `OBJ_app_packages`.
-pub const RECORD: &str = "kanade.artifact.v1";
+pub const RECORD: &str = "kanade.artifact.v2";
 /// Roles whose approved artifacts are delivered. Client and Backend packages
 /// use the same layout once their install paths exist.
 pub const ROLES: &[ArtifactRole] = &[ArtifactRole::Cli];
@@ -53,27 +53,26 @@ pub enum ReadError {
     Malformed,
 }
 
-/// The committed record of a signed publication. Unsigned (legacy)
-/// publications are never delivered.
+/// The committed record of a publication with a manifest. Publications
+/// without one are never delivered.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveredRecord {
     pub identity: ArtifactIdentity,
     pub integrity: ArtifactIntegrity,
-    pub signed: DeliveredSignature,
+    pub manifest: DeliveredManifest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DeliveredSignature {
-    pub manifest: String,
-    pub manifest_sha256: ArtifactSha256,
-    pub publisher_key_id: String,
-    pub publisher_key: String,
+pub struct DeliveredManifest {
+    /// The exact manifest bytes, which are canonical UTF-8 JSON.
+    pub document: String,
+    pub sha256: ArtifactSha256,
 }
 
 /// Check that `info` is a live, self-consistent delivery of `key` and decode
-/// its record. Says nothing about trust: that stays with the installer.
+/// its record. Says nothing about authority: that stays with the installer.
 pub fn delivered(info: &ObjectInfo, key: &str) -> Result<DeliveredRecord, ReadError> {
     let record: DeliveredRecord = info
         .metadata
@@ -96,7 +95,7 @@ pub fn delivered(info: &ObjectInfo, key: &str) -> Result<DeliveredRecord, ReadEr
         && info.size as u64 == size
         && info.chunks as u64 == size.div_ceil(CHUNK_SIZE as u64)
         && info.digest.as_deref() == Some(&record.integrity.sha256.to_object_store_digest())
-        && ArtifactSha256::of(record.signed.manifest.as_bytes()) == record.signed.manifest_sha256;
+        && ArtifactSha256::of(record.manifest.document.as_bytes()) == record.manifest.sha256;
     consistent.then_some(record).ok_or(ReadError::Malformed)
 }
 
@@ -177,15 +176,13 @@ mod tests {
     fn valid(len: usize) -> ObjectInfo {
         let bytes = vec![7u8; len];
         let integrity = ArtifactIntegrity::of(&bytes);
-        let manifest = "signed manifest";
+        let manifest = "manifest document";
         let record = serde_json::json!({
             "identity": ArtifactIdentity::from_app_package_key(KEY).unwrap(),
             "integrity": integrity,
-            "signed": {
-                "manifest": manifest,
-                "manifest_sha256": ArtifactSha256::of(manifest.as_bytes()),
-                "publisher_key_id": "k",
-                "publisher_key": "{}",
+            "manifest": {
+                "document": manifest,
+                "sha256": ArtifactSha256::of(manifest.as_bytes()),
             },
         });
         serde_json::from_value(serde_json::json!({
@@ -251,7 +248,7 @@ mod tests {
                 edit_record(i, |r| r["extra"] = 1.into())
             }),
             ("manifest digest mismatch", |i| {
-                edit_record(i, |r| r["signed"]["manifest"] = "other manifest".into())
+                edit_record(i, |r| r["manifest"]["document"] = "other manifest".into())
             }),
         ];
         for (name, tamper) in rejected {
@@ -261,8 +258,8 @@ mod tests {
         }
         type Edit = fn(&mut serde_json::Value);
         let records: [(&str, Edit); 2] = [
-            ("unsigned record", |r| {
-                r.as_object_mut().unwrap().remove("signed");
+            ("record without a manifest", |r| {
+                r.as_object_mut().unwrap().remove("manifest");
             }),
             ("record for another key", |r| {
                 r["identity"] = serde_json::to_value(

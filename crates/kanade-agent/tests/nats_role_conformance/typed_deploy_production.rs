@@ -4,7 +4,7 @@
 //! 2.14.3 broker with the installer-rendered users configuration and test-only
 //! keys. The packages carry two unmodified official CLI releases, pinned and
 //! verified by the harness (`KANADE_E2E_CLI_{OLD,NEW}_{ARCHIVE,VERSION}`); only
-//! the publisher signature over them is test-only.
+//! the command-signing key that approves them is test-only.
 //!
 //! These tests change the host, so they refuse to run anywhere that is not a
 //! GitHub-hosted disposable runner. `scripts/ci/typed_deploy_production.py`
@@ -230,8 +230,7 @@ fn live() -> Vec<u8> {
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
 mod api {
     use super::super::typed_deploy::{
-        PRODUCTION_KEYRING, PRODUCTION_SCRATCH, cli_plan, production_data_parent, provision_trust,
-        users_conf,
+        PRODUCTION_KEYRING, PRODUCTION_SCRATCH, cli_plan, production_data_parent, users_conf,
     };
     use super::*;
     use kanade_shared::deployment_artifacts::{delivered, read_info};
@@ -241,6 +240,7 @@ mod api {
 
     const ELIGIBLE: &str = "typed-api-eligible";
     const INCAPABLE: &str = "typed-api-incapable";
+    const KEYLESS: &str = "typed-api-keyless";
     const KID: &str = "backend-production-api";
 
     /// The release Agent reads the fixed keyring. Never overwrite an existing
@@ -319,7 +319,7 @@ mod api {
             .kill_on_drop(true);
         let out = guarded(
             &OPERATION,
-            "publish the signed release archive through HTTP",
+            "publish the release archive through HTTP",
             fleet.watch(),
             curl.output(),
         )
@@ -336,28 +336,48 @@ mod api {
         let published: Value = serde_json::from_str(body).unwrap();
         assert_eq!(published["integrity"], metadata["integrity"]);
         assert_eq!(
-            published["signed"]["manifest_sha256"],
+            published["manifest_sha256"],
             json!(pkg.spec.manifest_sha256)
         );
+        // The exact registered bytes are read back through the public API.
+        let (status, document) = fleet
+            .api(
+                "GET",
+                &format!(
+                    "/api/app-artifacts/{}/manifest",
+                    pkg.spec.package_object_key
+                ),
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "artifact manifest: {document}");
+        assert_eq!(document.as_bytes(), pkg.manifest.as_slice());
     }
 
-    async fn start_target(
-        fleet: &mut Fleet,
-        work: &Path,
-        data: &Path,
-        trust: &Path,
-        pc: &str,
-        typed_deploy: bool,
-    ) {
+    /// How a target Agent is expected to come up.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Target {
+        /// Holds the command key, no `[typed_deploy]` section: advertises.
+        Keyed,
+        /// Holds the command key, `[typed_deploy] enabled = false`: refuses.
+        Disabled,
+        /// No command key, no `[typed_deploy]` section: refuses.
+        Keyless,
+    }
+
+    async fn start_target(fleet: &mut Fleet, work: &Path, data: &Path, pc: &str, target: Target) {
         let dir = work.join(pc);
         let config = dir.join("agent.toml");
+        let section = match target {
+            Target::Disabled => "[typed_deploy]\nenabled = false\n",
+            Target::Keyed | Target::Keyless => "",
+        };
         std::fs::write(
             &config,
             format!(
                 "[agent]\nid = '{pc}'\nnats_url = '{}'\n\
-                 [log]\npath = {:?}\nlevel = 'info'\nkeep_days = 0\n\
-                 [publisher_trust_sync]\nenabled = false\nstore_dir = {trust:?}\n\
-                 [typed_deploy]\nenabled = {typed_deploy}\n",
+                 [log]\npath = {:?}\nlevel = 'info'\nkeep_days = 0\n{section}",
                 fleet.dial_url,
                 dir.join("agent.log"),
             ),
@@ -374,19 +394,42 @@ mod api {
         assert!(fleet.agent.is_none());
         fleet.agent = Some(Proc::spawn(cmd, "[agent-production-api]"));
 
+        // Each case is told apart by what its Agent logs and reports: the
+        // disabled one never installs the gate, the keyless one does but
+        // reports no typed command key, so neither advertises a handler.
+        let (logged, keyed) = match target {
+            Target::Keyed => ("typed deployment enabled", true),
+            Target::Disabled => ("typed deployment disabled by configuration", true),
+            Target::Keyless => ("typed deployment enabled", false),
+        };
         let path = format!("/api/agents/{pc}");
+        let seen = std::cell::Cell::new(false);
         wait_until(
             Waiter::new(&CATCH_UP, "project target heartbeat", fleet.watch()),
             || async {
+                if fleet
+                    .agent
+                    .as_ref()
+                    .unwrap()
+                    .sentinel
+                    .tail()
+                    .contains(logged)
+                {
+                    seen.set(true);
+                }
+                if !seen.get() {
+                    return Err(format!("agent log lacks {logged:?}"));
+                }
                 let (status, body) = fleet.api("GET", &path, None, "").await;
                 if status == 200 {
                     let view: Value = serde_json::from_str(&body).unwrap();
+                    let capabilities = &view["deploy_capabilities"];
+                    let keys = capabilities["typed_command_keys"].as_array();
+                    let handlers = capabilities["handlers"].as_array();
                     if view["pc_id"] == pc
                         && view["last_heartbeat"].is_string()
-                        && (!typed_deploy
-                            || view["deploy_capabilities"]["handlers"]
-                                .as_array()
-                                .is_some_and(|handlers| !handlers.is_empty()))
+                        && keys.is_some_and(|keys| keys.is_empty() != keyed)
+                        && handlers.is_some_and(|h| h.is_empty() != (target == Target::Keyed))
                     {
                         return Ok(());
                     }
@@ -395,6 +438,27 @@ mod api {
             },
         )
         .await;
+    }
+
+    /// Dispatching an approved plan to a target that does not advertise is
+    /// refused before anything is sent: the plan is left as it was.
+    async fn assert_refused(fleet: &Fleet, plan_id: &str, target: &str, plan: &Value) {
+        let path = format!("/api/deploy-plans/{plan_id}");
+        let (status, body) = fleet
+            .api(
+                "POST",
+                &format!("{path}/dispatch"),
+                Some("application/json"),
+                &dispatch_request(plan, target).to_string(),
+            )
+            .await;
+        assert_eq!(status, 422, "{target} must be refused: {body}");
+        let after = api_json(fleet, "GET", &path, None, 200).await;
+        assert_eq!(after["state"], "approved");
+        assert_eq!(after["revision"], plan["revision"]);
+        assert_eq!(after["applied_targets"], json!([]));
+        assert!(after["dispatch"].is_null(), "{after}");
+        assert!(!Path::new(INSTALL).exists());
     }
 
     async fn approve(fleet: &Fleet, plan_id: &str, target: &str, pkg: &Package) -> Value {
@@ -467,15 +531,12 @@ mod api {
         let work = TempDir::new_in(PRODUCTION_SCRATCH).unwrap();
         let data = production_data_parent();
         let dir = work.path();
-        let trust = dir.join("trust");
-        provision_trust(&trust, &pkg.publisher);
 
-        for pc in [ELIGIBLE, INCAPABLE] {
+        for pc in [ELIGIBLE, INCAPABLE, KEYLESS] {
             std::fs::create_dir(dir.join(pc)).unwrap();
         }
 
         let command_key = generate_keypair().unwrap();
-        let _keyring = CommandKeyring::provision(&command_key.verifying_key());
         let broker =
             Broker::start_with_users_conf(Auth::Users, &users_conf(Placement::Production)).await;
         assert_eq!(broker.monitor("/varz").await["version"], "2.14.3");
@@ -487,20 +548,18 @@ mod api {
             .env("KANADE_COMMAND_SIGNING_KID", KID)
             .env("KANADE_TYPED_DEPLOY_DISPATCH", "enabled")
             .env("KANADE_APP_ARTIFACT_PUBLICATION", "backend-exclusive")
-            .env("KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR", &trust)
             .env("KANADE_DEPLOYMENT_ARTIFACT_DELIVERY", "enabled")
             .env("KANADE_DEPLOYMENT_ARTIFACT_MAX_BYTES", "67108864");
         fleet.start_backend_command(backend).await;
         publish_artifact(&fleet, dir, pkg, &archive).await;
 
-        // This target has a live release Agent with typed deployment turned
-        // off, so its heartbeat advertises no deployment handler.
-        start_target(&mut fleet, dir, data.path(), &trust, INCAPABLE, false).await;
-        let refused_id = "refused-cli";
-        let refused_path = format!("/api/deploy-plans/{refused_id}");
-        let refused = approve(&fleet, refused_id, INCAPABLE, pkg).await;
+        // A live release Agent without any command key: it reports no typed
+        // command key and advertises no handler. Its approved plan is also
+        // what gives the delivery worker a reason to copy the artifact.
+        start_target(&mut fleet, dir, data.path(), KEYLESS, Target::Keyless).await;
+        let keyless = approve(&fleet, "keyless-cli", KEYLESS, pkg).await;
 
-        // Prove delivery is ready before testing the target refusal: a
+        // Prove delivery is ready before testing the target refusals: a
         // missing artifact must not satisfy the expected 422. This is the
         // real worker's copy from the API publication, not a fixture seed.
         let backend_role = fleet.role(Role::Backend).await;
@@ -517,7 +576,7 @@ mod api {
                     .map_err(|e| e.to_string())?
                     .ok_or("no delivered object")?;
                 let record = delivered(&info, key).map_err(|e| e.to_string())?;
-                if record.signed.manifest_sha256 != pkg.spec.manifest_sha256 {
+                if record.manifest.sha256 != pkg.spec.manifest_sha256 {
                     return Err("incorrect delivered manifest digest".into());
                 }
                 Ok(())
@@ -525,24 +584,19 @@ mod api {
         )
         .await;
 
-        let (status, body) = fleet
-            .api(
-                "POST",
-                &format!("{refused_path}/dispatch"),
-                Some("application/json"),
-                &dispatch_request(&refused, INCAPABLE).to_string(),
-            )
-            .await;
-        assert_eq!(status, 422, "an incapable target must be refused: {body}");
-        let after = api_json(&fleet, "GET", &refused_path, None, 200).await;
-        assert_eq!(after["state"], "approved");
-        assert_eq!(after["revision"], refused["revision"]);
-        assert_eq!(after["applied_targets"], json!([]));
-        assert!(after["dispatch"].is_null(), "{after}");
-        assert!(!Path::new(INSTALL).exists());
+        assert_refused(&fleet, "keyless-cli", KEYLESS, &keyless).await;
         fleet.stop_agent().await;
 
-        start_target(&mut fleet, dir, data.path(), &trust, ELIGIBLE, true).await;
+        // With the command key, `[typed_deploy] enabled = false` still
+        // refuses on the host.
+        let _keyring = CommandKeyring::provision(&command_key.verifying_key());
+        start_target(&mut fleet, dir, data.path(), INCAPABLE, Target::Disabled).await;
+        let disabled = approve(&fleet, "refused-cli", INCAPABLE, pkg).await;
+        assert_refused(&fleet, "refused-cli", INCAPABLE, &disabled).await;
+        fleet.stop_agent().await;
+
+        // The command key and no configuration: accepted.
+        start_target(&mut fleet, dir, data.path(), ELIGIBLE, Target::Keyed).await;
         let eligible_id = "eligible-cli";
         let eligible_path = format!("/api/deploy-plans/{eligible_id}");
         let eligible = approve(&fleet, eligible_id, ELIGIBLE, pkg).await;
@@ -628,9 +682,12 @@ mod api {
         assert_eq!(applied["dispatch"]["status"], "installed_verified");
         let repeated = api_json(&fleet, "POST", &dispatch_path, Some(&request), 202).await;
         assert_eq!(repeated["exec_id"], exec_id);
-        let denied = api_json(&fleet, "GET", &refused_path, None, 200).await;
-        assert_eq!(denied["applied_targets"], json!([]));
-        assert_eq!(denied["revision"], refused["revision"]);
+        for (plan_id, refused) in [("keyless-cli", &keyless), ("refused-cli", &disabled)] {
+            let path = format!("/api/deploy-plans/{plan_id}");
+            let denied = api_json(&fleet, "GET", &path, None, 200).await;
+            assert_eq!(denied["applied_targets"], json!([]));
+            assert_eq!(denied["revision"], refused["revision"]);
+        }
         assert_eq!(live(), pkg.binary);
         assert_eq!(receipt_binary(), expected_binary);
         runs(&release.version);

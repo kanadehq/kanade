@@ -19,11 +19,11 @@ The [ZIP pins](../scripts/ci/windows_cli_acceptance_pins.json) record the offici
 | [v0.112.4](https://github.com/kanadehq/kanade/releases/tag/v0.112.4) | 904843640 | 6,886,084 | `b3994b6debee3cd24d3aa35dc37b8aa2d8a8e6544a3e60928aa8773236224513` |
 | [v0.112.5](https://github.com/kanadehq/kanade/releases/tag/v0.112.5) | 904908082 | 6,884,823 | `5040d9e64629b658817ac843cfe2177998cf52cbc882c6bf8af441a4ab2a9f7d` |
 
-## Trust and lifecycle scope
+## Lifecycle scope
 
-GitHub's release metadata corroborates the pinned ZIP hashes but comes from the same distribution origin. It is neither an official publisher signature nor independent build provenance. The test uses untouched release ZIPs with locally signed test manifests, distinct roots and publisher keys, and target- and package-scoped approval fixtures. It tests the native installer and real `WindowsProbe` under an isolated, caller-owned NTFS layout, not production ACLs, publisher trust, capability advertisement, deployment dispatch or `kanade deploy apply`. The driver strips GitHub API tokens before starting Cargo, and the CLI gets an isolated environment with auto-update disabled.
+GitHub's release metadata corroborates the pinned ZIP hashes but comes from the same distribution origin. It is neither an official publisher signature nor independent build provenance. The test uses untouched release ZIPs with locally generated test manifests and target- and package-scoped approval fixtures. It tests the native installer and real `WindowsProbe` under an isolated, caller-owned NTFS layout, not production ACLs, capability advertisement, deployment dispatch or `kanade deploy apply`. The driver strips GitHub API tokens before starting Cargo, and the CLI gets an isolated environment with auto-update disabled.
 
-The driver only records `passed_test_only_trust` when exactly one selected ignored test passes offline and reports all markers in order:
+The driver only records `passed` when exactly one selected ignored test passes offline and reports all markers in order:
 
 | Marker | Required observation |
 | --- | --- |
@@ -32,7 +32,7 @@ The driver only records `passed_test_only_trust` when exactly one selected ignor
 | `same_version_noop` | Verified no-op leaves both files' bytes and Windows `FileId`s unchanged. |
 | `update_running_old_cli` | v0.112.4's `job validate` reads a marker from a local named pipe and waits for the rest of a manifest. This distinguishes its real read from a metadata-only open. The process stays alive through the verified v0.112.5 swap; the retired file has the old bytes and `FileId`. The old CLI then finishes validation normally. |
 | `retired_executable_cleanup` | A fresh installer removes only the tracked retired file after the old process exits; the current pair and unrelated retired-looking file are unchanged. |
-| `receipt_swap_interruption_recovery` | In a second root, the existing test-only checkpoint stops at recorded `Phase::ReceiptWritten`, after both live swaps and before commit. A fresh installer restores the prior bytes, `FileId`s and real version after publisher revocation and approval expiry; a second recovery leaves them unchanged. This is deterministic fault injection, not a process kill, OS crash or power-loss test. |
+| `receipt_swap_interruption_recovery` | In a second root, the existing test-only checkpoint stops at recorded `Phase::ReceiptWritten`, after both live swaps and before commit. A fresh installer restores the prior bytes, `FileId`s and real version after approval expiry; a second recovery leaves them unchanged. This is deterministic fault injection, not a process kill, OS crash or power-loss test. |
 
 ### Known downgrade limitation (unchanged)
 

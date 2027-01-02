@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
@@ -28,7 +28,6 @@ use windows::core::{HRESULT, PCWSTR};
 use super::super::probe::WindowsProbe;
 use super::*;
 
-const TRUST_SET: &str = "test-only-windows-cli-acceptance";
 const WAIT: Duration = Duration::from_secs(20);
 const JOB: &[u8] = b"id: offline-acceptance-smoke\nversion: 1.0.0\nexecute:\n  shell: powershell\n  script: Write-Output ok\n  timeout: 30s\n";
 
@@ -64,8 +63,8 @@ impl Release {
         }
     }
 
-    fn package(&self, fx: &Fixture) -> Pkg {
-        Pkg::new(fx, &self.version, self.zip.clone())
+    fn package(&self) -> Pkg {
+        Pkg::new(&self.version, self.zip.clone())
     }
 
     fn verify_pair(&self, installer: &Installer, pkg: &Pkg) -> (FileId, FileId) {
@@ -90,7 +89,6 @@ impl Release {
             body["manifest_sha256"],
             String::from(*pkg.op.manifest_sha256())
         );
-        assert_eq!(body["trust_set_id"], TRUST_SET);
         assert_eq!(body["binary"]["id"], serde_json::to_value(exe_id).unwrap());
         assert_eq!(
             body["binary"]["sha256"],
@@ -119,9 +117,6 @@ fn new_fixture(root: &Path, os: &str) -> Fixture {
         tempfile::tempdir_in(root).unwrap(),
         Box::new(WindowsProbe),
         os.into(),
-        TRUST_SET,
-        rand::random(),
-        rand::random(),
     )
 }
 
@@ -159,8 +154,8 @@ fn official_windows_cli_release_lifecycle() {
 
 fn running_update(root: &Path, os: &str, old: &Release, new: &Release) {
     let fx = new_fixture(root, os);
-    let old_pkg = old.package(&fx);
-    let new_pkg = new.package(&fx);
+    let old_pkg = old.package();
+    let new_pkg = new.package();
     install(&old_pkg, &fx.installer, "plan-fresh", "installed");
     let old_ids = old.verify_pair(&fx.installer, &old_pkg);
     println!("KANADE_ACCEPTANCE_PASS fresh_install");
@@ -239,8 +234,8 @@ fn running_update(root: &Path, os: &str, old: &Release, new: &Release) {
 
 fn interrupted_update(root: &Path, os: &str, old: &Release, new: &Release) {
     let mut fx = new_fixture(root, os);
-    let old_pkg = old.package(&fx);
-    let new_pkg = new.package(&fx);
+    let old_pkg = old.package();
+    let new_pkg = new.package();
     install(&old_pkg, &fx.installer, "plan-recovery-base", "installed");
     let old_ids = old.verify_pair(&fx.installer, &old_pkg);
     old.verify_version(&fx.installer);
@@ -256,9 +251,6 @@ fn interrupted_update(root: &Path, os: &str, old: &Release, new: &Release) {
     assert_ne!(swapped_ids.1, old_ids.1);
     new.verify_version(&fx.installer);
 
-    fx.installer
-        .apply_trust(&fx.signed_state(2, true, NOW + 7200))
-        .unwrap();
     fx.clock.0.store(61, Ordering::Relaxed);
     let Fixture {
         installer,
@@ -268,10 +260,6 @@ fn interrupted_update(root: &Path, os: &str, old: &Release, new: &Release) {
     } = fx;
     drop(installer);
     let fresh = reopen(temp.path(), clock, os);
-    assert!(matches!(
-        fresh.admit(&new_pkg.request(&exec())),
-        Err(InstallError::Admission(_))
-    ));
     assert!(fresh.recover().unwrap().is_some());
     assert!(
         snapshot(&fresh) == prior,

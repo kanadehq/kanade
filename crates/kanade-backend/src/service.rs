@@ -115,8 +115,7 @@ fn run_service() -> windows_service::Result<()> {
         process_id: None,
     })?;
 
-    // After Stopped, as before; only bounded when mirror I/O was abandoned.
-    crate::shutdown::drop_runtime(runtime);
+    drop(runtime);
     Ok(())
 }
 

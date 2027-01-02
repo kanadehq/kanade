@@ -60,9 +60,9 @@ fn public_metadata(record: &DeliveredRecord) -> Result<Vec<u8>, FetchError> {
     serde_json::to_vec(&serde_json::json!({
         "identity": record.identity,
         "integrity": record.integrity,
-        "signed": {
-            "manifest_sha256": record.signed.manifest_sha256,
-            "publisher_key_id": record.signed.publisher_key_id,
+        "manifest": {
+            "document": record.manifest.document,
+            "sha256": record.manifest.sha256,
         },
     }))
     .map_err(|_| FetchError::Transport)
@@ -87,7 +87,7 @@ impl PackageSource for NatsSource {
         self.pin(&current)?;
         Ok(match part {
             Part::Metadata => Box::new(io::Cursor::new(public_metadata(&record)?)),
-            Part::Manifest => Box::new(io::Cursor::new(record.signed.manifest.into_bytes())),
+            Part::Manifest => Box::new(io::Cursor::new(record.manifest.document.into_bytes())),
             Part::Archive => Box::new(Chunks {
                 client: self.client.clone(),
                 pinned: current,
@@ -302,16 +302,13 @@ pub(crate) mod test_support {
     pub(crate) fn record(
         spec: &kanade_shared::typed_operation::DeployCliSpec,
         manifest: &[u8],
-        publisher_key: &str,
     ) -> String {
         serde_json::json!({
             "identity": spec.artifact_identity,
             "integrity": {"sha256": spec.artifact_sha256, "size_bytes": spec.artifact_size_bytes},
-            "signed": {
-                "manifest": std::str::from_utf8(manifest).unwrap(),
-                "manifest_sha256": spec.manifest_sha256,
-                "publisher_key_id": kanade_shared::package_manifest::claimed_key_id(manifest).unwrap(),
-                "publisher_key": publisher_key,
+            "manifest": {
+                "document": std::str::from_utf8(manifest).unwrap(),
+                "sha256": spec.manifest_sha256,
             }
         })
         .to_string()
@@ -333,16 +330,15 @@ mod tests {
     use super::*;
     use crate::native_install::acquire::source::{TOTAL, fetch};
     use kanade_shared::artifact::{ArtifactIntegrity, ArtifactSha256};
-    use kanade_shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest};
+    use kanade_shared::package_manifest::ManifestClaims;
     use kanade_shared::typed_operation::DeployCliSpec;
     use tokio::time::Instant;
 
-    fn package(len: usize) -> (DeployCliSpec, Vec<u8>, Vec<u8>, String) {
+    fn package(len: usize) -> (DeployCliSpec, Vec<u8>, Vec<u8>) {
         let key = "cli/1.2.3/linux-x86_64-musl.tar_gz";
         let id = ArtifactIdentity::from_app_package_key(key).unwrap();
         let archive: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let integrity = ArtifactIntegrity::of(&archive);
-        let signer = PublisherSigningKey::from_seed([4; 32]);
         let claims = ManifestClaims::new(
             id.clone(),
             "com.kanade.cli".into(),
@@ -351,7 +347,7 @@ mod tests {
             integrity.clone(),
         )
         .unwrap();
-        let manifest = sign_manifest(claims, &signer).to_canonical_bytes();
+        let manifest = claims.to_canonical_bytes();
         let spec = DeployCliSpec {
             artifact_identity: id,
             package_object_key: key.into(),
@@ -362,8 +358,7 @@ mod tests {
             adopt_existing_cli: false,
             adoption_observation_sha256: None,
         };
-        let key_json = String::from_utf8(signer.trusted_key().to_trust_json()).unwrap();
-        (spec, manifest, archive, key_json)
+        (spec, manifest, archive)
     }
 
     fn stage() -> tempfile::TempDir {
@@ -403,7 +398,7 @@ mod tests {
         let store = broker.store().await;
         let agent = broker.connect("agent").await;
         // Several chunks, the last one partial.
-        let (spec, manifest, archive, key) = package(300_000);
+        let (spec, manifest, archive) = package(300_000);
         let fetch_with = async |source: &dyn Fn() -> NatsSource| {
             let dir = stage();
             fetch(&source(), &spec, dir.path(), Instant::now() + TOTAL).await
@@ -416,7 +411,7 @@ mod tests {
             "missing"
         );
 
-        let rec = record(&spec, &manifest, &key);
+        let rec = record(&spec, &manifest);
         deliver(&store, &spec.package_object_key, rec.clone(), &archive).await;
         let (got_manifest, got_archive) = fetch_with(&source).await.unwrap();
         assert_eq!(got_manifest, manifest);
@@ -453,11 +448,11 @@ mod tests {
         );
 
         // A record for different bytes is caught by `fetch`, not trusted.
-        let (other, other_manifest, other_archive, other_key) = package(1000);
+        let (other, other_manifest, other_archive) = package(1000);
         deliver(
             &store,
             &spec.package_object_key,
-            record(&other, &other_manifest, &other_key),
+            record(&other, &other_manifest),
             &other_archive,
         )
         .await;

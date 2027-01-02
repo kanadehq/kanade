@@ -1,24 +1,18 @@
 //! Process-level tests for the offline `kanade app` manifest operations: real
-//! temporary keys, real files, real exit codes. No backend or NATS is
-//! reachable (the URLs point at a closed port), proving the commands are local.
+//! files, real exit codes. No backend or NATS is reachable (the URLs point at
+//! a closed port), proving the commands are local.
 
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use base64::Engine;
+use sha2::{Digest, Sha256};
 
 const IDENTITY: &str = r#"{"role":"cli","version":"1.2.3","os":"linux","arch":"aarch64","distro_abi":"musl","format":"tar_gz"}"#;
 const OTHER_IDENTITY: &str = r#"{"role":"cli","version":"1.2.4","os":"linux","arch":"aarch64","distro_abi":"musl","format":"tar_gz"}"#;
+const BANNER: &str = "VERIFIED (manifest describes this artifact and identity)";
 
-fn seed() -> String {
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).unwrap();
-    base64::engine::general_purpose::STANDARD.encode(seed)
-}
-
-fn run(args: &[&str], stdin: Option<&str>) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kanade"))
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_kanade"))
         .env("KANADE_NO_AUTOUPDATE", "1")
         .env_remove("KANADE_AUTH_TOKEN")
         .args([
@@ -28,18 +22,11 @@ fn run(args: &[&str], stdin: Option<&str>) -> Output {
             "http://127.0.0.1:1",
         ])
         .args(args)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut si = child.stdin.take().unwrap();
-        if let Some(s) = stdin {
-            si.write_all(s.as_bytes()).unwrap();
-        }
-    }
-    child.wait_with_output().unwrap()
+        .output()
+        .unwrap()
 }
 
 struct Fixture {
@@ -57,51 +44,34 @@ impl Fixture {
     fn p(&self, name: &str) -> String {
         self.dir.path().join(name).to_string_lossy().into_owned()
     }
-    fn trust(&self, name: &str, secret: &str) {
-        let o = run(
-            &["app", "publisher-trust", "--secret-stdin"],
-            Some(&format!("{secret}\n")),
-        );
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        std::fs::write(self.p(name), o.stdout).unwrap();
+    fn create(&self, out: &str) -> Output {
+        run(&[
+            "app",
+            "create-manifest",
+            "--identity",
+            &self.p("identity.json"),
+            "--package-id",
+            "com.kanade.cli",
+            "--min-os-version",
+            "1.0",
+            "--capability",
+            "b_cap",
+            "--capability",
+            "a_cap",
+            "--out",
+            &self.p(out),
+            &self.p("pkg.tar.gz"),
+        ])
     }
-    fn sign(&self, secret: &str, out: &str) -> Output {
-        run(
-            &[
-                "app",
-                "sign-artifact",
-                "--identity",
-                &self.p("identity.json"),
-                "--package-id",
-                "com.kanade.cli",
-                "--min-os-version",
-                "1.0",
-                "--capability",
-                "b_cap",
-                "--capability",
-                "a_cap",
-                "--out",
-                &self.p(out),
-                "--secret-stdin",
-                &self.p("pkg.tar.gz"),
-            ],
-            Some(&format!("{secret}\n")),
-        )
-    }
-    fn verify(&self, trust: &str, identity: &str, manifest: &str, artifact: &str) -> Output {
-        run(
-            &[
-                "app",
-                "verify-artifact",
-                "--trusted-key",
-                &self.p(trust),
-                "--identity",
-                &self.p(identity),
-                &self.p(manifest),
-                &self.p(artifact),
-            ],
-            None,
-        )
+    fn verify(&self, identity: &str, manifest: &str, artifact: &str) -> Output {
+        run(&[
+            "app",
+            "verify-artifact",
+            "--identity",
+            &self.p(identity),
+            &self.p(manifest),
+            &self.p(artifact),
+        ])
     }
 }
 
@@ -109,198 +79,192 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-#[test]
-fn sign_then_verify_round_trip_is_offline_only_and_leaks_no_secret() {
-    let f = Fixture::new();
-    let secret = seed();
-    f.trust("trust.json", &secret);
-    let s = f.sign(&secret, "m.json");
-    assert!(s.status.success(), "{}", text(&s.stderr));
-    assert!(!text(&s.stdout).contains(&secret) && !text(&s.stderr).contains(&secret));
-    let manifest = std::fs::read_to_string(f.p("m.json")).unwrap();
-    assert!(!manifest.contains(&secret));
-    assert!(manifest.contains(r#""required_agent_capabilities":["a_cap","b_cap"]"#));
-    assert!(manifest.contains(r#""min_os_version":"1.0""#));
+fn hex_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
-    let v = f.verify("trust.json", "identity.json", "m.json", "pkg.tar.gz");
-    assert!(v.status.success(), "{}", text(&v.stderr));
-    let out = text(&v.stdout);
-    assert!(out.contains("OFFLINE VERIFIED (signature + integrity only)"));
-    assert!(out.contains("NOT CHECKED: current publisher authorization, freshness, revocation"));
-    assert!(!out.to_lowercase().contains("deploy-ready:"));
+fn assert_rejected(o: &Output, needle: &str, what: &str) {
+    assert_eq!(o.status.code(), Some(1), "{what}: {}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains(needle),
+        "{what}: {}",
+        text(&o.stderr)
+    );
+    assert!(!text(&o.stdout).contains(BANNER), "{what}");
 }
 
 #[test]
-fn sign_refuses_to_overwrite_and_requires_min_os_version() {
+fn create_writes_the_canonical_v2_manifest_and_verify_accepts_it() {
     let f = Fixture::new();
-    assert!(f.sign(&seed(), "m.json").status.success());
+    let c = f.create("m.json");
+    assert!(c.status.success(), "{}", text(&c.stderr));
+    let manifest = std::fs::read(f.p("m.json")).unwrap();
+    let expected = format!(
+        "{{\"manifest_version\":\"2.0\",\"identity\":{IDENTITY},\"package_id\":\"com.kanade.cli\",\
+         \"min_os_version\":\"1.0\",\"required_agent_capabilities\":[\"a_cap\",\"b_cap\"],\
+         \"sha256\":\"{}\",\"size_bytes\":14}}\n",
+        hex_sha256(b"artifact bytes")
+    );
+    assert_eq!(text(&manifest), expected);
+    let digest = format!("manifest sha256: {}", hex_sha256(&manifest));
+    assert!(text(&c.stdout).contains(&digest), "{}", text(&c.stdout));
+
+    let v = f.verify("identity.json", "m.json", "pkg.tar.gz");
+    assert!(v.status.success(), "{}", text(&v.stderr));
+    assert!(text(&v.stdout).contains(BANNER));
+    assert!(text(&v.stdout).contains(&digest));
+
+    // The trailing newline is optional on input.
+    std::fs::write(f.p("bare.json"), &manifest[..manifest.len() - 1]).unwrap();
+    assert!(
+        f.verify("identity.json", "bare.json", "pkg.tar.gz")
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn create_refuses_to_overwrite_and_requires_min_os_version() {
+    let f = Fixture::new();
+    assert!(f.create("m.json").status.success());
     let before = std::fs::read(f.p("m.json")).unwrap();
-    let again = f.sign(&seed(), "m.json");
+    std::fs::write(f.p("pkg.tar.gz"), b"other bytes").unwrap();
+    let again = f.create("m.json");
     assert_eq!(again.status.code(), Some(1));
     assert_eq!(std::fs::read(f.p("m.json")).unwrap(), before);
 
-    let o = run(
-        &[
-            "app",
-            "sign-artifact",
-            "--identity",
-            &f.p("identity.json"),
-            "--package-id",
-            "x",
-            "--out",
-            &f.p("n.json"),
-            "--secret-stdin",
-            &f.p("pkg.tar.gz"),
-        ],
-        Some(&format!("{}\n", seed())),
-    );
+    let o = run(&[
+        "app",
+        "create-manifest",
+        "--identity",
+        &f.p("identity.json"),
+        "--package-id",
+        "x",
+        "--out",
+        &f.p("n.json"),
+        &f.p("pkg.tar.gz"),
+    ]);
     assert_eq!(o.status.code(), Some(2));
     assert!(!Path::new(&f.p("n.json")).exists());
 }
 
 #[test]
-fn verification_failures_exit_nonzero_with_no_success_banner() {
+fn wrong_identity_artifact_digest_or_size_is_rejected() {
     let f = Fixture::new();
-    let secret = seed();
-    f.trust("trust.json", &secret);
-    f.trust("wrong.json", &seed());
-    assert!(f.sign(&secret, "m.json").status.success());
-
-    // wrong trusted key, other expected identity, tampered artifact
+    assert!(f.create("m.json").status.success());
     std::fs::write(f.p("bad.bin"), b"artifact bytez").unwrap();
     std::fs::write(f.p("short.bin"), b"artifact").unwrap();
-    for (trust, id, art) in [
-        ("wrong.json", "identity.json", "pkg.tar.gz"),
-        ("trust.json", "other.json", "pkg.tar.gz"),
-        ("trust.json", "identity.json", "bad.bin"),
-        ("trust.json", "identity.json", "short.bin"),
+    for (id, art, needle) in [
+        ("other.json", "pkg.tar.gz", "identity differs"),
+        ("identity.json", "bad.bin", "artifact SHA-256 differs"),
+        ("identity.json", "short.bin", "artifact size differs"),
     ] {
-        let o = f.verify(trust, id, "m.json", art);
-        assert_eq!(o.status.code(), Some(1), "{trust} {id} {art}");
-        assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
-    }
-
-    // truncated and tampered manifest bytes
-    let good = std::fs::read(f.p("m.json")).unwrap();
-    std::fs::write(f.p("trunc.json"), &good[..good.len() / 2]).unwrap();
-    let mut tampered = good.clone();
-    let i = tampered.windows(5).position(|w| w == b"1.2.3").unwrap();
-    tampered[i + 4] = b'4';
-    std::fs::write(f.p("tamper.json"), tampered).unwrap();
-    let good_text = std::str::from_utf8(&good).unwrap();
-    for (name, replacement) in [
-        ("null.json", "\"min_os_version\":null,"),
-        ("missing.json", ""),
-    ] {
-        std::fs::write(
-            f.p(name),
-            good_text.replace("\"min_os_version\":\"1.0\",", replacement),
-        )
-        .unwrap();
-    }
-    for m in ["trunc.json", "tamper.json", "null.json", "missing.json"] {
-        let o = f.verify("trust.json", "identity.json", m, "pkg.tar.gz");
-        assert_eq!(o.status.code(), Some(1), "{m}");
+        let o = f.verify(id, "m.json", art);
+        assert_rejected(&o, needle, &format!("{id} {art}"));
     }
 }
 
 #[test]
 fn streamed_artifact_tampering_and_empty_files_are_rejected() {
     let f = Fixture::new();
-    let secret = base64::engine::general_purpose::STANDARD.encode([42u8; 32]);
-    f.trust("trust.json", &secret);
     let mut bytes = vec![0x5a; 2 * 128 * 1024 + 17];
     std::fs::write(f.p("pkg.tar.gz"), &bytes).unwrap();
-    let signed = f.sign(&secret, "m.json");
-    assert!(signed.status.success(), "{}", text(&signed.stderr));
-    let verify = || f.verify("trust.json", "identity.json", "m.json", "pkg.tar.gz");
+    let created = f.create("m.json");
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let verify = || f.verify("identity.json", "m.json", "pkg.tar.gz");
     assert!(verify().status.success());
     for offset in [0, 128 * 1024, bytes.len() - 1] {
         bytes[offset] ^= 1;
         std::fs::write(f.p("pkg.tar.gz"), &bytes).unwrap();
-        let o = verify();
-        assert_eq!(o.status.code(), Some(1), "offset {offset}");
-        assert!(text(&o.stderr).contains("artifact SHA-256 differs"));
-        assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
+        assert_rejected(
+            &verify(),
+            "artifact SHA-256 differs",
+            &format!("offset {offset}"),
+        );
         bytes[offset] ^= 1;
     }
     bytes.push(0);
     std::fs::write(f.p("pkg.tar.gz"), &bytes).unwrap();
-    let o = verify();
-    assert_eq!(o.status.code(), Some(1));
-    assert!(text(&o.stderr).contains("artifact size differs"));
-    assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
+    assert_rejected(&verify(), "artifact size differs", "one byte longer");
     bytes.truncate(bytes.len() - 2);
     std::fs::write(f.p("pkg.tar.gz"), &bytes).unwrap();
-    let o = verify();
-    assert_eq!(o.status.code(), Some(1));
-    assert!(text(&o.stderr).contains("artifact size differs"));
-    assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
+    assert_rejected(&verify(), "artifact size differs", "one byte shorter");
     std::fs::write(f.p("pkg.tar.gz"), []).unwrap();
-    let o = verify();
-    assert_eq!(o.status.code(), Some(1));
-    assert!(text(&o.stderr).contains("artifact file is empty"));
-    assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
-    let o = f.sign(&secret, "empty.json");
+    assert_rejected(&verify(), "artifact file is empty", "empty artifact");
+    let o = f.create("empty.json");
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o.stderr).contains("artifact file is empty"));
     assert!(!Path::new(&f.p("empty.json")).exists());
 }
 
 #[test]
-fn a_trust_record_embedded_in_the_manifest_is_never_used_and_bad_keys_are_rejected() {
+fn non_canonical_malformed_and_tampered_manifests_are_rejected() {
     let f = Fixture::new();
-    // Not a trust record at all: a manifest passed as --trusted-key.
-    assert!(f.sign(&seed(), "m.json").status.success());
-    let o = f.verify("m.json", "identity.json", "m.json", "pkg.tar.gz");
-    assert_eq!(o.status.code(), Some(1));
-
-    let o = run(
-        &["app", "publisher-trust", "--secret-stdin"],
-        Some("hunter2-not-a-key\n"),
-    );
-    assert_eq!(o.status.code(), Some(1));
-    assert!(!text(&o.stderr).contains("hunter2") && !text(&o.stdout).contains("hunter2"));
-}
-
-#[test]
-fn weak_trusted_public_key_fails_before_signature_verification() {
-    use sha2::{Digest, Sha256};
-
-    let f = Fixture::new();
-    let mut raw = [0u8; 32];
-    raw[0] = 1;
-    let mut hash = Sha256::new();
-    hash.update(b"kanade/package-publisher-key-id/v1\0");
-    hash.update(raw);
-    let fingerprint: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    let trust = serde_json::json!({
-        "purpose": "kanade-package-publisher-key-v1",
-        "algorithm": "ed25519",
-        "key_id": format!("ed25519:{fingerprint}"),
-        "public_key": base64::engine::general_purpose::STANDARD.encode(raw),
-    });
-    std::fs::write(f.p("weak.json"), serde_json::to_vec(&trust).unwrap()).unwrap();
-    assert!(f.sign(&seed(), "m.json").status.success());
-    let o = f.verify("weak.json", "identity.json", "m.json", "pkg.tar.gz");
-    assert_eq!(o.status.code(), Some(1));
-    assert!(text(&o.stderr).contains("weak publisher public key"));
-    assert!(!text(&o.stdout).contains("OFFLINE VERIFIED"));
+    assert!(f.create("m.json").status.success());
+    let good = std::fs::read_to_string(f.p("m.json")).unwrap();
+    let compact = good.trim_end_matches('\n');
+    let pretty =
+        serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(compact).unwrap())
+            .unwrap();
+    let cases: Vec<(&str, String, &str)> = vec![
+        ("spaced", compact.replacen("\":", "\": ", 1), "canonical"),
+        ("pretty", pretty, "canonical"),
+        ("crlf", format!("{compact}\r\n"), ""),
+        ("two_newlines", format!("{compact}\n\n"), ""),
+        (
+            "reordered",
+            compact.replacen(
+                "\"package_id\":\"com.kanade.cli\",\"min_os_version\":\"1.0\"",
+                "\"min_os_version\":\"1.0\",\"package_id\":\"com.kanade.cli\"",
+                1,
+            ),
+            "",
+        ),
+        (
+            "escaped",
+            compact.replacen("com.kanade.cli", "com.kanade.\\u0063li", 1),
+            "",
+        ),
+        ("truncated", compact[..compact.len() / 2].to_owned(), ""),
+        ("null", compact.replacen("\"1.0\"", "null", 1), ""),
+        (
+            "missing",
+            compact.replacen("\"min_os_version\":\"1.0\",", "", 1),
+            "",
+        ),
+        (
+            "unknown_field",
+            compact.replacen(",\"size_bytes\":14}", ",\"size_bytes\":14,\"extra\":1}", 1),
+            "",
+        ),
+        (
+            "old_version",
+            compact.replacen("\"2.0\"", "\"1.0\"", 1),
+            "unsupported manifest_version",
+        ),
+        (
+            "tampered_identity",
+            compact.replacen("1.2.3", "1.2.4", 1),
+            "identity differs",
+        ),
+    ];
+    for (name, body, needle) in cases {
+        let file = format!("{name}.json");
+        std::fs::write(f.p(&file), body).unwrap();
+        let o = f.verify("identity.json", &file, "pkg.tar.gz");
+        assert_rejected(&o, needle, name);
+    }
 }
 
 #[test]
 fn clap_argument_errors_exit_two() {
-    let o = run(&["app", "verify-artifact"], None);
+    let o = run(&["app", "verify-artifact"]);
     assert_eq!(o.status.code(), Some(2));
-    let o = run(
-        &[
-            "app",
-            "sign-artifact",
-            "--min-os-version",
-            "1",
-            "--no-min-os-version",
-        ],
-        None,
-    );
+    let o = run(&["app", "verify-artifact", "--trusted-key", "k.json"]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = run(&["app", "create-manifest", "--min-os-version", "1"]);
     assert_eq!(o.status.code(), Some(2));
 }

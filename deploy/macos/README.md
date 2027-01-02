@@ -84,7 +84,7 @@ installed pair untouched; new values replace both halves. The token is unchanged
 | `/etc/kanade/agent.toml` | root:wheel 0644; an existing `nats_url` is preserved on redeploy unless `KANADE_NATS_URL` is set |
 | `/etc/kanade/agent.env` | root:wheel **0600**, `KANADE_NATS_TOKEN=…` — `KANADE_NATS_TOKEN` → existing file → hard fail; plus `KANADE_NATS_USER=…` / `KANADE_NATS_PASSWORD=…` when a pair is provisioned |
 | `/Library/LaunchDaemons/com.kanade.agent.plist` | root:wheel 0644 (world-readable, so it never holds the token — its `/bin/sh` launcher reads `agent.env` and `exec`s the agent) |
-| `/var/lib/kanade-agent` | root 0700 data dir (`KANADE_AGENT_DATA_DIR`); `/var` is a link to `private/var`, which the Agent resolves for its typed-deploy staging directory. Paths configured in `agent.toml` that must not cross a link, such as `[publisher_trust_sync] store_dir`, need `/private/var/...` |
+| `/var/lib/kanade-agent` | root 0700 data dir (`KANADE_AGENT_DATA_DIR`); `/var` is a link to `private/var`, which the Agent resolves for its typed-deploy staging directory. |
 | `/var/log/kanade/agent.<date>.log` | the agent's own rotated log; `kanade-agent.launchd.log` catches pre-logging startup failures and panics |
 
 The daemon runs as root with `RunAtLoad` and `KeepAlive.SuccessfulExit =
