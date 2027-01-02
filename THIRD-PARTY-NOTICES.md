@@ -37,17 +37,17 @@ rather than papered over.
 
 | Licence | Crates |
 | --- | ---: |
-| MIT License (`MIT`) | 626 |
+| MIT License (`MIT`) | 655 |
 | ISC License (`ISC`) | 25 |
+| Apache License 2.0 (`Apache-2.0`) | 20 |
 | Unicode License v3 (`Unicode-3.0`) | 19 |
-| Apache License 2.0 (`Apache-2.0`) | 18 |
-| BSD 3-Clause "New" or "Revised" License (`BSD-3-Clause`) | 11 |
+| BSD 3-Clause "New" or "Revised" License (`BSD-3-Clause`) | 12 |
 | Mozilla Public License 2.0 (`MPL-2.0`) | 10 |
 | zlib License (`Zlib`) | 3 |
 | Community Data License Agreement Permissive 2.0 (`CDLA-Permissive-2.0`) | 2 |
 | MIT No Attribution (`MIT-0`) | 2 |
 | BSD Zero Clause License (`0BSD`) | 1 |
-| **Total** | **717** |
+| **Total** | **749** |
 
 ### Notices
 
@@ -1436,6 +1436,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #### Apache License 2.0 (`Apache-2.0`)
 
 - **nkeys** 0.4.5 — https://github.com/wasmcloud/nkeys
+- **self_cell** 0.10.3 — https://github.com/Voultapher/self_cell
+- **self_cell** 1.3.0 — https://github.com/Voultapher/self_cell
 
 <details><summary>Licence text</summary>
 
@@ -2344,6 +2346,47 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ````text
 Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
+
+````
+
+</details>
+
+#### BSD 3-Clause "New" or "Revised" License (`BSD-3-Clause`)
+
+- **x25519-dalek** 2.0.1 — https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek
+
+<details><summary>Licence text</summary>
+
+````text
+Copyright (c) 2017-2021 isis agora lovecruft. All rights reserved.
+Copyright (c) 2019-2021 DebugSteven. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -5113,6 +5156,43 @@ DEALINGS IN THE SOFTWARE.
 
 #### MIT License (`MIT`)
 
+- **poly1305** 0.8.0 — https://github.com/RustCrypto/universal-hashes
+
+<details><summary>Licence text</summary>
+
+````text
+Copyright (c) 2015-2019 RustCrypto Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+````
+
+</details>
+
+#### MIT License (`MIT`)
+
 - **httparse** 1.10.1 — https://github.com/seanmonstar/httparse
 
 <details><summary>Licence text</summary>
@@ -6280,6 +6360,43 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+
+````
+
+</details>
+
+#### MIT License (`MIT`)
+
+- **arc-swap** 1.9.5 — https://github.com/vorner/arc-swap
+
+<details><summary>Licence text</summary>
+
+````text
+Copyright (c) 2017 arc-swap developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ````
 
@@ -7529,6 +7646,7 @@ DEALINGS IN THE SOFTWARE.
 #### MIT License (`MIT`)
 
 - **aes-gcm** 0.10.3 — https://github.com/RustCrypto/AEADs
+- **chacha20poly1305** 0.10.1 — https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305
 
 <details><summary>Licence text</summary>
 
@@ -7802,6 +7920,43 @@ DEALINGS IN THE SOFTWARE.
 
 ````text
 Copyright (c) 2019-2023 RustCrypto Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+````
+
+</details>
+
+#### MIT License (`MIT`)
+
+- **chacha20** 0.9.1 — https://github.com/RustCrypto/stream-ciphers
+
+<details><summary>Licence text</summary>
+
+````text
+Copyright (c) 2019-2023 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -9276,6 +9431,40 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 #### MIT License (`MIT`)
 
+- **fluent-bundle** 0.15.3 — https://github.com/projectfluent/fluent-rs
+- **fluent-syntax** 0.11.1 — https://github.com/projectfluent/fluent-rs
+- **fluent** 0.16.1 — https://github.com/projectfluent/fluent-rs
+- **intl-memoizer** 0.5.3 — https://github.com/projectfluent/fluent-rs
+
+<details><summary>Licence text</summary>
+
+````text
+Copyright 2017 Mozilla
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+````
+
+</details>
+
+#### MIT License (`MIT`)
+
 - **rand** 0.10.2 — https://github.com/rust-random/rand
 - **rand** 0.8.7 — https://github.com/rust-random/rand
 - **rand** 0.9.5 — https://github.com/rust-random/rand
@@ -9314,6 +9503,28 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
+````
+
+</details>
+
+#### MIT License (`MIT`)
+
+- **i18n-config** 0.4.8 — https://github.com/kellpossible/cargo-i18n/tree/master/i18n-config
+- **i18n-embed-fl** 0.9.4 — https://github.com/kellpossible/cargo-i18n/tree/master/i18n-embed-fl
+- **i18n-embed-impl** 0.8.4 — https://github.com/kellpossible/cargo-i18n/tree/master/i18n-embed
+- **i18n-embed** 0.15.4 — https://github.com/kellpossible/cargo-i18n/tree/master/i18n-embed
+
+<details><summary>Licence text</summary>
+
+````text
+Copyright 2020 Luke Frisken
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+© 2020 Luke Frisken
 ````
 
 </details>
@@ -10120,7 +10331,9 @@ SOFTWARE.
 
 #### MIT License (`MIT`)
 
+- **proc-macro-error-attr2** 2.0.0 — https://github.com/GnomedDev/proc-macro-error-2
 - **proc-macro-error-attr** 1.0.4 — https://gitlab.com/CreepySkeleton/proc-macro-error
+- **proc-macro-error2** 2.0.1 — https://github.com/GnomedDev/proc-macro-error-2
 - **proc-macro-error** 1.0.4 — https://gitlab.com/CreepySkeleton/proc-macro-error
 
 <details><summary>Licence text</summary>
@@ -10129,6 +10342,39 @@ SOFTWARE.
 MIT License
 
 Copyright (c) 2019-2020 CreepySkeleton
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+````
+
+</details>
+
+#### MIT License (`MIT`)
+
+- **secrecy** 0.10.3 — https://github.com/iqlusioninc/crates/tree/main/secrecy
+
+<details><summary>Licence text</summary>
+
+````text
+MIT License
+
+Copyright (c) 2019-2024 iqlusion
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -10728,16 +10974,23 @@ SOFTWARE.
 
 #### MIT License (`MIT`)
 
+- **age-core** 0.11.0 — https://github.com/str4d/rage
+- **age** 0.11.5 — https://github.com/str4d/rage
 - **asn1-rs-impl** 0.2.0 — https://github.com/rusticata/asn1-rs.git
+- **bech32** 0.9.1 — https://github.com/rust-bitcoin/rust-bech32
 - **block2** 0.6.2 — https://github.com/madsmtm/objc2
 - **brotli-decompressor** 5.0.3 — https://github.com/dropbox/rust-brotli-decompressor
 - **cargo_toml** 0.22.3 — https://gitlab.com/lib.rs/cargo_toml
 - **chrono-tz** 0.10.4 — https://github.com/chronotope/chrono-tz
 - **chrono** 0.4.45 — https://github.com/chronotope/chrono
+- **cookie-factory** 0.3.3 — https://github.com/rust-bakery/cookie-factory
 - **dispatch2** 0.3.1 — https://github.com/madsmtm/objc2
 - **dlopen2** 0.8.2 — https://github.com/OpenByteDev/dlopen2
 - **dlopen2_derive** 0.4.3 — https://github.com/OpenByteDev/dlopen2
 - **dpi** 0.1.2 — https://github.com/rust-windowing/winit
+- **fluent-langneg** 0.13.1 — https://github.com/projectfluent/fluent-langneg-rs
+- **intl_pluralrules** 7.0.2 — https://github.com/zbraniecki/pluralrules
+- **io_tee** 0.1.1 — https://github.com/TheOnlyMrCat/io_tee
 - **kbkdf** 0.1.0-rc.1 — https://github.com/RustCrypto/KDFs/
 - **libm** 0.2.16 — https://github.com/rust-lang/compiler-builtins
 - **mac-notification-sys** 0.6.15 — https://github.com/h4llow3En/mac-notification-sys
@@ -10770,6 +11023,7 @@ SOFTWARE.
 - **tauri-winrt-notification** 0.7.3 — https://github.com/tauri-apps/winrt-notification
 - **tauri** 2.11.5 — https://github.com/tauri-apps/tauri
 - **tera** 2.2.0 — https://github.com/Keats/tera
+- **type-map** 0.5.1 — https://github.com/kardeiz/type-map
 - **unic-char-property** 0.9.0 — https://github.com/open-i18n/rust-unic/
 - **unic-char-range** 0.9.0 — https://github.com/open-i18n/rust-unic/
 - **unic-common** 0.9.0 — https://github.com/open-i18n/rust-unic/
@@ -11133,6 +11387,7 @@ DEALINGS IN THE SOFTWARE.
 - **async-task** 4.7.1 — https://github.com/smol-rs/async-task
 - **async-trait** 0.1.92 — https://github.com/dtolnay/async-trait
 - **atomic-waker** 1.1.2 — https://github.com/smol-rs/atomic-waker
+- **basic-toml** 0.1.10 — https://github.com/dtolnay/basic-toml
 - **blocking** 1.7.0 — https://github.com/smol-rs/blocking
 - **camino** 1.2.5 — https://github.com/camino-rs/camino
 - **cargo-platform** 0.1.9 — https://github.com/rust-lang/cargo
@@ -11147,6 +11402,7 @@ DEALINGS IN THE SOFTWARE.
 - **event-listener-strategy** 0.5.4 — https://github.com/smol-rs/event-listener-strategy
 - **event-listener** 5.4.2 — https://github.com/smol-rs/event-listener
 - **fastrand** 2.5.0 — https://github.com/smol-rs/fastrand
+- **find-crate** 0.6.3 — https://github.com/taiki-e/find-crate
 - **futures-lite** 2.6.1 — https://github.com/smol-rs/futures-lite
 - **group** 0.13.0 — https://github.com/zkcrypto/group
 - **itoa** 1.0.18 — https://github.com/dtolnay/itoa
@@ -11168,7 +11424,9 @@ DEALINGS IN THE SOFTWARE.
 - **quote** 1.0.47 — https://github.com/dtolnay/quote
 - **ref-cast-impl** 1.0.27 — https://github.com/dtolnay/ref-cast
 - **ref-cast** 1.0.27 — https://github.com/dtolnay/ref-cast
+- **rustc-hash** 1.1.0 — https://github.com/rust-lang-nursery/rustc-hash
 - **rustix** 1.1.4 — https://github.com/bytecodealliance/rustix
+- **rustversion** 1.0.23 — https://github.com/dtolnay/rustversion
 - **semver** 1.0.28 — https://github.com/dtolnay/semver
 - **serde-untagged** 0.1.9 — https://github.com/dtolnay/serde-untagged
 - **serde** 1.0.229 — https://github.com/serde-rs/serde
@@ -11192,6 +11450,8 @@ DEALINGS IN THE SOFTWARE.
 - **thiserror** 1.0.69 — https://github.com/dtolnay/thiserror
 - **thiserror** 2.0.20 — https://github.com/dtolnay/thiserror
 - **typeid** 1.0.3 — https://github.com/dtolnay/typeid
+- **unic-langid-impl** 0.9.6 — https://github.com/zbraniecki/unic-locale
+- **unic-langid** 0.9.6 — https://github.com/zbraniecki/unic-locale
 - **unicode-ident** 1.0.24 — https://github.com/dtolnay/unicode-ident
 - **unsafe-libyaml** 0.2.11 — https://github.com/dtolnay/unsafe-libyaml
 - **x11-dl** 2.21.0 — https://github.com/AltF02/x11-rs.git

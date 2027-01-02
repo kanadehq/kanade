@@ -246,6 +246,42 @@ internet-exposed box that is game over. `setup.sh` generates it into
 `kanade.env`; do not remove it. This is why secret generation is part of
 the floor, not an afterthought.
 
+## The command-signing key: create, back up, restore
+
+The backend signs every command with one key, kept in `kanade.env`
+(`KANADE_COMMAND_SIGNING_KEY` / `_KID`). It is the only key a deployment
+keeps: agents that require signed commands accept nothing else, and a lost
+key cannot be replaced on them remotely.
+
+- **New deployment**: declare it, like `-FreshInstall` on Windows:
+  `sudo KANADE_DOMAIN=… KANADE_FRESH_INSTALL=1 bash ./setup.sh`. The key is
+  created before the backend first starts. The flag is refused when
+  `/etc/kanade/kanade.env` already exists.
+- **Anything else** — an existing installation, or a rebuilt / reimaged host
+  (which also has no `kanade.env`) run without the flag: `setup.sh` creates
+  no key, since a backend with a new key could not command PCs that trust the
+  old one. After `setup.sh`, restore the backup, or — only if this deployment
+  never had a key — generate one:
+
+```bash
+sudo kanade-backend command-key-import backup.age     # --replace to overwrite a different key
+sudo kanade-backend command-key-generate              # --rotate to replace an existing key
+sudo systemctl restart kanade-backend                 # the key is read at startup
+```
+
+**Back it up right after it is created, and again after every rotation.**
+The passphrase is asked twice on a terminal (or read from stdin); the file
+is age-encrypted (scrypt) and is never overwritten:
+
+```bash
+sudo kanade-backend command-key-export --out /root/kanade-command-key.age
+```
+
+Keep the file and its passphrase offline and apart. The Settings page shows
+the key's fingerprint and whether it has been backed up, and turning on
+"Require signed commands from install" is refused until it has. On Windows
+the same three commands work against the registry.
+
 ## First-run checks
 
 ```bash

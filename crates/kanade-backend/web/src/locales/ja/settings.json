@@ -113,7 +113,20 @@
       "userPairHint": "このユーザーとパスワードは agent ロールの資格情報で、 設計上すべてのエージェントで共有されます。 両方が設定されている場合のみインストーラに埋め込まれます (トークンも引き続き埋め込まれます)。 値は表示されません。 両方を空欄のまま保存すると保存済みのペアが保持され、 差し替えには両方の入力が必要です。 バックエンド自身の資格情報や break-glass 資格情報は決して入力しないでください。",
       "userPairIncomplete": "ユーザーとパスワードは両方入力するか、 両方空欄にしてください。",
       "requireSignedCommands": "インストール時にコマンド署名の必須化を有効にする",
-      "requireSignedCommandsHint": "生成される Windows インストーラには -RequireSignedCommands を渡し、Linux/macOS の install.sh には KANADE_REQUIRE_SIGNED_COMMANDS=1 を設定して、新規エージェントが初回起動時から未署名コマンドを拒否するようにします。バックエンドにコマンド署名鍵がある場合のみ有効です (kanade-backend command-key-generate)。鍵がない場合はインストーラの README に不整合の警告を表示し、必須化は設定しません。"
+      "requireSignedCommandsHint": "生成される Windows インストーラには -RequireSignedCommands を渡し、Linux/macOS の install.sh には KANADE_REQUIRE_SIGNED_COMMANDS=1 を設定して、新規エージェントが初回起動時から未署名コマンドを拒否するようにします。バックエンドにコマンド署名鍵がある場合のみ有効です (kanade-backend command-key-generate)。鍵がない場合はインストーラの README に不整合の警告を表示し、必須化は設定しません。",
+      "requireSignedCommandsNeedsBackup": "コマンド署名鍵をバックアップするまで有効にできません (上の「コマンド署名鍵」カードを参照)。"
+    },
+    "signingKey": {
+      "title": "コマンド署名鍵",
+      "description": "このバックエンドがコマンドの署名に使う鍵です。この環境で保管する唯一の鍵で、署名を必須にしたエージェントはこの鍵だけを受け入れます。鍵を失うと、それらのエージェントの鍵をリモートで入れ替えることはできません。",
+      "kid": "鍵 ID",
+      "fingerprint": "フィンガープリント",
+      "backup": "バックアップ",
+      "backedUp": "バックアップ済み",
+      "notBackedUp": "未バックアップ",
+      "noKey": "このバックエンドにはコマンド署名鍵がないため、コマンドは署名なしで送信されます。",
+      "warning": "この鍵は作成またはローテーションの後に書き出されていません。バックエンドのホストを失うと、この鍵を信頼するエージェントはコマンドを受け付けなくなります。バックアップがあるまで、署名の必須化は有効にできません。",
+      "runOnHost": "バックエンドのホストで (管理者 / root として) 次を実行し、ファイルとパスフレーズを別々にオフラインで保管してください:"
     },
     "mail": {
       "title": "メール (SMTP) 設定",

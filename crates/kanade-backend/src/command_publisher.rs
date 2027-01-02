@@ -52,12 +52,12 @@ use bytes::Bytes;
 use kanade_shared::signing::{self, Signer};
 use tracing::{error, info, warn};
 
-/// Environment counterparts of the registry values, for backends on hosts
-/// without a registry (the ARM64 Linux bundle keeps its secrets in
-/// `/etc/kanade/kanade.env`, mode 0600). Same registry-then-env order the JWT
-/// secret and static token already use in `auth.rs`.
-const ENV_SIGNING_KEY: &str = "KANADE_COMMAND_SIGNING_KEY";
-const ENV_SIGNING_KID: &str = "KANADE_COMMAND_SIGNING_KID";
+// Environment counterparts of the registry values, for backends on hosts
+// without a registry (the Linux bundle keeps its secrets in
+// `/etc/kanade/kanade.env`, mode 0600, where `command-key-generate` writes
+// them). Same registry-then-env order the JWT secret and static token
+// already use in `auth.rs`.
+use crate::command_key::{ENV_SIGNING_KEY, ENV_SIGNING_KID};
 
 /// Publishes commands, signing them when this backend holds a key.
 pub struct CommandPublisher {

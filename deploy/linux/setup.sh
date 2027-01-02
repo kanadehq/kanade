@@ -58,6 +58,17 @@
 #
 # Idempotent-ish: re-running keeps an existing /etc/kanade/kanade.env
 # (so secrets are stable) and overwrites config + unit files.
+#
+# Command-signing key: created ONLY when you declare a genuinely new
+# deployment, the same way deploy-backend.ps1 -FreshInstall does on Windows:
+#
+#   sudo KANADE_DOMAIN=kanade.example.com KANADE_FRESH_INSTALL=1 ./setup.sh
+#
+# A missing kanade.env is not enough: a rebuilt or reimaged backend host has
+# none either, and a new key there would strand every PC trusting the old
+# one. Without the flag no key is made; restore the backup afterwards with
+# `kanade-backend command-key-import <file>`. The flag is refused when
+# /etc/kanade/kanade.env already exists.
 set -euo pipefail
 
 : "${KANADE_DOMAIN:?set KANADE_DOMAIN=your.domain (A records for it AND nats.<domain> must point here)}"
@@ -71,6 +82,20 @@ if ! printf '%s' "$KANADE_DOMAIN" \
 	echo "KANADE_DOMAIN='${KANADE_DOMAIN}' is not a valid DNS hostname." >&2
 	exit 1
 fi
+
+# >>> fresh-install-input
+# Validated before any file changes. "1" is an operator's statement that this
+# deployment never had a command-signing key any PC trusts.
+fresh_requested="${KANADE_FRESH_INSTALL:-0}"
+case "$fresh_requested" in
+	0|1) ;;
+	*) echo "KANADE_FRESH_INSTALL must be 1 or unset — nothing was changed" >&2; exit 1 ;;
+esac
+if [ "$fresh_requested" = 1 ] && [ -e /etc/kanade/kanade.env ]; then
+	echo "KANADE_FRESH_INSTALL=1, but /etc/kanade/kanade.env already exists -- this host is not a first provision. Nothing was changed. To replace the signing key deliberately, use 'kanade-backend command-key-generate --rotate'." >&2
+	exit 1
+fi
+# <<< fresh-install-input
 
 # >>> nats-user
 nats_user="${KANADE_NATS_USER:-}"
@@ -327,9 +352,39 @@ EOF
 	echo "    Generated. Bootstrap admin user: admin"
 	echo "    Password is in /etc/kanade/kanade.env (root-only):"
 	echo "      sudo sed -n 's/^KANADE_BOOTSTRAP_ADMIN_PASSWORD=//p' /etc/kanade/kanade.env"
+	fresh_install=1
 else
 	echo "    Keeping existing /etc/kanade/kanade.env and nats.env"
+	fresh_install=0
 fi
+
+# >>> command-key
+# The command-signing key is minted on a genuinely new installation only: the
+# run that created kanade.env above AND was told KANADE_FRESH_INSTALL=1. A
+# missing kanade.env alone is not proof -- a rebuilt or reimaged host has none
+# either, and a backend with a NEW key could no longer command the PCs that
+# trust the old one. It goes into kanade.env beside the other secrets, before
+# the service first starts, so the backend signs from its first boot.
+if [ "$fresh_install" -eq 1 ] && [ "$fresh_requested" = 1 ]; then
+	echo "==> Command-signing key (new installation)"
+	if ! /usr/local/bin/kanade-backend command-key-generate >/dev/null; then
+		# Leave no half-installed secrets behind: a re-run must take this
+		# branch again rather than "keep" a kanade.env without a key.
+		rm -f /etc/kanade/kanade.env /etc/kanade/nats.env
+		echo "command-key-generate failed -- removed the new kanade.env / nats.env; fix the error and re-run" >&2
+		exit 1
+	fi
+	echo "    Generated. Back it up now (the only key this deployment keeps):"
+	echo "      sudo /usr/local/bin/kanade-backend command-key-export --out <file>"
+elif ! grep -q '^KANADE_COMMAND_SIGNING_KEY=' /etc/kanade/kanade.env; then
+	echo "==> Command-signing key: none, and setup.sh creates one only with KANADE_FRESH_INSTALL=1 on a first provision"
+	echo "    This may be a rebuilt backend, and a backend with a new key cannot command PCs"
+	echo "    that trust an earlier one. Either:"
+	echo "      restore the backed-up key:  sudo /usr/local/bin/kanade-backend command-key-import <file>"
+	echo "      or, if this deployment never had one:  sudo /usr/local/bin/kanade-backend command-key-generate"
+	echo "    then: sudo systemctl restart kanade-backend"
+fi
+# <<< command-key
 
 # The backend's own NATS user. Only kanade.env: nats.env is the broker's file
 # and must never carry a backend credential. Any earlier pair is dropped and

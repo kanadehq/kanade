@@ -308,6 +308,55 @@ function PersonalTab() {
   );
 }
 
+/// `GET /api/command-signing/key` (#1721) — public data only.
+interface CommandSigningKey {
+  kid: string | null;
+  fingerprint: string | null;
+  backed_up: boolean;
+  export_command: string;
+}
+
+/// The organization's one key: which it is, and whether it has a backup.
+/// Admin-only, like the endpoint behind it.
+function CommandSigningKeyCard({ data }: { data: CommandSigningKey }) {
+  const { t } = useTranslation('settings');
+  const hasKey = data.fingerprint != null;
+  const warn = hasKey && !data.backed_up;
+  return (
+    <Card className={warn ? 'max-w-3xl border-danger/40' : 'max-w-3xl'}>
+      <CardHeader>
+        <CardTitle>{t('server.signingKey.title')}</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <p className="text-muted text-sm">{t('server.signingKey.description')}</p>
+        {hasKey ? (
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+            <dt className="text-muted">{t('server.signingKey.kid')}</dt>
+            <dd className="font-mono break-all">{data.kid}</dd>
+            <dt className="text-muted">{t('server.signingKey.fingerprint')}</dt>
+            <dd className="font-mono break-all">{data.fingerprint}</dd>
+            <dt className="text-muted">{t('server.signingKey.backup')}</dt>
+            <dd className={data.backed_up ? '' : 'text-danger font-medium'}>
+              {data.backed_up
+                ? t('server.signingKey.backedUp')
+                : t('server.signingKey.notBackedUp')}
+            </dd>
+          </dl>
+        ) : (
+          <p className="text-sm">{t('server.signingKey.noKey')}</p>
+        )}
+        {warn && (
+          <div className="space-y-2 rounded-md border border-danger/40 bg-danger/10 p-3 text-xs text-danger">
+            <p>{t('server.signingKey.warning')}</p>
+            <p>{t('server.signingKey.runOnHost')}</p>
+            <code className="block font-mono break-all">{data.export_command}</code>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 /// Backend server settings (`server_settings` KV). Read by anyone
 /// (viewer+), edited by operators. Saving here changes behaviour for the
 /// whole deployment, not just this browser — the banner says so.
@@ -397,6 +446,19 @@ function ServerTab() {
   const [agentInstallNatsPassword, setAgentInstallNatsPassword] = useState('');
   const [agentInstallRequireSignedCommands, setAgentInstallRequireSignedCommands] =
     useState(false);
+  // #1721: the signing key's backup state (admin-only endpoint). Turning on
+  // "require signed commands" is refused by the backend while the key is not
+  // backed up, so the toggle is locked here too — for admins, who can see why.
+  const isAdmin = hasRole('admin');
+  const signingKey = useQuery({
+    queryKey: ['command-signing', 'key'],
+    queryFn: () => apiFetch<CommandSigningKey>('/api/command-signing/key'),
+    enabled: isAdmin,
+  });
+  const requireSignedLocked =
+    signingKey.data?.fingerprint != null &&
+    !signingKey.data.backed_up &&
+    !(settings.data?.agent_install?.require_signed_commands ?? false);
   useEffect(() => {
     if (settings.data) {
       setPruneDays(settings.data.agent_prune_days == null ? '' : String(settings.data.agent_prune_days));
@@ -1030,6 +1092,8 @@ function ServerTab() {
         </CardContent>
       </Card>
 
+      {isAdmin && signingKey.data && <CommandSigningKeyCard data={signingKey.data} />}
+
       <Card className="max-w-3xl">
         <CardHeader>
           <CardTitle>{t('server.agentInstall.title')}</CardTitle>
@@ -1119,13 +1183,22 @@ function ServerTab() {
                 id="agent-install-require-signed-commands"
                 type="checkbox"
                 checked={agentInstallRequireSignedCommands}
-                disabled={!canOperate || settings.isLoading}
+                disabled={
+                  !canOperate ||
+                  settings.isLoading ||
+                  (requireSignedLocked && !agentInstallRequireSignedCommands)
+                }
                 onChange={(e) => setAgentInstallRequireSignedCommands(e.target.checked)}
               />
               <span className="text-muted text-xs">
                 {t('server.agentInstall.requireSignedCommandsHint')}
               </span>
             </div>
+            {requireSignedLocked && (
+              <p className="text-danger text-xs">
+                {t('server.agentInstall.requireSignedCommandsNeedsBackup')}
+              </p>
+            )}
           </div>
         </CardContent>
       </Card>
