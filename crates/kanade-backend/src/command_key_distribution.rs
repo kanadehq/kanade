@@ -169,9 +169,68 @@ async fn revoked(st: &AppState) -> Result<bool, String> {
     Ok(status.is_some_and(|s| &s[..] == SCRIPT_STATUS_REVOKED.as_bytes()))
 }
 
+/// The key identity (`kid:fingerprint`) a job version names. A version is the
+/// identity plus `@<distribution time in ms>`, so distributing a key that was
+/// distributed before, after another key with the same id replaced it, is a
+/// new version: `once_per_version` does not skip PCs on the strength of an
+/// earlier run of the same key.
+pub(crate) fn identity_of_version(version: &str) -> &str {
+    match version.rsplit_once('@') {
+        Some((identity, stamp))
+            if !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            identity
+        }
+        _ => version,
+    }
+}
+
+/// Give `job` its version: the stored one while the stored job names the
+/// same key (so a repeat is a no-op), otherwise a fresh generation.
+fn assign_version(job: &mut Manifest, stored: Option<&serde_json::Value>, now_ms: i64) {
+    let identity = job.version.clone();
+    if let Some(v) = stored
+        .and_then(|s| s.get("version"))
+        .and_then(|v| v.as_str())
+        && identity_of_version(v) == identity
+    {
+        job.version = v.to_string();
+    } else {
+        job.version = format!("{identity}@{now_ms}");
+    }
+}
+
+/// `Some(reason)` when a dispatch of the built-in job must not go out: the
+/// job's key is not the key this Backend signs with now (no key any more, or
+/// a different one since the last Distribute). Without this the stored
+/// schedule keeps sending a key the Settings page no longer shows, unsigned
+/// when the signer is gone. Other jobs pass.
+pub(crate) fn dispatch_refusal(
+    job_id: &str,
+    version: &str,
+    signing_identity: Option<&str>,
+) -> Option<String> {
+    if job_id != JOB_ID || signing_identity == Some(identity_of_version(version)) {
+        return None;
+    }
+    Some(match signing_identity {
+        None => "the built-in command-key job is not sent while this Backend has no \
+                 command-signing key"
+            .to_string(),
+        Some(current) => format!(
+            "the built-in command-key job carries key {} but this Backend signs with {current}; \
+             distribute the current key from Settings or `kanade command-key distribute`",
+            identity_of_version(version)
+        ),
+    })
+}
+
 /// Whether the stored job and schedule are exactly these, and the job is live.
 pub(crate) async fn is_current(st: &AppState, job: &Manifest, schedule: &Schedule) -> bool {
-    matches!(stored(st, BUCKET_JOBS, JOB_ID).await, Ok(Some(v)) if v == as_value(job))
+    let stored_job = stored(st, BUCKET_JOBS, JOB_ID).await.ok().flatten();
+    let mut job = job.clone();
+    assign_version(&mut job, stored_job.as_ref(), 0);
+    stored_job.is_some_and(|v| v == as_value(&job))
         && matches!(stored(st, BUCKET_SCHEDULES, SCHEDULE_ID).await, Ok(Some(v)) if v == as_value(schedule))
         && matches!(revoked(st).await, Ok(false))
 }
@@ -182,11 +241,16 @@ pub(crate) async fn is_current(st: &AppState, job: &Manifest, schedule: &Schedul
 pub(crate) async fn apply(
     st: &AppState,
     caller: &Caller,
-    job: Manifest,
+    mut job: Manifest,
     schedule: Schedule,
 ) -> Result<Outcome, (StatusCode, String)> {
     let internal = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
     let old_job = stored(st, BUCKET_JOBS, JOB_ID).await.map_err(internal)?;
+    assign_version(
+        &mut job,
+        old_job.as_ref(),
+        chrono::Utc::now().timestamp_millis(),
+    );
     let old_schedule = stored(st, BUCKET_SCHEDULES, SCHEDULE_ID)
         .await
         .map_err(internal)?;
@@ -359,7 +423,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_job_only_goes_out_with_the_key_being_signed_with() {
+        let v = "backend-1:aa@1700000000000";
+        assert_eq!(identity_of_version(v), "backend-1:aa");
+        assert_eq!(identity_of_version("backend-1:aa"), "backend-1:aa");
+        assert_eq!(dispatch_refusal(JOB_ID, v, Some("backend-1:aa")), None);
+        assert!(dispatch_refusal(JOB_ID, v, None).is_some());
+        assert!(dispatch_refusal(JOB_ID, v, Some("backend-2:bb")).is_some());
+        assert_eq!(dispatch_refusal("inventory-hw", v, None), None);
+    }
+
+    #[test]
+    fn a_key_distributed_again_after_another_is_a_new_version() {
+        let a = key_of(&signer("backend-1"));
+        let (mut job, _) = definitions(Some(&a), &BackupState::BackedUp).unwrap();
+        let identity = job.version.clone();
+        assign_version(&mut job, None, 1);
+        assert_eq!(job.version, format!("{identity}@1"));
+        // Same key stored: the stored generation is kept (a repeat is a no-op).
+        let stored = as_value(&job);
+        let (mut again, _) = definitions(Some(&a), &BackupState::BackedUp).unwrap();
+        assign_version(&mut again, Some(&stored), 2);
+        assert_eq!(again.version, job.version);
+        // Another key with the same id in between, then the first key again:
+        // a fresh generation, so earlier successes of the first do not count.
+        let mut b_stored = stored.clone();
+        b_stored["version"] = serde_json::json!("backend-1:ffff@2");
+        let (mut restored, _) = definitions(Some(&a), &BackupState::BackedUp).unwrap();
+        assign_version(&mut restored, Some(&b_stored), 3);
+        assert_eq!(restored.version, format!("{identity}@3"));
+        assert_ne!(restored.version, job.version);
+    }
+
     #[tokio::test]
+    #[ignore = "requires nats-server in PATH; cargo test -- --ignored"]
     async fn repeating_is_a_no_op_and_a_rotation_distributes_again() {
         let (nats, _broker) = TestBroker::start().await;
         let st = state(nats).await;
@@ -408,7 +506,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored_job.version, job2.version);
+        assert_eq!(identity_of_version(&stored_job.version), job2.version);
         let current = st
             .jetstream
             .get_key_value(kanade_shared::kv::BUCKET_SCRIPT_CURRENT)
@@ -418,7 +516,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(&current[..], job2.version.as_bytes());
+        assert_eq!(&current[..], stored_job.version.as_bytes());
 
         // A disabled schedule is re-armed by the action.
         let mut paused = schedule2.clone();

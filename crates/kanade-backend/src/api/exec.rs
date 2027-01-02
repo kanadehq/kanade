@@ -93,6 +93,15 @@ pub async fn exec_manifest(
         .await;
         return Err((crate::deploy_gate::status_of(&refusal), refusal.to_string()));
     }
+    // #1721: the built-in command-key job only ever goes out signed, with the
+    // key this Backend signs with now. Covers the scheduler and manual exec.
+    if let Some(reason) = crate::command_key_distribution::dispatch_refusal(
+        &manifest.id,
+        &manifest.version,
+        s.commands.identity().as_deref(),
+    ) {
+        return Err((StatusCode::CONFLICT, reason));
+    }
     let shell_exec = manifest
         .execute
         .require_shell()
