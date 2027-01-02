@@ -559,7 +559,8 @@ pub fn validate_specs(specs: &[ExplodeSpec]) -> Result<()> {
 /// doc for why. See also the module doc for the reconcile algorithm
 /// (#1492).
 pub async fn ensure_table(pool: &SqlitePool, spec: &ExplodeSpec) -> Result<SchemaChange> {
-    let mut tx: Transaction<'_, Sqlite> = pool.begin().await?;
+    // IMMEDIATE: reconcile reads the schema before its DDL (#411).
+    let mut tx: Transaction<'_, Sqlite> = pool.begin_with("BEGIN IMMEDIATE").await?;
     let change = reconcile_table(&mut tx, spec).await?;
     tx.commit().await?;
     Ok(change)
@@ -579,7 +580,7 @@ pub async fn ensure_tables_atomic(
     pool: &SqlitePool,
     specs: &[ExplodeSpec],
 ) -> Result<Vec<SchemaChange>> {
-    let mut tx: Transaction<'_, Sqlite> = pool.begin().await?;
+    let mut tx: Transaction<'_, Sqlite> = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut changes = Vec::with_capacity(specs.len());
     for spec in specs {
         changes.push(reconcile_table(&mut tx, spec).await?);
@@ -723,7 +724,8 @@ pub async fn replace_rows(
         }
     }
 
-    let mut tx: Transaction<'_, Sqlite> = pool.begin().await?;
+    // IMMEDIATE: the history diff reads the prior rows first (#411).
+    let mut tx: Transaction<'_, Sqlite> = pool.begin_with("BEGIN IMMEDIATE").await?;
 
     // v0.31 / #41: when the spec opts into history tracking, diff
     // the incoming `arr` against the prior rows BEFORE the DELETE
