@@ -381,7 +381,9 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&canonical()).unwrap();
         let pretty = serde_json::to_vec_pretty(&v).unwrap();
         assert_eq!(check(&pretty).unwrap_err(), ManifestError::NonCanonical);
-        let spaced = String::from_utf8(canonical()).unwrap().replacen(":", ": ", 1);
+        let spaced = String::from_utf8(canonical())
+            .unwrap()
+            .replacen(":", ": ", 1);
         assert_eq!(
             check(spaced.as_bytes()).unwrap_err(),
             ManifestError::NonCanonical
