@@ -125,6 +125,26 @@ impl Store {
         }
     }
 
+    /// Fail now if [`Store::save`] / [`Store::record_backup`] could not write
+    /// here, without writing anything: an existing registry key opened for
+    /// writing, or the env file opened for writing (not truncated).
+    pub fn check_writable(&self) -> Result<()> {
+        match self {
+            Store::Registry => {
+                kanade_shared::secrets::check_hklm_writable(signing::REG_BACKEND_SUBKEY)
+                    .map_err(|e| anyhow!(e))
+            }
+            Store::EnvFile(dir) => {
+                let path = env_file(dir)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map(drop)
+                    .with_context(|| format!("open {} for writing", path.display()))
+            }
+        }
+    }
+
     /// Replace the pair. Writes are whole: the registry order (key, then
     /// kid) is the one `decide_signing_bootstrap` knows how to recognise
     /// when interrupted; the env file changes in one rename.
@@ -535,7 +555,9 @@ pub enum ImportOutcome {
 /// Restore a backup into `store`. A different key (or a half of one) already
 /// there is refused unless `replace`; the same key is left alone.
 /// `passphrase` is asked only once the file has been read and the store
-/// loaded, so an import that cannot get that far fails before the prompt.
+/// loaded and found writable, so an import that cannot get that far fails
+/// before the prompt. Even an import of the key already there writes (the
+/// backup record), so a read-only store is refused in every case.
 pub fn import(
     store: &Store,
     file: &Path,
@@ -552,6 +574,7 @@ pub fn import(
     );
     let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
     let existing = store.load()?;
+    store.check_writable()?;
     let restored = unseal(&bytes, passphrase()?)?;
 
     let outcome = if existing == Stored::default() {
@@ -863,6 +886,24 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let target = Store::EnvFile(empty.path().to_path_buf());
         assert!(import(&target, &out, never, false).is_err());
+
+        // An env file that can be read but not written.
+        let (_c, target) = env_store(BASE_ENV);
+        let path = match &target {
+            Store::EnvFile(dir) => dir.join(ENV_FILE),
+            Store::Registry => unreachable!(),
+        };
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut perms = original.clone();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        // A privileged user (root in a container) writes regardless.
+        if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
+            let err = import(&target, &out, never, false).unwrap_err().to_string();
+            assert!(err.contains("for writing"), "{err}");
+        }
+        // Windows cannot delete the temporary directory around a read-only file.
+        std::fs::set_permissions(&path, original).unwrap();
     }
 
     #[test]
