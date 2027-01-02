@@ -95,8 +95,10 @@ break-glass 鍵は作成時に一度だけ表示され、kanade はどこにも�
 
 - **`provision-command-keys` ジョブとスケジュール**: 端末の鍵リング（`CommandKeys`）に公開鍵を
   書く。端末ごとに 1 回実行する予定として全台に登録し、電源が入った端末から順に適用される。
-- **`command-signing-ready` グループ**: 必要な鍵を持つことを報告した端末の集まり。署名の必須化や
-  activate の判断は、このグループと全台の差で行う。
+- **`command-signing-ready` / `command-signing-ready-unix` グループ**: Backend が**いま署名に使って
+  いる鍵**を持ち、その署名の検証に成功した端末の集まり（Windows 用と Linux / macOS 用）。署名を
+  必須にしてよいかは、このグループと全台の差で判断する。ローテーション中の次の鍵は見ていないため、
+  activate してよいかの判断には使えない。
 - **`rotate-command-keys.ps1`**: ローテーションのとき、配る鍵リングを新旧の公開鍵の両方を
   載せたものに切り替える。
 
@@ -118,9 +120,11 @@ Backend 鍵の切り替えは、明示した 1 回の操作でだけ起きる。
    やめるときは `kanade-backend command-key-discard` で次の鍵を捨てる。
 2. **新旧を同時に配る**: `rotate-command-keys.ps1` で新旧の公開鍵を両方載せた鍵リングにし、
    `provision-command-keys` で全台に配る。古い鍵はまだ外さない。
-3. **到達の確認**: `command-signing-ready` グループと、`command-key-activate` が表示する台数で
-   確かめる。台数は各端末の最後の heartbeat なので、長く電源が入っていない端末は古い状態のまま
-   数えられる。
+3. **到達の確認**: `command-key-activate` が表示する、次の鍵を持つ端末と持たない端末の台数で
+   確かめる（確認に「いいえ」と答えれば切り替わらない）。どの端末が未到達かは、`GET /api/agents` の
+   `command_keys` に新旧両方の鍵があるかで分かる。`command-signing-ready` グループは現在の鍵しか
+   見ないので、次の鍵が届いていなくても端末が含まれる。台数は各端末の最後の heartbeat なので、
+   長く電源が入っていない端末は古い状態のまま数えられる。
 4. **activate**: `kanade-backend command-key-activate`。次の鍵を持つ端末と持たない端末の台数を
    表示し、確認を取ってから（`--yes` で省略）、次の鍵を現在の鍵にして古い秘密鍵を消す。
    DB を読めなければその旨を表示し、それでも確認を取る。切り替えは次の再起動で効くので、表示される
@@ -194,9 +198,9 @@ OS や、対応前の Agent は「対象外」として理由とともに表示�
 ## 6. 実装の順番
 
 1. **鍵**: Linux の作成手段、書き出しと復元、明示の activate によるローテーション。
-   配布と到達の確認は kanade-manifests の `provision-command-keys` ジョブとスケジュール、
-   `command-signing-ready` グループ、`rotate-command-keys.ps1` で行い、kanade には配布機能を
-   作らない。最初の配布で Backend 鍵と break-glass 鍵の公開鍵を同時に配り、到達を確かめてから
+   配布は kanade-manifests の `provision-command-keys` ジョブとスケジュール、
+   `rotate-command-keys.ps1` で行い、kanade には配布機能を作らない。最初の配布で Backend 鍵と
+   break-glass 鍵の公開鍵を同時に配り、`command-signing-ready` グループで到達を確かめてから
    署名を必須にする
 2. **簡素化**: root / publisher / 報告鍵と配送の仕組みを削除し、Agent の有効化設定をなくす
 3. **展開**: 応答中の端末への逐次送信、段階、自動停止、期限、未到達の一覧
