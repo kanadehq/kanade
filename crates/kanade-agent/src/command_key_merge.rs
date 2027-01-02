@@ -41,6 +41,12 @@ pub(crate) fn run(cmd: &Command) -> ExecOutcome {
 
 fn apply(store: &KeyringStore, script: &str) -> Result<String, String> {
     let key = parse_script(script)?;
+    // Commands run concurrently (live delivery, replay, recovery, a manual
+    // exec beside the schedule), so the read-merge-write is serialized: two
+    // merges of different keys must not let the later write drop the earlier
+    // key. A poisoned lock guards no state of its own, so it is taken.
+    static MERGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = MERGE.lock().unwrap_or_else(|e| e.into_inner());
     let location = store.describe();
     let existing = store.read().map_err(|e| {
         format!("cannot read the command keyring {location}: {e}. Nothing was changed.")
@@ -130,7 +136,18 @@ pub(crate) fn write_file(path: &std::path::Path, owner: u32, raw: &str) -> Resul
         .file_name()
         .ok_or_else(|| format!("{}: no file name", path.display()))?
         .to_string_lossy();
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // Unique per attempt, so a stale file from an earlier process with the
+    // same PID cannot block this one, and a failed open never names (and so
+    // never removes) a file another writer owns.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = dir.join(format!(
+        ".{name}.{}.{nonce}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -138,10 +155,11 @@ pub(crate) fn write_file(path: &std::path::Path, owner: u32, raw: &str) -> Resul
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         options.mode(existing.as_ref().map_or(0o600, |m| m.mode() & 0o777));
     }
+    // Only a file this call created is ours to remove on failure.
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
     let result = (|| {
-        let mut file = options
-            .open(&tmp)
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
         #[cfg(unix)]
         if let Some(m) = &existing {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -348,6 +366,27 @@ mod tests {
         assert!(err.contains("Nothing was changed"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), b"[{\"kid\": ");
         // No temporary file is left behind on any path.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn concurrent_merges_keep_every_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<DistributedKey> = (0..8).map(|i| key(&format!("k{i}"))).collect();
+        std::thread::scope(|s| {
+            for k in &keys {
+                let store = file_store(dir.path());
+                s.spawn(move || apply(&store, &script_for(k)).unwrap());
+            }
+        });
+        let raw = std::fs::read_to_string(dir.path().join("command-keys.json")).unwrap();
+        let mut kids: Vec<String> = parse_keyring(&raw)
+            .unwrap()
+            .kids()
+            .map(str::to_string)
+            .collect();
+        kids.sort();
+        assert_eq!(kids, (0..8).map(|i| format!("k{i}")).collect::<Vec<_>>());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 

@@ -19,7 +19,10 @@ use axum::http::StatusCode;
 use kanade_shared::command_key_distribution::{
     DistributedKey, JOB_ID, Readiness, SCHEDULE_ID, script_for, version_for,
 };
-use kanade_shared::kv::{BUCKET_JOBS, BUCKET_SCHEDULES};
+use kanade_shared::kv::{
+    BUCKET_JOBS, BUCKET_SCHEDULES, BUCKET_SCRIPT_STATUS, SCRIPT_STATUS_ACTIVE,
+    SCRIPT_STATUS_REVOKED,
+};
 use kanade_shared::manifest::{Manifest, Schedule};
 use serde::Serialize;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
@@ -153,10 +156,24 @@ fn as_value<T: Serialize>(v: &T) -> serde_json::Value {
     serde_json::to_value(v).expect("catalog entries serialize")
 }
 
-/// Whether the stored job and schedule are exactly these.
+/// Whether the built-in job is revoked (`kanade revoke`, or a job delete),
+/// which makes every Agent skip it while the schedule keeps firing.
+async fn revoked(st: &AppState) -> Result<bool, String> {
+    let Ok(kv) = st.jetstream.get_key_value(BUCKET_SCRIPT_STATUS).await else {
+        return Ok(false);
+    };
+    let status = kv
+        .get(JOB_ID)
+        .await
+        .map_err(|e| format!("{BUCKET_SCRIPT_STATUS} get {JOB_ID}: {e}"))?;
+    Ok(status.is_some_and(|s| &s[..] == SCRIPT_STATUS_REVOKED.as_bytes()))
+}
+
+/// Whether the stored job and schedule are exactly these, and the job is live.
 pub(crate) async fn is_current(st: &AppState, job: &Manifest, schedule: &Schedule) -> bool {
     matches!(stored(st, BUCKET_JOBS, JOB_ID).await, Ok(Some(v)) if v == as_value(job))
         && matches!(stored(st, BUCKET_SCHEDULES, SCHEDULE_ID).await, Ok(Some(v)) if v == as_value(schedule))
+        && matches!(revoked(st).await, Ok(false))
 }
 
 /// Write the job and schedule where they differ from what is stored, through
@@ -182,6 +199,20 @@ pub(crate) async fn apply(
     }
     if old_schedule.as_ref() != Some(&as_value(&schedule)) {
         crate::api::schedules::upsert(st, caller, schedule, None).await?;
+        changed = true;
+    }
+    // Pressing Distribute means "distribute": a revoked job (an emergency
+    // stop, or a delete that left its REVOKED mark) is made live again, or
+    // every Agent would keep skipping it and never record a completion.
+    if revoked(st).await.map_err(internal)? {
+        let kv = st
+            .jetstream
+            .get_key_value(BUCKET_SCRIPT_STATUS)
+            .await
+            .map_err(|e| internal(format!("{BUCKET_SCRIPT_STATUS}: {e}")))?;
+        kv.put(JOB_ID, SCRIPT_STATUS_ACTIVE.as_bytes().to_vec().into())
+            .await
+            .map_err(|e| internal(format!("{BUCKET_SCRIPT_STATUS} put {JOB_ID}: {e}")))?;
         changed = true;
     }
     Ok(match (changed, created) {
@@ -396,8 +427,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            apply(&st, &caller, job2, schedule2).await.unwrap(),
+            apply(&st, &caller, job2.clone(), schedule2.clone())
+                .await
+                .unwrap(),
             Outcome::Updated
+        );
+
+        // So is a revoked job: otherwise every Agent skips it forever.
+        let status = st
+            .jetstream
+            .get_key_value(BUCKET_SCRIPT_STATUS)
+            .await
+            .unwrap();
+        status
+            .put(JOB_ID, SCRIPT_STATUS_REVOKED.as_bytes().to_vec().into())
+            .await
+            .unwrap();
+        assert!(!is_current(&st, &job2, &schedule2).await);
+        assert_eq!(
+            apply(&st, &caller, job2.clone(), schedule2.clone())
+                .await
+                .unwrap(),
+            Outcome::Updated
+        );
+        assert_eq!(
+            &status.get(JOB_ID).await.unwrap().unwrap()[..],
+            SCRIPT_STATUS_ACTIVE.as_bytes()
+        );
+        assert!(is_current(&st, &job2, &schedule2).await);
+        assert_eq!(
+            apply(&st, &caller, job2, schedule2).await.unwrap(),
+            Outcome::Unchanged
         );
     }
 
