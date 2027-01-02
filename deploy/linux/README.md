@@ -279,7 +279,8 @@ read); the backend keeps signing with the current key until you activate:
 sudo kanade-backend command-key-generate --rotate     # prepare; prints kid, public key, fingerprint
 sudo kanade-backend command-key-export --out /root/kanade-command-key-next.age
 # distribute old + new public keys with kanade-manifests (rotate-command-keys.ps1,
-# provision-command-keys), and wait for command-signing-ready to cover the fleet
+# provision-command-keys). The command-signing-ready groups check only the current
+# key; the counts below tell whether the next key has arrived. Answer no to wait.
 sudo kanade-backend command-key-activate              # shows PC counts, asks; --yes to skip
 sudo systemctl restart kanade-backend                 # the switch takes effect here
 sudo kanade-backend command-key-export --out /root/kanade-command-key.age
