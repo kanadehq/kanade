@@ -57,7 +57,7 @@ kanade deploy retry <id>                       # 失敗した端末だけやり�
 | --- | --- | --- |
 | Windows の新規導入 | `-FreshInstall` を付けたときだけ自動作成（v0.48.3 以降） | 同じ |
 | Windows の既存の Backend | 手動（`command-key-generate`） | 同じコマンドを 1 回実行する |
-| Linux の Backend | 作成手段がない | `setup.sh` の新規導入で自動作成。既存環境は `command-key-generate`（実装済み、`/etc/kanade/kanade.env` に保存） |
+| Linux の Backend | 作成手段がない | `setup.sh` に `KANADE_FRESH_INSTALL=1` を付けた新規導入でだけ自動作成。既存環境は `command-key-generate`（実装済み、`/etc/kanade/kanade.env` に保存） |
 
 既存の Backend では自動で作らない。再構築で鍵を失った Backend が別の鍵を作ると、古い鍵を信じる
 端末が命令を受け付けなくなるおそれがあり、Backend からは新規導入と区別できないため。

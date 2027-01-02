@@ -253,11 +253,15 @@ The backend signs every command with one key, kept in `kanade.env`
 keeps: agents that require signed commands accept nothing else, and a lost
 key cannot be replaced on them remotely.
 
-- **New installation**: `setup.sh` creates it, before the backend first
-  starts — only in the run that creates `kanade.env`.
-- **Existing installation**: `setup.sh` never creates one (a rebuilt backend
-  with a new key could not command PCs that trust the old one). Restore the
-  backup, or — only if this deployment never had a key — generate one:
+- **New deployment**: declare it, like `-FreshInstall` on Windows:
+  `sudo KANADE_DOMAIN=… KANADE_FRESH_INSTALL=1 bash ./setup.sh`. The key is
+  created before the backend first starts. The flag is refused when
+  `/etc/kanade/kanade.env` already exists.
+- **Anything else** — an existing installation, or a rebuilt / reimaged host
+  (which also has no `kanade.env`) run without the flag: `setup.sh` creates
+  no key, since a backend with a new key could not command PCs that trust the
+  old one. After `setup.sh`, restore the backup, or — only if this deployment
+  never had a key — generate one:
 
 ```bash
 sudo kanade-backend command-key-import backup.age     # --replace to overwrite a different key
