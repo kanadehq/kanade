@@ -178,16 +178,20 @@ async fn the_agent_installs_from_the_deployment_artifact_store() {
     assert_eq!(fx.exe().unwrap(), pkg.binary);
     assert_eq!(fx.receipt().unwrap(), report.receipt);
 
-    // The copy carries no authority: a record whose manifest document is not
-    // the one the signed command names is refused.
+    // The copy carries no authority: a self-consistent record whose manifest
+    // (document and its digest) is not the one the signed command names is
+    // refused.
     let next = package(acquire::host_target().unwrap(), "2.0.0");
     let TypedOperation::DeployCli(spec) = &next.op else {
         unreachable!()
     };
+    let mut stale: serde_json::Value = serde_json::from_str(&record(spec, &pkg.manifest)).unwrap();
+    stale["manifest"]["sha256"] = serde_json::to_value(ArtifactSha256::of(&pkg.manifest)).unwrap();
+    assert_ne!(ArtifactSha256::of(&pkg.manifest), spec.manifest_sha256);
     deliver(
         &store,
         &spec.package_object_key,
-        record(spec, &pkg.manifest),
+        stale.to_string(),
         &next.archive,
     )
     .await;
