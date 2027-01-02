@@ -263,7 +263,8 @@ jobs:
       - name: Agent receives and installs a signed typed deployment (Linux)
         # A real Agent process, the installer-rendered users ACL, the delivery
         # store and a disposable install root, end to end; then a broker
-        # outage and an Agent restart while a deployment is in flight.
+        # outage and an Agent restart while a deployment is in flight, and an
+        # Agent without a command key that neither advertises nor accepts.
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -271,8 +272,8 @@ jobs:
           out="$RUNNER_TEMP/typed-deploy-e2e.log"
           cargo test -p kanade-agent --test nats_role_conformance -- \
             typed_deploy:: --ignored 2>&1 | tee "$out"
-          if ! grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored' "$out"; then
-            echo "::error::expected exactly two passing typed deployment end-to-end tests"
+          if ! grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored' "$out"; then
+            echo "::error::expected exactly three passing typed deployment end-to-end tests"
             exit 1
           fi
 
