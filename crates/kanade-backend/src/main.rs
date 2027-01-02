@@ -545,7 +545,7 @@ enum SigningBootstrapDecision {
     /// between the two writes. Minting a new pair on top of that would
     /// either strand the orphaned half or silently replace a key some
     /// agents may already hold — refuse instead and let an operator
-    /// resolve it by hand (`--rotate`, or restoring the missing half).
+    /// resolve it by hand (`--rotate --now`, or restoring the missing half).
     Inconsistent,
 }
 
@@ -719,7 +719,8 @@ fn auto_generate_signing_key_on_fresh_install() {
                 "command-signing registry state is inconsistent (the signing key and its kid \
                  disagree on presence) — refusing to auto-generate a new keypair on top of a \
                  half-written one; resolve by hand with `kanade-backend command-key-generate \
-                 --rotate` (or restore the missing value) before enabling RequireSignedCommands"
+                 --rotate --now` (or restore the missing value) before enabling \
+                 RequireSignedCommands"
             );
         }
         SigningBootstrapDecision::ConsumeMarkerOnly => {
@@ -730,6 +731,16 @@ fn auto_generate_signing_key_on_fresh_install() {
             clear_marker();
         }
         SigningBootstrapDecision::Generate => {
+            // Not beside an operator's command-key operation. Without the lock
+            // this start generates nothing and keeps the marker, so the next
+            // start tries again.
+            let _lock = match command_key::Store::Registry.lock() {
+                Ok(lock) => lock,
+                Err(e) => {
+                    error!(error = %e, "cannot take the command-key lock; not generating a key this start");
+                    return;
+                }
+            };
             let kid = format!("backend-{}", chrono::Utc::now().format("%Y%m%d"));
             match generate_and_store_signing_key(
                 &command_key::Store::Registry,
@@ -873,6 +884,7 @@ fn generate_into(
     kid: Option<&str>,
     today: &str,
 ) -> Result<(String, GeneratedSigningKey, KeySlot)> {
+    let _lock = store.lock()?;
     let existing = store.load()?;
     anyhow::ensure!(
         !existing.activation_pending,
@@ -901,9 +913,19 @@ fn generate_into(
         &store.describe(),
     )
     .map_err(|e| anyhow::anyhow!(e))?;
-    // Preparing a key beside one that does not exist (or is only half there)
-    // has nothing to be next to: that key is simply the current one, which is
-    // also how a half-written pair is repaired.
+    // Something in the current slot that this reader cannot use may still be
+    // what the service signs with (systemd and this parser can disagree), so
+    // a plain --rotate never writes over it; replacing it is --now's job.
+    if rotate && !now && !existing.current.is_empty() && existing.current.identity().is_none() {
+        anyhow::bail!(
+            "the current command-signing key in {} is incomplete or unreadable here, so no \
+             next key can be prepared beside it. The backend may still be signing with it \
+             (compare GET /api/command-signing). To replace it deliberately, pass --rotate --now.",
+            store.describe()
+        );
+    }
+    // Preparing a key beside none has nothing to be next to: the first key is
+    // simply the current one.
     let slot = if rotate && !now && existing.current.identity().is_some() {
         KeySlot::Next
     } else {
@@ -2918,6 +2940,29 @@ mod key_generate_tests {
         store.discard_next().unwrap();
         super::generate_into(&store, true, false, Some("third"), "20260730").unwrap();
         assert_eq!(store.load().unwrap().next.kid.as_deref(), Some("third"));
+    }
+
+    #[test]
+    fn rotate_never_writes_over_a_current_key_it_cannot_read() {
+        // Whatever the service makes of it, a plain --rotate must not replace
+        // it; --now is the deliberate way.
+        let (dir, store) = env_store();
+        let path = dir.path().join("kanade.env");
+        let text = "KANADE_JWT_SECRET=j\nKANADE_COMMAND_SIGNING_KEY=not-a-seed\n\
+                    KANADE_COMMAND_SIGNING_KID=k-old\n";
+        std::fs::write(&path, text).unwrap();
+        let err = super::generate_into(&store, true, false, None, TODAY)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("--rotate --now"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let (kid, _, slot) = super::generate_into(&store, true, true, None, TODAY).unwrap();
+        assert_eq!(slot, super::KeySlot::Current);
+        assert_eq!(
+            store.load().unwrap().current.kid.as_deref(),
+            Some(kid.as_str())
+        );
     }
 
     #[test]

@@ -1128,18 +1128,20 @@ pub(crate) fn command_key_backup_state(st: &AppState) -> crate::command_key::Bac
     let fingerprint = st.commands.identity_parts().map(|(_, fp)| fp);
     let store = crate::command_key::Store::platform();
     // The stored current key differs from the running one after an activation
-    // until the restart; the next start signs with it, so it counts too.
-    let stored = store
-        .load_signing()
-        .ok()
-        .and_then(|current| current.fingerprint());
-    let next = store.load().ok().and_then(|keys| keys.next.fingerprint());
-    crate::command_key::backup_state(
-        fingerprint.as_deref(),
-        stored.as_deref(),
-        next.as_deref(),
-        &store.backup_fingerprints(),
-    )
+    // until the restart; the next start signs with it, so it counts too. Both
+    // slots come from one read: two reads could straddle an activation and
+    // see the promoted key in neither. A store that cannot be read at all
+    // cannot vouch for anything.
+    match store.load() {
+        Ok(keys) => crate::command_key::backup_state(
+            fingerprint.as_deref(),
+            keys.current.fingerprint().as_deref(),
+            keys.next.fingerprint().as_deref(),
+            &store.backup_fingerprints(),
+        ),
+        Err(_) if fingerprint.is_none() => crate::command_key::BackupState::NoKey,
+        Err(_) => crate::command_key::BackupState::NotBackedUp,
+    }
 }
 
 /// Shared regex compiler for list-endpoint text filters (results /

@@ -176,13 +176,13 @@ impl Values for Hklm {
 /// next key is read only when `with_next` or when the journal says it is the
 /// current one: the signing path must not depend on a staged value it does
 /// not use, so a damaged next value cannot stop the current key from signing.
-fn read_once(v: &dyn Values, with_next: bool) -> Result<(Stored, Stored, bool)> {
-    let activating = v.read(REG_ACTIVATING)?.is_some();
+fn read_once(v: &dyn Values, with_next: bool) -> Result<(Stored, Stored, Option<String>)> {
+    let journal = v.read(REG_ACTIVATING)?;
     let current = Stored {
         secret: v.read(signing::REG_SIGNING_KEY)?,
         kid: v.read(signing::REG_SIGNING_KID)?,
     };
-    let next = if with_next || activating {
+    let next = if with_next || journal.is_some() {
         Stored {
             secret: v.read(REG_NEXT_KEY)?,
             kid: v.read(REG_NEXT_KID)?,
@@ -190,7 +190,7 @@ fn read_once(v: &dyn Values, with_next: bool) -> Result<(Stored, Stored, bool)> 
     } else {
         Stored::default()
     };
-    Ok((current, next, activating))
+    Ok((current, next, journal))
 }
 
 /// What the registry holds, read until two consecutive passes agree.
@@ -200,7 +200,7 @@ fn read_once(v: &dyn Values, with_next: bool) -> Result<(Stored, Stored, bool)> 
 /// — a signer every agent rejects, whichever keys it holds. A write between
 /// the first read of one pass and the last read of the next makes the two
 /// passes differ, so agreement means no write fell inside the first pass.
-fn read_values(v: &dyn Values, with_next: bool) -> Result<(Stored, Stored, bool)> {
+fn read_values(v: &dyn Values, with_next: bool) -> Result<(Stored, Stored, Option<String>)> {
     let mut previous = read_once(v, with_next)?;
     for _ in 0..16 {
         let again = read_once(v, with_next)?;
@@ -213,11 +213,12 @@ fn read_values(v: &dyn Values, with_next: bool) -> Result<(Stored, Stored, bool)
 }
 
 /// The one rule for reading an interrupted activation: while the journal
-/// exists and the next key is still whole, the next key is the current one,
-/// because the current values may already be half overwritten with it. Once
-/// the next key is partly deleted, the current values were completely written.
-fn resolve(current: Stored, next: Stored, activating: bool) -> Keys {
-    let current = if activating && next.signer().is_some() {
+/// exists and the next key is still whole — and is the key the journal names
+/// — the next key is the current one, because the current values may already
+/// be half overwritten with it. Once the next key is partly deleted, the
+/// current values were completely written.
+fn resolve(current: Stored, next: Stored, journal: Option<String>) -> Keys {
+    let current = if journal.is_some() && next.identity() == journal {
         next.clone()
     } else {
         current
@@ -225,7 +226,7 @@ fn resolve(current: Stored, next: Stored, activating: bool) -> Keys {
     Keys {
         current,
         next,
-        activation_pending: activating,
+        activation_pending: journal.is_some(),
     }
 }
 
@@ -249,17 +250,28 @@ fn check_expected(next: &Stored, expected: Option<&str>) -> Result<()> {
 /// The ordered writes of an activation. Each step is safe to interrupt and to
 /// repeat; see [`resolve`].
 fn activate_values(v: &dyn Values, expected: Option<&str>) -> Result<()> {
-    let (_, next, activating) = read_values(v, true)?;
-    if !activating {
-        check_expected(&next, expected)?;
-        anyhow::ensure!(
-            next.signer().is_some(),
-            "the next command-signing key is incomplete or unusable"
-        );
+    let (_, next, journal) = read_values(v, true)?;
+    let identity = next.identity();
+    match &journal {
+        None => {
+            check_expected(&next, expected)?;
+            anyhow::ensure!(
+                identity.is_some(),
+                "the next command-signing key is incomplete or unusable"
+            );
+        }
+        // The journal names the key being activated; a whole next key that is
+        // a different one was not what this activation started on.
+        Some(j) if next.signer().is_some() && identity.as_ref() != Some(j) => bail!(
+            "an interrupted activation of {j} finds a different next key ({}). Resolve the \
+             registry values by hand; nothing was changed",
+            identity.unwrap_or_default()
+        ),
+        Some(_) => {}
     }
     if next.signer().is_some() {
-        if !activating {
-            v.write(REG_ACTIVATING, next.kid.as_deref().unwrap_or_default())?;
+        if journal.is_none() {
+            v.write(REG_ACTIVATING, identity.as_deref().unwrap_or_default())?;
         }
         v.write(
             signing::REG_SIGNING_KEY,
@@ -274,6 +286,22 @@ fn activate_values(v: &dyn Values, expected: Option<&str>) -> Result<()> {
     v.delete(REG_NEXT_KID)?;
     v.delete(REG_ACTIVATING)
 }
+
+/// Held while a command-key operation reads, decides and writes, so two
+/// operators (or an operator and a fresh-install start) cannot interleave:
+/// a discard built from a stale read must not undo an activation, and an
+/// activation must not promote a key swapped in after it checked. Readers
+/// that never write (the signing path, the backup state) do not take it.
+#[must_use]
+pub struct KeyLock {
+    _file: Option<std::fs::File>,
+}
+
+/// How long an operation waits for another one to finish.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The lock beside the env file, and in the backend's data directory on
+/// Windows (the registry has no lock of its own).
+const LOCK_FILE: &str = ".command-key.lock";
 
 /// What [`Store::activate`] did.
 #[derive(Debug, PartialEq, Eq)]
@@ -290,6 +318,29 @@ impl Store {
             Store::Registry
         } else {
             Store::EnvFile(PathBuf::from("/etc/kanade"))
+        }
+    }
+
+    /// Take the store's operation lock; see [`KeyLock`].
+    pub fn lock(&self) -> Result<KeyLock> {
+        let path = match self {
+            Store::EnvFile(dir) => dir.join(LOCK_FILE),
+            Store::Registry => {
+                let dir = kanade_shared::default_paths::data_dir();
+                std::fs::create_dir_all(&dir)
+                    .with_context(|| format!("create {}", dir.display()))?;
+                dir.join(LOCK_FILE)
+            }
+            #[cfg(test)]
+            Store::Memory(_) => return Ok(KeyLock { _file: None }),
+        };
+        match kanade_shared::file_lock::lock_exclusive(&path, LOCK_WAIT) {
+            Ok(file) => Ok(KeyLock { _file: Some(file) }),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => bail!(
+                "another command-key operation holds {}; try again once it finishes",
+                path.display()
+            ),
+            Err(e) => Err(e).with_context(|| format!("open the lock {}", path.display())),
         }
     }
 
@@ -346,7 +397,7 @@ impl Store {
                 let path = env_file(dir)?;
                 let text = std::fs::read_to_string(&path)
                     .with_context(|| format!("read {}", path.display()))?;
-                Ok(parse_env(&text))
+                parse_env(&text)
             }
             _ => {
                 let v = self.values().expect("a registry store");
@@ -392,7 +443,7 @@ impl Store {
         let path = env_file(dir)?;
         let original =
             std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        let mut keys = parse_env(&original);
+        let mut keys = parse_env(&original)?;
         change(&mut keys)?;
         let meta = std::fs::metadata(&path)?;
         let text = render_env(&original, &keys)?;
@@ -434,6 +485,7 @@ impl Store {
     /// Remove the prepared next key (either half of one). The current key is
     /// untouched. Returns what was removed.
     pub fn discard_next(&self) -> Result<Stored> {
+        let _lock = self.lock()?;
         let keys = self.load()?;
         keys.refuse_pending()?;
         anyhow::ensure!(
@@ -460,6 +512,7 @@ impl Store {
     /// the `kid:fingerprint` the operator confirmed; a different next key is
     /// refused, checked again at the last read before writing.
     pub fn activate(&self, expected: Option<&str>) -> Result<Activated> {
+        let _lock = self.lock()?;
         let keys = self.load()?;
         if !keys.activation_pending {
             check_expected(&keys.next, expected)?;
@@ -625,7 +678,23 @@ fn env_assignment(line: &str) -> Option<(&str, &str)> {
 /// Read both pairs the way systemd would: the last assignment wins (an empty
 /// one included, which the backend treats as unset), and one layer of
 /// matching quotes is removed.
-fn parse_env(text: &str) -> Keys {
+///
+/// A line continued with a trailing backslash is refused outright: systemd
+/// joins it with the next line, so a key written across two lines, or a key
+/// line swallowed by the line before it, would be read differently here than
+/// by the service, and a rewrite built on that reading could replace the key
+/// the service signs with.
+fn parse_env(text: &str) -> Result<Keys> {
+    if let Some(n) = text.lines().position(|l| {
+        let t = l.trim();
+        !t.starts_with('#') && !t.starts_with(';') && t.ends_with('\\')
+    }) {
+        bail!(
+            "line {} of {ENV_FILE} is continued with a trailing backslash; the command-key \
+             commands do not rewrite such a file. Put each assignment on one line first",
+            n + 1
+        );
+    }
     let mut out = Keys::default();
     for (name, raw) in text.lines().filter_map(env_assignment) {
         let slot = match name {
@@ -637,7 +706,7 @@ fn parse_env(text: &str) -> Keys {
         };
         *slot = Some(unquote(raw)).filter(|v| !v.is_empty());
     }
-    out
+    Ok(out)
 }
 
 fn unquote(raw: &str) -> String {
@@ -897,6 +966,7 @@ pub fn export(
     passphrase: impl FnOnce() -> Result<SecretString>,
     work_factor: Option<u8>,
 ) -> Result<Restored> {
+    let _lock = store.lock()?;
     let stored = store.load()?;
     stored.refuse_pending()?;
     let current = match signing::pair(
@@ -1021,6 +1091,7 @@ pub fn import(
         file.display()
     );
     let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    let _lock = store.lock()?;
     let existing = store.load()?;
     existing.refuse_pending()?;
     store.check_writable()?;
@@ -1367,7 +1438,7 @@ mod tests {
         let text = format!(
             "{ENV_SIGNING_KEY}=old\n{ENV_SIGNING_KEY}=\"{secret}\"\n{ENV_SIGNING_KID}='k-1'\n"
         );
-        assert_eq!(parse_env(&text).current, pair_of(&secret, "k-1"));
+        assert_eq!(parse_env(&text).unwrap().current, pair_of(&secret, "k-1"));
     }
 
     #[test]
@@ -1947,14 +2018,77 @@ mod tests {
         // A comment is not an assignment, and an empty one unsets.
         assert!(
             parse_env(&format!("#{ENV_SIGNING_KEY}=x\n"))
+                .unwrap()
                 .current
                 .is_empty()
         );
         assert!(
             parse_env(&format!("{ENV_SIGNING_KEY}=x\n{ENV_SIGNING_KEY}=\n"))
+                .unwrap()
                 .current
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_continued_line_is_refused_rather_than_misread() {
+        // systemd joins `KEY=\` with the next line; reading it line by line
+        // would see a one-character key and let --rotate replace the real one.
+        let (old, _) = fresh_pair();
+        for text in [
+            format!("{BASE_ENV}{ENV_SIGNING_KEY}=\\\n{old}\n{ENV_SIGNING_KID}=k-old\n"),
+            // A continued line before it swallows the key line for systemd.
+            format!("KANADE_JWT_SECRET=a\\\n{ENV_SIGNING_KEY}={old}\n{ENV_SIGNING_KID}=k\n"),
+        ] {
+            let (dir, store) = env_store(&text);
+            let (new, _) = fresh_pair();
+            let err = store.save_next(&new, "k-new").unwrap_err().to_string();
+            assert!(err.contains("backslash"), "{err}");
+            assert!(store.load().is_err());
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(ENV_FILE)).unwrap(),
+                text
+            );
+        }
+        // A comment ending in a backslash is still only a comment.
+        assert!(parse_env("# note \\\nX=1\n").is_ok());
+    }
+
+    #[test]
+    fn a_journal_naming_another_key_never_promotes_the_next_one() {
+        let (reg, store) = mem_store();
+        let (old, old_fp) = fresh_pair();
+        let (b, _) = fresh_pair();
+        store.save(&old, "k-old").unwrap();
+        store.save_next(&b, "k-b").unwrap();
+        // The journal an activation of some other key A left behind.
+        use super::Values;
+        reg.write(REG_ACTIVATING, "k-a:0000000000000000").unwrap();
+        let keys = store.load().unwrap();
+        assert!(keys.activation_pending);
+        assert_eq!(keys.current.fingerprint(), Some(old_fp.clone()));
+        assert_eq!(
+            store.load_signing().unwrap().fingerprint(),
+            Some(old_fp.clone())
+        );
+        let err = store.activate(None).unwrap_err().to_string();
+        assert!(err.contains("different next key"), "{err}");
+        assert_eq!(current_fp(&store), Some(old_fp));
+    }
+
+    #[test]
+    fn key_operations_exclude_each_other_across_processes() {
+        let (dir, store) = env_store(BASE_ENV);
+        let held = store.lock().unwrap();
+        // What another process's operation would open: it cannot get in.
+        let path = dir.path().join(LOCK_FILE);
+        let other = std::thread::spawn(move || {
+            kanade_shared::file_lock::lock_exclusive(&path, std::time::Duration::from_millis(100))
+                .map(drop)
+        });
+        assert!(other.join().unwrap().is_err());
+        drop(held);
+        drop(store.lock().unwrap());
     }
 
     #[test]

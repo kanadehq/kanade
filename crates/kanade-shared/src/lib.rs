@@ -13,6 +13,7 @@ pub mod deploy_plan;
 pub mod deployment_artifacts;
 pub mod exe_version;
 pub mod feature;
+pub mod file_lock;
 pub mod ipc;
 pub mod kv;
 pub mod kv_cas;
