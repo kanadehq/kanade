@@ -227,11 +227,19 @@ enum Command {
     /// ready-to-distribute keyring entry for agents.
     #[command(name = "command-key-generate")]
     KeyGenerate {
-        /// Replace an existing signing key. Without this, an existing key is
-        /// left alone — silently replacing the fleet's signer would make every
+        /// Prepare a replacement for an existing signing key. It is stored as
+        /// the *next* key beside the current one, which stays the key the
+        /// backend signs with across any number of restarts until
+        /// `command-key-activate`. Without this, an existing key is left
+        /// alone — silently replacing the fleet's signer would make every
         /// agent report an unknown key at once.
         #[arg(long)]
         rotate: bool,
+        /// With --rotate: replace the current key at once instead of preparing
+        /// a next key. Only for a leaked or lost key — agents that require
+        /// signed commands refuse everything until they hold the new key.
+        #[arg(long, requires = "rotate")]
+        now: bool,
         /// Key id agents will match against. Defaults to a date-stamped one,
         /// because a rotation needs the old and new to coexist on one ring.
         #[arg(long)]
@@ -246,6 +254,20 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// #1721: make the next key prepared by `command-key-generate --rotate`
+    /// the current one and remove the old private key. Takes effect at the
+    /// next backend restart. Shows how many PCs report the next key first and
+    /// asks for confirmation. Resolves the DB using the service's --config.
+    #[command(name = "command-key-activate")]
+    KeyActivate {
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// #1721: discard the next key prepared by `command-key-generate
+    /// --rotate`. The current key is untouched.
+    #[command(name = "command-key-discard")]
+    KeyDiscard,
     /// #1721: restore the command-signing key from a `command-key-export`
     /// file onto this backend.
     #[command(name = "command-key-import")]
@@ -278,7 +300,11 @@ fn main() -> Result<()> {
                 installed_exe,
             } => arm_for_swap(new_version, installed_exe),
             Command::WipeProjector => wipe_projector(cli.config.as_deref()),
-            Command::KeyGenerate { rotate, kid } => command_key_generate(*rotate, kid.as_deref()),
+            Command::KeyGenerate { rotate, now, kid } => {
+                command_key_generate(*rotate, *now, kid.as_deref())
+            }
+            Command::KeyActivate { yes } => command_key_activate(cli.config.as_deref(), *yes),
+            Command::KeyDiscard => command_key_discard(),
             Command::KeyExport { out } => command_key_export(out),
             Command::KeyImport { file, replace } => command_key_import(file, *replace),
         };
@@ -448,9 +474,10 @@ fn resolve_kid(
 ) -> Result<String, String> {
     if key_exists && !rotate {
         return Err(format!(
-            "a command-signing key already exists at {location}. Pass --rotate to replace \
-             it — and note that agents keep accepting the old key until you retire it from \
-             their keyring, which is what makes a rotation safe."
+            "a command-signing key already exists at {location}. Pass --rotate to prepare a \
+             replacement beside it: the backend keeps signing with the current key until \
+             `command-key-activate`, and agents keep accepting the old key until you retire it \
+             from their keyring, which is what makes a rotation safe."
         ));
     }
 
@@ -508,7 +535,7 @@ enum SigningBootstrapDecision {
     /// between the two writes. Minting a new pair on top of that would
     /// either strand the orphaned half or silently replace a key some
     /// agents may already hold — refuse instead and let an operator
-    /// resolve it by hand (`--rotate`, or restoring the missing half).
+    /// resolve it by hand (`--rotate --now`, or restoring the missing half).
     Inconsistent,
 }
 
@@ -601,14 +628,28 @@ struct GeneratedSigningKey {
     entry: serde_json::Value,
 }
 
+/// Which slot of the store a generated key goes into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeySlot {
+    /// Signed with from the next start: first key, `--rotate --now`.
+    Current,
+    /// Prepared beside the current key: `--rotate`.
+    Next,
+}
+
 fn generate_and_store_signing_key(
     store: &command_key::Store,
     kid: &str,
+    slot: KeySlot,
 ) -> Result<GeneratedSigningKey> {
     use kanade_shared::signing;
 
     let key = signing::generate_keypair().map_err(|e| anyhow::anyhow!(e))?;
-    store.save(&signing::encode_secret(&key), kid)?;
+    let secret = signing::encode_secret(&key);
+    match slot {
+        KeySlot::Current => store.save(&secret, kid)?,
+        KeySlot::Next => store.save_next(&secret, kid)?,
+    }
     let entry = signing::keyring_entry(kid, &key.verifying_key(), "backend");
     Ok(GeneratedSigningKey {
         public_key: signing::encode_public(&key.verifying_key()),
@@ -668,7 +709,8 @@ fn auto_generate_signing_key_on_fresh_install() {
                 "command-signing registry state is inconsistent (the signing key and its kid \
                  disagree on presence) — refusing to auto-generate a new keypair on top of a \
                  half-written one; resolve by hand with `kanade-backend command-key-generate \
-                 --rotate` (or restore the missing value) before enabling RequireSignedCommands"
+                 --rotate --now` (or restore the missing value) before enabling \
+                 RequireSignedCommands"
             );
         }
         SigningBootstrapDecision::ConsumeMarkerOnly => {
@@ -679,8 +721,22 @@ fn auto_generate_signing_key_on_fresh_install() {
             clear_marker();
         }
         SigningBootstrapDecision::Generate => {
+            // Not beside an operator's command-key operation. Without the lock
+            // this start generates nothing and keeps the marker, so the next
+            // start tries again.
+            let _lock = match command_key::Store::Registry.lock() {
+                Ok(lock) => lock,
+                Err(e) => {
+                    error!(error = %e, "cannot take the command-key lock; not generating a key this start");
+                    return;
+                }
+            };
             let kid = format!("backend-{}", chrono::Utc::now().format("%Y%m%d"));
-            match generate_and_store_signing_key(&command_key::Store::Registry, &kid) {
+            match generate_and_store_signing_key(
+                &command_key::Store::Registry,
+                &kid,
+                KeySlot::Current,
+            ) {
                 Ok(generated) => {
                     info!(
                         %kid,
@@ -717,30 +773,50 @@ fn auto_generate_signing_key_on_fresh_install() {
 /// so the operator distributes something correct by construction rather than
 /// assembling JSON by hand that `parse_keyring` may reject — a malformed entry
 /// takes the whole ring with it.
-fn command_key_generate(rotate: bool, kid: Option<&str>) -> Result<()> {
+fn command_key_generate(rotate: bool, now: bool, kid: Option<&str>) -> Result<()> {
     let store = command_key::Store::platform();
-    let (kid, generated) = generate_into(
+    let (kid, generated, slot) = generate_into(
         &store,
         rotate,
+        now,
         kid,
         &chrono::Utc::now().format("%Y%m%d").to_string(),
     )?;
 
-    match &store {
-        command_key::Store::Registry => println!(
-            "Wrote the private key to {} (SYSTEM + Administrators only, inherited from the existing key's ACL).",
-            store.describe()
-        ),
-        command_key::Store::EnvFile(_) => println!(
-            "Wrote the private key to {} (mode 0600, owned by the service account).",
-            store.describe()
-        ),
+    match slot {
+        KeySlot::Next => {
+            println!(
+                "Wrote the new private key to {} as the NEXT key ({}). The current key is \
+                 untouched: the backend keeps signing with it across any restart until you run \
+                 {}.",
+                store.describe(),
+                store.protection(),
+                command_key::ACTIVATE_COMMAND
+            );
+            println!(
+                "Back both keys up now, so a restore after activation still works, and keep the \
+                 file and passphrase offline: {}",
+                command_key::EXPORT_COMMAND
+            );
+            println!(
+                "Changed your mind? Discard the next key with: {}",
+                command_key::DISCARD_COMMAND
+            );
+        }
+        KeySlot::Current => {
+            println!(
+                "Wrote the private key to {} ({}).",
+                store.describe(),
+                store.protection()
+            );
+            println!("{}", store.restart_hint());
+            println!(
+                "It is not backed up yet. Back it up now and keep the file and passphrase \
+                 offline: {}",
+                command_key::EXPORT_COMMAND
+            );
+        }
     }
-    println!("{}", store.restart_hint());
-    println!(
-        "It is not backed up yet. Back it up now and keep the file and passphrase offline: {}",
-        command_key::EXPORT_COMMAND
-    );
     println!();
     println!("kid:        {kid}");
     println!("public key: {}", generated.public_key);
@@ -751,47 +827,246 @@ fn command_key_generate(rotate: bool, kid: Option<&str>) -> Result<()> {
     // (#1229). Deriving it here rather than by hand keeps the fleet check
     // honest — a fingerprint computed from the same mistyped paste that wrote
     // the ring would agree with itself.
+    println!("fingerprint: {}", generated.fingerprint);
     println!("identity:   {kid}:{}", generated.fingerprint);
     println!();
     println!("Add this entry to every agent's HKLM\\SOFTWARE\\kanade\\agent\\CommandKeys array:");
     println!("{}", serde_json::to_string_pretty(&generated.entry)?);
     println!();
-    // Names both outcomes because this subcommand serves both cases: a
-    // first-time mint leaves agents holding nothing (`unprovisioned`), a
-    // rotation leaves them holding the previous key (`unknown_key`). Telling a
-    // first-time operator to watch for the rotation alarm sends them looking
-    // for a signal that will not appear.
-    println!(
-        "Distribute it to the whole fleet BEFORE the backend starts signing. An agent holding \
-         no keys yet reports command_signature_unprovisioned; one mid-rotation, holding the \
-         previous key but not this one, reports command_signature_unknown_key — the signal \
-         that means a rotation went wrong. Signing first would raise one of those on every \
-         machine at once and teach everyone to ignore it."
-    );
+    match (slot, now) {
+        (KeySlot::Next, _) => println!(
+            "Distribute it beside the current key (kanade-manifests: rotate-command-keys.ps1, \
+             then the provision-command-keys job) and keep both on every ring. Activate only \
+             once {} shows the PCs that matter report it; an agent holding only the previous \
+             key reports command_signature_unknown_key after the switch.",
+            command_key::ACTIVATE_COMMAND
+        ),
+        (KeySlot::Current, true) => println!(
+            "The previous key is gone and the backend signs with this one from its next \
+             restart. Agents that require signed commands and do not hold this key yet will \
+             refuse EVERY command from then on — including the job that would deliver it. \
+             Reach them with a job signed by the offline break-glass key, or by hand. Agents \
+             that do not require signed commands keep working and report \
+             command_signature_unknown_key until they hold it."
+        ),
+        // Names both outcomes because this path serves both cases: a
+        // first-time mint leaves agents holding nothing (`unprovisioned`), a
+        // host that lost its key leaves them holding another one
+        // (`unknown_key`).
+        _ => println!(
+            "Distribute it to the whole fleet BEFORE the backend starts signing. An agent \
+             holding no keys yet reports command_signature_unprovisioned; one holding another \
+             key but not this one reports command_signature_unknown_key. Signing first would \
+             raise one of those on every machine at once and teach everyone to ignore it."
+        ),
+    }
     Ok(())
 }
 
 /// The store-facing half of `command-key-generate`: refuse or pick the kid,
-/// then mint and store. Split from the printing so the refusal and the
-/// rotation are testable against a scratch store.
+/// then mint and store into the slot the flags ask for. Split from the
+/// printing so the refusals and the rotation are testable against a scratch
+/// store.
 fn generate_into(
     store: &command_key::Store,
     rotate: bool,
+    now: bool,
     kid: Option<&str>,
     today: &str,
-) -> Result<(String, GeneratedSigningKey)> {
+) -> Result<(String, GeneratedSigningKey, KeySlot)> {
+    let _lock = store.lock()?;
     let existing = store.load()?;
+    anyhow::ensure!(
+        !existing.activation_pending,
+        "an earlier command-key-activate was interrupted. Finish it first by running it again: \
+         {}",
+        command_key::ACTIVATE_COMMAND
+    );
+    if !existing.next.is_empty() {
+        let which = existing
+            .next
+            .identity()
+            .unwrap_or_else(|| "an incomplete one".to_string());
+        anyhow::bail!(
+            "a next command-signing key is already prepared ({which}). Activate it with {} or \
+             discard it with {} first.",
+            command_key::ACTIVATE_COMMAND,
+            command_key::DISCARD_COMMAND
+        );
+    }
     let kid = resolve_kid(
-        existing.secret.is_some(),
-        existing.kid.as_deref(),
+        existing.current.secret.is_some(),
+        existing.current.kid.as_deref(),
         rotate,
         kid,
         today,
         &store.describe(),
     )
     .map_err(|e| anyhow::anyhow!(e))?;
-    let generated = generate_and_store_signing_key(store, &kid)?;
-    Ok((kid, generated))
+    // Something in the current slot that this reader cannot use may still be
+    // what the service signs with (systemd and this parser can disagree), so
+    // a plain --rotate never writes over it; replacing it is --now's job.
+    if rotate && !now && !existing.current.is_empty() && existing.current.identity().is_none() {
+        anyhow::bail!(
+            "the current command-signing key in {} is incomplete or unreadable here, so no \
+             next key can be prepared beside it. The backend may still be signing with it \
+             (compare GET /api/command-signing). To replace it deliberately, pass --rotate --now.",
+            store.describe()
+        );
+    }
+    // Preparing a key beside none has nothing to be next to: the first key is
+    // simply the current one.
+    let slot = if rotate && !now && existing.current.identity().is_some() {
+        KeySlot::Next
+    } else {
+        KeySlot::Current
+    };
+    let generated = generate_and_store_signing_key(store, &kid, slot)?;
+    Ok((kid, generated, slot))
+}
+
+/// `command-key-activate [--yes]` (#1721).
+fn command_key_activate(config: Option<&Path>, yes: bool) -> Result<()> {
+    let store = command_key::Store::platform();
+    let keys = store.load()?;
+    let mut confirmed = None;
+    if !keys.activation_pending {
+        let Some(identity) = keys.next.identity() else {
+            anyhow::bail!(
+                "no usable next command-signing key is prepared in {}. Prepare one with \
+                 `kanade-backend command-key-generate --rotate`{}",
+                store.describe(),
+                if keys.next.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", after discarding the incomplete one with {}",
+                        command_key::DISCARD_COMMAND
+                    )
+                }
+            );
+        };
+        println!("next key:   {identity}");
+        match read_next_key_coverage(config, &identity) {
+            Ok(c) => println!(
+                "{} PC(s) report the next key; {} do not ({} report a ring without it, {} \
+                 never reported one). Counts are each PC's last heartbeat, so a PC offline since \
+                 before the key was distributed counts as not holding it.",
+                c.holding,
+                c.not_holding(),
+                c.lacking,
+                c.unreported
+            ),
+            Err(e) => println!(
+                "Could not read the backend database to count the PCs that hold the next key \
+                 ({e:#}). How many do is UNKNOWN — check it before you go on."
+            ),
+        }
+        println!(
+            "After activation the old private key is removed. PCs that require signed commands \
+             and do not hold the next key will refuse every command once the backend restarts."
+        );
+        confirm_activation(yes)?;
+        confirmed = Some(identity);
+    } else {
+        println!("An earlier activation was interrupted; finishing it.");
+    }
+    // Bound to the key just shown: another administrator may have replaced
+    // the next key while this one was waiting for an answer.
+    let done = store.activate(confirmed.as_deref())?;
+    println!(
+        "{} is now the current command-signing key in {}; the old private key is removed.",
+        done.identity,
+        store.describe()
+    );
+    println!(
+        "The running backend still signs with the old key. It switches at the next restart. {}",
+        store.restart_hint()
+    );
+    println!(
+        "Export a fresh backup now: {}. Retire the old public key from agents' rings once \
+         every PC reports the new one.",
+        command_key::EXPORT_COMMAND
+    );
+    Ok(())
+}
+
+/// Ask before activating. `--yes` skips only the question; without it a
+/// non-interactive stdin is refused rather than read as a yes.
+fn confirm_activation(yes: bool) -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if yes {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        std::io::stdin().is_terminal(),
+        "refusing to activate without confirmation: stdin is not a terminal. Pass --yes to \
+         confirm non-interactively."
+    );
+    print!("Activate the next key? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    anyhow::ensure!(
+        matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+        "not activated; nothing changed"
+    );
+    Ok(())
+}
+
+/// Count the PCs whose last reported ring holds `identity`, from the
+/// backend's own DB, opened read-only.
+fn read_next_key_coverage(config: Option<&Path>, identity: &str) -> Result<command_key::Coverage> {
+    let cfg_path = default_paths::find_config(config, "KANADE_BACKEND_CONFIG", "backend.toml")?;
+    let cfg =
+        load_backend_config(&cfg_path).with_context(|| format!("load config from {cfg_path:?}"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build current-thread runtime")?;
+    let rows = runtime.block_on(read_command_keys(&cfg.db.sqlite_path))?;
+    Ok(command_key::coverage(
+        rows.iter().map(Option::as_deref),
+        identity,
+    ))
+}
+
+async fn read_command_keys(db_path: &str) -> Result<Vec<Option<String>>> {
+    use std::str::FromStr;
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{db_path}"))
+        .with_context(|| format!("parse sqlite path {db_path}"))?
+        .read_only(true)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .with_context(|| format!("open {db_path}"))?;
+    let rows = sqlx::query_scalar::<_, Option<String>>("SELECT command_keys FROM agents")
+        .fetch_all(&pool)
+        .await
+        .context("read agents.command_keys");
+    pool.close().await;
+    rows
+}
+
+/// `command-key-discard` (#1721).
+fn command_key_discard() -> Result<()> {
+    let store = command_key::Store::platform();
+    let gone = store.discard_next()?;
+    println!(
+        "Discarded the next command-signing key{} from {}. The current key is unchanged.",
+        gone.identity()
+            .map(|id| format!(" ({id})"))
+            .unwrap_or_default(),
+        store.describe()
+    );
+    println!(
+        "If its public key was already distributed, remove it from agents' rings; until then \
+         it is trusted for a key nobody holds. Export again so the backup matches: {}",
+        command_key::EXPORT_COMMAND
+    );
+    Ok(())
 }
 
 /// `command-key-export --out <file>` (#1721).
@@ -802,7 +1077,13 @@ fn command_key_export(out: &Path) -> Result<()> {
         "Wrote an encrypted backup of the command-signing key to {}.",
         out.display()
     );
-    println!("identity:   {}:{}", exported.kid, exported.fingerprint);
+    println!("identity:   {}", exported.current.identity());
+    if let Some(next) = &exported.next {
+        println!(
+            "next key:   {} (prepared, not yet activated)",
+            next.identity()
+        );
+    }
     println!(
         "Keep the file and its passphrase apart and offline. Restore on a new backend with: \
          kanade-backend command-key-import <file>"
@@ -821,7 +1102,7 @@ fn command_key_import(file: &Path, replace: bool) -> Result<()> {
     )?;
     match outcome {
         command_key::ImportOutcome::AlreadyPresent => println!(
-            "{} already holds this key; nothing changed.",
+            "{} already holds these keys; nothing changed.",
             store.describe()
         ),
         command_key::ImportOutcome::Installed | command_key::ImportOutcome::Replaced => {
@@ -832,7 +1113,18 @@ fn command_key_import(file: &Path, replace: bool) -> Result<()> {
             println!("{}", store.restart_hint());
         }
     }
-    println!("identity:   {}:{}", restored.kid, restored.fingerprint);
+    println!("identity:   {}", restored.current.identity());
+    if let Some(next) = &restored.next {
+        println!(
+            "next key:   {} (prepared, not yet activated)",
+            next.identity()
+        );
+        println!(
+            "The backup was taken before this next key was activated. If it had been activated \
+             since, activate it here too before restarting: {}",
+            command_key::ACTIVATE_COMMAND
+        );
+    }
     Ok(())
 }
 
@@ -2568,9 +2860,9 @@ mod key_generate_tests {
     #[test]
     fn generate_writes_a_usable_key_into_the_env_file() {
         let (dir, store) = env_store();
-        let (kid, generated) = super::generate_into(&store, false, None, TODAY).unwrap();
+        let (kid, generated, _) = super::generate_into(&store, false, false, None, TODAY).unwrap();
         assert_eq!(kid, "backend-20260728");
-        let stored = store.load().unwrap();
+        let stored = store.load().unwrap().current;
         let signer = kanade_shared::signing::Signer::from_secret(
             stored.secret.as_deref().unwrap(),
             stored.kid.as_deref().unwrap(),
@@ -2587,30 +2879,144 @@ mod key_generate_tests {
     #[test]
     fn generate_refuses_to_overwrite_and_rotates_only_when_asked() {
         let (_dir, store) = env_store();
-        let (_, first) = super::generate_into(&store, false, None, TODAY).unwrap();
+        let (_, first, _) = super::generate_into(&store, false, false, None, TODAY).unwrap();
         let before = store.load().unwrap();
 
-        let err = super::generate_into(&store, false, None, "20260729")
+        let err = super::generate_into(&store, false, false, None, "20260729")
             .err()
             .unwrap()
             .to_string();
         assert!(err.contains("--rotate"), "{err}");
         assert_eq!(store.load().unwrap(), before);
 
-        let (kid, second) = super::generate_into(&store, true, None, "20260729").unwrap();
+        let (kid, second, slot) =
+            super::generate_into(&store, true, false, None, "20260729").unwrap();
         assert_eq!(kid, "backend-20260729");
+        assert_eq!(slot, super::KeySlot::Next);
         assert_ne!(first.fingerprint, second.fingerprint);
+        // The new key is prepared beside the current one, which a restart
+        // still signs with.
+        let keys = store.load().unwrap();
+        assert_eq!(keys.current, before.current);
+        assert_eq!(keys.current.fingerprint(), Some(first.fingerprint));
+        assert_eq!(keys.next.kid.as_deref(), Some("backend-20260729"));
+        assert_eq!(keys.next.fingerprint(), Some(second.fingerprint));
+    }
+
+    #[test]
+    fn rotate_is_refused_while_a_next_key_is_prepared() {
+        let (_dir, store) = env_store();
+        super::generate_into(&store, false, false, None, TODAY).unwrap();
+        super::generate_into(&store, true, false, None, "20260729").unwrap();
+        let before = store.load().unwrap();
+        for now in [false, true] {
+            let err = super::generate_into(&store, true, now, Some("third"), "20260730")
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("command-key-discard"), "{err}");
+            assert_eq!(store.load().unwrap(), before);
+        }
+        // Discarding makes room for another.
+        store.discard_next().unwrap();
+        super::generate_into(&store, true, false, Some("third"), "20260730").unwrap();
+        assert_eq!(store.load().unwrap().next.kid.as_deref(), Some("third"));
+    }
+
+    #[test]
+    fn rotate_never_writes_over_a_current_key_it_cannot_read() {
+        // Whatever the service makes of it, a plain --rotate must not replace
+        // it; --now is the deliberate way.
+        let (dir, store) = env_store();
+        let path = dir.path().join("kanade.env");
+        let text = "KANADE_JWT_SECRET=j\nKANADE_COMMAND_SIGNING_KEY=not-a-seed\n\
+                    KANADE_COMMAND_SIGNING_KID=k-old\n";
+        std::fs::write(&path, text).unwrap();
+        let err = super::generate_into(&store, true, false, None, TODAY)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("--rotate --now"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let (kid, _, slot) = super::generate_into(&store, true, true, None, TODAY).unwrap();
+        assert_eq!(slot, super::KeySlot::Current);
         assert_eq!(
-            store.load().unwrap().kid.as_deref(),
-            Some("backend-20260729")
+            store.load().unwrap().current.kid.as_deref(),
+            Some(kid.as_str())
         );
+    }
+
+    #[test]
+    fn rotate_now_replaces_the_current_key_at_once() {
+        let (_dir, store) = env_store();
+        let (_, first, _) = super::generate_into(&store, false, false, None, TODAY).unwrap();
+        let (kid, second, slot) =
+            super::generate_into(&store, true, true, None, "20260729").unwrap();
+        assert_eq!(slot, super::KeySlot::Current);
+        let keys = store.load().unwrap();
+        assert_eq!(keys.current.kid.as_deref(), Some(kid.as_str()));
+        assert_eq!(keys.current.fingerprint(), Some(second.fingerprint.clone()));
+        assert_ne!(keys.current.fingerprint(), Some(first.fingerprint));
+        assert!(keys.next.is_empty());
+        // Still never under the id the old key had.
+        let err = super::generate_into(&store, true, true, None, "20260729")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("--kid"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn next_key_coverage_reads_the_agents_table_and_a_missing_db_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("kanade.db");
+        let db_path = db.to_str().unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(crate::shutdown::sqlite_options(db_path).unwrap())
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE agents (pc_id TEXT PRIMARY KEY, command_keys TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (pc, keys) in [
+            (
+                "PC1",
+                Some(r#"["old:1111111111111111","new:2222222222222222"]"#),
+            ),
+            ("PC2", Some(r#"["old:1111111111111111"]"#)),
+            ("PC3", None),
+        ] {
+            sqlx::query("INSERT INTO agents (pc_id, command_keys) VALUES (?, ?)")
+                .bind(pc)
+                .bind(keys)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+
+        let rows = super::read_command_keys(db_path).await.unwrap();
+        let c =
+            crate::command_key::coverage(rows.iter().map(Option::as_deref), "new:2222222222222222");
+        assert_eq!((c.holding, c.lacking, c.unreported), (1, 1, 1));
+
+        // Read-only: a missing DB is reported, never created empty and
+        // counted as zero PCs.
+        let missing = dir.path().join("missing.db");
+        assert!(
+            super::read_command_keys(missing.to_str().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(!missing.exists());
     }
 
     #[test]
     fn generate_needs_the_env_file_setup_sh_creates() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::command_key::Store::EnvFile(dir.path().to_path_buf());
-        assert!(super::generate_into(&store, false, None, TODAY).is_err());
+        assert!(super::generate_into(&store, false, false, None, TODAY).is_err());
         assert!(!dir.path().join("kanade.env").exists());
     }
 }

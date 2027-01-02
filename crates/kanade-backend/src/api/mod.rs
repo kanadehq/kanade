@@ -1119,14 +1119,26 @@ async fn command_signing_key(State(st): State<AppState>) -> axum::Json<CommandSi
 }
 
 /// The running key's backup state, for the `require_signed_commands` gate.
+/// A prepared next key has to be in the same backup: without it, the backup
+/// cannot restore a working backend once that key is activated.
 pub(crate) fn command_key_backup_state(st: &AppState) -> crate::command_key::BackupState {
     let fingerprint = st.commands.identity_parts().map(|(_, fp)| fp);
-    crate::command_key::backup_state(
-        fingerprint.as_deref(),
-        crate::command_key::Store::platform()
-            .backup_fingerprint()
-            .as_deref(),
-    )
+    let store = crate::command_key::Store::platform();
+    // The stored current key differs from the running one after an activation
+    // until the restart; the next start signs with it, so it counts too. Both
+    // slots come from one read: two reads could straddle an activation and
+    // see the promoted key in neither. A store that cannot be read at all
+    // cannot vouch for anything.
+    match store.load() {
+        Ok(keys) => crate::command_key::backup_state(
+            fingerprint.as_deref(),
+            keys.current.fingerprint().as_deref(),
+            keys.next.fingerprint().as_deref(),
+            &store.backup_fingerprints(),
+        ),
+        Err(_) if fingerprint.is_none() => crate::command_key::BackupState::NoKey,
+        Err(_) => crate::command_key::BackupState::NotBackedUp,
+    }
 }
 
 /// Shared regex compiler for list-endpoint text filters (results /

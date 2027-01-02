@@ -279,16 +279,13 @@ impl Source {
 }
 
 fn resolve_signer() -> Result<Option<Signer>, String> {
-    let registry = (
-        kanade_shared::secrets::read_hklm_value(
-            signing::REG_BACKEND_SUBKEY,
-            signing::REG_SIGNING_KEY,
-        ),
-        kanade_shared::secrets::read_hklm_value(
-            signing::REG_BACKEND_SUBKEY,
-            signing::REG_SIGNING_KID,
-        ),
-    );
+    // Through the store's own reader, so a prepared next key is never picked
+    // up and an activation interrupted mid-write resolves to the key it was
+    // activating rather than to a half-overwritten pair.
+    let current = crate::command_key::Store::Registry
+        .load_signing()
+        .map_err(|e| format!("read {}: {e:#}", Source::Registry.describe()))?;
+    let registry = (current.secret, current.kid);
     let env = (read_env(ENV_SIGNING_KEY), read_env(ENV_SIGNING_KID));
     match choose(registry, env)? {
         Some((secret, kid, source)) => Signer::from_secret(&secret, &kid)
