@@ -26,6 +26,11 @@ mod web;
 #[cfg(target_os = "windows")]
 mod service;
 
+/// The name the backend registers with the Windows Service Control Manager
+/// (`service.rs`) and that `scripts/deploy/backend.ps1` installs it under.
+/// Outside `service.rs` because operator hints on every platform name it too.
+pub(crate) const WINDOWS_SERVICE_NAME: &str = "KanadeBackend";
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -736,14 +741,12 @@ fn command_key_generate(rotate: bool, kid: Option<&str>) -> Result<()> {
             "Wrote the private key to {} (SYSTEM + Administrators only, inherited from the existing key's ACL).",
             store.describe()
         ),
-        command_key::Store::EnvFile(_) => {
-            println!(
-                "Wrote the private key to {} (mode 0600, owned by the service account).",
-                store.describe()
-            );
-            println!("{}", store.restart_hint());
-        }
+        command_key::Store::EnvFile(_) => println!(
+            "Wrote the private key to {} (mode 0600, owned by the service account).",
+            store.describe()
+        ),
     }
+    println!("{}", store.restart_hint());
     println!(
         "It is not backed up yet. Back it up now and keep the file and passphrase offline: {}",
         command_key::EXPORT_COMMAND
@@ -804,14 +807,7 @@ fn generate_into(
 /// `command-key-export --out <file>` (#1721).
 fn command_key_export(out: &Path) -> Result<()> {
     let store = command_key::Store::platform();
-    // Fail on a missing key or an existing file before asking for anything.
-    anyhow::ensure!(
-        !out.exists(),
-        "{} already exists — refusing to overwrite it",
-        out.display()
-    );
-    let passphrase = command_key::read_passphrase(true)?;
-    let exported = command_key::export(&store, out, passphrase, None)?;
+    let exported = command_key::export(&store, out, || command_key::read_passphrase(true), None)?;
     println!(
         "Wrote an encrypted backup of the command-signing key to {}.",
         out.display()
@@ -827,8 +823,12 @@ fn command_key_export(out: &Path) -> Result<()> {
 /// `command-key-import <file> [--replace]` (#1721).
 fn command_key_import(file: &Path, replace: bool) -> Result<()> {
     let store = command_key::Store::platform();
-    let passphrase = command_key::read_passphrase(false)?;
-    let (restored, outcome) = command_key::import(&store, file, passphrase, replace)?;
+    let (restored, outcome) = command_key::import(
+        &store,
+        file,
+        || command_key::read_passphrase(false),
+        replace,
+    )?;
     match outcome {
         command_key::ImportOutcome::AlreadyPresent => println!(
             "{} already holds this key; nothing changed.",

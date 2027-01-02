@@ -19,7 +19,7 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_dispatcher;
 
-const SERVICE_NAME: &str = "KanadeBackend";
+use crate::WINDOWS_SERVICE_NAME as SERVICE_NAME;
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 
 pub fn try_run_as_service() -> windows_service::Result<()> {
