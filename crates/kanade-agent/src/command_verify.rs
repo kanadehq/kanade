@@ -316,25 +316,85 @@ fn read_keyring_raw() -> Result<Option<String>, String> {
     // Read once at startup that hardly matters. Read on a schedule it matters a
     // lot — "absent" means *adopt an empty ring*, so a transient failure would
     // silently drop every key this machine trusts, and keep doing it.
-    let file = test_keyring_file().or_else(|| platform_file(KEYRING_FILE).map(|p| (p, ROOT_UID)));
+    if let Some((path, owner)) = test_keyring_file() {
+        return read_keyring_file(&path, owner);
+    }
+    let file = platform_file(KEYRING_FILE).map(|p| (p, ROOT_UID));
     read_keyring_raw_from(
         kanade_shared::secrets::try_read_hklm_value(REG_SUBKEY, REG_VALUE),
         file.as_ref().map(|(p, uid)| (p.as_path(), *uid)),
     )
 }
 
-/// Debug builds only, Unix only: a keyring file owned by the invoking user,
-/// so a disposable end-to-end test can trust a throwaway backend key without
-/// root. Release builds compile this to `None`; there is no switch.
-#[cfg(all(unix, debug_assertions))]
+/// The one store a key merge (`command_key_merge`) writes: the same store
+/// [`read_keyring_raw`] reads on this host.
+pub(crate) enum KeyringStore {
+    /// `HKLM\SOFTWARE\kanade\agent\CommandKeys` (Windows).
+    Registry,
+    /// A keyring file and the only owner it is trusted to have.
+    File {
+        path: std::path::PathBuf,
+        owner: u32,
+    },
+}
+
+impl KeyringStore {
+    pub(crate) fn current() -> Self {
+        if let Some((path, owner)) = test_keyring_file() {
+            return Self::File { path, owner };
+        }
+        match platform_file(KEYRING_FILE) {
+            Some(path) => Self::File {
+                path,
+                owner: ROOT_UID,
+            },
+            None => Self::Registry,
+        }
+    }
+
+    /// The raw ring, keeping "absent" apart from "present and unusable".
+    pub(crate) fn read(&self) -> Result<Option<String>, String> {
+        match self {
+            Self::Registry => kanade_shared::secrets::try_read_hklm_value(REG_SUBKEY, REG_VALUE),
+            Self::File { path, owner } => read_keyring_file(path, *owner),
+        }
+    }
+
+    /// Replace the ring in one step. The registry key must already exist (the
+    /// installer hardens it); a REG_SZ write is atomic.
+    pub(crate) fn write(&self, raw: &str) -> Result<(), String> {
+        match self {
+            Self::Registry => kanade_shared::secrets::write_hklm_value(REG_SUBKEY, REG_VALUE, raw),
+            Self::File { path, owner } => crate::command_key_merge::write_file(path, *owner, raw),
+        }
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Registry => format!(r"HKLM\{REG_SUBKEY}\{REG_VALUE}"),
+            Self::File { path, .. } => path.display().to_string(),
+        }
+    }
+}
+
+/// Debug builds only: a keyring file owned by the invoking user, read and
+/// written instead of the registry or the root-owned file, so a disposable
+/// end-to-end test can trust a throwaway backend key without root or
+/// elevation. Release builds compile this to `None`; there is no switch.
+#[cfg(debug_assertions)]
 pub(crate) const TEST_KEYRING_ENV: &str = "KANADE_TEST_COMMAND_KEYRING";
 
 fn test_keyring_file() -> Option<(std::path::PathBuf, u32)> {
-    #[cfg(all(unix, debug_assertions))]
+    #[cfg(debug_assertions)]
     {
         let path = std::env::var_os(TEST_KEYRING_ENV)?;
         // SAFETY: geteuid has no arguments and cannot fail.
-        return Some((path.into(), unsafe { libc::geteuid() }));
+        #[cfg(unix)]
+        let owner = unsafe { libc::geteuid() };
+        // Ownership is not checked off unix.
+        #[cfg(not(unix))]
+        let owner = ROOT_UID;
+        return Some((path.into(), owner));
     }
     #[allow(unreachable_code)]
     None
@@ -431,7 +491,7 @@ fn parse_raw(raw: Option<&str>) -> Result<KeyRing, String> {
     }
 }
 
-fn parse_keyring(raw: &str) -> Result<KeyRing, String> {
+pub(crate) fn parse_keyring(raw: &str) -> Result<KeyRing, String> {
     use base64::Engine;
     let entries: Vec<KeyEntry> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
     let mut ring = KeyRing::new();

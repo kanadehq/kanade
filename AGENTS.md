@@ -1010,3 +1010,19 @@ mise を使わない環境では、子プロセスまで Python 3.11 以上が�
   `typed_accepted_result_id`; only `installed_verified` exits 0.
 - A `Launching` typed record is never re-run: `Installer::resolve` reads the
   outcome back from the journal and the live pair under the installer lock.
+
+## Command-signing key distribution (#1721)
+
+- The built-in job and schedule `kanade-command-key`
+  (`kanade_shared::command_key_distribution::{JOB_ID, SCHEDULE_ID}`) are written
+  only by `kanade-backend/src/command_key_distribution.rs`; the generic job and
+  schedule POST handlers refuse both ids. The Agent recognises the job by id at
+  the launch step in `commands.rs` and merges the key in-process
+  (`command_key_merge.rs`); it never runs the script, which exists only to fail
+  on Agents that predate this.
+- Readiness is classified twice with no compiler in between:
+  `command_key_distribution::classify` (shared, Rust) and `push_readiness`
+  (Backend, SQL, used by both the Settings counts and the `GET /api/agents`
+  `signing=` filter). `the_four_counts_match_the_classifier` pins them together.
+- `KANADE_TEST_COMMAND_KEYRING` (debug builds only, every OS) replaces the
+  registry and `/etc/kanade` for both reading and writing the ring.

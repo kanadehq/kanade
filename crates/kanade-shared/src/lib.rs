@@ -5,6 +5,7 @@ pub mod boot_sentinel;
 pub mod bootstrap;
 pub mod check_eval;
 pub mod client_lifecycle;
+pub mod command_key_distribution;
 pub mod config;
 pub mod config_field;
 pub mod default_paths;

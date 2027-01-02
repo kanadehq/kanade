@@ -378,6 +378,19 @@ pub async fn create(
         value: job,
         raw_yaml,
     } = body;
+    crate::command_key_distribution::refuse_reserved(&job.id)?;
+    upsert(&s, &caller, job, raw_yaml).await.map(Json)
+}
+
+/// Write one job to the catalog with every check and side effect of
+/// `POST /api/jobs`. Also the write path of the built-in jobs, which the
+/// handler refuses.
+pub(crate) async fn upsert(
+    s: &AppState,
+    caller: &Caller,
+    job: Manifest,
+    raw_yaml: Option<String>,
+) -> Result<JobSummary, (StatusCode, String)> {
     // SPEC §2.4.1: exactly one of script / script_file /
     // script_object must be set. Enforce at the write boundary
     // so the JOBS KV never stores ambiguous manifests.
@@ -471,7 +484,7 @@ pub async fn create(
         serde_yaml::to_string(&job)
             .unwrap_or_else(|_| String::from("# YAML mirror unavailable for this entry"))
     });
-    if let Err(e) = mirror_yaml(&s, BUCKET_JOBS_YAML, &job.id, &yaml_source).await {
+    if let Err(e) = mirror_yaml(s, BUCKET_JOBS_YAML, &job.id, &yaml_source).await {
         warn!(error = %e, job_id = %job.id, "jobs: YAML mirror put failed; JSON catalog is current");
     }
 
@@ -497,7 +510,7 @@ pub async fn create(
             Ok(c) => c,
             Err(e) => {
                 return Err(
-                    migration_failed_after_catalog(&s, &job, &caller, &format!("{e:#}")).await,
+                    migration_failed_after_catalog(s, &job, caller, &format!("{e:#}")).await,
                 );
             }
         };
@@ -553,14 +566,14 @@ pub async fn create(
         "operator",
         "job_upsert",
         Some(&job.id),
-        Some(&caller),
+        Some(caller),
         serde_json::json!({
             "version": job.version,
             "inventory": job.inventory.is_some(),
         }),
     )
     .await;
-    Ok(Json(summary))
+    Ok(summary)
 }
 
 /// `GET /api/jobs/{id}/yaml` — fetch the operator's YAML source for

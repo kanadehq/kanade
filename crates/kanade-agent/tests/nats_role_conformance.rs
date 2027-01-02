@@ -67,6 +67,8 @@
 //! Narrowing the command plane later is a one-line edit in the conf (delete
 //! the `NARROWING` lines) plus flipping [`COMMAND_BROADCAST_SUBSCRIBE`] below.
 
+#[path = "nats_role_conformance/command_key_distribution.rs"]
+mod command_key_distribution;
 #[path = "common/mod.rs"]
 mod common;
 #[cfg(any(

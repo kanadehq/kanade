@@ -697,6 +697,12 @@ pub fn router(state: AppState) -> Router {
         // Admin-only: whether the organization's one key has a backup is
         // not something every viewer needs to see.
         .route("/api/command-signing/key", get(command_signing_key))
+        // #1721: distribute that key to every existing PC. Admin-only for the
+        // same reason, and because it changes what the whole fleet trusts.
+        .route(
+            "/api/command-signing/distribute",
+            post(command_signing_distribute),
+        )
         .route_layer(axum::middleware::from_fn(crate::auth::require_admin));
 
     let deploy_dispatch = Router::new()
@@ -940,6 +946,7 @@ pub fn feature_for_path(path: &str) -> Option<Feature> {
         | "/api/server-settings/defaults"
         | "/api/server-settings/support-codes/{scope}"
         | "/api/command-signing/key"
+        | "/api/command-signing/distribute"
         | "/api/server/restart" => Feature::Settings,
 
         // --- Accounts (also admin-gated; raw SQL + permission groups here) ---
@@ -1104,21 +1111,97 @@ struct CommandSigningKeyResponse {
     fingerprint: Option<String>,
     backed_up: bool,
     export_command: &'static str,
+    /// Where the fleet stands with this key; `None` when there is no key.
+    distribution: Option<DistributionStatus>,
+}
+
+/// #1721: the distribution's progress for the current key.
+#[derive(serde::Serialize)]
+struct DistributionStatus {
+    /// The built-in job and schedule are in place for this key.
+    distributed: bool,
+    /// From each Agent's last reported `command_keys`.
+    counts: crate::command_key_distribution::Counts,
 }
 
 /// `GET /api/command-signing/key` (admin). The record is re-read per request,
 /// so an export on the host shows up without a restart.
-async fn command_signing_key(State(st): State<AppState>) -> axum::Json<CommandSigningKeyResponse> {
-    let (kid, fingerprint) = match st.commands.identity_parts() {
-        Some((kid, fp)) => (Some(kid.to_string()), Some(fp)),
-        None => (None, None),
+async fn command_signing_key(
+    State(st): State<AppState>,
+) -> Result<axum::Json<CommandSigningKeyResponse>, (StatusCode, String)> {
+    use crate::command_key_distribution as dist;
+    let key = dist::CurrentKey::of(&st);
+    let backup = command_key_backup_state(&st);
+    let distribution = match &key {
+        None => None,
+        Some(k) => {
+            let counts = dist::counts(&st.pool, &k.kid, &k.fingerprint)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "command key readiness counts");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "command key readiness counts failed".to_string(),
+                    )
+                })?;
+            let distributed = match dist::definitions(Some(k), &backup) {
+                Ok((job, schedule)) => dist::is_current(&st, &job, &schedule).await,
+                Err(_) => false,
+            };
+            Some(DistributionStatus {
+                distributed,
+                counts,
+            })
+        }
     };
-    axum::Json(CommandSigningKeyResponse {
-        kid,
-        fingerprint,
-        backed_up: command_key_backup_state(&st) == crate::command_key::BackupState::BackedUp,
+    Ok(axum::Json(CommandSigningKeyResponse {
+        kid: key.as_ref().map(|k| k.kid.clone()),
+        fingerprint: key.as_ref().map(|k| k.fingerprint.clone()),
+        backed_up: backup == crate::command_key::BackupState::BackedUp,
         export_command: crate::command_key::EXPORT_COMMAND,
-    })
+        distribution,
+    }))
+}
+
+#[derive(serde::Serialize)]
+struct DistributeResponse {
+    outcome: crate::command_key_distribution::Outcome,
+    kid: String,
+    fingerprint: String,
+}
+
+/// `POST /api/command-signing/distribute` (admin, #1721): create or update the
+/// built-in job and schedule that give every PC the current key. Idempotent
+/// for one key; 409 with the reason when there is no key or no backup.
+async fn command_signing_distribute(
+    State(st): State<AppState>,
+    caller: crate::audit::Caller,
+) -> Result<axum::Json<DistributeResponse>, (StatusCode, String)> {
+    use crate::command_key_distribution as dist;
+    let key = dist::CurrentKey::of(&st);
+    let (job, schedule) = dist::definitions(key.as_ref(), &command_key_backup_state(&st))
+        .map_err(|r| (StatusCode::CONFLICT, r.message()))?;
+    let key = key.expect("definitions exist only for a key");
+    let outcome = dist::apply(&st, &caller, job, schedule).await?;
+    tracing::info!(kid = %key.kid, fingerprint = %key.fingerprint, ?outcome, "command key distribution");
+    crate::audit::record(
+        &st.nats,
+        "operator",
+        "command_key_distribute",
+        Some(kanade_shared::command_key_distribution::JOB_ID),
+        Some(&caller),
+        serde_json::json!({
+            "kid": key.kid,
+            "fingerprint": key.fingerprint,
+            "outcome": outcome,
+        }),
+    )
+    .await;
+    Ok(axum::Json(DistributeResponse {
+        outcome,
+        kid: key.kid,
+        fingerprint: key.fingerprint,
+    }))
 }
 
 /// The running key's backup state, for the `require_signed_commands` gate.

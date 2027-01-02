@@ -126,7 +126,29 @@
       "notBackedUp": "Not backed up",
       "noKey": "This backend has no command-signing key, so commands are sent unsigned.",
       "warning": "This key has not been exported since it was created or last rotated. If the backend host is lost, every agent that trusts it stops accepting commands, and requiring signed commands stays disabled until a backup exists.",
-      "runOnHost": "Run this on the backend host (as Administrator / root), then keep the file and its passphrase offline and apart:"
+      "runOnHost": "Run this on the backend host (as Administrator / root), then keep the file and its passphrase offline and apart:",
+      "readiness": {
+        "ready": "ready",
+        "no_key": "no key",
+        "other_keys": "only other keys",
+        "too_old": "agent too old to report"
+      },
+      "distribute": {
+        "title": "Distribution to existing PCs",
+        "description": "Counts are from each agent's last heartbeat. Distributing adds this key to every PC's keyring as the PC comes online, including PCs registered later; keys with other ids are kept. Each count opens the matching agents.",
+        "button": "Distribute this key",
+        "needsBackup": "Back the key up before distributing it.",
+        "active": "This key is being distributed to every PC.",
+        "inactive": "This key is not being distributed yet.",
+        "confirmTitle": "Distribute the command-signing key?",
+        "confirmDescription": "Every PC adds key {{kid}} to its command keyring when it next comes online, and PCs registered later receive it too. PCs that already have it are not run again. Keys with other ids stay on the PCs.",
+        "confirmLabel": "Distribute",
+        "outcome": {
+          "created": "Distribution started. PCs receive the key as they come online.",
+          "updated": "Distribution updated to this key. PCs receive it as they come online.",
+          "unchanged": "This key is already being distributed. Nothing changed."
+        }
+      }
     },
     "mail": {
       "title": "Email (SMTP) settings",

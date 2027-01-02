@@ -165,6 +165,14 @@
   },
   "quarantinedChip": "隔離: {{version}}",
   "quarantinedChipTitle": "このバージョンをロールバックしたエージェントのみ表示中 — クリックで解除",
+  "signingChip": "コマンド鍵 {{key}}: {{state}}",
+  "signingChipTitle": "最後の heartbeat でこのコマンド署名鍵の状態にあるエージェントのみ表示中 — クリックで解除",
+  "signingState": {
+    "ready": "準備済み",
+    "no_key": "鍵なし",
+    "other_keys": "別の鍵のみ",
+    "too_old": "報告に未対応のエージェント"
+  },
   "quarantinedBadge": "隔離",
   "quarantinedBadgeTitle": "起動センチネルがロールバック: {{versions}}",
   "prev": "← 前へ",

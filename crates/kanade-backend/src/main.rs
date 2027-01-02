@@ -4,6 +4,7 @@ mod audit;
 mod auth;
 mod cleanup;
 mod command_key;
+mod command_key_distribution;
 mod command_publisher;
 mod controller;
 mod deploy_dispatch;

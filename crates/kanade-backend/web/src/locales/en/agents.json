@@ -165,6 +165,14 @@
   },
   "quarantinedChip": "quarantined: {{version}}",
   "quarantinedChipTitle": "Showing only agents that rolled this version back — click to clear",
+  "signingChip": "command key {{key}}: {{state}}",
+  "signingChipTitle": "Showing only agents in this command-signing key state, from their last heartbeat — click to clear",
+  "signingState": {
+    "ready": "ready",
+    "no_key": "no key",
+    "other_keys": "only other keys",
+    "too_old": "agent too old to report"
+  },
   "quarantinedBadge": "quarantined",
   "quarantinedBadgeTitle": "Boot sentinel rolled back: {{versions}}",
   "prev": "← prev",

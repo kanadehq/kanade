@@ -80,6 +80,19 @@ pub enum CommandKeyCmd {
     /// Mint a break-glass signing key. Prints the private key ONCE and stores
     /// it nowhere.
     BreakGlass(BreakGlassArgs),
+    /// Distribute the Backend's command-signing public key to every PC, now
+    /// and as PCs come online or register later (admin). Shows how far the
+    /// fleet has got, asks for confirmation, then creates or updates the
+    /// built-in job and schedule. Repeating it for the same key changes
+    /// nothing.
+    Distribute(DistributeArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct DistributeArgs {
+    /// Do not ask for confirmation.
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -99,10 +112,135 @@ pub struct BreakGlassArgs {
     pub max_age_mins: u64,
 }
 
-pub fn execute(args: CommandKeyArgs) -> Result<()> {
+pub async fn execute(backend_url: &str, args: CommandKeyArgs) -> Result<()> {
     match args.command {
         CommandKeyCmd::BreakGlass(a) => break_glass(a),
+        CommandKeyCmd::Distribute(a) => distribute(backend_url, a).await,
     }
+}
+
+/// `GET /api/command-signing/key`, the parts the CLI prints.
+#[derive(serde::Deserialize)]
+struct KeyStatus {
+    kid: Option<String>,
+    fingerprint: Option<String>,
+    backed_up: bool,
+    export_command: String,
+    distribution: Option<Distribution>,
+}
+
+#[derive(serde::Deserialize)]
+struct Distribution {
+    distributed: bool,
+    counts: Counts,
+}
+
+#[derive(serde::Deserialize)]
+struct Counts {
+    ready: i64,
+    no_key: i64,
+    other_keys: i64,
+    too_old: i64,
+}
+
+async fn distribute(backend_url: &str, args: DistributeArgs) -> Result<()> {
+    use anyhow::Context;
+    let base = backend_url.trim_end_matches('/');
+    let client = crate::http_client::authed_client()?;
+    let url = format!("{base}/api/command-signing/key");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        anyhow::bail!(
+            "reading the command-signing key failed: {status} — {}",
+            resp.text().await.unwrap_or_default()
+        );
+    }
+    let key: KeyStatus = resp.json().await.context("decode the key status")?;
+    let (Some(kid), Some(fingerprint)) = (key.kid, key.fingerprint) else {
+        anyhow::bail!(
+            "this Backend has no command-signing key, so there is nothing to distribute. Create \
+             one on the Backend host with `kanade-backend command-key-generate`."
+        );
+    };
+    println!("key id      : {kid}");
+    println!("fingerprint : {fingerprint}");
+    if !key.backed_up {
+        anyhow::bail!(
+            "the key has not been backed up; distributing it would make Agents depend on a key \
+             that is lost with the Backend host. Back it up there first: {}",
+            key.export_command
+        );
+    }
+    if let Some(d) = &key.distribution {
+        let c = &d.counts;
+        println!(
+            "agents      : {} ready, {} no key, {} only other keys, {} too old to report",
+            c.ready, c.no_key, c.other_keys, c.too_old
+        );
+        if d.distributed {
+            println!("this key is already being distributed; repeating changes nothing");
+        }
+    }
+    if !args.yes {
+        let prompt = format!("Distribute key {kid} to every PC?");
+        match confirm(prompt).await? {
+            Some(true) => {}
+            Some(false) => anyhow::bail!("aborted; nothing was changed"),
+            None => anyhow::bail!(
+                "refusing to distribute without confirmation: stdin is not a terminal. Pass \
+                 --yes to confirm non-interactively. Nothing was changed"
+            ),
+        }
+    }
+    let url = format!("{base}/api/command-signing/distribute");
+    let resp = client
+        .post(&url)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        anyhow::bail!(
+            "distribution refused: {status} — {}",
+            resp.text().await.unwrap_or_default()
+        );
+    }
+    let done: serde_json::Value = resp.json().await.context("decode the response")?;
+    let outcome = done["outcome"].as_str().unwrap_or("?");
+    println!(
+        "{}",
+        match outcome {
+            "created" => "distribution started: PCs receive the key as they come online",
+            "updated" => "distribution updated to this key: PCs receive it as they come online",
+            "unchanged" => "already distributing this key; nothing changed",
+            _ => outcome,
+        }
+    );
+    Ok(())
+}
+
+/// `Ok(None)` when stdin is not a terminal; the caller refuses.
+async fn confirm(prompt: String) -> Result<Option<bool>> {
+    tokio::task::spawn_blocking(move || -> Result<Option<bool>> {
+        use std::io::{IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        eprint!("{prompt} [y/N] ");
+        std::io::stderr().flush().ok();
+        let mut buf = String::new();
+        std::io::stdin().read_line(&mut buf)?;
+        Ok(Some(matches!(
+            buf.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes"
+        )))
+    })
+    .await?
 }
 
 /// Decide the `kid`.

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { RotateCcw } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -308,20 +309,59 @@ function PersonalTab() {
   );
 }
 
+/// The four readiness classes, in display order. Same names as the backend's
+/// `signing=` filter on `GET /api/agents`.
+const READINESS = ['ready', 'no_key', 'other_keys', 'too_old'] as const;
+type Readiness = (typeof READINESS)[number];
+
 /// `GET /api/command-signing/key` (#1721) — public data only.
 interface CommandSigningKey {
   kid: string | null;
   fingerprint: string | null;
   backed_up: boolean;
   export_command: string;
+  /// Null when there is no key.
+  distribution: {
+    distributed: boolean;
+    counts: Record<Readiness, number>;
+  } | null;
 }
 
-/// The organization's one key: which it is, and whether it has a backup.
-/// Admin-only, like the endpoint behind it.
+/// The organization's one key: which it is, whether it has a backup, and
+/// how far its distribution to the fleet has got. Admin-only, like the
+/// endpoints behind it.
 function CommandSigningKeyCard({ data }: { data: CommandSigningKey }) {
   const { t } = useTranslation('settings');
+  const confirm = useConfirm();
+  const queryClient = useQueryClient();
   const hasKey = data.fingerprint != null;
   const warn = hasKey && !data.backed_up;
+  const distribute = useMutation({
+    mutationFn: () =>
+      apiFetch<{ outcome: 'created' | 'updated' | 'unchanged' }>(
+        '/api/command-signing/distribute',
+        { method: 'POST' },
+      ),
+    onSuccess: (res) => {
+      toast.success(t(`server.signingKey.distribute.outcome.${res.outcome}`));
+      void queryClient.invalidateQueries({ queryKey: ['command-signing', 'key'] });
+    },
+    onError: (err) => toast.error(formatError(err)),
+  });
+  const onDistribute = async () => {
+    if (
+      await confirm({
+        title: t('server.signingKey.distribute.confirmTitle'),
+        description: t('server.signingKey.distribute.confirmDescription', { kid: data.kid }),
+        confirmLabel: t('server.signingKey.distribute.confirmLabel'),
+      })
+    ) {
+      distribute.mutate();
+    }
+  };
+  const signingKey = `${data.kid}:${data.fingerprint}`;
+  const agentsLink = (r: Readiness) =>
+    `/agents?signing=${r}&signing_key=${encodeURIComponent(signingKey)}`;
   return (
     <Card className={warn ? 'max-w-3xl border-danger/40' : 'max-w-3xl'}>
       <CardHeader>
@@ -350,6 +390,40 @@ function CommandSigningKeyCard({ data }: { data: CommandSigningKey }) {
             <p>{t('server.signingKey.warning')}</p>
             <p>{t('server.signingKey.runOnHost')}</p>
             <code className="block font-mono break-all">{data.export_command}</code>
+          </div>
+        )}
+        {hasKey && data.distribution && (
+          <div className="space-y-2 border-t border-border pt-3">
+            <p className="text-sm font-medium">{t('server.signingKey.distribute.title')}</p>
+            <p className="text-muted text-xs">{t('server.signingKey.distribute.description')}</p>
+            <ul className="grid grid-cols-2 gap-x-4 gap-y-1 text-sm sm:grid-cols-4">
+              {READINESS.map((r) => (
+                <li key={r}>
+                  <Link to={agentsLink(r)} className="hover:underline">
+                    <span className="font-mono tabular-nums">
+                      {data.distribution!.counts[r].toLocaleString()}
+                    </span>{' '}
+                    <span className="text-muted">{t(`server.signingKey.readiness.${r}`)}</span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+            <div className="flex items-center gap-3">
+              <Button
+                size="sm"
+                onClick={onDistribute}
+                disabled={!data.backed_up || distribute.isPending}
+              >
+                {t('server.signingKey.distribute.button')}
+              </Button>
+              <span className="text-muted text-xs">
+                {!data.backed_up
+                  ? t('server.signingKey.distribute.needsBackup')
+                  : data.distribution.distributed
+                    ? t('server.signingKey.distribute.active')
+                    : t('server.signingKey.distribute.inactive')}
+              </span>
+            </div>
           </div>
         )}
       </CardContent>

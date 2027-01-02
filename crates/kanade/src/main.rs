@@ -215,11 +215,12 @@ async fn dispatch(server: String, backend_url: String, command: SubCmd) -> Resul
     } else if let SubCmd::SelfUpdate(args) = command {
         return cmd::self_update::execute(args).await;
     } else if let SubCmd::CommandKey(args) = command {
-        // #1165: needs neither NATS nor the backend, and that is deliberate
-        // rather than incidental. This mints the credential for recovering from
-        // a dead backend; requiring a broker to produce it would put the
-        // recovery tool behind the thing it recovers from.
-        return cmd::command_key::execute(args);
+        // #1165: `break-glass` needs neither NATS nor the backend, and that is
+        // deliberate rather than incidental. It mints the credential for
+        // recovering from a dead backend; requiring a broker to produce it
+        // would put the recovery tool behind the thing it recovers from.
+        // `distribute` (#1721) talks to the backend API only.
+        return cmd::command_key::execute(&backend_url, args).await;
     }
 
     // The remaining subcommands need NATS. The role decides which

@@ -217,6 +217,13 @@ pub struct ListParams {
     /// own table filter. `{values: [{value, count}], overflow}`; more than
     /// 200 distinct values reports `overflow` and no values.
     pub distinct: Option<String>,
+    /// #1721: command-signing key readiness — `ready`, `no_key`,
+    /// `other_keys` or `too_old` — classified exactly as the Settings counts
+    /// that link here. Anything else → 400.
+    pub signing: Option<String>,
+    /// The key `signing` is judged against, as `kid:fingerprint`. Required
+    /// for `ready` and `other_keys`.
+    pub signing_key: Option<String>,
     // NOTE: the repeatable `meta.<key>.<op>=<value>` conditions (#1061)
     // are NOT declared here — serde_urlencoded can't model dynamic keys.
     // The handler takes a second `Query<Vec<(String, String)>>` extractor
@@ -389,7 +396,13 @@ fn push_filters(
     quar_like: &Option<String>,
     meta_conds: &[MetaCond],
     meta_any: &Option<String>,
+    signing: &Option<SigningFilter>,
 ) {
+    if let Some(f) = signing {
+        qb.push(sep(started));
+        crate::command_key_distribution::push_readiness(qb, &f.kid, &f.fingerprint);
+        qb.push(" = ").push_bind(f.readiness.as_str());
+    }
     if let Some(p) = quar_like {
         qb.push(sep(started))
             .push("quarantined_versions LIKE ")
@@ -405,6 +418,48 @@ fn push_filters(
             .push_bind(contains_like(text))
             .push(" ESCAPE '\\')");
     }
+}
+
+/// #1721: `?signing=&signing_key=`, validated.
+#[derive(Debug, Clone)]
+struct SigningFilter {
+    readiness: kanade_shared::command_key_distribution::Readiness,
+    kid: String,
+    fingerprint: String,
+}
+
+fn parse_signing(
+    signing: Option<&str>,
+    key: Option<&str>,
+) -> Result<Option<SigningFilter>, (StatusCode, String)> {
+    use kanade_shared::command_key_distribution::Readiness;
+    let Some(s) = signing.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let readiness = Readiness::parse(s).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "signing must be ready, no_key, other_keys or too_old".to_string(),
+        )
+    })?;
+    let key = key.map(str::trim).filter(|s| !s.is_empty());
+    let (kid, fingerprint) = match key.and_then(|k| k.rsplit_once(':')) {
+        Some((kid, fp)) if !kid.is_empty() && !fp.is_empty() => (kid.to_string(), fp.to_string()),
+        _ if matches!(readiness, Readiness::NoKey | Readiness::TooOld) && key.is_none() => {
+            (String::new(), String::new())
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "signing_key must be the key as kid:fingerprint".to_string(),
+            ));
+        }
+    };
+    Ok(Some(SigningFilter {
+        readiness,
+        kid,
+        fingerprint,
+    }))
 }
 
 /// #1061: a validated sort field. Built-in columns map to a fixed column
@@ -636,6 +691,7 @@ struct Parsed {
     quar_like: Option<String>,
     meta_conds: Vec<MetaCond>,
     meta_any: Option<String>,
+    signing: Option<SigningFilter>,
     order: Order,
     cutoff: chrono::DateTime<chrono::Utc>,
 }
@@ -690,6 +746,7 @@ fn parse_request(
     let version_re = super::compile(params.version.as_deref())?;
 
     let quar_like = quarantined_like(params.quarantined.as_deref());
+    let signing = parse_signing(params.signing.as_deref(), params.signing_key.as_deref())?;
     // #1061: metadata conditions from `meta.<key>.<op>` params, plus the
     // legacy `meta_key`/`meta_value` folded in as one condition for
     // back-compat. All SQL-expressible, so they ride the fast path.
@@ -755,6 +812,7 @@ fn parse_request(
         quar_like,
         meta_conds,
         meta_any,
+        signing,
         order,
         cutoff: chrono::Utc::now() - ALIVE_THRESHOLD,
     })
@@ -797,6 +855,7 @@ async fn fill_regex_matches(
         &p.quar_like,
         &p.meta_conds,
         &p.meta_any,
+        &p.signing,
     );
     let rows = qb.build().fetch_all(&mut *conn).await.map_err(&err)?;
     // Match on the raw columns. A NULL TEXT column surfaces as Err on a
@@ -847,7 +906,14 @@ fn push_base(
     t: &table::Table,
     skip: Option<&str>,
 ) {
-    push_filters(qb, started, &p.quar_like, &p.meta_conds, &p.meta_any);
+    push_filters(
+        qb,
+        started,
+        &p.quar_like,
+        &p.meta_conds,
+        &p.meta_any,
+        &p.signing,
+    );
     if p.has_regex() {
         qb.push(sep(started))
             .push(format!("pc_id IN (SELECT pc_id FROM {RX_TABLE})"));
@@ -1507,6 +1573,78 @@ mod tests {
             None,
             "never reported must stay distinguishable from holds-nothing"
         );
+    }
+
+    /// #1721: each Settings count links here with `signing=`; the list must
+    /// hold exactly the PCs the count counted, and reject a link it cannot
+    /// judge.
+    #[tokio::test]
+    async fn signing_filter_lists_the_pcs_each_count_counts() {
+        let pool = seeded_pool().await;
+        for (pc, keys) in [
+            ("PC001", r#"["backend-1:aa"]"#),
+            ("PC002", r#"["backend-1:bb"]"#),
+        ] {
+            sqlx::query("UPDATE agents SET command_keys = ? WHERE pc_id = ?")
+                .bind(keys)
+                .bind(pc)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let counts = crate::command_key_distribution::counts(&pool, "backend-1", "aa")
+            .await
+            .unwrap();
+        for (class, expected) in [
+            ("ready", counts.ready),
+            ("no_key", counts.no_key),
+            ("other_keys", counts.other_keys),
+            ("too_old", counts.too_old),
+        ] {
+            let (_h, Json(rows)) = call(
+                pool.clone(),
+                ListParams {
+                    signing: Some(class.into()),
+                    signing_key: Some("backend-1:aa".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows.len() as i64, expected, "{class}");
+        }
+        let (_h, Json(ready)) = call(
+            pool.clone(),
+            ListParams {
+                signing: Some("ready".into()),
+                signing_key: Some("backend-1:aa".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ready.iter().map(|r| r.pc_id.as_str()).collect::<Vec<_>>(),
+            ["PC001"]
+        );
+        for bad in [
+            (Some("maybe"), Some("backend-1:aa")),
+            (Some("ready"), None),
+            (Some("other_keys"), Some("no-fingerprint")),
+        ] {
+            let err = call(
+                pool.clone(),
+                ListParams {
+                    signing: bad.0.map(Into::into),
+                    signing_key: bad.1.map(Into::into),
+                    ..Default::default()
+                },
+            )
+            .await
+            .err()
+            .expect("refused");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
     }
 
     /// #1250: the same three states for enforcement, and the same reason.

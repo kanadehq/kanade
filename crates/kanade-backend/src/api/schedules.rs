@@ -955,7 +955,20 @@ pub async fn create(
         value: schedule,
         raw_yaml,
     } = body;
+    crate::command_key_distribution::refuse_reserved(&schedule.id)?;
+    crate::command_key_distribution::refuse_reserved(&schedule.job_id)?;
+    upsert(&s, &caller, schedule, raw_yaml).await.map(Json)
+}
 
+/// Write one schedule with every check and side effect of
+/// `POST /api/schedules`. Also the write path of the built-in schedule, which
+/// the handler refuses.
+pub(crate) async fn upsert(
+    s: &AppState,
+    caller: &Caller,
+    schedule: Schedule,
+    raw_yaml: Option<String>,
+) -> Result<ScheduleSummary, (StatusCode, String)> {
     // #418 decision F: reject broken schedules at create time
     // instead of letting them sit in KV and warn-skip every tick.
     // validate() covers the pure cross-field rules; the job_id
@@ -1006,7 +1019,7 @@ pub async fn create(
         serde_yaml::to_string(&schedule)
             .unwrap_or_else(|_| String::from("# YAML mirror unavailable for this entry"))
     });
-    if let Err(e) = mirror_yaml(&s, BUCKET_SCHEDULES_YAML, &schedule.id, &yaml_source).await {
+    if let Err(e) = mirror_yaml(s, BUCKET_SCHEDULES_YAML, &schedule.id, &yaml_source).await {
         warn!(
             error = %e,
             schedule_id = %schedule.id,
@@ -1025,7 +1038,7 @@ pub async fn create(
         "operator",
         "schedule_upsert",
         Some(&schedule.id),
-        Some(&caller),
+        Some(caller),
         serde_json::json!({
             "when": schedule.when.to_string(),
             "job_id": schedule.job_id,
@@ -1033,12 +1046,12 @@ pub async fn create(
         }),
     )
     .await;
-    Ok(Json(ScheduleSummary {
+    Ok(ScheduleSummary {
         id: schedule.id.clone(),
         when: schedule.when.to_string(),
         enabled: schedule.enabled,
         job_id: schedule.job_id.clone(),
-    }))
+    })
 }
 
 /// `GET /api/schedules/{id}/yaml` — fetch the operator's YAML source

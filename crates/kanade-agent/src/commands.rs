@@ -749,14 +749,20 @@ async fn handle_command_inner(
     // moment of launch does not lose it.
     let mut prior: Option<ExecOutcome> = None;
     let outcome = loop {
-        let outcome = match run_command_with_start_deadline(
-            &kill,
-            &cmd,
-            Some(live_handle.tail()),
-            envelope_deadline,
-        )
-        .await
-        {
+        // #1721: the built-in command-key job is carried out in-process, at
+        // the point any other job would launch its script.
+        let launched = if cmd.id == kanade_shared::command_key_distribution::JOB_ID {
+            Ok(crate::command_key_merge::run(&cmd))
+        } else {
+            run_command_with_start_deadline(
+                &kill,
+                &cmd,
+                Some(live_handle.tail()),
+                envelope_deadline,
+            )
+            .await
+        };
+        let outcome = match launched {
             Ok(o) => o,
             // The deadline passed between our check and the process actually
             // being created. Nothing ran.

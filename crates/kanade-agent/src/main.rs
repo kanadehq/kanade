@@ -36,6 +36,7 @@ mod klp;
 
 mod admission_ledger;
 mod command_intake;
+mod command_key_merge;
 mod command_replay;
 mod command_verify;
 mod events_outbox;

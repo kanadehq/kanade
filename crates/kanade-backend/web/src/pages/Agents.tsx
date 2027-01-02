@@ -478,6 +478,15 @@ export function Agents() {
   // the deep link is shareable and survives a refresh; cleared via the
   // chip below.
   const quarantined = searchParams.get('quarantined') ?? '';
+  // #1721: the Settings command-key counts land here with
+  // `?signing=<class>&signing_key=<kid:fingerprint>`; the server classifies
+  // with the same SQL as the counts, so the list and the count agree.
+  const signing = searchParams.get('signing') ?? '';
+  const signingKey = searchParams.get('signing_key') ?? '';
+  const signingParams = signing
+    ? `&signing=${encodeURIComponent(signing)}` +
+      (signingKey ? `&signing_key=${encodeURIComponent(signingKey)}` : '')
+    : '';
   // The active filter set as query-string params, WITHOUT paging — shared by
   // the polled page query (which adds its own limit/offset below) and the
   // CSV export (which deliberately omits them so it walks every matching
@@ -495,6 +504,7 @@ export function Agents() {
   const filterParams =
     (legacyParams ? `&${legacyParams}` : '') +
     (quarantined ? `&quarantined=${encodeURIComponent(quarantined)}` : '') +
+    signingParams +
     (statusFilter !== 'all' ? `&status=${statusFilter}` : '') +
     // #1061: metadata conditions, global attribute search, sort.
     condParams +
@@ -510,6 +520,7 @@ export function Agents() {
       'agents',
       legacyParams,
       quarantined,
+      signingParams,
       offset,
       statusFilter,
       condParams,
@@ -597,6 +608,7 @@ export function Agents() {
   const [prevFilterKey, setPrevFilterKey] = useState({
     legacyParams,
     quarantined,
+    signingParams,
     statusFilter,
     condParams,
     dMetaAny,
@@ -605,12 +617,21 @@ export function Agents() {
   if (
     prevFilterKey.legacyParams !== legacyParams ||
     prevFilterKey.quarantined !== quarantined ||
+    prevFilterKey.signingParams !== signingParams ||
     prevFilterKey.statusFilter !== statusFilter ||
     prevFilterKey.condParams !== condParams ||
     prevFilterKey.dMetaAny !== dMetaAny ||
     prevFilterKey.tableKey !== tableKey
   ) {
-    setPrevFilterKey({ legacyParams, quarantined, statusFilter, condParams, dMetaAny, tableKey });
+    setPrevFilterKey({
+      legacyParams,
+      quarantined,
+      signingParams,
+      statusFilter,
+      condParams,
+      dMetaAny,
+      tableKey,
+    });
     setOffset(0);
   }
 
@@ -633,6 +654,19 @@ export function Agents() {
       (prev) => {
         const p = new URLSearchParams(prev);
         p.delete('quarantined');
+        return p;
+      },
+      { replace: true },
+    );
+  };
+
+  // #1721: drop the command-key readiness drill-down.
+  const clearSigning = () => {
+    setSearchParams(
+      (prev) => {
+        const p = new URLSearchParams(prev);
+        p.delete('signing');
+        p.delete('signing_key');
         return p;
       },
       { replace: true },
@@ -1011,6 +1045,7 @@ export function Agents() {
   if (
     total === 0 &&
     !quarantined &&
+    !signing &&
     statusFilter === 'all' &&
     condParams === '' &&
     !dMetaAny &&
@@ -1224,6 +1259,20 @@ export function Agents() {
           >
             <AlertTriangle className="size-3" />
             {t('quarantinedChip', { version: quarantined })}
+            <span aria-hidden>✕</span>
+          </button>
+        )}
+        {signing && (
+          <button
+            type="button"
+            onClick={clearSigning}
+            className="inline-flex items-center gap-1 rounded-full border border-transparent bg-violet/15 px-3 py-1 text-xs font-medium text-violet transition-colors hover:bg-violet/25"
+            title={t('signingChipTitle')}
+          >
+            {t('signingChip', {
+              state: t(`signingState.${signing}`, { defaultValue: signing }),
+              key: signingKey.split(':')[0] ?? '',
+            })}
             <span aria-hidden>✕</span>
           </button>
         )}
