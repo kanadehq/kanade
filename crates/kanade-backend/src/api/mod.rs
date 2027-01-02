@@ -1127,9 +1127,16 @@ async fn command_signing_key(State(st): State<AppState>) -> axum::Json<CommandSi
 pub(crate) fn command_key_backup_state(st: &AppState) -> crate::command_key::BackupState {
     let fingerprint = st.commands.identity_parts().map(|(_, fp)| fp);
     let store = crate::command_key::Store::platform();
+    // The stored current key differs from the running one after an activation
+    // until the restart; the next start signs with it, so it counts too.
+    let stored = store
+        .load_signing()
+        .ok()
+        .and_then(|current| current.fingerprint());
     let next = store.load().ok().and_then(|keys| keys.next.fingerprint());
     crate::command_key::backup_state(
         fingerprint.as_deref(),
+        stored.as_deref(),
         next.as_deref(),
         &store.backup_fingerprints(),
     )

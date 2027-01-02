@@ -917,6 +917,7 @@ fn generate_into(
 fn command_key_activate(config: Option<&Path>, yes: bool) -> Result<()> {
     let store = command_key::Store::platform();
     let keys = store.load()?;
+    let mut confirmed = None;
     if !keys.activation_pending {
         let Some(identity) = keys.next.identity() else {
             anyhow::bail!(
@@ -954,10 +955,13 @@ fn command_key_activate(config: Option<&Path>, yes: bool) -> Result<()> {
              and do not hold the next key will refuse every command once the backend restarts."
         );
         confirm_activation(yes)?;
+        confirmed = Some(identity);
     } else {
         println!("An earlier activation was interrupted; finishing it.");
     }
-    let done = store.activate()?;
+    // Bound to the key just shown: another administrator may have replaced
+    // the next key while this one was waiting for an answer.
+    let done = store.activate(confirmed.as_deref())?;
     println!(
         "{} is now the current command-signing key in {}; the old private key is removed.",
         done.identity,

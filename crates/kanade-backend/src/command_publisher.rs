@@ -283,9 +283,8 @@ fn resolve_signer() -> Result<Option<Signer>, String> {
     // up and an activation interrupted mid-write resolves to the key it was
     // activating rather than to a half-overwritten pair.
     let current = crate::command_key::Store::Registry
-        .load()
-        .map_err(|e| format!("read {}: {e:#}", Source::Registry.describe()))?
-        .current;
+        .load_signing()
+        .map_err(|e| format!("read {}: {e:#}", Source::Registry.describe()))?;
     let registry = (current.secret, current.kid);
     let env = (read_env(ENV_SIGNING_KEY), read_env(ENV_SIGNING_KID));
     match choose(registry, env)? {

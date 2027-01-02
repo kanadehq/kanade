@@ -172,19 +172,44 @@ impl Values for Hklm {
     }
 }
 
-/// What the registry holds, before the journal is applied.
-fn read_values(v: &dyn Values) -> Result<(Stored, Stored, bool)> {
-    Ok((
-        Stored {
-            secret: v.read(signing::REG_SIGNING_KEY)?,
-            kid: v.read(signing::REG_SIGNING_KID)?,
-        },
+/// One pass over the registry values, before the journal is applied. The
+/// next key is read only when `with_next` or when the journal says it is the
+/// current one: the signing path must not depend on a staged value it does
+/// not use, so a damaged next value cannot stop the current key from signing.
+fn read_once(v: &dyn Values, with_next: bool) -> Result<(Stored, Stored, bool)> {
+    let activating = v.read(REG_ACTIVATING)?.is_some();
+    let current = Stored {
+        secret: v.read(signing::REG_SIGNING_KEY)?,
+        kid: v.read(signing::REG_SIGNING_KID)?,
+    };
+    let next = if with_next || activating {
         Stored {
             secret: v.read(REG_NEXT_KEY)?,
             kid: v.read(REG_NEXT_KID)?,
-        },
-        v.read(REG_ACTIVATING)?.is_some(),
-    ))
+        }
+    } else {
+        Stored::default()
+    };
+    Ok((current, next, activating))
+}
+
+/// What the registry holds, read until two consecutive passes agree.
+///
+/// Registry values are read one at a time, so a single pass overlapping an
+/// activation in another process could pair the old secret with the new kid
+/// — a signer every agent rejects, whichever keys it holds. A write between
+/// the first read of one pass and the last read of the next makes the two
+/// passes differ, so agreement means no write fell inside the first pass.
+fn read_values(v: &dyn Values, with_next: bool) -> Result<(Stored, Stored, bool)> {
+    let mut previous = read_once(v, with_next)?;
+    for _ in 0..16 {
+        let again = read_once(v, with_next)?;
+        if again == previous {
+            return Ok(again);
+        }
+        previous = again;
+    }
+    bail!("the command-signing registry values kept changing while being read; try again")
 }
 
 /// The one rule for reading an interrupted activation: while the journal
@@ -204,10 +229,34 @@ fn resolve(current: Stored, next: Stored, activating: bool) -> Keys {
     }
 }
 
+/// Refuse to promote a next key other than the one the operator confirmed:
+/// another administrator may have discarded it and prepared a different one
+/// in the meantime.
+fn check_expected(next: &Stored, expected: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected {
+        anyhow::ensure!(
+            next.identity().as_deref() == Some(expected),
+            "the next command-signing key changed since it was shown ({expected} was \
+             confirmed, the store now holds {}). Nothing was changed; run \
+             `{ACTIVATE_COMMAND}` again",
+            next.identity()
+                .unwrap_or_else(|| "no usable next key".to_string())
+        );
+    }
+    Ok(())
+}
+
 /// The ordered writes of an activation. Each step is safe to interrupt and to
 /// repeat; see [`resolve`].
-fn activate_values(v: &dyn Values) -> Result<()> {
-    let (_, next, activating) = read_values(v)?;
+fn activate_values(v: &dyn Values, expected: Option<&str>) -> Result<()> {
+    let (_, next, activating) = read_values(v, true)?;
+    if !activating {
+        check_expected(&next, expected)?;
+        anyhow::ensure!(
+            next.signer().is_some(),
+            "the next command-signing key is incomplete or unusable"
+        );
+    }
     if next.signer().is_some() {
         if !activating {
             v.write(REG_ACTIVATING, next.kid.as_deref().unwrap_or_default())?;
@@ -301,8 +350,22 @@ impl Store {
             }
             _ => {
                 let v = self.values().expect("a registry store");
-                let (current, next, activating) = read_values(v)?;
+                let (current, next, activating) = read_values(v, true)?;
                 Ok(resolve(current, next, activating))
+            }
+        }
+    }
+
+    /// The key the Backend signs with when it starts: the current slot, as
+    /// [`Store::load`] resolves it, without reading a next key it does not
+    /// need.
+    pub fn load_signing(&self) -> Result<Stored> {
+        match self {
+            Store::EnvFile(_) => Ok(self.load()?.current),
+            _ => {
+                let v = self.values().expect("a registry store");
+                let (current, next, activating) = read_values(v, false)?;
+                Ok(resolve(current, next, activating).current)
             }
         }
     }
@@ -393,10 +456,13 @@ impl Store {
     }
 
     /// Make the next key the current one, removing the old private key, or
-    /// finish an activation an earlier run was interrupted in.
-    pub fn activate(&self) -> Result<Activated> {
+    /// finish an activation an earlier run was interrupted in. `expected` is
+    /// the `kid:fingerprint` the operator confirmed; a different next key is
+    /// refused, checked again at the last read before writing.
+    pub fn activate(&self, expected: Option<&str>) -> Result<Activated> {
         let keys = self.load()?;
         if !keys.activation_pending {
+            check_expected(&keys.next, expected)?;
             anyhow::ensure!(
                 !keys.next.is_empty(),
                 "no next command-signing key is prepared in {}. Prepare one with \
@@ -412,10 +478,15 @@ impl Store {
         }
         match self {
             Store::EnvFile(dir) => Self::rewrite_env(dir, |k| {
+                check_expected(&k.next, expected)?;
+                anyhow::ensure!(
+                    k.next.signer().is_some(),
+                    "the next command-signing key is incomplete or unusable"
+                );
                 k.current = std::mem::take(&mut k.next);
                 Ok(())
             })?,
-            _ => activate_values(self.values().expect("a registry store"))?,
+            _ => activate_values(self.values().expect("a registry store"), expected)?,
         }
         let after = self.load()?;
         let identity = after
@@ -540,27 +611,31 @@ fn validate_env_secret(secret: &str) -> Result<()> {
     Ok(())
 }
 
-/// Read both pairs the way systemd would: the last assignment wins, and one
-/// layer of matching quotes is removed.
+/// A `NAME=value` line as systemd's `EnvironmentFile` reads it: whitespace
+/// around the name is ignored, and comment lines assign nothing.
+fn env_assignment(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.starts_with('#') || line.starts_with(';') {
+        return None;
+    }
+    let (name, value) = line.split_once('=')?;
+    Some((name.trim(), value))
+}
+
+/// Read both pairs the way systemd would: the last assignment wins (an empty
+/// one included, which the backend treats as unset), and one layer of
+/// matching quotes is removed.
 fn parse_env(text: &str) -> Keys {
     let mut out = Keys::default();
-    for line in text.lines() {
-        let line = line.trim();
-        let value = |name: &str| {
-            line.strip_prefix(name)
-                .and_then(|rest| rest.strip_prefix('='))
-                .map(unquote)
-                .filter(|v| !v.is_empty())
+    for (name, raw) in text.lines().filter_map(env_assignment) {
+        let slot = match name {
+            ENV_SIGNING_KEY => &mut out.current.secret,
+            ENV_SIGNING_KID => &mut out.current.kid,
+            ENV_NEXT_KEY => &mut out.next.secret,
+            ENV_NEXT_KID => &mut out.next.kid,
+            _ => continue,
         };
-        if let Some(v) = value(ENV_SIGNING_KEY) {
-            out.current.secret = Some(v);
-        } else if let Some(v) = value(ENV_SIGNING_KID) {
-            out.current.kid = Some(v);
-        } else if let Some(v) = value(ENV_NEXT_KEY) {
-            out.next.secret = Some(v);
-        } else if let Some(v) = value(ENV_NEXT_KID) {
-            out.next.kid = Some(v);
-        }
+        *slot = Some(unquote(raw)).filter(|v| !v.is_empty());
     }
     out
 }
@@ -580,10 +655,9 @@ fn unquote(raw: &str) -> String {
 fn render_env(original: &str, keys: &Keys) -> Result<String> {
     let mut out = String::with_capacity(original.len() + 256);
     for line in original.lines() {
-        let t = line.trim_start();
-        let is_key_line = [ENV_SIGNING_KEY, ENV_SIGNING_KID, ENV_NEXT_KEY, ENV_NEXT_KID]
-            .iter()
-            .any(|name| t.strip_prefix(name).is_some_and(|r| r.starts_with('=')));
+        let is_key_line = env_assignment(line).is_some_and(|(name, _)| {
+            [ENV_SIGNING_KEY, ENV_SIGNING_KID, ENV_NEXT_KEY, ENV_NEXT_KID].contains(&name)
+        });
         if !is_key_line {
             out.push_str(line);
             out.push('\n');
@@ -1062,17 +1136,24 @@ pub enum BackupState {
     NotBackedUp,
 }
 
-/// `next_fingerprint` counts too: a backup that lacks the prepared next key
-/// cannot restore a working backend once that key has been activated.
+/// Every key that is or will be signed with has to be in the last export:
+/// the running one, the stored current one (which differs from it after an
+/// activation until the restart) and a prepared next one. A backup lacking
+/// either of the last two cannot restore the backend the next start brings up.
 pub fn backup_state(
     running_fingerprint: Option<&str>,
+    stored_fingerprint: Option<&str>,
     next_fingerprint: Option<&str>,
     recorded: &[String],
 ) -> BackupState {
     let recorded_has = |fp: &str| recorded.iter().any(|r| r == fp);
     match running_fingerprint {
         None => BackupState::NoKey,
-        Some(fp) if recorded_has(fp) && next_fingerprint.is_none_or(recorded_has) => {
+        Some(fp)
+            if recorded_has(fp)
+                && stored_fingerprint.is_none_or(recorded_has)
+                && next_fingerprint.is_none_or(recorded_has) =>
+        {
             BackupState::BackedUp
         }
         Some(_) => BackupState::NotBackedUp,
@@ -1102,16 +1183,39 @@ pub(crate) mod test_registry {
 
     use anyhow::{Result, bail};
 
+    type Hook = Box<dyn FnOnce(&mut BTreeMap<String, String>) + Send>;
+
     /// An in-memory registry key. `fail_after(n)` lets `n` more writes or
     /// deletes succeed and fails every one after, modelling a process killed
-    /// mid-sequence.
-    #[derive(Debug, Default)]
+    /// mid-sequence. `after_reads(n, f)` applies `f` once `n` more reads have
+    /// happened, modelling another process writing in between. `poison`
+    /// makes reading a value fail, like a value of the wrong type.
+    #[derive(Default)]
     pub struct MemRegistry {
         values: Mutex<BTreeMap<String, String>>,
         budget: Mutex<Option<usize>>,
+        hook: Mutex<Option<(usize, Hook)>>,
+        poisoned: Mutex<Vec<String>>,
+    }
+
+    impl std::fmt::Debug for MemRegistry {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MemRegistry").finish_non_exhaustive()
+        }
     }
 
     impl MemRegistry {
+        pub fn after_reads(
+            &self,
+            n: usize,
+            f: impl FnOnce(&mut BTreeMap<String, String>) + Send + 'static,
+        ) {
+            *self.hook.lock().unwrap() = Some((n, Box::new(f)));
+        }
+
+        pub fn poison(&self, name: &str) {
+            self.poisoned.lock().unwrap().push(name.to_string());
+        }
         pub fn fail_after(&self, n: usize) {
             *self.budget.lock().unwrap() = Some(n);
         }
@@ -1133,6 +1237,20 @@ pub(crate) mod test_registry {
 
     impl super::Values for MemRegistry {
         fn read(&self, name: &str) -> Result<Option<String>> {
+            {
+                let mut hook = self.hook.lock().unwrap();
+                match hook.as_mut() {
+                    Some((0, _)) => {
+                        let (_, f) = hook.take().unwrap();
+                        f(&mut self.values.lock().unwrap());
+                    }
+                    Some((n, _)) => *n -= 1,
+                    None => {}
+                }
+            }
+            if self.poisoned.lock().unwrap().iter().any(|p| p == name) {
+                bail!("injected read failure for {name}");
+            }
             Ok(self
                 .values
                 .lock()
@@ -1351,7 +1469,7 @@ mod tests {
             let (new, new_fp) = fresh_pair();
             store.save(&old, "k-old").unwrap();
             store.save_next(&new, "k-new").unwrap();
-            let done = store.activate().unwrap();
+            let done = store.activate(None).unwrap();
             assert_eq!(done.identity, format!("k-new:{new_fp}"));
             assert!(!done.resumed);
             assert_eq!(
@@ -1367,7 +1485,7 @@ mod tests {
                 assert!(!text.contains(&old), "the old private key is still on disk");
             }
             // Nothing left to activate.
-            let err = store.activate().unwrap_err().to_string();
+            let err = store.activate(None).unwrap_err().to_string();
             assert!(err.contains("--rotate"), "{err}");
         }
     }
@@ -1382,7 +1500,7 @@ mod tests {
             store.save(&old, "k-old").unwrap();
             store.save_next(&new, "k-new").unwrap();
             reg.fail_after(allowed);
-            assert!(store.activate().is_err(), "step {allowed} did not fail");
+            assert!(store.activate(None).is_err(), "step {allowed} did not fail");
 
             let keys = store.load().unwrap();
             let fp = keys.current.fingerprint().expect("a usable current key");
@@ -1403,7 +1521,7 @@ mod tests {
             }
 
             reg.heal();
-            let done = store.activate().unwrap();
+            let done = store.activate(None).unwrap();
             assert_eq!(done.identity, format!("k-new:{new_fp}"));
             assert_eq!(done.resumed, allowed > 0);
             assert_eq!(
@@ -1443,7 +1561,7 @@ mod tests {
         reg.fail_after(1);
         assert!(store.save_next(&new, "k-new").is_err());
         reg.heal();
-        let err = store.activate().unwrap_err().to_string();
+        let err = store.activate(None).unwrap_err().to_string();
         assert!(err.contains(DISCARD_COMMAND), "{err}");
         store.discard_next().unwrap();
         assert!(store.load().unwrap().next.is_empty());
@@ -1529,7 +1647,7 @@ mod tests {
             let mut want = vec![old_fp.clone(), new_fp.clone()];
             want.sort();
             assert_eq!(recorded, want);
-            source.activate().unwrap();
+            source.activate(None).unwrap();
 
             // Restored onto a fresh host, in both stores: the old key signs
             // until the activation is repeated, then the new one.
@@ -1542,7 +1660,7 @@ mod tests {
                     Some(new_fp.clone())
                 );
                 assert_eq!(current_fp(&target), Some(old_fp.clone()));
-                target.activate().unwrap();
+                target.activate(None).unwrap();
                 assert_eq!(current_fp(&target), Some(new_fp.clone()));
                 assert_eq!(target.load().unwrap().current.kid.as_deref(), Some("k-new"));
             }
@@ -1724,7 +1842,7 @@ mod tests {
         store.save(&old, "k-old").unwrap();
         store.save_next(&new, "k-new").unwrap();
         reg.fail_after(2);
-        assert!(store.activate().is_err());
+        assert!(store.activate(None).is_err());
         reg.heal();
         let out_dir = tempfile::tempdir().unwrap();
         for err in [
@@ -1744,7 +1862,7 @@ mod tests {
         export(&store, &out_dir.path().join("k1.age"), pass("p"), FAST).unwrap();
         let recorded = store.backup_fingerprints();
         assert_eq!(
-            backup_state(Some(&fp), None, &recorded),
+            backup_state(Some(&fp), Some(&fp), None, &recorded),
             BackupState::BackedUp
         );
 
@@ -1752,29 +1870,171 @@ mod tests {
         let (next, next_fp) = fresh_pair();
         store.save_next(&next, "k2").unwrap();
         assert_eq!(
-            backup_state(Some(&fp), Some(&next_fp), &recorded),
+            backup_state(Some(&fp), Some(&fp), Some(&next_fp), &recorded),
             BackupState::NotBackedUp
         );
+        // Activating it unexported, before the restart: the running key is
+        // backed up and no next key remains, but the key the next start signs
+        // with is in no backup.
+        let (_b, unexported) = env_store(BASE_ENV);
+        unexported.save(&secret, "k1").unwrap();
+        unexported.save_next(&next, "k2").unwrap();
+        unexported.activate(None).unwrap();
+        let stored = unexported.load_signing().unwrap().fingerprint();
+        assert_eq!(
+            backup_state(Some(&fp), stored.as_deref(), None, &recorded),
+            BackupState::NotBackedUp
+        );
+
         export(&store, &out_dir.path().join("k1k2.age"), pass("p"), FAST).unwrap();
         let recorded = store.backup_fingerprints();
         assert_eq!(
-            backup_state(Some(&fp), Some(&next_fp), &recorded),
+            backup_state(Some(&fp), Some(&fp), Some(&next_fp), &recorded),
             BackupState::BackedUp
         );
-        // After activation and a restart, the same export still covers it.
-        store.activate().unwrap();
+        // After activation, before and after the restart, the same export
+        // still covers it.
+        store.activate(None).unwrap();
         assert_eq!(
-            backup_state(Some(&next_fp), None, &recorded),
+            backup_state(Some(&fp), Some(&next_fp), None, &recorded),
+            BackupState::BackedUp
+        );
+        assert_eq!(
+            backup_state(Some(&next_fp), Some(&next_fp), None, &recorded),
             BackupState::BackedUp
         );
 
         let (rotated, rotated_fp) = fresh_pair();
         store.save(&rotated, "k3").unwrap();
         assert_eq!(
-            backup_state(Some(&rotated_fp), None, &store.backup_fingerprints()),
+            backup_state(
+                Some(&rotated_fp),
+                Some(&rotated_fp),
+                None,
+                &store.backup_fingerprints()
+            ),
             BackupState::NotBackedUp
         );
-        assert_eq!(backup_state(None, None, &recorded), BackupState::NoKey);
+        assert_eq!(
+            backup_state(None, None, None, &recorded),
+            BackupState::NoKey
+        );
+    }
+
+    #[test]
+    fn whitespace_around_the_name_is_read_as_systemd_reads_it() {
+        // systemd ignores it; a parser that did not would see no current key
+        // and have `--rotate` append a new current pair that wins at restart.
+        let (dir, store) = env_store(BASE_ENV);
+        let (old, old_fp) = fresh_pair();
+        std::fs::write(
+            dir.path().join(ENV_FILE),
+            format!("{BASE_ENV}{ENV_SIGNING_KEY} = {old}\n  {ENV_SIGNING_KID} =k-old\n"),
+        )
+        .unwrap();
+        assert_eq!(current_fp(&store), Some(old_fp.clone()));
+        let (new, _) = fresh_pair();
+        store.save_next(&new, "k-new").unwrap();
+        let text = std::fs::read_to_string(dir.path().join(ENV_FILE)).unwrap();
+        let assigned: Vec<_> = text
+            .lines()
+            .filter_map(env_assignment)
+            .filter(|(n, _)| *n == ENV_SIGNING_KEY)
+            .map(|(_, v)| unquote(v))
+            .collect();
+        assert_eq!(assigned, vec![old.clone()], "{text}");
+        assert_eq!(current_fp(&store), Some(old_fp));
+        // A comment is not an assignment, and an empty one unsets.
+        assert!(
+            parse_env(&format!("#{ENV_SIGNING_KEY}=x\n"))
+                .current
+                .is_empty()
+        );
+        assert!(
+            parse_env(&format!("{ENV_SIGNING_KEY}=x\n{ENV_SIGNING_KEY}=\n"))
+                .current
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn activation_is_bound_to_the_confirmed_next_key() {
+        for (_dir, store) in both_stores() {
+            let (old, old_fp) = fresh_pair();
+            let (a, a_fp) = fresh_pair();
+            let (b, _) = fresh_pair();
+            store.save(&old, "k-old").unwrap();
+            store.save_next(&a, "k-a").unwrap();
+            let shown = format!("k-a:{a_fp}");
+            // Another administrator swaps the next key while this one waits.
+            store.discard_next().unwrap();
+            store.save_next(&b, "k-b").unwrap();
+            let err = store.activate(Some(&shown)).unwrap_err().to_string();
+            assert!(err.contains("changed since"), "{err}");
+            let keys = store.load().unwrap();
+            assert_eq!(keys.current.fingerprint(), Some(old_fp.clone()));
+            assert_eq!(keys.next.kid.as_deref(), Some("k-b"));
+            // Discarded outright: still refused, and the current key stays.
+            store.discard_next().unwrap();
+            assert!(store.activate(Some(&shown)).is_err());
+            assert_eq!(current_fp(&store), Some(old_fp));
+        }
+    }
+
+    #[test]
+    fn the_registry_check_runs_at_the_last_read_before_writing() {
+        // The swap lands after the pre-check read, right before the writes.
+        let (reg, store) = mem_store();
+        let (old, old_fp) = fresh_pair();
+        let (a, a_fp) = fresh_pair();
+        let (b, _) = fresh_pair();
+        store.save(&old, "k-old").unwrap();
+        store.save_next(&a, "k-a").unwrap();
+        // `Store::activate` reads twice (two agreeing passes of five values).
+        reg.after_reads(10, move |m| {
+            m.insert(REG_NEXT_KEY.to_string(), b);
+            m.insert(REG_NEXT_KID.to_string(), "k-b".to_string());
+        });
+        let err = store
+            .activate(Some(&format!("k-a:{a_fp}")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed since"), "{err}");
+        assert_eq!(current_fp(&store), Some(old_fp));
+    }
+
+    #[test]
+    fn a_read_overlapping_an_activation_never_mixes_the_pair() {
+        let (old, _) = fresh_pair();
+        let (new, new_fp) = fresh_pair();
+        // Every point inside the first pass (journal, key, kid) at which the
+        // other process's activation can complete.
+        for after in 1..3 {
+            let (reg, store) = mem_store();
+            store.save(&old, "k-old").unwrap();
+            let new = new.clone();
+            reg.after_reads(after, move |m| {
+                m.insert(signing::REG_SIGNING_KEY.to_string(), new);
+                m.insert(signing::REG_SIGNING_KID.to_string(), "k-new".to_string());
+            });
+            let signing = store.load_signing().unwrap();
+            assert_eq!(signing.kid.as_deref(), Some("k-new"), "after {after}");
+            assert_eq!(signing.fingerprint(), Some(new_fp.clone()), "after {after}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_next_value_does_not_stop_the_current_key_signing() {
+        let (reg, store) = mem_store();
+        let (old, old_fp) = fresh_pair();
+        store.save(&old, "k-old").unwrap();
+        reg.poison(REG_NEXT_KID);
+        assert_eq!(
+            store.load_signing().unwrap().fingerprint(),
+            Some(old_fp.clone())
+        );
+        // Key management does need it, and says so.
+        assert!(store.load().is_err());
     }
 
     #[test]
