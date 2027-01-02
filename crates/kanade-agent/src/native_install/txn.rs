@@ -372,7 +372,25 @@ impl Installer {
             (recovered, cleanup, plan, Dirs::Live(install))
         } else {
             let ctx = self.open_ctx(&deploy, true)?;
-            let recovered = self.recover(&ctx, journal, None)?;
+            // Only this run's verified command authorizes completing an
+            // interrupted transaction: it is re-verified above. Another
+            // command's journal is restored instead, since nothing here can
+            // re-verify the command that wrote it.
+            let ours = journal.as_ref().is_some_and(|j| {
+                j.job_id == exec.job_id
+                    && j.exec_id == exec.exec_id
+                    && j.new_receipt.plan_digest == *approval.plan_digest()
+            });
+            let mut reverify = || {
+                if ours {
+                    Ok(())
+                } else {
+                    Err(InstallError::Approval(
+                        "the interrupted install belongs to another command".into(),
+                    ))
+                }
+            };
+            let recovered = self.recover(&ctx, journal, &mut reverify)?;
             self.clean_staging(&ctx)?;
             let plan = self.plan(&ctx.install, &deploy, &pkg, approval)?;
             (recovered, Ok(()), plan, Dirs::All(ctx))
@@ -448,7 +466,7 @@ impl Installer {
     /// "launching" record names, without accepting new input or retrying it.
     /// Holds the installer lock. An interrupted transaction is first taken
     /// through the installer's own journal recovery (Linux only ever restores
-    /// the previous pair; macOS completes or restores as at the next install),
+    /// the previous pair; macOS completes it only after `reverify`),
     /// then the outcome is read back from the journal **and** the live
     /// receipt and executable. Only a committed journal whose receipt and
     /// executable still match it counts as installed.
@@ -494,7 +512,7 @@ impl Installer {
                 .map_err(|e| InstallError::RecoveryRequired(e.to_string()))?;
             let mut reverify = Some(reverify);
             let mut reverify = || reverify.take().map_or(Ok(()), |f| f());
-            self.recover(&ctx, journal, Some(&mut reverify))?;
+            self.recover(&ctx, journal, &mut reverify)?;
         }
         let j = self
             .read_journal(&deploy)?
@@ -1701,13 +1719,13 @@ impl Installer {
 
     /// Resolve whatever an earlier, interrupted run left behind. Returns a
     /// note when it acted. Never retries more than `MAX_RECOVERY_ATTEMPTS`
-    /// times and never touches a frozen journal. `reverify`, when given, must
-    /// pass before a roll-forward; otherwise the previous pair is restored.
+    /// times and never touches a frozen journal. `reverify` must pass before
+    /// a roll-forward; otherwise the previous pair is restored.
     fn recover(
         &self,
         ctx: &Ctx,
         journal: Option<JournalBody>,
-        reverify: Option<&mut dyn FnMut() -> R<()>>,
+        reverify: &mut dyn FnMut() -> R<()>,
     ) -> R<Option<String>> {
         let Some(mut j) = journal else {
             return Ok(None);
@@ -1830,11 +1848,7 @@ impl Installer {
         }
         // Roll forward: the new executable is in place. Re-verify it and
         // finish the receipt from the journalled body, or restore on failure.
-        let forward = match reverify {
-            Some(reverify) => reverify(),
-            None => Ok(()),
-        }
-        .and_then(|()| self.roll_forward(ctx, &j, &rcpt));
+        let forward = reverify().and_then(|()| self.roll_forward(ctx, &j, &rcpt));
         match forward {
             Ok(()) => {
                 self.persist(ctx, &mut j, Phase::Committed)?;

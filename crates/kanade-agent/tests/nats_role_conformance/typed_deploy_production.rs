@@ -336,13 +336,23 @@ mod api {
         let published: Value = serde_json::from_str(body).unwrap();
         assert_eq!(published["integrity"], metadata["integrity"]);
         assert_eq!(
-            published["manifest"]["sha256"],
+            published["manifest_sha256"],
             json!(pkg.spec.manifest_sha256)
         );
-        assert_eq!(
-            published["manifest"]["document"],
-            json!(std::str::from_utf8(&pkg.manifest).unwrap())
-        );
+        // The exact registered bytes are read back through the public API.
+        let (status, document) = fleet
+            .api(
+                "GET",
+                &format!(
+                    "/api/app-artifacts/{}/manifest",
+                    pkg.spec.package_object_key
+                ),
+                None,
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "artifact manifest: {document}");
+        assert_eq!(document.as_bytes(), pkg.manifest.as_slice());
     }
 
     /// How a target Agent is expected to come up.
@@ -431,17 +441,15 @@ mod api {
     }
 
     /// Dispatching an approved plan to a target that does not advertise is
-    /// refused before anything is sent: the plan is left as it was. Returns
-    /// the approved plan.
-    async fn assert_refused(fleet: &Fleet, plan_id: &str, target: &str, pkg: &Package) -> Value {
+    /// refused before anything is sent: the plan is left as it was.
+    async fn assert_refused(fleet: &Fleet, plan_id: &str, target: &str, plan: &Value) {
         let path = format!("/api/deploy-plans/{plan_id}");
-        let plan = approve(fleet, plan_id, target, pkg).await;
         let (status, body) = fleet
             .api(
                 "POST",
                 &format!("{path}/dispatch"),
                 Some("application/json"),
-                &dispatch_request(&plan, target).to_string(),
+                &dispatch_request(plan, target).to_string(),
             )
             .await;
         assert_eq!(status, 422, "{target} must be refused: {body}");
@@ -451,7 +459,6 @@ mod api {
         assert_eq!(after["applied_targets"], json!([]));
         assert!(after["dispatch"].is_null(), "{after}");
         assert!(!Path::new(INSTALL).exists());
-        plan
     }
 
     async fn approve(fleet: &Fleet, plan_id: &str, target: &str, pkg: &Package) -> Value {
@@ -546,6 +553,12 @@ mod api {
         fleet.start_backend_command(backend).await;
         publish_artifact(&fleet, dir, pkg, &archive).await;
 
+        // A live release Agent without any command key: it reports no typed
+        // command key and advertises no handler. Its approved plan is also
+        // what gives the delivery worker a reason to copy the artifact.
+        start_target(&mut fleet, dir, data.path(), KEYLESS, Target::Keyless).await;
+        let keyless = approve(&fleet, "keyless-cli", KEYLESS, pkg).await;
+
         // Prove delivery is ready before testing the target refusals: a
         // missing artifact must not satisfy the expected 422. This is the
         // real worker's copy from the API publication, not a fixture seed.
@@ -571,17 +584,15 @@ mod api {
         )
         .await;
 
-        // A live release Agent without any command key: it reports no typed
-        // command key and advertises no handler, so it is refused.
-        start_target(&mut fleet, dir, data.path(), KEYLESS, Target::Keyless).await;
-        let keyless = assert_refused(&fleet, "keyless-cli", KEYLESS, pkg).await;
+        assert_refused(&fleet, "keyless-cli", KEYLESS, &keyless).await;
         fleet.stop_agent().await;
 
         // With the command key, `[typed_deploy] enabled = false` still
         // refuses on the host.
         let _keyring = CommandKeyring::provision(&command_key.verifying_key());
         start_target(&mut fleet, dir, data.path(), INCAPABLE, Target::Disabled).await;
-        let disabled = assert_refused(&fleet, "refused-cli", INCAPABLE, pkg).await;
+        let disabled = approve(&fleet, "refused-cli", INCAPABLE, pkg).await;
+        assert_refused(&fleet, "refused-cli", INCAPABLE, &disabled).await;
         fleet.stop_agent().await;
 
         // The command key and no configuration: accepted.

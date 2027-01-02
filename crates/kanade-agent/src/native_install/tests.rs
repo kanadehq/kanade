@@ -1263,10 +1263,12 @@ fn a_crash_just_before_the_rename_or_the_journal_write_converges() {
 
 #[test]
 fn recovery_does_not_run_a_stale_interrupted_install_against_new_input() {
-    // v2 crashed after the swap; the next request is for v3. The v2 swap is
-    // completed (never half-applied), then v3 is an ordinary update.
+    // v2 crashed after the swap; the next request is for v3. v3's command
+    // does not authorize v2, so the v2 swap is restored (never half-applied)
+    // rather than completed, then v3 is an ordinary update.
     let fx = Fx::new();
-    fx.ok(&Pkg::new("1.0.0"));
+    let v1 = Pkg::new("1.0.0");
+    fx.ok(&v1);
     let v2 = Pkg::new("1.1.0");
     fx.run(&fx.installer_with(crash_after(Phase::Swapped)), &v2)
         .unwrap_err();
@@ -1275,7 +1277,8 @@ fn recovery_does_not_run_a_stale_interrupted_install_against_new_input() {
     assert_eq!(rep.outcome, InstallOutcome::Updated);
     assert!(rep.recovered.is_some());
     assert_consistent(&fx, &v3);
-    assert_eq!(fx.backup("kanade.prev").unwrap(), v2.binary);
+    assert_eq!(fx.backup("kanade.prev").unwrap(), v1.binary);
+    assert_eq!(fx.journal().unwrap().phase, Phase::Committed);
 }
 
 // ======================= disk full / failed rename ===================================
