@@ -150,7 +150,8 @@ async fn append(pool: &SqlitePool, id: &str, key: &str, event: &Event) -> Result
         return Err((StatusCode::BAD_REQUEST, "invalid installation event".into()));
     }
     let now = chrono::Utc::now().timestamp();
-    let mut tx = pool.begin().await.map_err(db_error)?;
+    // IMMEDIATE: reads the attempt before writing it (#411).
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
     let row = sqlx::query(
         "SELECT status,seq FROM install_attempts WHERE id=? AND key_hash=? AND expires_at>?",
     )

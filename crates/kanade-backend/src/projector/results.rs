@@ -243,7 +243,14 @@ async fn project_result(
     result_id: &str,
     recorded_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
-    let mut tx = pool.begin().await.context("begin result projection tx")?;
+    // IMMEDIATE: the transaction reads before it writes. A deferred one
+    // would fail the upgrade with SQLITE_BUSY(_SNAPSHOT) at once when another
+    // connection holds or has committed the write lock, bypassing
+    // busy_timeout (#411).
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("begin result projection tx")?;
     // #682 Stage 2: was this row already reaped? The cleanup reaper now
     // counts a reaped orphan as a failure against `executions`
     // (bump_exec_counters), so a *late* real result overwriting that
@@ -1199,6 +1206,77 @@ mod tests {
             ex.1, 1,
             "still exactly one (the reaper's) failure — not double-counted"
         );
+    }
+
+    /// #411: results projected while another connection holds the write
+    /// lock wait for it under busy_timeout instead of failing the read→write
+    /// upgrade with `database is locked`, and every counter bump lands.
+    #[tokio::test]
+    async fn concurrent_projection_on_wal_file_waits_for_writer() {
+        const N: usize = 6;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("results.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(crate::shutdown::sqlite_options(path.to_str().unwrap()).unwrap())
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO executions (
+                 exec_id, job_id, version, initiated_by, target_count, status
+             ) VALUES ('exec-c', 'job-1', '1.0.0', 'tester', ?, 'running'),
+                      ('exec-other', 'job-2', '1.0.0', 'tester', 1, 'running')",
+        )
+        .bind(N as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Another writer holds the lock while the projections start.
+        let mut blocker = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("UPDATE executions SET initiated_by = 'blocker' WHERE exec_id = 'exec-other'")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let tasks: Vec<_> = (0..N)
+            .map(|i| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let id = format!("res-c-{i}");
+                    let mut r =
+                        sample(&id, &format!("req-{i}"), &format!("pc-{i}"), Some("exec-c"));
+                    r.exit_code = if i % 3 == 0 { 1 } else { 0 };
+                    project_result(&pool, &r, &id, chrono::Utc::now()).await
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        blocker.commit().await.unwrap();
+
+        for task in tasks {
+            let fresh = tokio::time::timeout(std::time::Duration::from_secs(20), task)
+                .await
+                .expect("projection finished")
+                .unwrap()
+                .expect("projection succeeded");
+            assert!(fresh);
+        }
+        let failures = (0..N).filter(|i| i % 3 == 0).count() as i64;
+        let ex: (i64, i64, String) = sqlx::query_as(
+            "SELECT success_count, failure_count, status FROM executions WHERE exec_id = 'exec-c'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ex, (N as i64 - failures, failures, "completed".to_string()));
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM execution_results WHERE exec_id = 'exec-c'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, N as i64);
+        pool.close().await;
     }
 
     /// #398: the caller-supplied `recorded_at` (the message's JetStream

@@ -167,7 +167,8 @@ pub async fn run_poll(
     };
     let stored = notice_ledger::load(pool, NOTICE_PREFIX).await?;
     let ops = plan(&settings, poll, &stored, now);
-    let mut tx = pool.begin().await?;
+    // IMMEDIATE: with no raise/update op the evidence update reads first (#411).
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     notice_ledger::apply_tx(&mut tx, &ops, now).await?;
     super::nats_auth_evidence::update(&mut tx, &settings, poll, &ops, now).await?;
     tx.commit().await?;
