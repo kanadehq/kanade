@@ -91,12 +91,25 @@ pub fn try_read_hklm_value(_subkey: &str, _value: &str) -> Result<Option<String>
 /// was never deployed properly, which is worth failing loudly over.
 #[cfg(windows)]
 pub fn write_hklm_value(subkey: &str, value: &str, data: &str) -> Result<(), String> {
+    open_hklm_for_write(subkey)?
+        .set_value(value, &data.to_string())
+        .map_err(|e| format!("writing HKLM\\{subkey}\\{value}: {e}"))
+}
+
+/// Whether [`write_hklm_value`] could write into `HKLM\<subkey>`, without
+/// writing anything: the same open, with the same errors.
+#[cfg(windows)]
+pub fn check_hklm_writable(subkey: &str) -> Result<(), String> {
+    open_hklm_for_write(subkey).map(drop)
+}
+
+#[cfg(windows)]
+fn open_hklm_for_write(subkey: &str) -> Result<winreg::RegKey, String> {
     use winreg::RegKey;
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_WRITE};
 
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let key = hklm
-        .open_subkey_with_flags(subkey, KEY_WRITE)
+    hklm.open_subkey_with_flags(subkey, KEY_WRITE)
         .map_err(|e| match e.kind() {
             // The two failures need opposite responses, so they must not share
             // a message. Asserting "not present, deploy this host" at an
@@ -112,12 +125,28 @@ pub fn write_hklm_value(subkey: &str, value: &str, data: &str) -> Result<(), Str
                  restricted to SYSTEM + Administrators — run this elevated."
             ),
             _ => format!("HKLM\\{subkey} could not be opened for writing: {e}"),
-        })?;
-    key.set_value(value, &data.to_string())
-        .map_err(|e| format!("writing HKLM\\{subkey}\\{value}: {e}"))
+        })
 }
 
 #[cfg(not(windows))]
 pub fn write_hklm_value(_subkey: &str, _value: &str, _data: &str) -> Result<(), String> {
     Err("registry secrets are Windows-only".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn check_hklm_writable(_subkey: &str) -> Result<(), String> {
+    Err("registry secrets are Windows-only".to_string())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_key_is_not_writable_and_is_not_created() {
+        let subkey = "SOFTWARE\\kanade-test-absent-6f0c2d1e";
+        let err = check_hklm_writable(subkey).unwrap_err();
+        assert!(err.contains("not present"), "{err}");
+        assert_eq!(try_read_hklm_value(subkey, "x"), Ok(None));
+    }
 }

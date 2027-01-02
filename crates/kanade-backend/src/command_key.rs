@@ -90,13 +90,16 @@ impl Store {
 
     /// What has to happen before the running backend signs with a key
     /// written here.
-    pub fn restart_hint(&self) -> &'static str {
+    pub fn restart_hint(&self) -> String {
         match self {
-            Store::Registry => {
-                "Restart the backend service to sign with it: Restart-Service kanade-backend"
-            }
+            Store::Registry => format!(
+                "Restart the backend service to sign with it: Restart-Service {}",
+                crate::WINDOWS_SERVICE_NAME
+            ),
+            // The unit installed by deploy/linux/setup.sh.
             Store::EnvFile(_) => {
                 "Restart the backend to sign with it: sudo systemctl restart kanade-backend"
+                    .to_string()
             }
         }
     }
@@ -118,6 +121,26 @@ impl Store {
                 let text = std::fs::read_to_string(&path)
                     .with_context(|| format!("read {}", path.display()))?;
                 Ok(parse_env(&text))
+            }
+        }
+    }
+
+    /// Fail now if [`Store::save`] / [`Store::record_backup`] could not write
+    /// here, without writing anything: an existing registry key opened for
+    /// writing, or the env file opened for writing (not truncated).
+    pub fn check_writable(&self) -> Result<()> {
+        match self {
+            Store::Registry => {
+                kanade_shared::secrets::check_hklm_writable(signing::REG_BACKEND_SUBKEY)
+                    .map_err(|e| anyhow!(e))
+            }
+            Store::EnvFile(dir) => {
+                let path = env_file(dir)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map(drop)
+                    .with_context(|| format!("open {} for writing", path.display()))
             }
         }
     }
@@ -433,13 +456,15 @@ fn unseal(bytes: &[u8], passphrase: SecretString) -> Result<Restored> {
 
 /// Export the stored key to `out`, then record its fingerprint as backed up.
 ///
-/// `out` is created exclusively (never overwritten). The written file is read
-/// back and decrypted before anything is recorded, so "backed up" means a
-/// backup that has been shown to restore.
+/// `passphrase` is asked only once the key has been read and `out` is known
+/// not to exist, so an export that cannot succeed fails before the prompt.
+/// `out` is still created exclusively (never overwritten) at write time. The
+/// written file is read back and decrypted before anything is recorded, so
+/// "backed up" means a backup that has been shown to restore.
 pub fn export(
     store: &Store,
     out: &Path,
-    passphrase: SecretString,
+    passphrase: impl FnOnce() -> Result<SecretString>,
     work_factor: Option<u8>,
 ) -> Result<Restored> {
     let stored = store.load()?;
@@ -458,6 +483,16 @@ pub fn export(
     let signer = Signer::from_secret(secret, kid)
         .map_err(|e| anyhow!("the stored signing key is unusable: {e}"))?;
     let fingerprint = signing::fingerprint(&signer.verifying_key());
+    // A dangling symlink counts as existing: `create_new` would refuse it too.
+    match std::fs::symlink_metadata(out) {
+        Ok(_) => bail!(
+            "{} already exists — refusing to overwrite it",
+            out.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => bail!("check {}: {e}", out.display()),
+    }
+    let passphrase = passphrase()?;
     let armored = seal(
         secret,
         kid,
@@ -519,10 +554,14 @@ pub enum ImportOutcome {
 
 /// Restore a backup into `store`. A different key (or a half of one) already
 /// there is refused unless `replace`; the same key is left alone.
+/// `passphrase` is asked only once the file has been read and the store
+/// loaded and found writable, so an import that cannot get that far fails
+/// before the prompt. Even an import of the key already there writes (the
+/// backup record), so a read-only store is refused in every case.
 pub fn import(
     store: &Store,
     file: &Path,
-    passphrase: SecretString,
+    passphrase: impl FnOnce() -> Result<SecretString>,
     replace: bool,
 ) -> Result<(Restored, ImportOutcome)> {
     let len = std::fs::metadata(file)
@@ -534,9 +573,10 @@ pub fn import(
         file.display()
     );
     let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
-    let restored = unseal(&bytes, passphrase)?;
-
     let existing = store.load()?;
+    store.check_writable()?;
+    let restored = unseal(&bytes, passphrase()?)?;
+
     let outcome = if existing == Stored::default() {
         ImportOutcome::Installed
     } else if existing
@@ -635,8 +675,14 @@ mod tests {
 
     const FAST: Option<u8> = Some(2);
 
-    fn pass(s: &str) -> SecretString {
-        SecretString::from(s.to_string())
+    fn pass(s: &str) -> impl FnOnce() -> Result<SecretString> + use<> {
+        let s = s.to_string();
+        move || Ok(SecretString::from(s))
+    }
+
+    /// A passphrase source for paths that must fail before asking for one.
+    fn never() -> Result<SecretString> {
+        panic!("the passphrase was asked for")
     }
 
     fn env_store(initial: &str) -> (tempfile::TempDir, Store) {
@@ -802,21 +848,72 @@ mod tests {
         let (_a, store) = env_store(BASE_ENV);
         let out_dir = tempfile::tempdir().unwrap();
         let out = out_dir.path().join("key.age");
-        let err = export(&store, &out, pass("p"), FAST)
-            .unwrap_err()
-            .to_string();
+        let err = export(&store, &out, never, FAST).unwrap_err().to_string();
         assert!(err.contains("command-key-generate"), "{err}");
         assert!(!out.exists());
 
         let (secret, _) = fresh_pair();
         store.save(&secret, "k").unwrap();
         std::fs::write(&out, "precious").unwrap();
-        let err = export(&store, &out, pass("p"), FAST)
-            .unwrap_err()
-            .to_string();
+        let err = export(&store, &out, never, FAST).unwrap_err().to_string();
         assert!(err.contains("already exists"), "{err}");
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "precious");
         assert_eq!(store.backup_fingerprint(), None);
+    }
+
+    #[test]
+    fn import_of_a_missing_file_fails_before_the_passphrase() {
+        let (_a, store) = env_store(BASE_ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.age");
+        let err = import(&store, &missing, never, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing.age"), "{err}");
+        assert_eq!(store.load().unwrap(), Stored::default());
+    }
+
+    #[test]
+    fn import_into_an_inaccessible_store_fails_before_the_passphrase() {
+        let (_a, source) = env_store(BASE_ENV);
+        let (secret, _) = fresh_pair();
+        source.save(&secret, "k").unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let out = out_dir.path().join("key.age");
+        export(&source, &out, pass("p"), FAST).unwrap();
+
+        // No env file: setup.sh never ran on this host.
+        let empty = tempfile::tempdir().unwrap();
+        let target = Store::EnvFile(empty.path().to_path_buf());
+        assert!(import(&target, &out, never, false).is_err());
+
+        // An env file that can be read but not written.
+        let (_c, target) = env_store(BASE_ENV);
+        let path = match &target {
+            Store::EnvFile(dir) => dir.join(ENV_FILE),
+            Store::Registry => unreachable!(),
+        };
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut perms = original.clone();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        // A privileged user (root in a container) writes regardless.
+        if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
+            let err = import(&target, &out, never, false).unwrap_err().to_string();
+            assert!(err.contains("for writing"), "{err}");
+        }
+        // Windows cannot delete the temporary directory around a read-only file.
+        std::fs::set_permissions(&path, original).unwrap();
+    }
+
+    #[test]
+    fn windows_restart_hint_names_the_registered_service() {
+        assert!(
+            Store::Registry
+                .restart_hint()
+                .ends_with(&format!("Restart-Service {}", crate::WINDOWS_SERVICE_NAME))
+        );
+        assert_eq!(crate::WINDOWS_SERVICE_NAME, "KanadeBackend");
     }
 
     #[test]
