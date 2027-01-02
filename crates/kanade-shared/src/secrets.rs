@@ -96,6 +96,17 @@ pub fn write_hklm_value(subkey: &str, value: &str, data: &str) -> Result<(), Str
         .map_err(|e| format!("writing HKLM\\{subkey}\\{value}: {e}"))
 }
 
+/// Remove a value from an **existing** `HKLM\<subkey>`. A value that is
+/// already absent is not an error: the caller wanted it gone, and it is.
+#[cfg(windows)]
+pub fn delete_hklm_value(subkey: &str, value: &str) -> Result<(), String> {
+    match open_hklm_for_write(subkey)?.delete_value(value) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("deleting HKLM\\{subkey}\\{value}: {e}")),
+    }
+}
+
 /// Whether [`write_hklm_value`] could write into `HKLM\<subkey>`, without
 /// writing anything: the same open, with the same errors.
 #[cfg(windows)]
@@ -130,6 +141,11 @@ fn open_hklm_for_write(subkey: &str) -> Result<winreg::RegKey, String> {
 
 #[cfg(not(windows))]
 pub fn write_hklm_value(_subkey: &str, _value: &str, _data: &str) -> Result<(), String> {
+    Err("registry secrets are Windows-only".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn delete_hklm_value(_subkey: &str, _value: &str) -> Result<(), String> {
     Err("registry secrets are Windows-only".to_string())
 }
 

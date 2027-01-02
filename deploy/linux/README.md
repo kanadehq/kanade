@@ -265,11 +265,36 @@ key cannot be replaced on them remotely.
 
 ```bash
 sudo kanade-backend command-key-import backup.age     # --replace to overwrite a different key
-sudo kanade-backend command-key-generate              # --rotate to replace an existing key
+sudo kanade-backend command-key-generate              # only for a deployment that never had a key
 sudo systemctl restart kanade-backend                 # the key is read at startup
 ```
 
-**Back it up right after it is created, and again after every rotation.**
+**Rotation is two explicit steps, and a restart never performs either.**
+`--rotate` stores the new key as the *next* key beside the current one
+(`KANADE_COMMAND_SIGNING_NEXT_KEY` / `_NEXT_KID`, which the service does not
+read); the backend keeps signing with the current key until you activate:
+
+```bash
+sudo kanade-backend command-key-generate --rotate     # prepare; prints kid, public key, fingerprint
+sudo kanade-backend command-key-export --out /root/kanade-command-key-next.age
+# distribute old + new public keys with kanade-manifests (rotate-command-keys.ps1,
+# provision-command-keys), and wait for command-signing-ready to cover the fleet
+sudo kanade-backend command-key-activate              # shows PC counts, asks; --yes to skip
+sudo systemctl restart kanade-backend                 # the switch takes effect here
+sudo kanade-backend command-key-export --out /root/kanade-command-key.age
+```
+
+`sudo kanade-backend command-key-discard` drops a prepared next key;
+`--rotate` is refused while one exists. `--rotate --now` replaces the
+current key at once — only for a leaked or lost key, since PCs that require
+signed commands and lack the new key then refuse everything except commands
+signed with the break-glass key. See
+[deploy-operations.md §2](../../docs/deploy-operations.md).
+
+**Back it up right after it is created, and again after preparing and after
+activating a next key.** A backup taken while a next key is prepared holds
+both, so it still restores a working backend after activation (run
+`command-key-activate` after the import).
 The passphrase is asked twice on a terminal (or read from stdin); the file
 is age-encrypted (scrypt) and is never overwritten:
 
@@ -278,9 +303,9 @@ sudo kanade-backend command-key-export --out /root/kanade-command-key.age
 ```
 
 Keep the file and its passphrase offline and apart. The Settings page shows
-the key's fingerprint and whether it has been backed up, and turning on
-"Require signed commands from install" is refused until it has. On Windows
-the same three commands work against the registry.
+the key's fingerprint and whether it (and a prepared next key) has been
+backed up, and turning on "Require signed commands from install" is refused
+until it has. On Windows the same commands work against the registry.
 
 ## First-run checks
 

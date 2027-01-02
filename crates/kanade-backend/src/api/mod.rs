@@ -1122,13 +1122,16 @@ async fn command_signing_key(State(st): State<AppState>) -> axum::Json<CommandSi
 }
 
 /// The running key's backup state, for the `require_signed_commands` gate.
+/// A prepared next key has to be in the same backup: without it, the backup
+/// cannot restore a working backend once that key is activated.
 pub(crate) fn command_key_backup_state(st: &AppState) -> crate::command_key::BackupState {
     let fingerprint = st.commands.identity_parts().map(|(_, fp)| fp);
+    let store = crate::command_key::Store::platform();
+    let next = store.load().ok().and_then(|keys| keys.next.fingerprint());
     crate::command_key::backup_state(
         fingerprint.as_deref(),
-        crate::command_key::Store::platform()
-            .backup_fingerprint()
-            .as_deref(),
+        next.as_deref(),
+        &store.backup_fingerprints(),
     )
 }
 
