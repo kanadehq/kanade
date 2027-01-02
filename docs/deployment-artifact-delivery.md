@@ -301,6 +301,8 @@ plist を変える必要はない。
 
 ## 型付き Admin CLI 配信（既定無効）
 
+本番用の鍵の作成・端末への登録・定期更新・復旧の手順は[本番用の署名鍵](publisher-keys-runbook.md)を参照。
+
 成果物のコピーとコマンドの発行は別の opt-in である。Linux x86_64 / aarch64 と
 macOS arm64 の Admin CLI 向けに限り、次の条件をすべて満たす必要がある。
 
