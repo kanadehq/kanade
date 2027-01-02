@@ -3570,7 +3570,7 @@ dependencies = [
 
 [[package]]
 name = "kanade"
-version = "0.124.0"
+version = "0.125.0"
 dependencies = [
  "anstream",
  "anyhow",
@@ -3603,7 +3603,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-agent"
-version = "0.124.0"
+version = "0.125.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3644,7 +3644,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-backend"
-version = "0.124.0"
+version = "0.125.0"
 dependencies = [
  "age",
  "anyhow",
@@ -3698,7 +3698,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-client"
-version = "0.124.0"
+version = "0.125.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3719,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-shared"
-version = "0.124.0"
+version = "0.125.0"
 dependencies = [
  "anyhow",
  "async-nats",
