@@ -2624,6 +2624,10 @@ macOS arm64 の Admin CLI 向けに限り、既定無効の専用 API 経路を�
 （§2.13.5.1）。`deploy apply` はこの経路だけを使い、汎用実行経路、他 role、Windows へは
 拡張しない。既存運用は移行 gate 完了まで継続する。
 
+> **数千台規模での運用、組織の鍵、段階展開は [配備の運用設計](deploy-operations.md) を優先する。**
+> 本節のうち publisher 鍵・trust root・trust state、端末名を固定した一括配信、応答のない端末による
+> 全体拒否は、同文書の方式に置き換える予定である。
+
 ### 2.13.1 背景・スコープ・確定判断と技術 proposal
 
 #### 2.13.1.1 背景と現行 fleet-deploy スクリプトの課題
