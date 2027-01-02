@@ -38,9 +38,9 @@ gate = [
 # Object Stores. runner は CI の固定版 NATS を target/magi-tools に準備し、
 # 子テストの PATH にだけ追加する。準備失敗ではスキップせず失敗する。
 # オフラインでは KANADE_TEST_NATS_SERVER で取得済みの固定版を指定する。
-# Stage 2a/2b run the signed
-# package manifest, publisher trust and admission tests plus their CLI tests
-# with real temporary keys and directories.
+# Stage 2a/2b run the
+# package manifest and admission tests plus their CLI tests with real
+# temporary directories.
 # The runner's own tools stay under the worktree's target/magi-tools (a fixed
 # path in the script); only the cargo builds it starts go to the shared cache.
 e2e = [

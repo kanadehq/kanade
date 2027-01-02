@@ -7,10 +7,10 @@
 //! agent-side boundaries (KLP, local scheduler) call [`local_refusal`]
 //! because they hold no delegated backend authorization.
 //!
-//! Three separate decisions are never merged:
+//! Two separate decisions are never merged:
 //!
-//! * **publisher trust** — who produced the package (`publisher_trust`);
-//! * **package admission** — this exact package passed trust verification
+//! * **package admission** — this exact package matches the artifact and
+//!   manifest digests the plan names and suits the host
 //!   (`package_admission`); and
 //! * **operator deployment approval** — a human approved *this* plan for
 //!   *these* targets (this module).
@@ -60,14 +60,14 @@ pub enum ExecutionPolicy {
 }
 
 /// The immutable artifact the plan was made for, as the operator expects it
-/// (from the artifact store / signed package manifest), never read back from
+/// (from the artifact store / package manifest), never read back from
 /// the job.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PlanArtifact {
     pub identity: ArtifactIdentity,
     pub integrity: ArtifactIntegrity,
-    /// SHA-256 of the exact signed `package.manifest.json` bytes.
+    /// SHA-256 of the exact `package.manifest.json` bytes.
     pub manifest_sha256: ArtifactSha256,
 }
 

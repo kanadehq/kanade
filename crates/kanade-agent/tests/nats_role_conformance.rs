@@ -14,19 +14,16 @@
 //!
 //! ```text
 //! cargo build -p kanade-backend -p kanade-agent -p kanade
-//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip gate3:: --skip publisher_trust_agent::windows:: --skip typed_deploy_production::
+//! cargo test -p kanade-agent --test nats_role_conformance -- --ignored --skip typed_deploy_production::
 //! ```
-//!
-//! `publisher_trust_agent::windows::` needs an elevated Windows shell, local
-//! NTFS and the `kanade` CLI; `magi-e2e.py --windows-publisher-trust` runs it.
 //!
 //! Locally it skips cleanly when `nats-server` or a binary is absent. Under CI
 //! (`CI` set) a missing prerequisite is a failure, not a skip, and the broker
 //! version must equal `NATS_SERVER_VERSION` when that is set — a gate that
 //! skips is not a gate.
-//! The publisher trust ACL test also requires installer-rendered fixtures in
-//! CI (`KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES`); its local template fallback
-//! exercises broker permissions, not installer rendering.
+//! The deployment artifact ACL test also requires installer-rendered fixtures
+//! in CI (`KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES`); its local template
+//! fallback exercises broker permissions, not installer rendering.
 //!
 //! What runs, and what each part is evidence of:
 //!
@@ -69,15 +66,6 @@
 
 #[path = "common/mod.rs"]
 mod common;
-#[cfg(any(
-    windows,
-    target_os = "linux",
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-#[path = "nats_role_conformance/publisher_trust_gate3.rs"]
-mod gate3;
-#[path = "nats_role_conformance/publisher_trust_agent.rs"]
-mod publisher_trust_agent;
 #[cfg(any(
     all(
         target_os = "linux",
@@ -178,8 +166,7 @@ fn backend_exe() -> PathBuf {
 }
 
 fn agent_exe() -> PathBuf {
-    std::env::var_os("KANADE_GATE3_AGENT_BIN")
-        .map_or_else(|| env!("CARGO_BIN_EXE_kanade-agent").into(), PathBuf::from)
+    env!("CARGO_BIN_EXE_kanade-agent").into()
 }
 
 /// `false` means "skip this test". Panics under CI.
@@ -483,8 +470,6 @@ fn record_timing(kind: &str, switch: &str, step: &str, elapsed: Duration, outcom
 enum Output {
     File(PathBuf),
     Ring(Arc<Mutex<VecDeque<String>>>),
-    #[cfg(windows)]
-    Service(Arc<gate3::windows::ServiceProcess>),
 }
 
 /// A child process that is expected to stay up. Waits consult it on every
@@ -527,8 +512,6 @@ impl Sentinel {
                 .map(str::to_string)
                 .collect(),
             Output::Ring(r) => r.lock().unwrap().iter().cloned().collect(),
-            #[cfg(windows)]
-            Output::Service(service) => return service.tail(),
         };
         let from = lines.len().saturating_sub(OUTPUT_TAIL_LINES);
         lines[from..].join("\n")
@@ -536,12 +519,6 @@ impl Sentinel {
 
     /// `Some(report)` when the process has exited without being stopped.
     fn exited(&self) -> Option<String> {
-        #[cfg(windows)]
-        if let Output::Service(service) = &self.output {
-            return service
-                .exited()
-                .then(|| format!("{} exited on its own", self.name));
-        }
         let status = self
             .child
             .lock()
@@ -981,7 +958,7 @@ impl Broker {
     /// `(connection name, authorized_user, connection id)` for every live
     /// connection. The id is never reused, so it tells a connection that
     /// survived from one opened since.
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     async fn connections(&self) -> Vec<(String, String, u64)> {
         let v = self.monitor("/connz?auth=1").await;
         v["connections"]
@@ -2542,49 +2519,9 @@ impl Op {
     }
 }
 
-const TRUST_INFO: &str = "$JS.API.STREAM.INFO.KV_publisher_trust";
-const TRUST_GET: &str = "$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.current";
-const TRUST_KEY: &str = "$KV.publisher_trust.current";
-
-fn trust_sync_users_conf() -> String {
-    const MARKER: &str = "# PUBLISHER_TRUST_SYNC: ";
-    let grants: Vec<_> = USERS_CONF
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix(MARKER))
-        .collect();
-    assert_eq!(
-        grants,
-        [format!("\"{TRUST_INFO}\""), format!("\"{TRUST_GET}\"")]
-    );
-    USERS_CONF.replace(MARKER, "")
-}
-
-async fn trust_stream_writer(broker: &Broker) -> RoleClient {
-    use kanade_shared::publisher_trust_broker::{MAX_MESSAGE_BYTES, STREAM};
-
-    assert_eq!(broker.monitor("/varz").await["version"], "2.14.3");
-    let writer = RoleClient::open_fast(&broker.url(), Role::Backend).await;
-    writer
-        .js
-        .create_stream(jetstream::stream::Config {
-            name: STREAM.to_owned(),
-            subjects: vec![TRUST_KEY.to_owned()],
-            allow_direct: true,
-            storage: jetstream::stream::StorageType::File,
-            discard: jetstream::stream::DiscardPolicy::New,
-            max_messages_per_subject: 1,
-            max_message_size: MAX_MESSAGE_BYTES,
-            max_bytes: 256 * 1024,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    writer
-}
-
 // Use a fresh event-callback mark even for operations with identical subjects
-// (e.g. PUT, DEL and PURGE). Only the broker's precise violation is evidence.
-async fn trust_denial(
+// (e.g. PUT and PURGE). Only the broker's precise violation is evidence.
+async fn expect_denial(
     broker: &Broker,
     c: &RoleClient,
     op: Op,
@@ -2650,10 +2587,6 @@ fn active_users_conf(conf: &str) -> Vec<&str> {
         .collect()
 }
 
-fn assert_trust_acl_delta(name: &str, enabled: bool, conf: &str, default: &[&str]) {
-    assert_agent_grant_delta(name, enabled, conf, default, &[TRUST_INFO, TRUST_GET]);
-}
-
 /// The active config equals the shipped default except for exactly `grants`
 /// in the Agent publish allow list, each present once when `enabled`.
 fn assert_agent_grant_delta(
@@ -2706,139 +2639,6 @@ fn assert_agent_grant_delta(
         "{name}: exact Agent read grants"
     );
     assert_eq!(active, default, "{name}: other config must stay unchanged");
-}
-
-#[tokio::test]
-#[ignore = "requires pinned nats-server 2.14.3 in PATH"]
-async fn publisher_trust_acl_is_an_exact_two_grant_opt_in() {
-    use kanade_shared::publisher_trust_broker::STREAM;
-
-    const FIXTURES_ENV: &str = "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES";
-    let fixtures = if let Some(path) = std::env::var_os(FIXTURES_ENV) {
-        let dir = PathBuf::from(path);
-        assert!(dir.is_absolute(), "{FIXTURES_ENV} must be an absolute path");
-        [
-            ("default", false),
-            ("enabled", true),
-            ("redeployed", true),
-            ("disabled", false),
-        ]
-        .into_iter()
-        .map(|(name, enabled)| {
-            let path = dir.join(format!("{name}.conf"));
-            let conf = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-                panic!("cannot read installer fixture {}: {e}", path.display())
-            });
-            (name, enabled, conf)
-        })
-        .collect()
-    } else {
-        assert!(!in_ci(), "{FIXTURES_ENV} is required in CI");
-        eprintln!("no installer fixtures supplied; testing the template only");
-        vec![
-            ("template default", false, USERS_CONF.to_owned()),
-            ("template opt-in", true, trust_sync_users_conf()),
-        ]
-    };
-    let default = active_users_conf(USERS_CONF);
-    for (name, enabled, conf) in fixtures {
-        eprintln!("checking publisher trust ACL: {name}");
-        assert_trust_acl_delta(name, enabled, &conf, &default);
-        let b = Broker::start_with_users_conf(Auth::Users, &conf).await;
-        let backend = trust_stream_writer(&b).await;
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert("Nats-Expected-Last-Subject-Sequence", "0");
-        let ack = backend
-            .js
-            .publish_with_headers(TRUST_KEY, headers, Bytes::from_static(b"fixture"))
-            .await
-            .unwrap()
-            .await
-            .unwrap();
-        assert_eq!(ack.stream, STREAM);
-        assert_eq!(ack.sequence, 1);
-        let agent = RoleClient::open_fast(&b.url(), Role::Agent).await;
-        let glass = RoleClient::open_fast(&b.url(), Role::Breakglass).await;
-        backend
-            .js
-            .create_key_value(kv::Config {
-                bucket: "jobs".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        guarded(
-            &OPERATION,
-            "existing Agent jobs stream-info grant",
-            vec![b.sentinel.clone()],
-            agent.js.get_key_value("jobs"),
-        )
-        .await
-        .expect("Agent must retain its normal jobs read grant");
-        trust_denial(&b, &agent, Op::Publish("commands.all"), b"", None).await;
-        for (c, can_read) in [(&agent, enabled), (&glass, false)] {
-            if can_read {
-                let mark = c.errors.lock().unwrap().len();
-                use kanade_shared::publisher_trust_broker::{StreamEpoch, read_current};
-
-                let (info, current) = guarded(
-                    &OPERATION,
-                    "exact INFO and current GET",
-                    vec![b.sentinel.clone()],
-                    read_current(&c.client, &mut StreamEpoch::default()),
-                )
-                .await
-                .expect("Agent must read through the production reader");
-                assert_eq!(info.config.name, STREAM);
-                let current = current.expect("backend's CAS must be visible");
-                assert_eq!(current.revision, ack.sequence);
-                assert_eq!(current.payload(), b"fixture");
-                assert!(c.violations_since(mark).is_empty());
-            } else {
-                for s in [TRUST_INFO, TRUST_GET] {
-                    trust_denial(&b, c, Op::Request(s), b"", None).await;
-                }
-            }
-            for (s, body) in [
-                (
-                    "$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.other",
-                    &b""[..],
-                ),
-                (
-                    "$JS.API.DIRECT.GET.KV_publisher_trust",
-                    &br#"{"last_by_subj":"$KV.publisher_trust.current"}"#[..],
-                ),
-                (
-                    "$JS.API.DIRECT.GET.KV_publisher_trust",
-                    &br#"{"seq":1}"#[..],
-                ),
-                (
-                    "$JS.API.STREAM.MSG.GET.KV_publisher_trust",
-                    &br#"{"seq":1}"#[..],
-                ),
-                ("$JS.API.CONSUMER.CREATE.KV_publisher_trust", &b"{}"[..]),
-                (
-                    "$JS.API.CONSUMER.CREATE.KV_publisher_trust.watch",
-                    &b"{}"[..],
-                ),
-                ("$JS.API.STREAM.CREATE.KV_publisher_trust", &b"{}"[..]),
-                ("$JS.API.STREAM.UPDATE.KV_publisher_trust", &b"{}"[..]),
-                ("$JS.API.STREAM.DELETE.KV_publisher_trust", &b""[..]),
-                (
-                    "$JS.API.STREAM.MSG.DELETE.KV_publisher_trust",
-                    &br#"{"seq":1}"#[..],
-                ),
-                ("$JS.API.STREAM.PURGE.KV_publisher_trust", &b"{}"[..]),
-            ] {
-                trust_denial(&b, c, Op::Request(s), body, None).await;
-            }
-            trust_denial(&b, c, Op::Subscribe("$KV.publisher_trust.>"), b"", None).await;
-            trust_denial(&b, c, Op::Subscribe(TRUST_KEY), b"", None).await;
-            for operation in [None, Some("DEL"), Some("PURGE")] {
-                trust_denial(&b, c, Op::Publish(TRUST_KEY), b"", operation).await;
-            }
-        }
-    }
 }
 
 const DELIVERY_GET: &str = "$JS.API.DIRECT.GET.OBJ_deployment_artifacts";
@@ -2948,7 +2748,7 @@ async fn deployment_artifact_acl_is_an_exact_one_grant_opt_in() {
                 assert_eq!(bytes, archive);
                 assert!(c.violations_since(mark).is_empty());
             } else {
-                trust_denial(
+                expect_denial(
                     &b,
                     c,
                     Op::Request(DELIVERY_GET),
@@ -3018,7 +2818,7 @@ async fn deployment_artifact_acl_is_an_exact_one_grant_opt_in() {
                     &br#"{"seq":1}"#[..],
                 ),
             ] {
-                trust_denial(&b, c, Op::Request(s), body, None).await;
+                expect_denial(&b, c, Op::Request(s), body, None).await;
             }
             // Writes and deletes of objects (a delete is a purge-marked
             // ObjectInfo publish), and reads by subscription.
@@ -3029,11 +2829,11 @@ async fn deployment_artifact_acl_is_an_exact_one_grant_opt_in() {
                 "$O.app_packages.C.forged",
             ] {
                 for operation in [None, Some("PURGE")] {
-                    trust_denial(&b, c, Op::Publish(s), b"{}", operation).await;
+                    expect_denial(&b, c, Op::Publish(s), b"{}", operation).await;
                 }
             }
             for s in ["$O.deployment_artifacts.>", "$O.app_packages.>"] {
-                trust_denial(&b, c, Op::Subscribe(s), b"", None).await;
+                expect_denial(&b, c, Op::Subscribe(s), b"", None).await;
             }
         }
         // Neither store changed: every chunk plus one ObjectInfo each.
@@ -3055,35 +2855,6 @@ async fn deployment_artifact_acl_is_an_exact_one_grant_opt_in() {
             .unwrap()
             .unwrap();
         assert_eq!(first.payload.len(), 128 * 1024);
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires pinned nats-server 2.14.3 in PATH"]
-async fn publisher_trust_user_connection_cannot_fall_back_to_shared_token() {
-    use kanade_shared::nats_client::connect_role_user_once_for_test;
-
-    let broker = Broker::start(Auth::Token).await;
-    assert_eq!(broker.monitor("/varz").await["version"], "2.14.3");
-    let url = broker.url();
-    // The token really does work for normal migration traffic on this broker.
-    let normal = RoleClient::open_with(&url, Role::Agent, None, true).await;
-    normal.client.flush().await.unwrap();
-    for creds in [
-        NatsCredentials::new(Some(TOKEN.to_owned()), None),
-        Role::Agent.credentials(true),
-    ] {
-        let result = guarded(
-            &OPERATION,
-            "publisher trust connection must refuse token-only broker",
-            vec![broker.sentinel.clone()],
-            connect_role_user_once_for_test(NatsRole::Agent, &url, creds, |_| {
-                std::future::ready(())
-            }),
-        )
-        .await;
-        assert!(result.is_err());
     }
 }
 
@@ -3601,21 +3372,21 @@ async fn denied_operations_are_denied_per_role() {
 /// A TCP pass-through whose live connections can all be cut at once, so a
 /// client is forced to authenticate again — which is the moment its
 /// credential selection runs.
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 struct Proxy {
     port: u16,
     state: Arc<Mutex<ProxyState>>,
     accept: tokio::task::JoinHandle<()>,
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 #[derive(Default)]
 struct ProxyState {
     blocked: bool,
     conns: Vec<tokio::task::AbortHandle>,
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 impl Proxy {
     async fn start(target: u16) -> Self {
         Self::start_with(target, |mut inbound, mut out| async move {
@@ -3674,7 +3445,7 @@ impl Proxy {
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 impl Drop for Proxy {
     fn drop(&mut self) {
         self.accept.abort();
@@ -3694,7 +3465,7 @@ async fn principals(b: &Broker) -> Vec<(String, String)> {
 }
 
 /// Ids of the kanade connections the broker has right now.
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 async fn kanade_cids(b: &Broker) -> BTreeSet<u64> {
     b.connections()
         .await

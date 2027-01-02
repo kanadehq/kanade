@@ -25,7 +25,7 @@ root coordinator は durable closure を先に保存し、Client 停止後に通
 して保存する。writer の drop、Agent 終了、再起動、PID 消失だけでは解除しない。
 同一 transaction の journal と実際の bundle/receipt を再照合して解除する。
 変更意図のない失敗では、承認失効後でも旧状態の一致を確認して abandoned にできる。
-変更意図のある処理には既存の承認・trust・quiescence・rollback 検証が必要であり、
+変更意図のある処理には既存の承認・admission・quiescence・rollback 検証が必要であり、
 `recovery_required` は自動解除しない。復旧時に失った helper 接続から復帰意図を
 再構成することはない。
 
@@ -58,12 +58,11 @@ and rollback. It pins the original plan ID/digest/target. Production transport,
 replay ledger and outbox integration are still a separate prerequisite.
 
 Every admission independently rehashes actual pkg bytes and binds identity,
-object key, size/digest, signed manifest digest and package ID to the typed
+object key, size/digest, manifest digest and package ID to the typed
 operation. The component ID must also equal the fixed ID inside PackageInfo.
-Admission reads the independent publisher trust store, including revocation,
-freshness and compatibility, again at mutation boundaries. The unsigned pkg
-and ad-hoc app signature establish no publisher identity, Developer ID,
-notarization or Gatekeeper trust.
+Admission rechecks manifest compatibility again at mutation boundaries. The
+unsigned pkg and ad-hoc app signature establish no publisher identity,
+Developer ID, notarization or Gatekeeper trust.
 
 Before installer, the bounded Rust XAR/zlib/gzip/odc-cpio readers reject extra
 members, executable Distribution attributes/elements, scripts, links, relocation,
@@ -130,11 +129,11 @@ the same approved execution; a rolled-back execution is not automatically
 reinstalled. No automatic installer retry loop is used.
 
 OS mutation intent 記録後の timeout、unknown worker lifetime、部分的/不一致の
-bundle/receipt、approval/trust 失効、rollback 失敗は `recovery_required` となる。 The journal and
+bundle/receipt、approval 失効、rollback 失敗は `recovery_required` となる。 The journal and
 cached evidence remain and subsequent calls freeze. Fresh failure never
 removes an app or OS receipt to emulate uninstall. `recover` can record revoked
-approval/trust without a still-valid copy of the original request. Restart
-reconciliation は OS mutation intent 記録後、現在の authorization/trust と独立した
+approval without a still-valid copy of the original request. Restart
+reconciliation は OS mutation intent 記録後、現在の authorization と独立した
 OS transaction quiescence を要求してから旧/新状態を解釈する。 It can
 commit an exactly verified new state or record a verified previous state;
 ambiguous or interrupted rollback is frozen rather than layered with another

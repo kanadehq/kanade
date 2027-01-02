@@ -153,9 +153,6 @@ pub struct AppState {
     pub nats_url: String,
     /// #1191: in-memory rate limiting + lockout for the public login route.
     pub login_throttle: std::sync::Arc<crate::login_throttle::LoginThrottle>,
-    /// Local managed publisher trust for signed app-artifact admission only.
-    pub app_artifact_publisher_trust:
-        Option<std::sync::Arc<kanade_shared::publisher_trust::PublisherTrustStore>>,
 }
 
 impl FromRef<AppState> for SqlitePool {

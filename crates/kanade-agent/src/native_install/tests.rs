@@ -12,10 +12,7 @@ use kanade_shared::artifact::{
 };
 use kanade_shared::deploy_plan::*;
 use kanade_shared::manifest::Manifest;
-use kanade_shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_manifest};
-use kanade_shared::publisher_trust::{
-    PublisherEntry, PublisherTrustStore, TrustRoot, TrustStateClaims, WallClock, sign_trust_state,
-};
+use kanade_shared::package_manifest::ManifestClaims;
 use kanade_shared::typed_operation::{DeployCliSpec, TypedOperation};
 use kanade_shared::wire::{
     DeployCapabilities, DeployHandler, OPERATION_DEPLOY_CLI, PROTOCOL_V2, TYPED_DEPLOY_CONTRACT_V1,
@@ -67,13 +64,6 @@ impl WallClock for Clock {
     fn unix_now(&self) -> u64 {
         T0
     }
-    fn monotonic(&self) -> Duration {
-        Duration::ZERO
-    }
-}
-
-fn key(seed: u8) -> PublisherSigningKey {
-    PublisherSigningKey::from_seed([seed; 32])
 }
 
 // ---- fake `--version` adapter ------------------------------------------------
@@ -129,9 +119,6 @@ struct Fx {
     _t: tempfile::TempDir,
     base: PathBuf,
     roots: Roots,
-    store: PublisherTrustStore,
-    publisher: PublisherSigningKey,
-    root: PublisherSigningKey,
     host: HostInfo,
     probe: Arc<FakeProbe>,
 }
@@ -140,18 +127,12 @@ impl Fx {
     fn new() -> Self {
         let t = tempfile::tempdir().unwrap();
         std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        Self::new_in(t, "14.5", "fleet")
+        Self::new_in(t, "14.5")
     }
 
-    fn new_in(t: tempfile::TempDir, os_version: &str, trust_set_id: &str) -> Self {
+    fn new_in(t: tempfile::TempDir, os_version: &str) -> Self {
         let base = t.path().canonicalize().unwrap();
-        let store = PublisherTrustStore::open(base.join("trust"), Arc::new(Clock));
-        let root = key(1);
-        let publisher = key(2);
-        store
-            .provision_root(&TrustRoot::from_signing_key(&root).to_root_json())
-            .unwrap();
-        let fx = Fx {
+        Fx {
             roots: Roots {
                 install_dir: base.join("usr-local-bin"),
                 deploy_dir: base.join("deploy"),
@@ -159,43 +140,12 @@ impl Fx {
             },
             _t: t,
             base,
-            store,
-            publisher,
-            root,
             host: HostInfo {
                 os_version: os_version.into(),
                 capabilities: vec![],
             },
             probe: Arc::new(FakeProbe::default()),
-        };
-        fx.trust_with_set(trust_set_id, &[&fx.publisher], &[], 1);
-        fx
-    }
-
-    fn trust(&self, active: &[&PublisherSigningKey], revoked: &[&PublisherSigningKey], seq: u64) {
-        self.trust_with_set("fleet", active, revoked, seq);
-    }
-
-    fn trust_with_set(
-        &self,
-        trust_set_id: &str,
-        active: &[&PublisherSigningKey],
-        revoked: &[&PublisherSigningKey],
-        seq: u64,
-    ) {
-        let mut pubs: Vec<_> = active
-            .iter()
-            .map(|k| PublisherEntry::new(k.trusted_key(), T0 - DAY, T0 + 20 * DAY).unwrap())
-            .collect();
-        pubs.sort_by(|a, b| a.key().key_id().as_str().cmp(b.key().key_id().as_str()));
-        let mut rev: Vec<String> = revoked
-            .iter()
-            .map(|k| k.trusted_key().key_id().as_str().to_owned())
-            .collect();
-        rev.sort();
-        let c =
-            TrustStateClaims::new(trust_set_id.into(), seq, T0, T0 + 30 * DAY, pubs, rev).unwrap();
-        self.store.apply(&sign_trust_state(&c, &self.root)).unwrap();
+        }
     }
 
     fn installer(&self) -> Installer {
@@ -209,12 +159,7 @@ impl Fx {
     }
 
     fn run(&self, inst: &Installer, pkg: &Pkg) -> Result<InstallReport, InstallError> {
-        inst.install(
-            &self.store,
-            &pkg.inputs(&self.host),
-            &pkg.approval(),
-            &pkg.exec(),
-        )
+        inst.install(&pkg.inputs(&self.host), &pkg.approval(), &pkg.exec())
     }
 
     fn ok(&self, pkg: &Pkg) -> InstallReport {
@@ -294,13 +239,11 @@ struct Pkg {
 }
 
 struct B<'a> {
-    fx: &'a Fx,
     version: &'a str,
     variant: &'a str,
     adopt: Option<ExistingObservation>,
     archive: Option<Vec<u8>>,
     manifest_version: Option<&'a str>,
-    signer: Option<PublisherSigningKey>,
     package_id: &'a str,
     target: CliTarget,
     payload: Option<Vec<u8>>,
@@ -328,15 +271,13 @@ fn binary(version: &str, variant: &str) -> Vec<u8> {
 }
 
 impl<'a> B<'a> {
-    fn new(fx: &'a Fx, version: &'a str) -> Self {
+    fn new(version: &'a str) -> Self {
         B {
-            fx,
             version,
             variant: "",
             adopt: None,
             archive: None,
             manifest_version: None,
-            signer: None,
             package_id: "com.kanade.cli",
             target: CliTarget::MacosArm64,
             payload: None,
@@ -358,16 +299,11 @@ impl<'a> B<'a> {
         self.manifest_version = Some(v);
         self
     }
-    fn signer(mut self, k: PublisherSigningKey) -> Self {
-        self.signer = Some(k);
-        self
-    }
     fn build(self) -> Pkg {
         let bin = self
             .payload
             .unwrap_or_else(|| binary(self.version, self.variant));
         let archive = self.archive.unwrap_or_else(|| tarball::good(&bin));
-        let signer = self.signer.as_ref().unwrap_or(&self.fx.publisher);
         let claims = ManifestClaims::new(
             identity_for(self.manifest_version.unwrap_or(self.version), self.target),
             self.package_id.into(),
@@ -381,7 +317,7 @@ impl<'a> B<'a> {
             ArtifactIntegrity::of(&archive),
         )
         .unwrap();
-        let manifest = sign_manifest(claims, signer).to_canonical_bytes();
+        let manifest = claims.to_canonical_bytes();
         let id = identity_for(self.version, self.target);
         let op = TypedOperation::DeployCli(DeployCliSpec {
             package_object_key: id.app_package_key().unwrap(),
@@ -406,8 +342,8 @@ impl<'a> B<'a> {
 }
 
 impl Pkg {
-    fn new(fx: &Fx, version: &str) -> Pkg {
-        B::new(fx, version).build()
+    fn new(version: &str) -> Pkg {
+        B::new(version).build()
     }
     fn inputs<'a>(&'a self, host: &'a HostInfo) -> InstallInputs<'a> {
         InstallInputs {
@@ -562,7 +498,7 @@ fn calls_touching(fx: &Fx) -> Vec<String> {
 #[test]
 fn fresh_install_places_verified_cli_receipt_and_journal() {
     let fx = Fx::new();
-    let pkg = Pkg::new(&fx, "1.0.0");
+    let pkg = Pkg::new("1.0.0");
     let rep = fx.ok(&pkg);
     assert_eq!(rep.outcome, InstallOutcome::Installed);
     assert_eq!(fx.exe().unwrap(), pkg.binary);
@@ -609,14 +545,14 @@ fn fresh_install_places_verified_cli_receipt_and_journal() {
 #[test]
 fn update_replaces_atomically_and_retains_old_executable_and_receipt() {
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
+    let v1 = Pkg::new("1.0.0");
     fx.ok(&v1);
     let old_receipt = fx.receipt_raw().unwrap();
     // A process that already has the old executable open keeps its inode.
     let held = std::fs::File::open(fx.exe_path()).unwrap();
     let old_ino = held.metadata().unwrap().ino();
 
-    let v2 = Pkg::new(&fx, "1.1.0");
+    let v2 = Pkg::new("1.1.0");
     let rep = fx.ok(&v2);
     assert_eq!(rep.outcome, InstallOutcome::Updated);
     assert_eq!(fx.exe().unwrap(), v2.binary);
@@ -636,7 +572,7 @@ fn update_replaces_atomically_and_retains_old_executable_and_receipt() {
 #[test]
 fn same_identity_and_verified_content_is_a_noop() {
     let fx = Fx::new();
-    let pkg = Pkg::new(&fx, "1.0.0");
+    let pkg = Pkg::new("1.0.0");
     fx.ok(&pkg);
     let ino = std::fs::metadata(fx.exe_path()).unwrap().ino();
     let journal = fx.journal().unwrap();
@@ -661,9 +597,7 @@ fn explicit_adoption_of_an_unmanaged_cli_is_bound_and_retained() {
     let fx = Fx::new();
     let manual = binary("0.9.0", "manual");
     place_unmanaged(&fx, &manual);
-    let pkg = B::new(&fx, "1.0.0")
-        .adopt(observe(&manual, "0.9.0"))
-        .build();
+    let pkg = B::new("1.0.0").adopt(observe(&manual, "0.9.0")).build();
     let rep = fx.ok(&pkg);
     assert_eq!(rep.outcome, InstallOutcome::Adopted);
     assert_eq!(fx.exe().unwrap(), pkg.binary);
@@ -687,9 +621,7 @@ fn unmanaged_existing_cli_is_refused_without_adoption_and_never_executed() {
     let manual = binary("0.9.0", "manual");
     place_unmanaged(&fx, &manual);
     let before = fx.snapshot();
-    let err = fx
-        .run(&fx.installer(), &Pkg::new(&fx, "1.0.0"))
-        .unwrap_err();
+    let err = fx.run(&fx.installer(), &Pkg::new("1.0.0")).unwrap_err();
     let InstallError::UnmanagedExisting(o) = &err else {
         panic!("{err:?}")
     };
@@ -730,7 +662,7 @@ fn adoption_must_match_the_approved_observation_exactly() {
             ..observe(&manual, "0.9.0")
         },
     ] {
-        let pkg = B::new(&fx, "1.0.0").adopt(wrong).build();
+        let pkg = B::new("1.0.0").adopt(wrong).build();
         let err = fx.run(&fx.installer(), &pkg).unwrap_err();
         assert!(matches!(err, InstallError::AdoptionMismatch(_)), "{err:?}");
         assert_eq!(fx.exe().unwrap(), manual);
@@ -744,14 +676,12 @@ fn adoption_flag_and_approved_observation_must_agree() {
     let manual = binary("0.9.0", "manual");
     place_unmanaged(&fx, &manual);
     // Operation asks for adoption, approval carries none.
-    let mut pkg = B::new(&fx, "1.0.0")
-        .adopt(observe(&manual, "0.9.0"))
-        .build();
+    let mut pkg = B::new("1.0.0").adopt(observe(&manual, "0.9.0")).build();
     pkg.adoption = None;
     let err = fx.run(&fx.installer(), &pkg).unwrap_err();
     assert!(matches!(err, InstallError::Approval(_)), "{err:?}");
     // Approval carries an observation, operation does not ask for adoption.
-    let mut pkg = Pkg::new(&fx, "1.0.0");
+    let mut pkg = Pkg::new("1.0.0");
     pkg.adoption = Some(observe(&manual, "0.9.0"));
     let err = fx.run(&fx.installer(), &pkg).unwrap_err();
     assert!(matches!(err, InstallError::Approval(_)), "{err:?}");
@@ -763,9 +693,7 @@ fn adopting_something_that_is_not_an_arm64_cli_never_executes_it() {
     let fx = Fx::new();
     let script = b"#!/bin/sh\necho kanade 0.9.0\n".to_vec();
     place_unmanaged(&fx, &script);
-    let pkg = B::new(&fx, "1.0.0")
-        .adopt(observe(&script, "0.9.0"))
-        .build();
+    let pkg = B::new("1.0.0").adopt(observe(&script, "0.9.0")).build();
     let err = fx.run(&fx.installer(), &pkg).unwrap_err();
     assert!(matches!(err, InstallError::AdoptionMismatch(_)), "{err:?}");
     assert!(fx.probe.calls().is_empty());
@@ -785,7 +713,7 @@ fn symlinked_hardlinked_and_writable_install_paths_are_not_taken_over() {
     let cellar = fx.base.join("Cellar-kanade");
     std::fs::write(&cellar, binary("0.9.0", "brew")).unwrap();
     symlink(&cellar, fx.exe_path()).unwrap();
-    let pkg = B::new(&fx, "1.0.0")
+    let pkg = B::new("1.0.0")
         .adopt(observe(&binary("0.9.0", "brew"), "0.9.0"))
         .build();
     let err = fx.run(&fx.installer(), &pkg).unwrap_err();
@@ -822,9 +750,7 @@ fn a_directory_at_the_install_path_is_foreign() {
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    let err = fx
-        .run(&fx.installer(), &Pkg::new(&fx, "1.0.0"))
-        .unwrap_err();
+    let err = fx.run(&fx.installer(), &Pkg::new("1.0.0")).unwrap_err();
     assert!(matches!(err, InstallError::ForeignPath(_)), "{err:?}");
 }
 
@@ -842,7 +768,7 @@ fn assert_untouched(fx: &Fx) {
 #[test]
 fn tampered_archive_bytes_are_refused_before_any_state_exists() {
     let fx = Fx::new();
-    let mut pkg = Pkg::new(&fx, "1.0.0");
+    let mut pkg = Pkg::new("1.0.0");
     let mid = pkg.archive.len() / 2;
     pkg.archive[mid] ^= 0xff;
     let err = fx.run(&fx.installer(), &pkg).unwrap_err();
@@ -851,24 +777,11 @@ fn tampered_archive_bytes_are_refused_before_any_state_exists() {
 }
 
 #[test]
-fn tampered_manifest_wrong_signer_and_revoked_signer_are_refused() {
+fn a_tampered_manifest_is_refused() {
     let fx = Fx::new();
-    let mut pkg = Pkg::new(&fx, "1.0.0");
+    let mut pkg = Pkg::new("1.0.0");
     let i = pkg.manifest.len() / 2;
     pkg.manifest[i] ^= 1;
-    assert!(matches!(
-        fx.run(&fx.installer(), &pkg).unwrap_err(),
-        InstallError::Admission(_)
-    ));
-    // Signed by a key nobody pinned.
-    let pkg = B::new(&fx, "1.0.0").signer(key(9)).build();
-    assert!(matches!(
-        fx.run(&fx.installer(), &pkg).unwrap_err(),
-        InstallError::Admission(_)
-    ));
-    // Genuine package, then the publisher is revoked: admission is current.
-    let pkg = Pkg::new(&fx, "1.0.0");
-    fx.trust(&[&key(3)], &[&fx.publisher], 2);
     assert!(matches!(
         fx.run(&fx.installer(), &pkg).unwrap_err(),
         InstallError::Admission(_)
@@ -879,14 +792,14 @@ fn tampered_manifest_wrong_signer_and_revoked_signer_are_refused() {
 #[test]
 fn identity_and_digest_bindings_are_enforced_against_the_operation() {
     let fx = Fx::new();
-    // Manifest signed for 1.0.0 but the (approved) operation names 1.0.1.
-    let pkg = B::new(&fx, "1.0.1").manifest_version("1.0.0").build();
+    // Manifest for 1.0.0 but the (approved) operation names 1.0.1.
+    let pkg = B::new("1.0.1").manifest_version("1.0.0").build();
     assert!(matches!(
         fx.run(&fx.installer(), &pkg).unwrap_err(),
         InstallError::Admission(_)
     ));
     // Operation pins a different archive digest than the bytes supplied.
-    let mut pkg = Pkg::new(&fx, "1.0.0");
+    let mut pkg = Pkg::new("1.0.0");
     let TypedOperation::DeployCli(spec) = &mut pkg.op else {
         unreachable!()
     };
@@ -896,7 +809,7 @@ fn identity_and_digest_bindings_are_enforced_against_the_operation() {
         InstallError::Admission(_)
     ));
     // Operation pins a different manifest digest.
-    let mut pkg = Pkg::new(&fx, "1.0.0");
+    let mut pkg = Pkg::new("1.0.0");
     let TypedOperation::DeployCli(spec) = &mut pkg.op else {
         unreachable!()
     };
@@ -906,7 +819,7 @@ fn identity_and_digest_bindings_are_enforced_against_the_operation() {
         InstallError::Admission(_)
     ));
     // Wrong package id.
-    let pkg = B::new(&fx, "1.0.0");
+    let pkg = B::new("1.0.0");
     let pkg = B {
         package_id: "com.kanade.other",
         ..pkg
@@ -920,7 +833,7 @@ fn identity_and_digest_bindings_are_enforced_against_the_operation() {
 }
 
 #[test]
-fn a_genuinely_signed_but_malformed_payload_is_still_refused() {
+fn a_genuine_but_malformed_payload_is_still_refused() {
     let fx = Fx::new();
     let cases: Vec<(&str, Vec<u8>)> = vec![
         (
@@ -955,7 +868,7 @@ fn a_genuinely_signed_but_malformed_payload_is_still_refused() {
         ),
     ];
     for (name, archive) in cases {
-        let pkg = B::new(&fx, "1.0.0").archive(archive).build();
+        let pkg = B::new("1.0.0").archive(archive).build();
         let err = fx.run(&fx.installer(), &pkg).unwrap_err();
         assert!(
             matches!(err, InstallError::Archive(_) | InstallError::MachO(_)),
@@ -969,7 +882,7 @@ fn a_genuinely_signed_but_malformed_payload_is_still_refused() {
 fn an_executable_that_reports_the_wrong_version_is_never_placed() {
     let fx = Fx::new();
     // Signed as 1.0.0 but the binary inside identifies itself as 0.0.1.
-    let pkg = B::new(&fx, "1.0.0")
+    let pkg = B::new("1.0.0")
         .archive(tarball::good(&binary("0.0.1", "")))
         .build();
     let err = fx.run(&fx.installer(), &pkg).unwrap_err();
@@ -988,8 +901,7 @@ fn unsupported_hosts_and_targets_are_refused() {
     let mut fx = Fx::new();
     fx.host.os_version = "13.6".into();
     assert!(matches!(
-        fx.run(&fx.installer(), &Pkg::new(&fx, "1.0.0"))
-            .unwrap_err(),
+        fx.run(&fx.installer(), &Pkg::new("1.0.0")).unwrap_err(),
         InstallError::Unsupported(_)
     ));
     fx.host.os_version = "14.0".into();
@@ -1003,7 +915,7 @@ fn unsupported_hosts_and_targets_are_refused() {
         PackageFormat::TarGz,
     )
     .unwrap();
-    let mut pkg = Pkg::new(&fx, "1.0.0");
+    let mut pkg = Pkg::new("1.0.0");
     let TypedOperation::DeployCli(spec) = &mut pkg.op else {
         unreachable!()
     };
@@ -1023,10 +935,10 @@ fn approval_is_a_separate_prerequisite_bound_to_the_job_plan() {
         exec_id: "e".into(),
     };
     let fx = Fx::new();
-    let pkg = Pkg::new(&fx, "1.0.0");
+    let pkg = Pkg::new("1.0.0");
     let err = fx
         .installer()
-        .install(&fx.store, &pkg.inputs(&fx.host), &pkg.approval(), &bad)
+        .install(&pkg.inputs(&fx.host), &pkg.approval(), &bad)
         .unwrap_err();
     assert!(matches!(err, InstallError::Approval(_)));
     assert_untouched(&fx);
@@ -1037,7 +949,7 @@ fn approval_is_a_separate_prerequisite_bound_to_the_job_plan() {
 #[test]
 fn a_third_party_replacing_the_cli_before_the_swap_is_never_overwritten() {
     let fx = Fx::new();
-    fx.ok(&Pkg::new(&fx, "1.0.0"));
+    fx.ok(&Pkg::new("1.0.0"));
     let third = binary("7.7.7", "third-party");
     let (exe, dir, t2) = (fx.exe_path(), fx.roots.install_dir.clone(), third.clone());
     let inst = fx.installer_with(move |p| {
@@ -1049,7 +961,7 @@ fn a_third_party_replacing_the_cli_before_the_swap_is_never_overwritten() {
         }
         Fault::Pass
     });
-    let err = fx.run(&inst, &Pkg::new(&fx, "1.1.0")).unwrap_err();
+    let err = fx.run(&inst, &Pkg::new("1.1.0")).unwrap_err();
     assert!(matches!(err, InstallError::Concurrent(_)), "{err:?}");
     assert_eq!(fx.exe().unwrap(), third, "their file was put back");
     assert_eq!(
@@ -1063,7 +975,7 @@ fn a_third_party_replacing_the_cli_before_the_swap_is_never_overwritten() {
 #[test]
 fn a_symlink_planted_at_the_install_path_is_swapped_back_untouched() {
     let fx = Fx::new();
-    fx.ok(&Pkg::new(&fx, "1.0.0"));
+    fx.ok(&Pkg::new("1.0.0"));
     let target = fx.base.join("victim");
     std::fs::write(&target, b"victim data").unwrap();
     let (exe, t2) = (fx.exe_path(), target.clone());
@@ -1074,7 +986,7 @@ fn a_symlink_planted_at_the_install_path_is_swapped_back_untouched() {
         }
         Fault::Pass
     });
-    let err = fx.run(&inst, &Pkg::new(&fx, "1.1.0")).unwrap_err();
+    let err = fx.run(&inst, &Pkg::new("1.1.0")).unwrap_err();
     assert!(matches!(err, InstallError::Concurrent(_)), "{err:?}");
     assert!(
         std::fs::symlink_metadata(fx.exe_path())
@@ -1095,7 +1007,7 @@ fn a_fresh_install_never_replaces_a_file_created_during_the_run() {
         }
         Fault::Pass
     });
-    let err = fx.run(&inst, &Pkg::new(&fx, "1.0.0")).unwrap_err();
+    let err = fx.run(&inst, &Pkg::new("1.0.0")).unwrap_err();
     assert!(matches!(err, InstallError::Concurrent(_)), "{err:?}");
     assert_eq!(fx.exe().unwrap(), third);
     assert!(fx.receipt().is_none());
@@ -1104,7 +1016,7 @@ fn a_fresh_install_never_replaces_a_file_created_during_the_run() {
 #[test]
 fn concurrent_installers_serialize_and_the_second_sees_a_noop() {
     let fx = Fx::new();
-    let pkg = Pkg::new(&fx, "1.0.0");
+    let pkg = Pkg::new("1.0.0");
     let outcomes: Vec<InstallOutcome> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..4)
             .map(|_| s.spawn(|| fx.run(&fx.installer(), &pkg).unwrap().outcome))
@@ -1131,7 +1043,7 @@ fn concurrent_installers_serialize_and_the_second_sees_a_noop() {
 #[test]
 fn lock_wait_is_bounded_and_a_timeout_changes_nothing() {
     let fx = Fx::new();
-    let pkg = Pkg::new(&fx, "1.0.0");
+    let pkg = Pkg::new("1.0.0");
     fx.ok(&pkg);
     let snap = fx.snapshot();
     let deploy = Dir::open_absolute(&fx.roots.deploy_dir, None, Owner::current()).unwrap();
@@ -1140,7 +1052,7 @@ fn lock_wait_is_bounded_and_a_timeout_changes_nothing() {
         .unwrap();
     let inst = fx.installer().with_lock_wait(Duration::from_millis(150));
     let t0 = std::time::Instant::now();
-    let err = fx.run(&inst, &Pkg::new(&fx, "1.1.0")).unwrap_err();
+    let err = fx.run(&inst, &Pkg::new("1.1.0")).unwrap_err();
     assert!(matches!(err, InstallError::LockTimeout), "{err:?}");
     assert!(t0.elapsed() < Duration::from_secs(5));
     assert_eq!(fx.snapshot(), snap);
@@ -1151,7 +1063,7 @@ fn lock_wait_is_bounded_and_a_timeout_changes_nothing() {
 #[test]
 fn unsafe_install_and_state_directories_are_refused() {
     let fx = Fx::new();
-    let pkg = Pkg::new(&fx, "1.0.0");
+    let pkg = Pkg::new("1.0.0");
     // A different principal than the one running: cannot create its files.
     let mut roots = fx.roots.clone();
     roots.owner.uid += 1;
@@ -1247,8 +1159,8 @@ fn an_update_interrupted_at_every_persistent_phase_converges() {
         Phase::Committed,
     ] {
         let fx = Fx::new();
-        let v1 = Pkg::new(&fx, "1.0.0");
-        let v2 = Pkg::new(&fx, "1.1.0");
+        let v1 = Pkg::new("1.0.0");
+        let v2 = Pkg::new("1.1.0");
         fx.ok(&v1);
         let err = fx
             .run(&fx.installer_with(crash_after(phase)), &v2)
@@ -1305,7 +1217,7 @@ fn a_fresh_install_interrupted_at_every_phase_converges() {
         Phase::Committed,
     ] {
         let fx = Fx::new();
-        let v1 = Pkg::new(&fx, "1.0.0");
+        let v1 = Pkg::new("1.0.0");
         let err = fx
             .run(&fx.installer_with(crash_after(phase)), &v1)
             .unwrap_err();
@@ -1327,8 +1239,8 @@ fn a_crash_just_before_the_rename_or_the_journal_write_converges() {
         Point::BeforePhase(Phase::Committed),
     ] {
         let fx = Fx::new();
-        let v1 = Pkg::new(&fx, "1.0.0");
-        let v2 = Pkg::new(&fx, "1.1.0");
+        let v1 = Pkg::new("1.0.0");
+        let v2 = Pkg::new("1.1.0");
         fx.ok(&v1);
         let err = fx
             .run(
@@ -1354,11 +1266,11 @@ fn recovery_does_not_run_a_stale_interrupted_install_against_new_input() {
     // v2 crashed after the swap; the next request is for v3. The v2 swap is
     // completed (never half-applied), then v3 is an ordinary update.
     let fx = Fx::new();
-    fx.ok(&Pkg::new(&fx, "1.0.0"));
-    let v2 = Pkg::new(&fx, "1.1.0");
+    fx.ok(&Pkg::new("1.0.0"));
+    let v2 = Pkg::new("1.1.0");
     fx.run(&fx.installer_with(crash_after(Phase::Swapped)), &v2)
         .unwrap_err();
-    let v3 = Pkg::new(&fx, "1.2.0");
+    let v3 = Pkg::new("1.2.0");
     let rep = fx.run(&fx.installer(), &v3).unwrap();
     assert_eq!(rep.outcome, InstallOutcome::Updated);
     assert!(rep.recovered.is_some());
@@ -1372,7 +1284,7 @@ fn recovery_does_not_run_a_stale_interrupted_install_against_new_input() {
 fn disk_full_before_the_swap_leaves_the_install_untouched() {
     for point in [Point::StageWrite, Point::BackupWrite, Point::Swap] {
         let fx = Fx::new();
-        let v1 = Pkg::new(&fx, "1.0.0");
+        let v1 = Pkg::new("1.0.0");
         fx.ok(&v1);
         let receipt = fx.receipt_raw().unwrap();
         let err = fx
@@ -1384,7 +1296,7 @@ fn disk_full_before_the_swap_leaves_the_install_untouched() {
                         Fault::Pass
                     }
                 }),
-                &Pkg::new(&fx, "1.1.0"),
+                &Pkg::new("1.1.0"),
             )
             .unwrap_err();
         assert!(matches!(err, InstallError::Io { .. }), "{point:?}: {err:?}");
@@ -1394,10 +1306,7 @@ fn disk_full_before_the_swap_leaves_the_install_untouched() {
         assert_eq!(fx.journal().unwrap().phase, Phase::Abandoned, "{point:?}");
         assert!(fx.staging_entries().is_empty());
         // The failure is not sticky: the next run completes.
-        assert_eq!(
-            fx.ok(&Pkg::new(&fx, "1.1.0")).outcome,
-            InstallOutcome::Updated
-        );
+        assert_eq!(fx.ok(&Pkg::new("1.1.0")).outcome, InstallOutcome::Updated);
     }
 }
 
@@ -1405,7 +1314,7 @@ fn disk_full_before_the_swap_leaves_the_install_untouched() {
 fn a_real_rename_failure_is_reported_and_changes_nothing() {
     // The staged file vanishing makes the kernel's rename fail for real.
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
+    let v1 = Pkg::new("1.0.0");
     fx.ok(&v1);
     let staged = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
     let inst = fx.installer_with(move |p| {
@@ -1414,7 +1323,7 @@ fn a_real_rename_failure_is_reported_and_changes_nothing() {
         }
         Fault::Pass
     });
-    let err = fx.run(&inst, &Pkg::new(&fx, "1.1.0")).unwrap_err();
+    let err = fx.run(&inst, &Pkg::new("1.1.0")).unwrap_err();
     assert!(
         matches!(err, InstallError::Concurrent(_) | InstallError::Io { .. }),
         "{err:?}"
@@ -1426,7 +1335,7 @@ fn a_real_rename_failure_is_reported_and_changes_nothing() {
 #[test]
 fn disk_full_while_writing_the_receipt_rolls_the_pair_back() {
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
+    let v1 = Pkg::new("1.0.0");
     fx.ok(&v1);
     let receipt = fx.receipt_raw().unwrap();
     let err = fx
@@ -1438,7 +1347,7 @@ fn disk_full_while_writing_the_receipt_rolls_the_pair_back() {
                     Fault::Pass
                 }
             }),
-            &Pkg::new(&fx, "1.1.0"),
+            &Pkg::new("1.1.0"),
         )
         .unwrap_err();
     assert!(matches!(err, InstallError::RolledBack { .. }), "{err:?}");
@@ -1457,7 +1366,7 @@ fn disk_full_while_writing_the_receipt_rolls_the_pair_back() {
 fn disk_full_rollback_puts_the_displaced_original_back_without_writing_a_copy() {
     use std::os::unix::fs::MetadataExt;
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
+    let v1 = Pkg::new("1.0.0");
     fx.ok(&v1);
     let receipt = fx.receipt_raw().unwrap();
     let original = std::fs::metadata(fx.exe_path()).unwrap().ino();
@@ -1471,7 +1380,7 @@ fn disk_full_rollback_puts_the_displaced_original_back_without_writing_a_copy() 
                     Fault::Pass
                 }
             }),
-            &Pkg::new(&fx, "1.1.0"),
+            &Pkg::new("1.1.0"),
         )
         .unwrap_err();
     assert!(matches!(err, InstallError::RolledBack { .. }), "{err:?}");
@@ -1486,7 +1395,7 @@ fn disk_full_rollback_puts_the_displaced_original_back_without_writing_a_copy() 
 fn a_displaced_original_whose_mode_changed_is_restored_from_the_backup() {
     use std::os::unix::fs::PermissionsExt;
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
+    let v1 = Pkg::new("1.0.0");
     fx.ok(&v1);
     let receipt = fx.receipt_raw().unwrap();
     let displaced = fx.roots.install_dir.join(STAGING_DIR).join("kanade.new");
@@ -1501,7 +1410,7 @@ fn a_displaced_original_whose_mode_changed_is_restored_from_the_backup() {
                     Fault::Pass
                 }
             }),
-            &Pkg::new(&fx, "1.1.0"),
+            &Pkg::new("1.1.0"),
         )
         .unwrap_err();
     assert!(matches!(err, InstallError::RolledBack { .. }), "{err:?}");
@@ -1516,10 +1425,7 @@ fn a_displaced_original_whose_mode_changed_is_restored_from_the_backup() {
     );
     assert_eq!(fx.receipt_raw().unwrap(), receipt);
     // Nothing drifted: the next update goes through.
-    assert_eq!(
-        fx.ok(&Pkg::new(&fx, "1.1.0")).outcome,
-        InstallOutcome::Updated
-    );
+    assert_eq!(fx.ok(&Pkg::new("1.1.0")).outcome, InstallOutcome::Updated);
 }
 
 /// The journal writes of the swap and of the rollback, any of which a full
@@ -1589,8 +1495,8 @@ pub(super) fn journal_loss(
 #[test]
 fn a_rollback_stopped_after_its_lost_journal_write_is_reported_rolled_back() {
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
-    let v2 = Pkg::new(&fx, "1.1.0");
+    let v1 = Pkg::new("1.0.0");
+    let v2 = Pkg::new("1.1.0");
     fx.ok(&v1);
     let receipt = fx.receipt_raw().unwrap();
     let inst = fx.installer_with(|q| match q {
@@ -1604,7 +1510,7 @@ fn a_rollback_stopped_after_its_lost_journal_write_is_reported_rolled_back() {
 
     let resolved = fx
         .installer()
-        .resolve(&v2.exec(), v2.approval().plan_digest())
+        .resolve(&v2.exec(), v2.approval().plan_digest(), || Ok(()))
         .unwrap();
     assert!(matches!(resolved, Resolved::RolledBack), "{resolved:?}");
     assert_eq!(fx.journal().unwrap().phase, Phase::RolledBack);
@@ -1613,30 +1519,77 @@ fn a_rollback_stopped_after_its_lost_journal_write_is_reported_rolled_back() {
     assert!(fx.staging_entries().is_empty());
 }
 
+/// Settling an install interrupted after its swap completes it only if the
+/// command still verifies; otherwise the previous pair is restored.
+#[test]
+fn resolve_rolls_forward_only_after_reverification() {
+    for verifies in [true, false] {
+        let fx = Fx::new();
+        let v1 = Pkg::new("1.0.0");
+        let v2 = Pkg::new("1.1.0");
+        fx.ok(&v1);
+        let receipt = fx.receipt_raw().unwrap();
+        let inst = fx.installer_with(|q| match q {
+            Point::AfterPhase(Phase::Swapped) => Fault::Crash,
+            _ => Fault::Pass,
+        });
+        assert!(matches!(fx.run(&inst, &v2), Err(InstallError::Interrupted)));
+        assert_eq!(fx.exe().unwrap(), v2.binary);
+
+        let calls = std::cell::Cell::new(0);
+        let resolved = fx
+            .installer()
+            .resolve(&v2.exec(), v2.approval().plan_digest(), || {
+                calls.set(calls.get() + 1);
+                if verifies {
+                    Ok(())
+                } else {
+                    Err(InstallError::Approval("key_unknown".into()))
+                }
+            })
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        if verifies {
+            assert!(matches!(resolved, Resolved::Committed(_)), "{resolved:?}");
+            assert_eq!(fx.exe().unwrap(), v2.binary);
+        } else {
+            assert!(matches!(resolved, Resolved::RolledBack), "{resolved:?}");
+            assert_eq!(fx.exe().unwrap(), v1.binary);
+            assert_eq!(fx.receipt_raw().unwrap(), receipt);
+        }
+    }
+}
+
 /// With no journal visible at all, a read-back proves "not started" only
 /// while the install path is empty: an executable there may be this run's,
 /// installed before its state became invisible (an unmounted state volume).
 #[test]
 fn a_read_back_with_no_visible_journal_proves_nothing_over_an_executable() {
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
-    let v2 = Pkg::new(&fx, "1.1.0");
+    let v1 = Pkg::new("1.0.0");
+    let v2 = Pkg::new("1.1.0");
     let approval = v2.approval();
     let digest = approval.plan_digest();
     assert!(matches!(
-        fx.installer().resolve(&v2.exec(), digest),
+        fx.installer().resolve(&v2.exec(), digest, || Ok(())),
         Ok(Resolved::NotStarted)
     ));
     fx.ok(&v1);
     // The state directory disappears from view; the CLI does not.
     let hidden = fx.base.join("state-volume-not-mounted");
     std::fs::rename(&fx.roots.deploy_dir, &hidden).unwrap();
-    let err = fx.installer().resolve(&v2.exec(), digest).unwrap_err();
+    let err = fx
+        .installer()
+        .resolve(&v2.exec(), digest, || Ok(()))
+        .unwrap_err();
     assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err:?}");
     // An empty state directory where the volume would be: the same.
     std::fs::create_dir(&fx.roots.deploy_dir).unwrap();
     std::fs::set_permissions(&fx.roots.deploy_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let err = fx.installer().resolve(&v2.exec(), digest).unwrap_err();
+    let err = fx
+        .installer()
+        .resolve(&v2.exec(), digest, || Ok(()))
+        .unwrap_err();
     assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err:?}");
     assert_eq!(fx.exe().unwrap(), v1.binary);
 }
@@ -1652,8 +1605,8 @@ fn a_lost_journal_write_then_a_stop_after_any_later_step_ends_in_a_whole_pair() 
                 for stop in 0.. {
                     let case = format!("{phase:?} sticky={sticky} rollback={rollback} stop={stop}");
                     let fx = Fx::new();
-                    let v1 = Pkg::new(&fx, "1.0.0");
-                    let v2 = Pkg::new(&fx, "1.1.0");
+                    let v1 = Pkg::new("1.0.0");
+                    let v2 = Pkg::new("1.1.0");
                     fx.ok(&v1);
                     let (hook, loss) = journal_loss(phase, sticky, rollback, stop);
                     let first = fx.run(&fx.installer_with(hook), &v2);
@@ -1692,14 +1645,12 @@ fn a_lost_journal_write_then_a_stop_after_any_later_step_ends_in_a_whole_pair() 
 #[test]
 fn post_swap_verification_failure_restores_the_old_pair() {
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
+    let v1 = Pkg::new("1.0.0");
     fx.ok(&v1);
     let receipt = fx.receipt_raw().unwrap();
     let exe = fx.exe_path();
     fx.probe.fail_when(move |p| p == exe);
-    let err = fx
-        .run(&fx.installer(), &Pkg::new(&fx, "1.1.0"))
-        .unwrap_err();
+    let err = fx.run(&fx.installer(), &Pkg::new("1.1.0")).unwrap_err();
     assert!(matches!(err, InstallError::RolledBack { .. }), "{err:?}");
     assert_eq!(fx.exe().unwrap(), v1.binary);
     assert_eq!(fx.receipt_raw().unwrap(), receipt);
@@ -1720,9 +1671,7 @@ fn a_failed_fresh_install_removes_only_what_it_created() {
     let fx = Fx::new();
     let exe = fx.exe_path();
     fx.probe.fail_when(move |p| p == exe);
-    let err = fx
-        .run(&fx.installer(), &Pkg::new(&fx, "1.0.0"))
-        .unwrap_err();
+    let err = fx.run(&fx.installer(), &Pkg::new("1.0.0")).unwrap_err();
     assert!(matches!(err, InstallError::RolledBack { .. }), "{err:?}");
     assert!(fx.exe().is_none());
     assert!(fx.receipt().is_none());
@@ -1734,7 +1683,7 @@ fn a_failed_fresh_install_removes_only_what_it_created() {
 #[test]
 fn rollback_never_clobbers_a_file_it_did_not_install() {
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
+    let v1 = Pkg::new("1.0.0");
     fx.ok(&v1);
     let third = binary("7.7.7", "third-party");
     let (exe, t2) = (fx.exe_path(), third.clone());
@@ -1752,9 +1701,7 @@ fn rollback_never_clobbers_a_file_it_did_not_install() {
             false
         }
     });
-    let err = fx
-        .run(&fx.installer(), &Pkg::new(&fx, "1.1.0"))
-        .unwrap_err();
+    let err = fx.run(&fx.installer(), &Pkg::new("1.1.0")).unwrap_err();
     assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err:?}");
     assert_eq!(fx.exe().unwrap(), third);
     assert_eq!(fx.backup("kanade.prev").unwrap(), v1.binary);
@@ -1764,11 +1711,11 @@ fn rollback_never_clobbers_a_file_it_did_not_install() {
 #[test]
 fn rollback_failure_freezes_with_backups_and_stops_retrying() {
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
+    let v1 = Pkg::new("1.0.0");
     fx.ok(&v1);
     let exe = fx.exe_path();
     fx.probe.fail_when(move |p| p == exe);
-    let v2 = Pkg::new(&fx, "1.1.0");
+    let v2 = Pkg::new("1.1.0");
     let err = fx
         .run(
             &fx.installer_with(|q| {
@@ -1810,7 +1757,7 @@ fn a_missing_backup_makes_a_failed_rollback_recovery_required_not_a_guess() {
     // Neither the retained backup nor the displaced original inode is left
     // to restore from.
     let fx = Fx::new();
-    fx.ok(&Pkg::new(&fx, "1.0.0"));
+    fx.ok(&Pkg::new("1.0.0"));
     let exe = fx.exe_path();
     fx.probe.fail_when(move |p| p == exe);
     let backup = fx.roots.deploy_dir.join(BACKUP_DIR).join("kanade.prev");
@@ -1822,7 +1769,7 @@ fn a_missing_backup_makes_a_failed_rollback_recovery_required_not_a_guess() {
         }
         Fault::Pass
     });
-    let err = fx.run(&inst, &Pkg::new(&fx, "1.1.0")).unwrap_err();
+    let err = fx.run(&inst, &Pkg::new("1.1.0")).unwrap_err();
     assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err:?}");
     assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
 }
@@ -1848,11 +1795,11 @@ fn corrupt_or_loose_receipts_stop_everything_without_changes() {
     ];
     for (name, damage) in cases {
         let fx = Fx::new();
-        let v1 = Pkg::new(&fx, "1.0.0");
+        let v1 = Pkg::new("1.0.0");
         fx.ok(&v1);
         damage(&fx.roots.deploy_dir.join(RECEIPT_NAME));
         let snap = fx.snapshot();
-        for pkg in [&v1, &Pkg::new(&fx, "1.1.0")] {
+        for pkg in [&v1, &Pkg::new("1.1.0")] {
             let err = fx.run(&fx.installer(), pkg).unwrap_err();
             assert!(
                 matches!(err, InstallError::ReceiptCorrupt(_)),
@@ -1868,7 +1815,7 @@ fn corrupt_or_loose_receipts_stop_everything_without_changes() {
 #[test]
 fn receipt_and_executable_that_disagree_are_not_repaired_silently() {
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
+    let v1 = Pkg::new("1.0.0");
     fx.ok(&v1);
     // Operator edits the managed executable.
     let edited = binary("1.0.0", "edited");
@@ -1896,13 +1843,11 @@ fn receipt_and_executable_that_disagree_are_not_repaired_silently() {
 #[test]
 fn a_corrupt_journal_blocks_further_action() {
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
+    let v1 = Pkg::new("1.0.0");
     fx.ok(&v1);
     std::fs::write(fx.roots.deploy_dir.join(JOURNAL_NAME), b"{ not json").unwrap();
     let snap = fx.snapshot();
-    let err = fx
-        .run(&fx.installer(), &Pkg::new(&fx, "1.1.0"))
-        .unwrap_err();
+    let err = fx.run(&fx.installer(), &Pkg::new("1.1.0")).unwrap_err();
     assert!(matches!(err, InstallError::JournalCorrupt(_)), "{err:?}");
     assert_eq!(err.class(), FailureClass::RecoveryRequired);
     assert_eq!(fx.snapshot(), snap);
@@ -1912,27 +1857,25 @@ fn a_corrupt_journal_blocks_further_action() {
 fn recovery_is_bounded_and_unknown_states_are_frozen() {
     // Interrupted after the swap, but a third party has since changed the file.
     let fx = Fx::new();
-    fx.ok(&Pkg::new(&fx, "1.0.0"));
+    fx.ok(&Pkg::new("1.0.0"));
     fx.run(
         &fx.installer_with(crash_after(Phase::Swapped)),
-        &Pkg::new(&fx, "1.1.0"),
+        &Pkg::new("1.1.0"),
     )
     .unwrap_err();
     let third = binary("7.7.7", "third-party");
     std::fs::write(fx.exe_path(), &third).unwrap();
-    let err = fx
-        .run(&fx.installer(), &Pkg::new(&fx, "1.1.0"))
-        .unwrap_err();
+    let err = fx.run(&fx.installer(), &Pkg::new("1.1.0")).unwrap_err();
     assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err:?}");
     assert_eq!(fx.exe().unwrap(), third);
     assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
 
     // A journal whose attempts are exhausted is frozen, not retried.
     let fx = Fx::new();
-    fx.ok(&Pkg::new(&fx, "1.0.0"));
+    fx.ok(&Pkg::new("1.0.0"));
     fx.run(
         &fx.installer_with(crash_after(Phase::Swapped)),
-        &Pkg::new(&fx, "1.1.0"),
+        &Pkg::new("1.1.0"),
     )
     .unwrap_err();
     let mut j = fx.journal().unwrap();
@@ -1940,9 +1883,7 @@ fn recovery_is_bounded_and_unknown_states_are_frozen() {
     let bytes = JournalFile::new(j).to_bytes();
     std::fs::write(fx.roots.deploy_dir.join(JOURNAL_NAME), bytes).unwrap();
     let before = fx.exe().unwrap();
-    let err = fx
-        .run(&fx.installer(), &Pkg::new(&fx, "1.1.0"))
-        .unwrap_err();
+    let err = fx.run(&fx.installer(), &Pkg::new("1.1.0")).unwrap_err();
     assert!(matches!(err, InstallError::RecoveryRequired(_)), "{err:?}");
     assert_eq!(fx.exe().unwrap(), before);
     assert_eq!(fx.journal().unwrap().phase, Phase::RecoveryRequired);
@@ -1951,11 +1892,11 @@ fn recovery_is_bounded_and_unknown_states_are_frozen() {
 #[test]
 fn an_interrupted_rollback_is_completed_on_restart() {
     let fx = Fx::new();
-    let v1 = Pkg::new(&fx, "1.0.0");
+    let v1 = Pkg::new("1.0.0");
     fx.ok(&v1);
     let exe = fx.exe_path();
     fx.probe.fail_when(move |p| p == exe);
-    let v2 = Pkg::new(&fx, "1.1.0");
+    let v2 = Pkg::new("1.1.0");
     let err = fx
         .run(
             &fx.installer_with(|q| {
@@ -2023,8 +1964,8 @@ fn only_the_probe_adapter_may_start_a_process_and_nothing_names_services() {
 #[test]
 fn the_installer_probes_only_staged_and_installed_paths_under_the_install_root() {
     let fx = Fx::new();
-    fx.ok(&Pkg::new(&fx, "1.0.0"));
-    fx.ok(&Pkg::new(&fx, "1.1.0"));
+    fx.ok(&Pkg::new("1.0.0"));
+    fx.ok(&Pkg::new("1.1.0"));
     for c in fx.probe.calls() {
         let rel = c
             .strip_prefix(&fx.roots.install_dir)
@@ -2050,7 +1991,7 @@ fn offline_api_rejects_production_roots_before_any_mutation() {
             fx.run(
                 &Installer::new(roots, Box::new(Shared(fx.probe.clone())))
                     .with_clock(Box::new(Clock)),
-                &Pkg::new(&fx, "1.0.0")
+                &Pkg::new("1.0.0")
             ),
             Err(InstallError::UnsafeRoot(_))
         ));
@@ -2062,7 +2003,7 @@ fn offline_api_rejects_production_roots_before_any_mutation() {
 #[test]
 fn approval_reuses_stage_four_gate_for_plan_operation_scope_and_time() {
     let fx = Fx::new();
-    let pkg = Pkg::new(&fx, "1.0.0");
+    let pkg = Pkg::new("1.0.0");
     assert!(pkg.approval_with("other-host", |_, _, _, _| {}).is_err());
     assert!(
         pkg.approval_with("host", |p, _, _, _| p.state = PlanState::Revoked)
@@ -2099,7 +2040,7 @@ fn approval_reuses_stage_four_gate_for_plan_operation_scope_and_time() {
     exec.job_id = "other-job".into();
     assert!(matches!(
         fx.installer()
-            .install(&fx.store, &pkg.inputs(&fx.host), &pkg.approval(), &exec),
+            .install(&pkg.inputs(&fx.host), &pkg.approval(), &exec),
         Err(InstallError::Approval(_))
     ));
     assert_untouched(&fx);
@@ -2110,9 +2051,7 @@ fn adoption_observation_cannot_be_substituted_after_plan_approval() {
     let fx = Fx::new();
     let manual = binary("0.9.0", "manual");
     place_unmanaged(&fx, &manual);
-    let mut pkg = B::new(&fx, "1.0.0")
-        .adopt(observe(&manual, "0.9.0"))
-        .build();
+    let mut pkg = B::new("1.0.0").adopt(observe(&manual, "0.9.0")).build();
     let before = fx.snapshot();
     pkg.adoption.as_mut().unwrap().version = "0.8.0".into();
     assert!(matches!(
@@ -2131,13 +2070,12 @@ fn adoption_observation_cannot_be_substituted_after_plan_approval() {
 #[test]
 fn installer_rejects_a_different_valid_operation_than_the_approved_plan() {
     let fx = Fx::new();
-    let approved = Pkg::new(&fx, "1.0.0");
-    let requested = B::new(&fx, "1.0.0")
+    let approved = Pkg::new("1.0.0");
+    let requested = B::new("1.0.0")
         .adopt(observe(&binary("0.9.0", "manual"), "0.9.0"))
         .build();
     assert!(matches!(
         fx.installer().install(
-            &fx.store,
             &requested.inputs(&fx.host),
             &approved.approval(),
             &requested.exec()
@@ -2150,11 +2088,10 @@ fn installer_rejects_a_different_valid_operation_than_the_approved_plan() {
 
 #[test]
 fn adoption_observation_changes_the_approved_plan_digest() {
-    let fx = Fx::new();
-    let first = B::new(&fx, "1.0.0")
+    let first = B::new("1.0.0")
         .adopt(observe(&binary("0.9.0", "first"), "0.9.0"))
         .build();
-    let second = B::new(&fx, "1.0.0")
+    let second = B::new("1.0.0")
         .adopt(observe(&binary("0.9.0", "second"), "0.9.0"))
         .build();
     assert_eq!(first.archive, second.archive);
@@ -2170,7 +2107,7 @@ fn interrupted_foreign_swap_back_retains_displaced_files_and_freezes() {
         for variant in 0..3 {
             let link = variant == 1;
             let fx = Fx::new();
-            fx.ok(&Pkg::new(&fx, "1.0.0"));
+            fx.ok(&Pkg::new("1.0.0"));
             let third = if variant == 2 {
                 fx.exe().unwrap()
             } else {
@@ -2195,7 +2132,7 @@ fn interrupted_foreign_swap_back_retains_displaced_files_and_freezes() {
                     Fault::Pass
                 }
             });
-            let pkg = Pkg::new(&fx, "1.1.0");
+            let pkg = Pkg::new("1.1.0");
             assert!(matches!(
                 fx.run(&inst, &pkg),
                 Err(InstallError::Interrupted)
@@ -2226,12 +2163,9 @@ fn approval_expiring_while_waiting_for_the_lock_is_rejected() {
         fn unix_now(&self) -> u64 {
             self.0.fetch_add(301, Ordering::SeqCst)
         }
-        fn monotonic(&self) -> Duration {
-            Duration::ZERO
-        }
     }
     let fx = Fx::new();
-    fx.ok(&Pkg::new(&fx, "1.0.0"));
+    fx.ok(&Pkg::new("1.0.0"));
     let snap = fx.snapshot();
     let deploy = Dir::open_absolute(&fx.roots.deploy_dir, None, Owner::current()).unwrap();
     let held = FileLock::acquire(&deploy, LOCK_NAME, Owner::current(), Duration::from_secs(1))
@@ -2245,7 +2179,7 @@ fn approval_expiring_while_waiting_for_the_lock_is_rejected() {
         let inst = fx
             .installer()
             .with_clock(Box::new(AdvancingClock(AtomicU64::new(T0))));
-        let err = fx.run(&inst, &Pkg::new(&fx, "1.1.0")).unwrap_err();
+        let err = fx.run(&inst, &Pkg::new("1.1.0")).unwrap_err();
         assert!(matches!(err, InstallError::Approval(_)), "{err:?}");
     });
     assert_eq!(fx.snapshot(), snap);
@@ -2256,8 +2190,8 @@ fn interrupted_restore_exchange_preserves_unverified_displaced_paths() {
     // No race, foreign binary, foreign symlink, and foreign old-version bytes.
     for variant in 0..4 {
         let fx = Fx::new();
-        let v1 = Pkg::new(&fx, "1.0.0");
-        let v2 = Pkg::new(&fx, "1.1.0");
+        let v1 = Pkg::new("1.0.0");
+        let v2 = Pkg::new("1.1.0");
         fx.ok(&v1);
         let exe = fx.exe_path();
         fx.probe.fail_when(move |p| p == exe);
@@ -2324,7 +2258,7 @@ fn structured_state_corruption_requires_recovery_without_mutation_or_execution()
     ] {
         for mutation in ["schema", "body", "unknown_field"] {
             let fx = Fx::new();
-            fx.ok(&Pkg::new(&fx, "1.0.0"));
+            fx.ok(&Pkg::new("1.0.0"));
             let path = fx.roots.deploy_dir.join(name);
             let original = std::fs::read(&path).unwrap();
             let corrupt = if mutation == "schema" {
@@ -2351,7 +2285,7 @@ fn structured_state_corruption_requires_recovery_without_mutation_or_execution()
             std::fs::write(&path, corrupt).unwrap();
             let before = fx.snapshot();
             let calls = fx.probe.calls();
-            let update = Pkg::new(&fx, "1.1.0");
+            let update = Pkg::new("1.1.0");
             for _ in 0..2 {
                 let result = fx.run(&fx.installer(), &update);
                 let record = ResultRecord::from_result(&result);

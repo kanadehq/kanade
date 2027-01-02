@@ -17,8 +17,8 @@ pub(super) fn now() -> DateTime<Utc> {
     DateTime::from_timestamp(T0 as i64, 0).unwrap()
 }
 
-pub(super) fn package(fx: &Fx, target: CliTarget, version: &str) -> Pkg {
-    let mut builder = B::new(fx, version);
+pub(super) fn package(target: CliTarget, version: &str) -> Pkg {
+    let mut builder = B::new(version);
     builder.target = target;
     if target.is_linux() {
         // A single file-backed executable PT_LOAD. The temporary-root probe
@@ -117,7 +117,6 @@ async fn drive(
     fx: &Fx,
     pkg: &Pkg,
     source: &impl PackageSource,
-    store: &PublisherTrustStore,
     cancel: impl Future<Output = ()>,
 ) -> Result<InstallReport, &'static str> {
     let stage = fx.base.join("incoming");
@@ -135,7 +134,6 @@ async fn drive(
         source,
         Local {
             stage_dir: &stage,
-            store,
             installer: &inst,
             host: &fx.host,
             launch: &|| Ok(()),
@@ -159,83 +157,56 @@ async fn the_agent_installs_from_the_deployment_artifact_store() {
     };
 
     let fx = Fx::new();
-    let pkg = package(&fx, acquire::host_target().unwrap(), "1.0.0");
+    let pkg = package(acquire::host_target().unwrap(), "1.0.0");
     let TypedOperation::DeployCli(spec) = &pkg.op else {
         unreachable!()
     };
     let broker = Broker::start().await;
     let store = broker.store().await;
-    let publisher = String::from_utf8(fx.publisher.trusted_key().to_trust_json()).unwrap();
     deliver(
         &store,
         &spec.package_object_key,
-        record(spec, &pkg.manifest, &publisher),
+        record(spec, &pkg.manifest),
         &pkg.archive,
     )
     .await;
     let agent = broker.connect("agent").await;
-    let report = drive(
-        &fx,
-        &pkg,
-        &NatsSource::new(agent.clone()),
-        &fx.store,
-        pending(),
-    )
-    .await
-    .unwrap();
+    let report = drive(&fx, &pkg, &NatsSource::new(agent.clone()), pending())
+        .await
+        .unwrap();
     assert_eq!(report.outcome, InstallOutcome::Installed);
     assert_eq!(fx.exe().unwrap(), pkg.binary);
     assert_eq!(fx.receipt().unwrap(), report.receipt);
 
-    // The copy carries no authority: a revoked publisher still refuses.
-    let next = package(&fx, acquire::host_target().unwrap(), "2.0.0");
+    // The copy carries no authority: a record whose manifest document is not
+    // the one the signed command names is refused.
+    let next = package(acquire::host_target().unwrap(), "2.0.0");
     let TypedOperation::DeployCli(spec) = &next.op else {
         unreachable!()
     };
     deliver(
         &store,
         &spec.package_object_key,
-        record(spec, &next.manifest, &publisher),
+        record(spec, &pkg.manifest),
         &next.archive,
     )
     .await;
-    fx.trust(&[], &[&fx.publisher], 2);
     let live = (fx.exe().unwrap(), fx.receipt_raw().unwrap());
     assert_eq!(
-        drive(&fx, &next, &NatsSource::new(agent), &fx.store, pending())
+        drive(&fx, &next, &NatsSource::new(agent), pending())
             .await
             .unwrap_err(),
-        "trust_revoked"
+        "package_manifest_mismatch"
     );
     assert_eq!((fx.exe().unwrap(), fx.receipt_raw().unwrap()), live);
 }
 
-#[derive(Default)]
-struct TransferClock {
-    wall_offset: AtomicU64,
-    elapsed: AtomicU64,
-    on_wall_read: Mutex<Option<Hook>>,
-}
-
-impl WallClock for TransferClock {
-    fn unix_now(&self) -> u64 {
-        if let Some(hook) = self.on_wall_read.lock().unwrap().take() {
-            hook();
-        }
-        T0 + self.wall_offset.load(Ordering::SeqCst)
-    }
-
-    fn monotonic(&self) -> Duration {
-        Duration::from_secs(self.elapsed.load(Ordering::SeqCst))
-    }
-}
-
 #[tokio::test(start_paused = true)]
-async fn acquired_update_requires_current_trust_and_preserves_the_live_pair_on_refusal() {
-    let fx = Arc::new(Fx::new());
+async fn acquired_update_preserves_the_live_pair_on_refusal() {
+    let fx = Fx::new();
     let target = acquire::host_target().unwrap();
-    let old = package(&fx, target, "1.0.0");
-    let installed = drive(&fx, &old, &Publication::new(&old), &fx.store, pending())
+    let old = package(target, "1.0.0");
+    let installed = drive(&fx, &old, &Publication::new(&old), pending())
         .await
         .unwrap();
     assert_eq!(installed.outcome, InstallOutcome::Installed);
@@ -243,7 +214,7 @@ async fn acquired_update_requires_current_trust_and_preserves_the_live_pair_on_r
     assert_eq!(fx.receipt().unwrap(), installed.receipt);
     let unchanged = || (fx.exe().unwrap(), fx.receipt_raw().unwrap());
     let live = unchanged();
-    let pkg = package(&fx, target, "2.0.0");
+    let pkg = package(target, "2.0.0");
     for (fault, reason) in [
         ("identity", "package_identity_mismatch"),
         ("size", "package_size_mismatch"),
@@ -271,102 +242,40 @@ async fn acquired_update_requires_current_trust_and_preserves_the_live_pair_on_r
             _ => unreachable!(),
         }
         assert_eq!(
-            drive(&fx, &pkg, &source, &fx.store, pending())
-                .await
-                .unwrap_err(),
+            drive(&fx, &pkg, &source, pending()).await.unwrap_err(),
             reason,
             "{fault}"
         );
         assert_eq!(unchanged(), live, "{fault}");
     }
-    let absent = PublisherTrustStore::open(fx.base.join("absent"), Arc::new(Clock));
-    assert_eq!(
-        drive(&fx, &pkg, &Publication::new(&pkg), &absent, pending())
-            .await
-            .unwrap_err(),
-        "trust_missing"
-    );
-    assert_eq!(unchanged(), live);
-
     let (cancel, stopped) = tokio::sync::oneshot::channel();
     let mut partial = Publication::new(&pkg);
     partial.stall = true;
     partial.hook = Mutex::new(Some(Box::new(|| cancel.send(()).unwrap())));
     assert_eq!(
-        drive(&fx, &pkg, &partial, &fx.store, async {
-            stopped.await.unwrap()
-        })
-        .await
-        .unwrap_err(),
+        drive(&fx, &pkg, &partial, async { stopped.await.unwrap() })
+            .await
+            .unwrap_err(),
         "cancelled"
     );
     assert_eq!(unchanged(), live);
-    let updated = drive(&fx, &pkg, &Publication::new(&pkg), &fx.store, pending())
+    let updated = drive(&fx, &pkg, &Publication::new(&pkg), pending())
         .await
         .unwrap();
     assert_eq!(updated.outcome, InstallOutcome::Updated);
     assert_eq!(fx.exe().unwrap(), pkg.binary);
     assert_eq!(fx.receipt().unwrap(), updated.receipt);
-    let live = unchanged();
-
-    // Change only the store's view of time in the middle of the transfer.
-    let source = Publication::new(&old);
-    let claims = TrustStateClaims::new(
-        "fleet".into(),
-        2,
-        T0,
-        T0 + 10,
-        vec![PublisherEntry::new(fx.publisher.trusted_key(), T0, T0 + 10).unwrap()],
-        vec![],
-    )
-    .unwrap();
-    fx.store
-        .apply(&sign_trust_state(&claims, &fx.root))
-        .unwrap();
-    // The last case has accumulated drift before acquisition starts.
-    // At handoff, wall time and the store-open projection are both still
-    // below expiry; only the acquisition-start projection reaches it.
-    for (start_wall, start_mono, end_wall, end_mono) in [(0, 0, 11, 11), (9, 0, 8, 2), (9, 6, 8, 9)]
-    {
-        let clock = Arc::new(TransferClock::default());
-        let store = PublisherTrustStore::open(fx.base.join("trust"), clock.clone());
-        clock.wall_offset.store(start_wall, Ordering::SeqCst);
-        clock.elapsed.store(start_mono, Ordering::SeqCst);
-        *source.hook.lock().unwrap() = Some(Box::new(move || {
-            clock.wall_offset.store(end_wall, Ordering::SeqCst);
-            clock.elapsed.store(end_mono, Ordering::SeqCst);
-        }));
-        assert_eq!(
-            drive(&fx, &old, &source, &store, pending())
-                .await
-                .unwrap_err(),
-            "trust_expired",
-            "start ({start_wall}, {start_mono}), end ({end_wall}, {end_mono})"
-        );
-        assert_eq!(unchanged(), live);
-    }
-
-    let revoke = Arc::clone(&fx);
-    *source.hook.lock().unwrap() =
-        Some(Box::new(move || revoke.trust(&[], &[&revoke.publisher], 3)));
-    assert_eq!(
-        drive(&fx, &old, &source, &fx.store, pending())
-            .await
-            .unwrap_err(),
-        "trust_revoked"
-    );
-    assert_eq!(unchanged(), live);
 }
 
 #[tokio::test(start_paused = true)]
 async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery() {
     let fx = Fx::new();
     let target = acquire::host_target().unwrap();
-    let old = package(&fx, target, "1.0.0");
-    drive(&fx, &old, &Publication::new(&old), &fx.store, pending())
+    let old = package(target, "1.0.0");
+    drive(&fx, &old, &Publication::new(&old), pending())
         .await
         .unwrap();
-    let pkg = package(&fx, target, "2.0.0");
+    let pkg = package(target, "2.0.0");
     let journal = fx.roots.deploy_dir.join(JOURNAL_NAME);
     let interrupted: &[u8] = b"journal must not be read on refusal";
     std::fs::write(&journal, interrupted).unwrap();
@@ -374,30 +283,25 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
     let owner = Owner::current();
     let deploy = Dir::open_absolute(&fx.roots.deploy_dir, None, owner).unwrap();
 
-    for (expected, during_trust, rewind) in [
-        ("cancelled", false, false),
-        ("start_deadline_passed", false, false),
-        ("package_timeout", false, false),
-        ("cancelled", true, false),
-        ("start_deadline_passed", true, false),
-        ("package_timeout", true, false),
-        ("approval_refused", true, false),
-        ("approval_refused", false, true),
+    for (expected, rewind) in [
+        ("cancelled", false),
+        ("start_deadline_passed", false),
+        ("package_timeout", false),
+        ("approval_refused", false),
+        ("approval_refused", true),
     ] {
         let (stop, cancelled) = tokio::sync::oneshot::channel();
-        let clock = Arc::new(TransferClock::default());
-        let store = PublisherTrustStore::open(fx.base.join("trust"), clock.clone());
-        let trigger_clock = clock.clone();
+        let wall_offset = Arc::new(AtomicU64::new(0));
+        let trigger_offset = wall_offset.clone();
         let trigger: Hook = Box::new(move || {
             if expected == "cancelled" {
                 stop.send(()).unwrap();
             } else if expected == "approval_refused" && !rewind {
-                trigger_clock.wall_offset.store(10, Ordering::SeqCst);
+                trigger_offset.store(10, Ordering::SeqCst);
             } else {
                 let elapsed = Duration::from_secs(match expected {
                     "approval_refused" => {
-                        trigger_clock.wall_offset.store(9, Ordering::SeqCst);
-                        trigger_clock.elapsed.store(11, Ordering::SeqCst);
+                        trigger_offset.store(9, Ordering::SeqCst);
                         11
                     }
                     "start_deadline_passed" => 121,
@@ -430,7 +334,6 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
             &source,
             Local {
                 stage_dir: &fx.base.join("incoming"),
-                store: &store,
                 installer: &inst,
                 host: &fx.host,
                 launch: &|| Ok(()),
@@ -451,25 +354,16 @@ async fn acquisition_checks_cancellation_and_monotonic_deadlines_before_recovery
                             .unwrap()
                             .is_none()
                     );
-                    let trigger = trigger.take().unwrap();
-                    if during_trust {
-                        *clock.on_wall_read.lock().unwrap() = Some(trigger);
-                    } else {
-                        trigger();
-                        if expected == "start_deadline_passed" {
-                            return now() - chrono::TimeDelta::milliseconds(1);
-                        }
+                    trigger.take().unwrap()();
+                    if expected == "start_deadline_passed" {
+                        return now() - chrono::TimeDelta::milliseconds(1);
                     }
                 }
-                now() + chrono::TimeDelta::seconds(clock.wall_offset.load(Ordering::SeqCst) as i64)
+                now() + chrono::TimeDelta::seconds(wall_offset.load(Ordering::SeqCst) as i64)
             },
         )
         .await;
-        assert_eq!(
-            result.unwrap_err(),
-            expected,
-            "during trust: {during_trust}, rewind: {rewind}"
-        );
+        assert_eq!(result.unwrap_err(), expected, "rewind: {rewind}");
         assert_eq!(fx.snapshot(), before);
         assert_eq!(std::fs::read(&journal).unwrap(), interrupted);
     }
@@ -480,7 +374,7 @@ async fn handoff_leaves_the_runtime_worker_available() {
     let install = tokio::spawn(async {
         let fx = Fx::new();
         let target = acquire::host_target().unwrap();
-        let pkg = package(&fx, target, "1.0.0");
+        let pkg = package(target, "1.0.0");
         let stage = fx.base.join("incoming");
         std::fs::create_dir(&stage).unwrap();
         std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -494,7 +388,6 @@ async fn handoff_leaves_the_runtime_worker_available() {
             &Publication::new(&pkg),
             Local {
                 stage_dir: &stage,
-                store: &fx.store,
                 installer: &inst,
                 host: &fx.host,
                 launch: &|| Ok(()),

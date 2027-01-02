@@ -284,7 +284,7 @@ impl Env {
         Worker::with_objects(self.fake.clone(), self.pool.clone(), Settings { max_bytes })
     }
 
-    /// Commit a signed CLI publication to the committed store.
+    /// Commit a CLI publication with a manifest to the committed store.
     fn commit(&self, version: &str, len: usize) -> (PlanArtifact, Vec<u8>) {
         let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + version.len()) as u8).collect();
         let identity = ArtifactIdentity::from_app_package_key(&format!(
@@ -292,7 +292,7 @@ impl Env {
         ))
         .unwrap();
         let nuid = format!("committed{}", version.replace('.', ""));
-        let (artifact, info) = signed_plan_fixture(identity, ArtifactIntegrity::of(&bytes), &nuid);
+        let (artifact, info) = plan_fixture(identity, ArtifactIntegrity::of(&bytes), &nuid);
         self.fake
             .with(|s| s.committed.insert(info.name.clone(), (info, bytes.clone())));
         (artifact, bytes)

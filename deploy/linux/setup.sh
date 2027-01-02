@@ -135,7 +135,7 @@ case "$auth_mode" in
 	users|token) ;;
 	*) echo "KANADE_NATS_AUTH_MODE / ${auth_mode_file} must be 'users' or 'token' — nothing was changed" >&2; exit 1 ;;
 esac
-# Each optional Agent read grant is an explicit administrator choice: the
+# An optional Agent read grant is an explicit administrator choice: the
 # variable, then the private record an earlier run wrote, then disabled.
 # resolve_acl PREFIX VAR FILE LABEL CAPITALIZED-LABEL GRANT... sets
 # PREFIX_input, PREFIX_recorded and PREFIX (the effective value).
@@ -182,11 +182,6 @@ resolve_acl() {
 	printf -v "${prefix}_recorded" '%s' "$recorded"
 	printf -v "$prefix" '%s' "$effective"
 }
-trust_acl_file=/etc/kanade/nats-publisher-trust-sync
-trust_info='"$JS.API.STREAM.INFO.KV_publisher_trust"'
-trust_get='"$JS.API.DIRECT.GET.KV_publisher_trust.$KV.publisher_trust.current"'
-resolve_acl trust_acl KANADE_NATS_PUBLISHER_TRUST_SYNC "$trust_acl_file" \
-	"publisher trust" "Publisher trust" "$trust_info" "$trust_get"
 # Read-only Agent access to the dedicated deployment artifact store (#1725).
 delivery_acl_file=/etc/kanade/nats-deployment-artifacts
 delivery_get='"$JS.API.DIRECT.GET.OBJ_deployment_artifacts"'
@@ -239,41 +234,23 @@ if [ "$auth_mode" = users ]; then
 		END { if (n != 1 || skipping) exit 3 }
 	' "$bundle/etc/nats-server.conf" > "$conf_stage/nats-server.conf" \
 		|| { echo "etc/nats-server.conf has no single authorization block to replace — nothing was changed" >&2; exit 1; }
-	awk -v info="$trust_info" -v get="$trust_get" -v enabled="$trust_acl" \
-		-v dget="$delivery_get" -v delivery="$delivery_acl" '
+	awk -v dget="$delivery_get" -v delivery="$delivery_acl" '
 		{ line = $0; sub(/\r$/, "", line) }
 		line ~ /^      user:/ { agent = (line == "      user: \"agent\""); publish = allow = 0 }
 		line == "        publish: {" { publish = agent }
 		line == "          allow: [" { allow = publish }
 		line == "          ]" { allow = 0 }
 		line == "        }" { publish = allow = 0 }
-		index(line, "# PUBLISHER_TRUST_SYNC:") ||
-			line ~ /^[ \t]*"\$JS\.API\.(STREAM\.INFO|DIRECT\.GET)\.KV_publisher_trust[." ]/ {
-			if (!allow) bad = 1
-			if (line == "            # PUBLISHER_TRUST_SYNC: " info) infos++
-			else if (line == "            # PUBLISHER_TRUST_SYNC: " get) gets++
-			else bad = 1
-			if (enabled == "enabled") sub(/# PUBLISHER_TRUST_SYNC: /, "")
-		}
 		index(line, "# DEPLOYMENT_ARTIFACTS:") || index(line, "OBJ_deployment_artifacts\"") {
-			if (!allow) dbad = 1
+			if (!allow) bad = 1
 			if (line == "            # DEPLOYMENT_ARTIFACTS: " dget) dgets++
-			else dbad = 1
+			else bad = 1
 			if (delivery == "enabled") sub(/# DEPLOYMENT_ARTIFACTS: /, "")
 		}
 		{ print }
-		END {
-			if (bad || infos != 1 || gets != 1) exit 3
-			if (dbad || dgets != 1) exit 4
-		}
-	' "$bundle/etc/nats-server.users.conf" > "$conf_stage/nats-server.users.conf" || {
-		if [ "$?" -eq 4 ]; then
-			echo "Expected one exact, commented deployment artifact grant in the Agent publish allow list — nothing was changed" >&2
-		else
-			echo "Expected two exact, commented publisher trust grants in the Agent publish allow list — nothing was changed" >&2
-		fi
-		exit 1
-	}
+		END { if (bad || dgets != 1) exit 3 }
+	' "$bundle/etc/nats-server.users.conf" > "$conf_stage/nats-server.users.conf" ||
+		{ echo "Expected one exact, commented deployment artifact grant in the Agent publish allow list — nothing was changed" >&2; exit 1; }
 	# Parse before installing anything, without emitting potentially sensitive errors.
 	(
 		export KANADE_NATS_AGENT_PASSWORD_HASH="\"$nats_hash_AGENT\""
@@ -417,10 +394,7 @@ record_acl() { # FILE VALUE: private (0600, root) record of an explicit choice
 }
 
 # Record revocation before replacing either config so an interrupted disable
-# cannot restore the grants on the next redeploy.
-if [ "$trust_acl_input" = disabled ]; then
-	record_acl "$trust_acl_file" "$trust_acl"
-fi
+# cannot restore the grant on the next redeploy.
 if [ "$delivery_acl_input" = disabled ]; then
 	record_acl "$delivery_acl_file" "$delivery_acl"
 fi
@@ -474,9 +448,6 @@ if [ -n "$auth_mode_set" ] && [ "$auth_mode_set" != "$recorded_mode" ]; then
 	mv -f "$auth_mode_file.tmp" "$auth_mode_file"
 	[ "$auth_mode" = "${recorded_mode:-token}" ] || auth_switched=1
 fi
-if [ "$trust_acl_input" = enabled ]; then
-	record_acl "$trust_acl_file" "$trust_acl"
-fi
 if [ "$delivery_acl_input" = enabled ]; then
 	record_acl "$delivery_acl_file" "$delivery_acl"
 fi
@@ -510,9 +481,6 @@ if [ "$auth_switched" -eq 1 ]; then
 	echo "    NATS auth mode is now '${auth_mode}'. A running broker keeps its old configuration"
 	echo "    until you restart it:  sudo systemctl restart nats-server"
 	echo "    (every client must already hold a matching credential — the switch is atomic)"
-fi
-if [ -n "$trust_acl_input" ] || [ "$trust_acl" = enabled ]; then
-	echo "    Publisher trust Agent read ACL: ${trust_acl}. Apply on a running broker: sudo systemctl restart nats-server"
 fi
 if [ -n "$delivery_acl_input" ] || [ "$delivery_acl" = enabled ]; then
 	echo "    Deployment artifact Agent read ACL: ${delivery_acl}. Every Agent can read every delivered artifact."

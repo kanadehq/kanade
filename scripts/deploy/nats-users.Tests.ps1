@@ -75,7 +75,7 @@ $uf = Join-Path $tmp 'users-only.conf'
 [System.IO.File]::WriteAllText($uf, $users)
 Parse-Check 'substituted users file parses on a real nats-server' $uf
 
-$result = Throws { Resolve-NatsTrustAcl -InstalledUsers $uf -Users }
+$result = Throws { Resolve-NatsAcl -InstalledUsers $uf -Users }
 Check 'Throws: a resolver returning disabled does not satisfy rejection' ($result -is [bool] -and -not $result)
 $result = Throws {}
 Check 'Throws: no output does not satisfy rejection' ($result -is [bool] -and -not $result)
@@ -89,95 +89,45 @@ Check 'Throws: only the exception satisfies rejection, even after output' ($resu
 if ($env:OS -eq 'Windows_NT') {
     $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry64')
     $record = 'SOFTWARE\kanade-nats-test-' + [guid]::NewGuid().ToString('N')
-    if ($env:KANADE_GATE4_WINDOWS_ROOT) {
-        $scope = [IO.Path]::GetFileName($env:KANADE_GATE4_WINDOWS_ROOT)
-        if ($scope -cnotmatch '^kanade-gate4-[0-9a-f]{32}\z') { throw 'Invalid Gate 4 fixture scope.' }
-        # Independent cleanup derives this exact HKCU key if this process is killed.
-        $record = "SOFTWARE\$scope-nats-render"
-    }
     try {
         $installed = Join-Path $tmp 'acl-users.conf'
+        $delivered = $users.Replace($DeliveryMarker, '')
         foreach ($case in 'default', 'enabled', 'redeployed', 'disabled') {
             $requested = switch ($case) {
                 enabled { 'enabled' }
                 disabled { 'disabled' }
                 default { '' }
             }
-            $prior = Get-NatsTrustAclRecord $root $record
-            $effective = Resolve-NatsTrustAcl -Requested $requested -Recorded $prior -InstalledUsers $installed -Users
-            $rendered = Format-NatsUsersConf -Template $template -Hashes $hashes -PublisherTrustEnabled:($effective -eq 'enabled')
-            $expected = if ($case -in 'enabled', 'redeployed') { $users.Replace($TrustMarker, '') } else { $users }
-            Check "trust ACL ($case): only the two exact grants differ from the default" ($rendered -ceq $expected)
+            $prior = Get-NatsAclRecord $root $record
+            $effective = Resolve-NatsAcl -Requested $requested -Recorded $prior -InstalledUsers $installed -Users
+            $rendered = Format-NatsUsersConf -Template $template -Hashes $hashes -DeploymentArtifactsEnabled:($effective -eq 'enabled')
+            $expected = if ($case -in 'enabled', 'redeployed') { $delivered } else { $users }
+            Check "delivery ACL ($case): only the one exact grant differs from the default" ($rendered -ceq $expected)
             [System.IO.File]::WriteAllText($installed, $rendered)
-            Parse-Check "trust ACL ($case): rendered file parses" $installed
-            if ($requested) { Set-NatsTrustAclRecord $root $record $effective }
+            Parse-Check "delivery ACL ($case): rendered file parses" $installed
+            if ($requested) { Set-NatsAclRecord $root $record $effective }
             if ($case -eq 'enabled') {
-                $prior = Get-NatsTrustAclRecord $root $record
-                Check 'trust ACL: legacy grants block an unrecorded rewrite' (Throws {
-                    Resolve-NatsTrustAcl -InstalledUsers $installed -Users
+                $prior = Get-NatsAclRecord $root $record
+                Check 'delivery ACL: an unrecorded manual grant blocks a rewrite' (Throws {
+                    Resolve-NatsAcl -InstalledUsers $installed -Users
                 })
-                Check 'trust ACL: binary-only preserves a legacy config without adopting it' (
-                    (Resolve-NatsTrustAcl -InstalledUsers $installed) -eq 'disabled')
-                Check 'trust ACL: token switch requires explicit disable' (Throws {
-                    Resolve-NatsTrustAcl -Recorded $prior -InstalledUsers $installed -Token
+                Check 'delivery ACL: binary-only preserves a manual grant without adopting it' (
+                    (Resolve-NatsAcl -InstalledUsers $installed) -eq 'disabled')
+                Check 'delivery ACL: token switch requires explicit disable' (Throws {
+                    Resolve-NatsAcl -Recorded $prior -InstalledUsers $installed -Token
                 })
-                Check 'trust ACL: forced overwrite requires an auth mode' (Throws {
-                    Resolve-NatsTrustAcl -Recorded $prior -InstalledUsers $installed -Force
+                Check 'delivery ACL: forced overwrite requires an auth mode' (Throws {
+                    Resolve-NatsAcl -Recorded $prior -InstalledUsers $installed -Force
                 })
-                Check 'trust ACL: explicit disable permits token switch' (
-                    (Resolve-NatsTrustAcl -Requested disabled -Recorded $prior -InstalledUsers $installed -Token) -eq 'disabled')
+                Check 'delivery ACL: explicit disable permits token switch' (
+                    (Resolve-NatsAcl -Requested disabled -Recorded $prior -InstalledUsers $installed -Token) -eq 'disabled')
+                Check 'delivery ACL: cannot be requested without an auth mode' (Throws {
+                    Resolve-NatsAcl -Requested enabled -InstalledUsers $installed
+                })
             }
         }
-        Check 'trust ACL: returning to users after disable stays disabled' (
-            (Resolve-NatsTrustAcl -Recorded (Get-NatsTrustAclRecord $root $record) -InstalledUsers $installed -Users) -eq 'disabled')
-
-        # Deployment artifact delivery: a separate record and exactly one grant.
-        $delivered = Format-NatsUsersConf -Template $template -Hashes $hashes -DeploymentArtifactsEnabled
-        Check 'delivery ACL: only the one exact grant differs from the default' ($delivered -ceq $users.Replace($DeliveryMarker, ''))
-        $both = Format-NatsUsersConf -Template $template -Hashes $hashes -DeploymentArtifactsEnabled -PublisherTrustEnabled
-        Check 'delivery ACL: combines with the publisher trust opt-in' ($both -ceq $users.Replace($DeliveryMarker, '').Replace($TrustMarker, ''))
-        [System.IO.File]::WriteAllText($installed, $delivered)
-        Parse-Check 'delivery ACL: rendered file parses' $installed
-        Check 'delivery ACL: default is off' ((Resolve-NatsTrustAcl -InstalledUsers $uf -Users -Name $DeliveryValue) -eq 'disabled')
-        Check 'delivery ACL: unrecorded manual grant blocks a rewrite' (Throws {
-            Resolve-NatsTrustAcl -InstalledUsers $installed -Users -Name $DeliveryValue
-        })
-        Check 'delivery ACL: a publisher trust record is not a delivery record' (
-            $null -ne (Get-NatsTrustAclRecord $root $record) -and $null -eq (Get-NatsTrustAclRecord $root $record $DeliveryValue))
-        Set-NatsTrustAclRecord $root $record 'enabled' $DeliveryValue
-        $prior = Get-NatsTrustAclRecord $root $record $DeliveryValue
-        Check 'delivery ACL: the record is separate from publisher trust' (
-            $prior -eq 'enabled' -and (Get-NatsTrustAclRecord $root $record) -eq 'disabled')
-        Check 'delivery ACL: recorded enable survives a redeploy' (
-            (Resolve-NatsTrustAcl -Recorded $prior -InstalledUsers $installed -Users -Name $DeliveryValue) -eq 'enabled')
-        Check 'delivery ACL: token switch requires explicit disable' (Throws {
-            Resolve-NatsTrustAcl -Recorded $prior -InstalledUsers $installed -Token -Name $DeliveryValue
-        })
-        Check 'delivery ACL: explicit disable permits token switch' (
-            (Resolve-NatsTrustAcl -Requested disabled -Recorded $prior -InstalledUsers $installed -Token -Name $DeliveryValue) -eq 'disabled')
-        Check 'delivery ACL: cannot be requested without an auth mode' (Throws {
-            Resolve-NatsTrustAcl -Requested enabled -InstalledUsers $installed -Name $DeliveryValue
-        })
-        # Independence, both directions: each opt-in changes only its own
-        # lines and its own record, and neither's grants count as the other's.
-        $trustOnly = $users.Replace($TrustMarker, '')
-        Check 'independence: publisher trust alone leaves the delivery grant commented' (
-            (Format-NatsUsersConf -Template $template -Hashes $hashes -PublisherTrustEnabled) -ceq $trustOnly)
-        $trustInstalled = Join-Path $tmp 'trust-only-users.conf'
-        [System.IO.File]::WriteAllText($trustInstalled, $trustOnly)
-        Check 'independence: installed publisher trust grants are not an unrecorded delivery grant' (
-            (Resolve-NatsTrustAcl -InstalledUsers $trustInstalled -Users -Name $DeliveryValue) -eq 'disabled')
-        Check 'independence: an installed delivery grant is not an unrecorded publisher trust grant' (
-            (Resolve-NatsTrustAcl -InstalledUsers $installed -Users) -eq 'disabled')
-        Set-NatsTrustAclRecord $root $record 'enabled'
-        Check 'independence: changing the trust record leaves the delivery record' (
-            (Get-NatsTrustAclRecord $root $record $DeliveryValue) -eq 'enabled')
-        Set-NatsTrustAclRecord $root $record 'disabled' $DeliveryValue
-        Check 'independence: changing the delivery record leaves the trust record' (
-            (Get-NatsTrustAclRecord $root $record) -eq 'enabled')
-        Set-NatsTrustAclRecord $root $record 'disabled'
-        $key = $root.OpenSubKey($record, $true)
-        try { $key.DeleteValue($DeliveryValue) } finally { $key.Dispose() }
+        Check 'delivery ACL: returning to users after disable stays disabled' (
+            (Resolve-NatsAcl -Recorded (Get-NatsAclRecord $root $record) -InstalledUsers $installed -Users) -eq 'disabled')
         if ($natsServer) {
             # Exercise real install ordering with a disposable config and HKCU key.
             # Stub service and filesystem ACL calls, not rendering or persistence.
@@ -204,7 +154,7 @@ if ($env:OS -eq 'Windows_NT') {
                     BreakglassPasswordHash = $hashes.BREAKGLASS
                 }
                 function Install-TestNats {
-                    param([string]$PublisherTrustSync, [string]$DeploymentArtifacts, [switch]$NoStart)
+                    param([string]$DeploymentArtifacts, [switch]$NoStart)
                     # Keep config and registry across installs, but avoid writing over a recently run exe.
                     $testBinRoot = Join-Path $tmp "bin-root-$([guid]::NewGuid())"
                     & $deploy @argsForUsers @PSBoundParameters | Out-Null
@@ -212,28 +162,9 @@ if ($env:OS -eq 'Windows_NT') {
                 $usersPath = Join-Path $testDataRoot "Kanade/config/$UsersConfName"
                 foreach ($case in 'default', 'enabled', 'redeployed', 'disabled') {
                     $optIn = @{}
-                    if ($case -in 'enabled', 'disabled') { $optIn.PublisherTrustSync = $case }
-                    Install-TestNats @optIn -NoStart
-                    $expected = if ($case -in 'enabled', 'redeployed') { $users.Replace($TrustMarker, '') } else { $users }
-                    Check "trust ACL ($case): installer writes the expected users config" (
-                        [System.IO.File]::ReadAllText($usersPath) -ceq $expected)
-                    if ($AclFixtures) {
-                        Copy-Item -LiteralPath $usersPath -Destination (Join-Path $AclFixtures "$case.conf")
-                    }
-                }
-                Install-TestNats -PublisherTrustSync enabled -NoStart
-                $failure = try { Install-TestNats -PublisherTrustSync disabled }
-                           catch { $_.Exception.Message }
-                Check 'trust ACL: disable installs the disabled config before the injected start failure' (
-                    $failure -eq 'injected broker start failure' -and [System.IO.File]::ReadAllText($usersPath) -ceq $users)
-                Install-TestNats -NoStart
-                Check 'trust ACL: redeploy after a failed disable must not restore the grants' (
-                    [System.IO.File]::ReadAllText($usersPath) -ceq $users)
-                foreach ($case in 'default', 'enabled', 'redeployed', 'disabled') {
-                    $optIn = @{}
                     if ($case -in 'enabled', 'disabled') { $optIn.DeploymentArtifacts = $case }
                     Install-TestNats @optIn -NoStart
-                    $expected = if ($case -in 'enabled', 'redeployed') { $users.Replace($DeliveryMarker, '') } else { $users }
+                    $expected = if ($case -in 'enabled', 'redeployed') { $delivered } else { $users }
                     Check "delivery ACL ($case): installer writes the expected users config" (
                         [System.IO.File]::ReadAllText($usersPath) -ceq $expected)
                     if ($AclFixtures) {
@@ -248,37 +179,14 @@ if ($env:OS -eq 'Windows_NT') {
                 Install-TestNats -NoStart
                 Check 'delivery ACL: redeploy after a failed disable must not restore the grant' (
                     [System.IO.File]::ReadAllText($usersPath) -ceq $users)
-                # Independence through the installer, in both directions.
-                Install-TestNats -PublisherTrustSync enabled -DeploymentArtifacts enabled -NoStart
-                Check 'independence: the installer renders both opt-ins together' (
-                    [System.IO.File]::ReadAllText($usersPath) -ceq $both)
-                Install-TestNats -PublisherTrustSync disabled -NoStart
-                Check 'independence: disabling publisher trust in the installer keeps the delivery grant' (
-                    [System.IO.File]::ReadAllText($usersPath) -ceq $users.Replace($DeliveryMarker, ''))
-                Install-TestNats -PublisherTrustSync enabled -NoStart
-                Install-TestNats -DeploymentArtifacts disabled -NoStart
-                Check 'independence: disabling delivery in the installer keeps the publisher trust grants' (
-                    [System.IO.File]::ReadAllText($usersPath) -ceq $trustOnly)
-                Install-TestNats -PublisherTrustSync disabled -NoStart
-                Check 'independence: both disabled in the installer renders the default users ACL' (
-                    [System.IO.File]::ReadAllText($usersPath) -ceq $users)
             }
         }
-        Set-NatsTrustAclRecord $root $record 'malformed'
-        Check 'trust ACL: malformed record is rejected' (Throws { Get-NatsTrustAclRecord $root $record })
+        Set-NatsAclRecord $root $record 'malformed'
+        Check 'delivery ACL: malformed record is rejected' (Throws { Get-NatsAclRecord $root $record })
     } finally {
         $root.DeleteSubKeyTree($record, $false)
         $root.Dispose()
     }
-}
-$infoMarker = $TrustMarker + $TrustInfo
-foreach ($bad in @(
-        $template.Replace($infoMarker, ''),
-        $template.Replace($infoMarker, "$infoMarker`n            $infoMarker"),
-        $template.Replace($infoMarker, '').Replace('      user: "breakglass"', "      user: `"breakglass`"`n            $infoMarker"))) {
-    Check 'trust ACL: missing, duplicate or misplaced marker is rejected' (Throws {
-        Format-NatsUsersConf -Template $bad -Hashes $hashes -PublisherTrustEnabled
-    })
 }
 $deliveryLine = $DeliveryMarker + $DeliveryGet
 foreach ($bad in @(

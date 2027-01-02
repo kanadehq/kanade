@@ -2,11 +2,11 @@
 
 This record tracks the independent offline acceptance slice for the Linux `x86_64` and `aarch64` musl admin CLI installer implemented in merged PRs `#1761` and `#1765`.
 
-## Scope and Trust Boundaries
+## Scope and Boundaries
 
-- **Offline disposable roots only:** This record covers the offline entry points. The opt-in Agent path that works in the production roots (#1726) is described in [deployment-artifact-delivery.md](deployment-artifact-delivery.md). Production paths (`/usr/local/bin/kanade`, `/var/lib/kanade-agent/deploy/cli/`, `/run/kanade/deploy.lock`), existing hosts, capability advertising, `kanade deploy apply`, and existing deploy scripts are not modified or exercised.
-- **試験専用の信頼設定:** 対象リリースに公式署名付き `package.manifest.json` はない。Rust は無改変のアーカイブを隔離した試験鍵で署名する（拒否試験は既存の installer 用 fixture、正のライフサイクル試験は `test-only-linux-cli-acceptance`）。公式 publisher trust や本番ロールアウトを検証するものではない。
-- **完全性の照合範囲:** GitHub Releases API のタグ、資産名、`id`、`size`、`digest`（SHA-256）、`browser_download_url` と `state=uploaded` を照合した。Python と Rust は同じ固定ピンを読み、両方がアーカイブのサイズと SHA-256 を照合する。API はローカルでのハッシュ計算とは独立しているが、配布元と同じ GitHub の情報であり、公式署名やビルド来歴の証明ではない。
+- **Offline disposable roots only:** This record covers the offline entry points. The Agent path that works in the production roots (#1726) is described in [deployment-artifact-delivery.md](deployment-artifact-delivery.md). Production paths (`/usr/local/bin/kanade`, `/var/lib/kanade-agent/deploy/cli/`, `/run/kanade/deploy.lock`), existing hosts, capability advertising, `kanade deploy apply`, and existing deploy scripts are not modified or exercised.
+- **試験用 manifest:** 対象リリースに公式の `package.manifest.json` はない。Rust は無改変のアーカイブに対する fixture の manifest を組み立てる（拒否試験は既存の installer 用 fixture、正のライフサイクル試験は専用 fixture）。本番ロールアウトを検証するものではない。
+- **完全性の照合範囲:** GitHub Releases API のタグ、資産名、`id`、`size`、`digest`（SHA-256）、`browser_download_url` と `state=uploaded` を照合した。Python と Rust は同じ固定ピンを読み、両方がアーカイブのサイズと SHA-256 を照合する。API はローカルでのハッシュ計算とは独立しているが、配布元と同じ GitHub の情報であり、ビルド来歴の証明ではない。
 - **Interruption boundary:** Interrupted-update recovery uses deterministic `Fault::Crash` injection at `Point::AfterPhase(Phase::ReceiptWritten)` (after both executable and receipt swap, before commit). That verifies transaction interruption recovery, **not** real `SIGKILL` or power-loss behavior.
 - **Strict archive contract preserved:** Published tarballs are never repackaged, archive admission is never relaxed, and unpublished GitHub Actions build artifacts are never substituted for published official releases.
 
@@ -45,8 +45,8 @@ This record tracks the independent offline acceptance slice for the Linux `x86_6
 
 | Target | Matching GitHub-hosted Linux VM | Result | Job and evidence |
 | --- | --- | --- | --- |
-| `x86_64-unknown-linux-musl` | `ubuntu-latest` (`uname -m`: `x86_64`) | **`pass`** — `passed_test_only_trust` | [Job](https://github.com/kanadehq/kanade/actions/runs/50475547711/job/155746031764) · [Evidence artifact](https://github.com/kanadehq/kanade/actions/runs/50475547711/artifacts/17304199031) (`runner.json`, `lifecycle.json`, `installer.log`) |
-| `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` (`uname -m`: `aarch64`) | **`pass`** — `passed_test_only_trust` | [Job](https://github.com/kanadehq/kanade/actions/runs/50475547711/job/155746031469) · [Evidence artifact](https://github.com/kanadehq/kanade/actions/runs/50475547711/artifacts/17304911415) (`runner.json`, `lifecycle.json`, `installer.log`) |
+| `x86_64-unknown-linux-musl` | `ubuntu-latest` (`uname -m`: `x86_64`) | **`pass`** | [Job](https://github.com/kanadehq/kanade/actions/runs/50475547711/job/155746031764) · [Evidence artifact](https://github.com/kanadehq/kanade/actions/runs/50475547711/artifacts/17304199031) (`runner.json`, `lifecycle.json`, `installer.log`) |
+| `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` (`uname -m`: `aarch64`) | **`pass`** | [Job](https://github.com/kanadehq/kanade/actions/runs/50475547711/job/155746031469) · [Evidence artifact](https://github.com/kanadehq/kanade/actions/runs/50475547711/artifacts/17304911415) (`runner.json`, `lifecycle.json`, `installer.log`) |
 
 ### Earlier failed attempt
 
@@ -63,7 +63,7 @@ Before the hosted runs, `verify-pins --arch all --download --fetch-api` on Windo
 
 The [path-filtered PR workflow](../.github/workflows/linux-cli-offline-acceptance.yml) provides the pre-merge run path. Do not count queueing or a successful release-build job as acceptance. For each new run, record each leg independently: link the run, job and evidence artifact and copy the tested SHA and measured `uname -m` from `runner.json`. A passing leg also has `lifecycle.json`; for a failed leg, cite the failing step or assertion and distinguish it from stages not reached (`installer.log` retains Cargo output when the installer step ran).
 
-These are matching-architecture Linux VMs, not bare metal, WSL2 or CPU emulation. No WSL2 or emulated positive leg was substituted. The positive result is `passed_test_only_trust` only when the selected Rust test passes exactly once and reports these five markers in order:
+These are matching-architecture Linux VMs, not bare metal, WSL2 or CPU emulation. No WSL2 or emulated positive leg was substituted. The positive result is `passed_fixture_manifest` only when the selected Rust test passes exactly once and reports these five markers in order:
 
 | Marker | Evidence |
 | --- | --- |
@@ -71,7 +71,7 @@ These are matching-architecture Linux VMs, not bare metal, WSL2 or CPU emulation
 | `real_version` | Direct `kanade --version` runs and reports `kanade 0.112.4`; the installer also uses its real probe. |
 | `same_version_noop` | Same-version install leaves executable and receipt bytes and inodes unchanged. |
 | `update_running_old_cli` | The new release reports `kanade 0.112.5`. The old CLI blocks on `job validate <fifo>` with auto-update disabled, remains on its original `/proc/<pid>/exe` inode through the swap, and exits successfully after receiving the manifest. |
-| `receipt_swap_interruption_recovery` | Injected interruption leaves the verified new executable and receipt in place. Recovery after revoking the test publisher restores the verified prior pair's bytes, inodes and old version; repeated recovery is a no-op. |
+| `receipt_swap_interruption_recovery` | Injected interruption leaves the verified new executable and receipt in place. Recovery restores the verified prior pair's bytes, inodes and old version; repeated recovery is a no-op. |
 
 ## Repeatable Commands
 

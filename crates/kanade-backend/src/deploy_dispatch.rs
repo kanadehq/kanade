@@ -350,22 +350,22 @@ pub(crate) async fn dispatch_with(
         if info.nuid != nuid
             || record.identity != artifact.identity
             || record.integrity != artifact.integrity
-            || record.signed.manifest_sha256 != artifact.manifest_sha256
+            || record.manifest.sha256 != artifact.manifest_sha256
         {
             return Err(unavailable());
         }
-        // The committed admission verified the signature over these exact bytes;
-        // the delivery digest above binds the manifest to that publication.
+        // The delivery digest above binds these exact manifest bytes to the
+        // committed publication.
         #[derive(Deserialize)]
         struct PackageId<'a> {
             #[serde(borrow)]
             package_id: std::borrow::Cow<'a, str>,
         }
         let claims: PackageId<'_> =
-            serde_json::from_str(&record.signed.manifest).map_err(|_| unavailable())?;
+            serde_json::from_str(&record.manifest.document).map_err(|_| unavailable())?;
         if claims.package_id != plan.content.operation.package_id() {
             return Err(refused(DeployRefusal::JobMismatch(
-                "the approved job package_id differs from the signed manifest".into(),
+                "the approved job package_id differs from the artifact manifest".into(),
             )));
         }
         let remaining = plan.content.expires_at.saturating_sub(clock().timestamp());

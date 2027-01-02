@@ -18,9 +18,9 @@ paid signing/notarization、Windows/Linux installer、本番 typed dispatch は�
 4. 本番 deploy CLI/remote typed dispatch は無効のまま。handler 試験には VM 内限定の
    ローカル Rust harness を用意し、`NativeSystem::managed_host()` と
    `client_pkg::transaction::Installer` を直接呼ぶ。`Request` の typed operation、
-   `ExecContext`、別途承認した immutable plan、署名済み manifest、host、target を固定し、
-   VM 専用の一時 publisher/trust root と `Authorization::current` を接続する。
-   rollback 用旧版は独立した現在の承認を用意する。既存の `client_pkg::tests` の署名・
+   `ExecContext`、別途承認した immutable plan、manifest、host、target を固定し、
+   `Authorization::current` を接続する。
+   rollback 用旧版は独立した現在の承認を用意する。既存の `client_pkg::tests` の manifest・
    plan fixture が入力の例になる。これは配布済み command ではなく、受入用 harness の
    準備要件である。未準備なら native handler smoke は「未実施」とし、汎用 shell を
    typed deployment の代用にしない。
@@ -59,7 +59,7 @@ root Agent の再起動を要求しないことを確認する。試験のため
    B の復帰 argv は `--tray`、window は非表示であることを確認する。
 3. 同じ新版を再実行し `no_op_verified`、installer 呼出し無し、GUI 停止/再起動無しを確認する。
 4. harness の明示的な検証失敗注入で、quiescent な installer 成功後に rollback を要求する。
-   独立した旧版承認・trust 再検証を通り、OS installer で旧版が復元されることを確認する。
+   独立した旧版承認の再検証を通り、OS installer で旧版が復元されることを確認する。
    部分 bundle や unknown worker を raw file copy で補修して成功扱いにしない。
 5. 各更新を別 snapshot で繰り返す。A/B の明示 Quit 済み、更新中の Quit、永続 opt-out、
    lock、logout、SSH/headless、helper 失効/応答遅延、legacy/未登録 Client をそれぞれ試す。

@@ -11,7 +11,7 @@ use crate::admission_ledger::{AdmitOutcome, Ledger, NewTypedAdmission, Recovered
 use crate::native_install::acquire;
 use crate::native_install::acquire::binding::test_support::{backend_signer, command, sign};
 use crate::native_install::acquire::source::{Body, FetchError, PackageSource, Part};
-use crate::typed_deploy::{Ctx, Job, Outcome, Status, execute, resolve};
+use crate::typed_deploy::{Ctx, Job, Outcome, Status, execute, resolve, reverify_recorded};
 use kanade_shared::artifact::ArtifactIdentity;
 use kanade_shared::signing::{KeyRing, Signer};
 use std::future::{pending, ready};
@@ -122,10 +122,23 @@ impl Run {
         Ctx {
             pc_id: PC,
             keys: &self.ring,
-            store: &self.fx.store,
             installer,
             host: &self.fx.host,
             stage_dir: &self.stage,
+        }
+    }
+
+    /// The restart's re-verification of `job`'s recorded command.
+    fn reverify<'a>(&'a self, job: &'a Job) -> impl FnOnce() -> Result<(), InstallError> + 'a {
+        move || {
+            reverify_recorded(
+                &self.ring,
+                PC,
+                &job.payload,
+                &job.headers,
+                &exec(),
+                &job.plan_digest,
+            )
         }
     }
 
@@ -155,7 +168,7 @@ fn crash_at(point: Point) -> impl Fn(Point) -> Fault + Send + Sync + 'static {
 #[tokio::test]
 async fn a_verified_install_is_the_only_success_and_never_runs_twice() {
     let r = setup();
-    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let pkg = package(acquire::host_target().unwrap(), "1.0.0");
     let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
     let inst = r.installer();
     let outcome = r
@@ -184,10 +197,11 @@ async fn a_verified_install_is_the_only_success_and_never_runs_twice() {
 }
 
 #[tokio::test]
-async fn a_revoked_publisher_is_refused_and_the_install_path_is_untouched() {
-    let r = setup();
-    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
-    r.fx.trust(&[], &[&r.fx.publisher], 2);
+async fn a_command_signed_by_an_unknown_key_is_refused_and_the_install_path_is_untouched() {
+    let mut r = setup();
+    let pkg = package(acquire::host_target().unwrap(), "1.0.0");
+    // Same key id, a key this Agent does not hold.
+    r.signer = backend_signer().0;
     let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
     let outcome = r
         .execute(
@@ -200,15 +214,16 @@ async fn a_revoked_publisher_is_refused_and_the_install_path_is_untouched() {
         .await;
     assert_eq!(
         (outcome.status, outcome.code),
-        (Status::Refused, "trust_revoked")
+        (Status::Refused, "invalid_envelope")
     );
     assert!(r.fx.exe().is_none());
+    assert!(r.fx.receipt_raw().is_none());
 }
 
 #[tokio::test]
 async fn a_plan_that_expires_during_the_download_is_refused() {
     let r = setup();
-    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let pkg = package(acquire::host_target().unwrap(), "1.0.0");
     let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 10);
     let offset = Arc::new(AtomicI64::new(0));
     let source = Publication::new(&pkg);
@@ -229,7 +244,7 @@ async fn a_plan_that_expires_during_the_download_is_refused() {
 #[tokio::test]
 async fn cancellation_during_the_download_leaves_a_rerunnable_record() {
     let r = setup();
-    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let pkg = package(acquire::host_target().unwrap(), "1.0.0");
     let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
     let mut source = Publication::new(&pkg);
     source.stall = true;
@@ -248,7 +263,7 @@ async fn cancellation_during_the_download_leaves_a_rerunnable_record() {
 async fn the_signed_job_timeout_bounds_the_acquisition() {
     use crate::native_install::acquire::binding::test_support::timed_command;
     let r = setup();
-    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let pkg = package(acquire::host_target().unwrap(), "1.0.0");
     let c = timed_command(
         pkg.op.clone(),
         now(),
@@ -304,7 +319,7 @@ async fn the_signed_job_timeout_bounds_the_acquisition() {
 #[tokio::test]
 async fn a_crash_during_the_download_reruns_from_the_recorded_bytes() {
     let r = setup();
-    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let pkg = package(acquire::host_target().unwrap(), "1.0.0");
     let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
     let mut stalled = Publication::new(&pkg);
     stalled.stall = true;
@@ -358,7 +373,7 @@ async fn a_crash_inside_the_installer_is_settled_from_its_journal() {
         ),
     ] {
         let r = setup();
-        let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+        let pkg = package(acquire::host_target().unwrap(), "1.0.0");
         let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
         let crashing = r
             .installer()
@@ -372,7 +387,7 @@ async fn a_crash_inside_the_installer_is_settled_from_its_journal() {
         let recovered = r.restart();
         assert!(recovered[0].launched, "{point:?}");
         let job = Job::from(recovered.into_iter().next().unwrap());
-        let settled = resolve(&r.installer(), &exec(), &job.plan_digest);
+        let settled = resolve(&r.installer(), &exec(), &job.plan_digest, r.reverify(&job));
         assert_eq!(settled.status, expected, "{point:?}: {settled:?}");
         assert!(settled.recovered);
         if expected == Status::InstalledVerified {
@@ -387,7 +402,7 @@ async fn a_crash_inside_the_installer_is_settled_from_its_journal() {
         }
         // Settled once; a second read-back never upgrades it to success.
         if expected != Status::InstalledVerified {
-            let again = resolve(&r.installer(), &exec(), &job.plan_digest);
+            let again = resolve(&r.installer(), &exec(), &job.plan_digest, r.reverify(&job));
             assert_ne!(again.status, Status::InstalledVerified, "{point:?}");
         }
     }
@@ -405,7 +420,7 @@ impl PackageSource for NoFetch {
 #[tokio::test]
 async fn a_job_revoked_in_script_status_is_cancelled_before_any_fetch() {
     let r = setup();
-    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let pkg = package(acquire::host_target().unwrap(), "1.0.0");
     let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
     let inst = r.installer();
     let outcome = execute(&r.ctx(&inst), &job, &NoFetch, ready(true), pending(), now).await;
@@ -423,7 +438,7 @@ async fn a_job_revoked_in_script_status_is_cancelled_before_any_fetch() {
 #[tokio::test]
 async fn a_second_plan_for_the_installed_version_is_unverified_not_a_success() {
     let r = setup();
-    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let pkg = package(acquire::host_target().unwrap(), "1.0.0");
     let inst = r.installer();
     let first = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
     let outcome = r
@@ -451,7 +466,7 @@ async fn a_second_plan_for_the_installed_version_is_unverified_not_a_success() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn installing_does_not_stall_heartbeats_or_other_tasks() {
     let r = Arc::new(setup());
-    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let pkg = package(acquire::host_target().unwrap(), "1.0.0");
     let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
     // A heartbeat-like ticker on the same runtime as the worker.
     let ticks = Arc::new(AtomicUsize::new(0));
@@ -498,7 +513,7 @@ async fn installing_does_not_stall_heartbeats_or_other_tasks() {
 #[tokio::test]
 async fn a_committed_journal_without_its_receipt_is_never_a_success() {
     let r = setup();
-    let pkg = package(&r.fx, acquire::host_target().unwrap(), "1.0.0");
+    let pkg = package(acquire::host_target().unwrap(), "1.0.0");
     let job = r.job(&pkg, "req-1", "plan-1", now().timestamp() + 240);
     let crashing =
         r.installer()
@@ -518,7 +533,7 @@ async fn a_committed_journal_without_its_receipt_is_never_a_success() {
     assert!(recovered[0].launched);
     let job = Job::from(recovered.into_iter().next().unwrap());
     for _ in 0..2 {
-        let settled = resolve(&r.installer(), &exec(), &job.plan_digest);
+        let settled = resolve(&r.installer(), &exec(), &job.plan_digest, r.reverify(&job));
         assert_eq!(settled.status, Status::RecoveryRequired, "{settled:?}");
         assert!(settled.recovered);
         assert_eq!(settled.version, None);
@@ -528,7 +543,7 @@ async fn a_committed_journal_without_its_receipt_is_never_a_success() {
 #[test]
 fn another_transactions_journal_is_never_read_as_this_ones() {
     let fx = Fx::new();
-    let pkg = Pkg::new(&fx, "1.0.0");
+    let pkg = Pkg::new("1.0.0");
     fx.ok(&pkg);
     let inst = Installer::for_target(
         fx.roots.clone(),
@@ -542,6 +557,7 @@ fn another_transactions_journal_is_never_read_as_this_ones() {
             exec_id: "another-exec".into(),
         },
         &String::from(*pkg.approval().plan_digest()),
+        || Ok(()),
     );
     assert_eq!(settled.status, Status::Interrupted);
 }

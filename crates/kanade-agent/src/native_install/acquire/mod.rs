@@ -1,6 +1,7 @@
 //! Acquisition of an approved admin CLI package. A `PackageSource` supplies
 //! untrusted bytes, not authority. The running Agent reaches this path only
-//! through `typed_deploy` behind its local opt-in.
+//! through `typed_deploy`, for a signed command verified under its command
+//! keys.
 
 pub(crate) mod binding;
 pub(crate) mod source;
@@ -15,8 +16,6 @@ use source::PackageSource;
 
 pub(crate) struct Local<'a> {
     pub stage_dir: &'a Path,
-    #[cfg(unix)]
-    pub store: &'a kanade_shared::publisher_trust::PublisherTrustStore,
     #[cfg(unix)]
     pub installer: &'a super::txn::Installer,
     #[cfg(unix)]
@@ -68,11 +67,6 @@ pub(crate) async fn run(
         use super::model::InstallError;
         use super::txn::HandoffCheck;
 
-        let trust = local
-            .store
-            .begin_acquisition()
-            .map_err(|e| InstallError::managed_trust(e).code())?;
-
         // Anchor the start window and acquisition budget to the first check.
         let start_window = (bound.start_deadline() - checked_at)
             .to_std()
@@ -91,10 +85,12 @@ pub(crate) async fn run(
             artifact_bytes: &archive,
             host: local.host,
         };
-        let guard = |check| {
+        // Every handoff point re-verifies the signed command under the
+        // command keys in force now.
+        let guard = |_: HandoffCheck| {
             let current = now();
-            let verified = (check == HandoffCheck::BeforeTrust).then(|| signed.verify(current));
-            // Poll once without waiting, including after the final trust read.
+            let verified = signed.verify(current);
+            // Poll once without waiting.
             if cancel
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()))
@@ -117,16 +113,14 @@ pub(crate) async fn run(
                     binding::BindingError::Expired.code().into(),
                 ));
             }
-            if let Some(result) = verified {
-                result.map_err(|e| InstallError::Approval(e.code().into()))?;
-            }
+            verified.map_err(|e| InstallError::Approval(e.code().into()))?;
             Ok(())
         };
         let handoff = || {
             (local.launch)()?;
             local
                 .installer
-                .install_acquired(&trust, &inputs, signed.approval(), signed.exec(), guard)
+                .install_acquired(&inputs, signed.approval(), signed.exec(), guard)
                 .map_err(|e| {
                     // The reported reason is the code; the log keeps the
                     // detail (which directory, and why) for the operator.

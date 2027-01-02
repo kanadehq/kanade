@@ -14,7 +14,7 @@ use kanade_shared::deployment_artifacts as wire;
 use kanade_shared::manifest::Manifest;
 
 use super::*;
-use crate::api::app_artifacts::signed_plan_fixture;
+use crate::api::app_artifacts::plan_fixture;
 use crate::api::deploy_plans::{self, ApprovePlan, ArtifactCatalog, CreatePlan, test_support::NOW};
 use crate::api::test_broker::TestBroker;
 
@@ -72,15 +72,14 @@ impl Fx {
             .unwrap()
     }
 
-    /// Commit a signed CLI publication to `OBJ_app_packages`.
+    /// Commit a CLI publication with a manifest to `OBJ_app_packages`.
     async fn commit(&self, version: &str, len: usize) -> (PlanArtifact, Vec<u8>) {
         let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + version.len()) as u8).collect();
         let identity = ArtifactIdentity::from_app_package_key(&format!(
             "cli/{version}/linux-x86_64-musl.tar_gz"
         ))
         .unwrap();
-        let (artifact, info) =
-            signed_plan_fixture(identity, ArtifactIntegrity::of(&bytes), "unused");
+        let (artifact, info) = plan_fixture(identity, ArtifactIntegrity::of(&bytes), "unused");
         let store = self.js.get_object_store(OBJECT_APP_PACKAGES).await.unwrap();
         let mut meta = ObjectMetadata {
             name: info.name.clone(),
@@ -524,7 +523,6 @@ async fn dispatch_refusals_at_artifact_lookup_and_commit_do_not_spend_plan() {
         public_url: None,
         nats_url: fx.url.clone(),
         login_throttle: Default::default(),
-        app_artifact_publisher_trust: None,
     };
     let expires_at = NOW + 600;
     let worker = fx.worker(MIB).await;

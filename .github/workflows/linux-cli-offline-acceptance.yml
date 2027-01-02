@@ -53,7 +53,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch locked dependencies for offline Cargo
         run: cargo fetch --locked
-      - name: Exercise unmodified official releases under test-only trust
+      - name: Exercise unmodified official releases with a fixture manifest
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
           GH_TOKEN: ${{ github.token }}

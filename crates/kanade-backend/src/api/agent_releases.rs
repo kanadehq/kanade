@@ -556,14 +556,6 @@ pub(in crate::api) mod tests {
     }
 
     pub(in crate::api) async fn app() -> App {
-        app_with_publisher_trust(None).await
-    }
-
-    pub(in crate::api) async fn app_with_publisher_trust(
-        app_artifact_publisher_trust: Option<
-            std::sync::Arc<kanade_shared::publisher_trust::PublisherTrustStore>,
-        >,
-    ) -> App {
         let (nats, broker) = TestBroker::start().await;
         let js = async_nats::jetstream::new(nats.clone());
         for bucket in [OBJECT_AGENT_RELEASES, OBJECT_APP_PACKAGES] {
@@ -602,7 +594,6 @@ pub(in crate::api) mod tests {
             public_url: None,
             nats_url: String::new(),
             login_throttle: Default::default(),
-            app_artifact_publisher_trust,
         };
         let router = crate::api::router(state).layer(axum::middleware::from_fn_with_state(
             pool.clone(),

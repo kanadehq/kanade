@@ -849,44 +849,6 @@ Widening either allow list is a licensing decision, not a build fix.
   credentials and peer addresses must not enter this history. Keep its API
   admin-only and its expiry active even when monitoring polls fail.
 
-## Windows publisher trust Agent sync
-
-- The Windows Agent reuses `publisher_trust_sync` against the protected NTFS
-  store (`PublisherTrustStore::open_windows_delivery_with_stop`). Never let it
-  create or repair the store or pin, and never add a broker grant for it.
-- An SCM stop reaches `run_agent` through `service::stop_requested`, which
-  joins the worker before returning; the worker abandons the writer-lock wait
-  (25 ms poll, `windows_store::INTERVAL`) and any commit before rename. The
-  service waits for that join only after `service::draining()` announced it,
-  for at most `DRAIN_BUDGET` (3 seconds) of `STOP_BUDGET` (5 seconds) in
-  `crates/kanade-agent/src/service.rs`; without it (sync disabled, a stop
-  during startup) `run_agent` is cancelled at once and the runtime teardown
-  keeps the whole budget.
-- Unchanged polls skip the volume flush only for a record this store instance
-  already flushed (same volume serial, NTFS file ID and record digest). Clear
-  that confirmation before any state rename attempt and after any flush
-  failure; restore it only when a failed attempt left the same file installed.
-- The Agent's test config needs `keep_days` above 1: tracing-appender prunes
-  to `keep_days - 1` files at startup, so 1 deletes the current log.
-- The elevated cases (`publisher_trust_agent::windows::`) run only through
-  `magi-e2e.py --windows-publisher-trust`; the generic conformance step skips them.
-
-## Windows publisher trust Backend mirror
-
-- The Windows Backend runs the shared `publisher_trust_mirror` worker; only the
-  store differs (`PublisherTrustStore::open_windows_publication`). Never let it
-  create or repair the store, pin or `write.lock`, and never add a broker grant.
-- Separation from `KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR` and the installer
-  area is proven by name and by handle identity (`check_identity` in
-  `windows_store.rs`) before the first snapshot, after the lock and on reopen.
-- The stop drain `MIRROR_DRAIN_BUDGET` (3 seconds, `shutdown.rs`) runs
-  concurrently with the SQLite close inside `CLOSE_TIMEOUT` (25 seconds), so it
-  adds nothing to the SCM wait hint or the 30-second `backend.ps1` wait. Keep it
-  concurrent; a sequential join would need every copy above re-checked.
-- Its elevated cases (`publisher_trust_mirror::windows::` and the Backend cases in
-  `publisher_trust_agent::windows::`) run only through
-  `magi-e2e.py --windows-publisher-trust`, which also builds the release Backend.
-
 ## Local magi verification (`magi.toml`)
 
 broker identity producer は Go 1.27.2 を使用する。ローカルの
@@ -919,16 +881,15 @@ not that CI or review did not run.
 - **`verify.e2e`** runs the stage 1b publication/store tests
   (`cargo test -p kanade-backend -- api::agent_releases api::app_artifacts --ignored`
   with `KANADE_APP_ARTIFACT_PUBLICATION=backend-exclusive`, against real
-  temporary NATS JetStream), then the stage 2a/2b manifest, trust and
-  admission tests (`kanade-shared --lib` filters and the `app_manifest_cli`
-  / `app_trust_cli` integration tests). Check that each reports a positive
+  temporary NATS JetStream), then the stage 2a/2b manifest and admission
+  tests (`kanade-shared --lib` filters and the `app_manifest_cli`
+  integration tests). Check that each reports a positive
   `passed` count and `0 ignored`; an `--ignored` run that matches nothing
   passes vacuously.
 - `verify.e2e` は `python3 scripts/ci/magi-e2e.py` 経由で上記のコマンドを
   実行する。成功件数が 0、ignored が残る、または harness ごとの実行件数と
   成功件数が一致しなければ失敗する。stage 2a/2b のフィルタは
-  `package_manifest::tests::`、`publisher_trust::tests::`、
-  `package_admission::tests::` を個別に指定する。native package fixture が tomllib を使うため Python 3.11 以上が必要。
+  `package_manifest::tests::`、`package_admission::tests::` を個別に指定する。native package fixture が tomllib を使うため Python 3.11 以上が必要。
 - **Prerequisites**: loopback の bind 権限と、`integration.yml` の
   `NATS_SERVER_VERSION` に一致する broker が必要。e2e runner は同版の
   PATH 上のバイナリをコピーするか、公式リリースから取得して
@@ -989,8 +950,7 @@ mise を使わない環境では、子プロセスまで Python 3.11 以上が�
   Change them together. Never widen it to consumers, stream info or the
   committed store: every Agent shares the role and could then read them all.
 - The opt-in records are `/etc/kanade/nats-deployment-artifacts` and
-  `HKLM\SOFTWARE\Kanade\Nats\DeploymentArtifacts`, separate from the
-  publisher trust records. Installer-rendered fixtures are
+  `HKLM\SOFTWARE\Kanade\Nats\DeploymentArtifacts`. Installer-rendered fixtures are
   `deployment-*.conf` in `KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES`.
 
 ## Concurrent NATS test brokers
@@ -1009,10 +969,12 @@ mise を使わない環境では、子プロセスまで Python 3.11 以上が�
 ## Agent typed deployment intake (#1724 / #1725)
 
 - `crates/kanade-agent/src/typed_deploy.rs` is the only daemon path into the
-  Unix admin CLI installer. It is off unless `[typed_deploy] enabled = true`
-  and `[publisher_trust_sync] store_dir` is absolute; with it off, every
-  typed envelope must keep taking the existing refusal path, recording,
-  fetching and reporting nothing. Backend opt-in opens only the authenticated
+  Unix admin CLI installer. It is on for a supported root Agent that holds a
+  command key; `[typed_deploy] enabled = false` refuses. Without command keys
+  the Agent neither advertises nor accepts typed deployment. When it is off,
+  every typed envelope must keep taking the existing refusal path, recording,
+  fetching and reporting nothing. The signed command is the only authority.
+  Backend opt-in (`KANADE_TYPED_DEPLOY_DISPATCH`) opens only the authenticated
   plan dispatch route; ordinary exec and schedules must still refuse typed jobs.
 - Deployment reports and capability heartbeats carry no per-PC signature. The
   Backend takes a report only for an existing dispatch target, from that

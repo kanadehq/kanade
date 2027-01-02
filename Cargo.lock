@@ -3581,7 +3581,6 @@ dependencies = [
  "clap",
  "dirs",
  "futures",
- "getrandom 0.4.3",
  "glob",
  "humantime",
  "kaishin",
@@ -3750,7 +3749,6 @@ dependencies = [
  "toml 1.1.4+spec-1.1.0",
  "tracing",
  "uuid",
- "windows 0.62.2",
  "winreg 0.56.0",
 ]
 

@@ -107,10 +107,6 @@ jobs:
       - name: Offline-boot integration tests
         run: cargo test -p kanade-agent --test offline_boot -- --ignored
 
-      - name: Protected Windows publisher trust storage, CLI, Backend mirror and Agent sync
-        if: runner.os == 'Windows'
-        run: python scripts/ci/magi-e2e.py --windows-publisher-trust
-
       - name: Install agent admission coverage tools (Linux)
         if: runner.os == 'Linux'
         run: rustup component add llvm-tools-preview
@@ -133,25 +129,14 @@ jobs:
           deploy_results::tests::broker_results_keep_late_deployments_separate_from_shell_history
           api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies
           api::agent_config api::agent_meta api::test_broker
-          publisher_trust_mirror::broker::tests::
-          projector::nats_conns::tests::publisher_trust_dedicated_user_preserves_backend_auth_audit
           scheduler::tests::
-          --ignored
-
-      - name: Agent publisher trust coverage (real NATS)
-        if: runner.os == 'Linux'
-        run: >-
-          cargo llvm-cov --locked -p kanade-agent --bin kanade-agent --test nats_role_conformance
-          --lcov --output-path publisher-trust-agent-lcov.info --
-          publisher_trust_sync::tests::
-          publisher_trust_agent::unix::reconnect_checks_the_store_and_commits_without_backend
           --ignored
 
       - uses: codecov/codecov-action@v5
         if: runner.os == 'Linux'
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: agent-admission-lcov.info,publisher-trust-agent-lcov.info
+          files: agent-admission-lcov.info
           fail_ci_if_error: false
 
       - name: Publication, deployment and passkey settings (backend HTTP, real NATS)
@@ -163,7 +148,6 @@ jobs:
           api::agent_releases api::app_artifacts api::exec::typed_gate_e2e deploy_dispatch::tests::
           api::passkeys::tests::passkey_settings_live_persistence_generations_and_ceremonies
           scheduler::tests:: --ignored
-          --skip publisher_trust_mirror_offline_expiry_does_not_change_signed_upload_or_readback
 
       - uses: actions/setup-go@v6
         if: runner.os != 'Windows'
@@ -188,10 +172,6 @@ jobs:
         # The WSS fixture uses Python's standard-library TLS byte tunnel and
         # an OpenSSL test certificate; no production credentials or endpoints are used.
         run: cargo test --locked -p kanade-backend --bin kanade-backend projector::nats_conns::tests::live_connz_ -- --ignored
-
-      - name: Publisher trust mirror (Backend, pinned NATS)
-        if: runner.os != 'Windows'
-        run: python3 scripts/ci/magi-e2e.py --publisher-trust-mirror
 
       - name: NATS auth (user / token fallback) integration tests
         run: cargo test -p kanade-shared --test nats_auth_live -- --ignored
@@ -226,9 +206,8 @@ jobs:
         if: always() && runner.os != 'Windows'
         shell: bash
         run: |
-          fixtures="$(mktemp -d "$RUNNER_TEMP/publisher-trust-acl.XXXXXX")"
+          fixtures="$(mktemp -d "$RUNNER_TEMP/deployment-artifact-acl.XXXXXX")"
           bash deploy/test-nats-auth-mode.sh "$fixtures"
-          echo "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES=$fixtures" >> "$GITHUB_ENV"
           echo "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES=$fixtures" >> "$GITHUB_ENV"
 
       - name: Command-signing key step of the Linux setup.sh
@@ -241,10 +220,9 @@ jobs:
         shell: pwsh
         run: |
           if ($IsWindows) {
-            $fixtures = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "publisher-trust-acl-$([guid]::NewGuid())")
+            $fixtures = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "deployment-artifact-acl-$([guid]::NewGuid())")
             ./scripts/deploy/nats-users.Tests.ps1 -AclFixtures $fixtures.FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES=$($fixtures.FullName)" >> $env:GITHUB_ENV
             "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES=$($fixtures.FullName)" >> $env:GITHUB_ENV
           } else {
             ./scripts/deploy/nats-users.Tests.ps1
@@ -321,10 +299,8 @@ jobs:
           for i in $(seq 1 "$CONFORMANCE_REPEAT"); do
             echo "::group::conformance run $i of $CONFORMANCE_REPEAT"
             start=$SECONDS
-            # The elevated Windows Agent sync cases run, with their own
-            # count checks, in the publisher trust step above; the typed
-            # deployment end-to-end case runs in its own Linux step.
-            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture --skip gate3:: --skip publisher_trust_agent::windows:: --skip typed_deploy:: --skip typed_deploy_production::
+            # The typed deployment end-to-end cases run in their own steps.
+            cargo test -p kanade-agent --test nats_role_conformance -- --ignored --nocapture --skip typed_deploy:: --skip typed_deploy_production::
             rc=$?
             secs=$((SECONDS - start))
             echo "::endgroup::"
@@ -353,127 +329,16 @@ jobs:
           fi
           exit "$status"
 
-  publisher-trust-gate4-windows:
-    name: Windows publisher trust Gate 4
-    runs-on: windows-latest
-    timeout-minutes: 75
-    permissions:
-      contents: read
-      actions: read
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Identify the checkout and job attempt
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          $jobUrl = gh api --paginate `
-            "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs" `
-            --jq '.jobs[] | select(.name == "Windows publisher trust Gate 4") | .html_url' 2>$null
-          if ($LASTEXITCODE -ne 0 -or $jobUrl -isnot [string] -or
-              $jobUrl -cnotmatch '^https://github\.com/[\w.-]+/[\w.-]+/actions/runs/[0-9]+/job/[0-9]+\z') {
-            throw 'Gate 4 failed: stage=identify_run reason=identity_mismatch'
-          }
-          if ($env:PR_HEAD_SHA) { "GATE3_PR_HEAD_SHA=$env:PR_HEAD_SHA" >> $env:GITHUB_ENV }
-          "GATE3_JOB_URL=$jobUrl" >> $env:GITHUB_ENV
-      - name: Verify Windows cleanup and evidence validation
-        run: |
-          ./scripts/ci/cleanup-gate4-windows.Tests.ps1
-          python -m unittest discover -s scripts/ci -p test_magi_e2e.py -k Gate4 -k gate4
-      - name: Reserve run identities for independent cleanup
-        run: |
-          $programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
-          foreach ($case in 'ROTATION', 'SWITCHOVER') {
-            $root = Join-Path $programData "kanade-gate4-$([guid]::NewGuid().ToString('N'))"
-            $owner = [guid]::NewGuid().ToString('N')
-            $attempt = [guid]::NewGuid().ToString('N')
-            "::add-mask::$owner"
-            "::add-mask::$attempt"
-            "GATE4_${case}_ROOT=$root" >> $env:GITHUB_ENV
-            "KANADE_GATE4_${case}_OWNER=$owner" >> $env:GITHUB_ENV
-            "KANADE_GATE4_${case}_ATTEMPT=$attempt" >> $env:GITHUB_ENV
-          }
-      - name: Run publisher rotation and administrative root switchover
-        id: gate4
-        timeout-minutes: 65
-        run: |
-          $evidence = Join-Path $env:RUNNER_TEMP "publisher-trust-gate4-$([guid]::NewGuid().ToString('N'))"
-          $null = [IO.Directory]::CreateDirectory($evidence)
-          $rotation = Join-Path $evidence 'rotation.json'
-          $switchover = Join-Path $evidence 'switchover.json'
-          try {
-            $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_ROTATION_ROOT
-            $env:KANADE_GATE4_WINDOWS_OWNER = $env:KANADE_GATE4_ROTATION_OWNER
-            $env:KANADE_GATE4_WINDOWS_ATTEMPT = $env:KANADE_GATE4_ROTATION_ATTEMPT
-            python scripts/ci/magi-e2e.py --publisher-trust-gate4 $rotation
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $env:KANADE_GATE4_WINDOWS_ROOT = $env:GATE4_SWITCHOVER_ROOT
-            $env:KANADE_GATE4_WINDOWS_OWNER = $env:KANADE_GATE4_SWITCHOVER_OWNER
-            $env:KANADE_GATE4_WINDOWS_ATTEMPT = $env:KANADE_GATE4_SWITCHOVER_ATTEMPT
-            python scripts/ci/magi-e2e.py --publisher-trust-gate4-switchover $switchover
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            if (-not ([IO.File]::Exists($rotation) -and [IO.File]::Exists($switchover))) {
-              throw 'Gate 4 failed: stage=write_report reason=operation_failed'
-            }
-          } finally {
-            foreach ($report in $rotation, $switchover) {
-              if ([IO.File]::Exists($report) -and
-                  ([IO.File]::ReadAllText($report) | ConvertFrom-Json).reason -ceq 'identity_mismatch') {
-                [IO.File]::Delete($report)
-              }
-            }
-            if ([IO.File]::Exists($rotation) -or [IO.File]::Exists($switchover)) {
-              "report=$evidence" >> $env:GITHUB_OUTPUT
-            }
-          }
-      - name: Remove SCM services and disposable state
-        id: cleanup
-        if: always()
-        timeout-minutes: 3
-        run: |
-          $failed = $false
-          foreach ($case in 'ROTATION', 'SWITCHOVER') {
-            $root = [Environment]::GetEnvironmentVariable("GATE4_${case}_ROOT")
-            $env:KANADE_GATE4_WINDOWS_OWNER = [Environment]::GetEnvironmentVariable("KANADE_GATE4_${case}_OWNER")
-            $env:KANADE_GATE4_WINDOWS_ATTEMPT = [Environment]::GetEnvironmentVariable("KANADE_GATE4_${case}_ATTEMPT")
-            if ($root) {
-              try { ./scripts/ci/cleanup-gate4-windows.ps1 -RunRoot $root }
-              catch { $failed = $true }
-            }
-          }
-          if ($failed) { throw 'Gate 4 failed: stage=cleanup reason=cleanup_failed' }
-      - name: Upload verified Windows Gate 4 evidence
-        if: always() && steps.cleanup.outcome == 'success' && steps.gate4.outputs.report != '' && (steps.gate4.outcome == 'success' || steps.gate4.outcome == 'failure')
-        uses: actions/upload-artifact@v7
-        with:
-          name: publisher-trust-gate4-windows-x64-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
-          path: |
-            ${{ steps.gate4.outputs.report }}/rotation.json
-            ${{ steps.gate4.outputs.report }}/switchover.json
-          if-no-files-found: error
-          retention-days: 14
-
   windows-integration-status:
-    # Keep the existing branch protection context and require both Windows
-    # jobs without changing the two Unix matrix status names.
+    # Keep the existing branch protection context without changing the two
+    # Unix matrix status names.
     name: offline-boot (windows-latest)
-    needs: [offline-boot, publisher-trust-gate4-windows]
+    needs: [offline-boot]
     if: always()
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Require offline-boot integration and Windows Gate 4
+      - name: Require offline-boot integration
         env:
           OFFLINE_BOOT: ${{ needs.offline-boot.result }}
-          WINDOWS_GATE4: ${{ needs.publisher-trust-gate4-windows.result }}
-        run: test "$OFFLINE_BOOT" = success && test "$WINDOWS_GATE4" = success
+        run: test "$OFFLINE_BOOT" = success

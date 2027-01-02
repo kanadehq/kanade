@@ -125,8 +125,7 @@ async fn current_facts(
     Ok((record, facts))
 }
 
-/// Check the committed publication only for an otherwise eligible job. The
-/// check observes historical publication evidence, not current publisher trust.
+/// Check the committed publication only for an otherwise eligible job.
 pub async fn refuse_typed(
     pool: &SqlitePool,
     catalog: &ArtifactCatalog,

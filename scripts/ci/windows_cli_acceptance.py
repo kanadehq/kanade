@@ -181,7 +181,7 @@ def main():
         if execute:
             record["positive_lifecycle_status"] = "failed"
             record["lifecycle_markers"] = run_installer(args.cache_dir, args.evidence_dir, runner)
-            record["positive_lifecycle_status"] = "passed_test_only_trust"
+            record["positive_lifecycle_status"] = "passed"
     except Exception as error:
         record["error"] = str(error)
         print(f"ERROR: {error}", file=sys.stderr)

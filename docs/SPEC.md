@@ -1990,7 +1990,7 @@ Tauri 2 の Linux 要件は **WebKit2GTK API / ABI 4.1** ([Tauri prerequisites](
 
 #### 2.11.7.9 Kanade ジョブによる Client 導入・更新・復旧
 
-**確定（運用者承認済み・未実装）**: Unix の Client 導入・更新は、Windows の `configs/jobs/installers/scripts/install-kanade-client.ps1` (`install-kanade-client` ジョブ) と同じく、**既存の Kanade ジョブ** と **app-packages 配布機構** (現行は `GET /api/app-packages/kanade-client/<version>`、名前 + version による取得、operator 指定 SHA-256、必要時の Bearer token。新 deploy は §2.13.4 の identity / publisher 検証へ段階移行) だけで行う。更新の所有者は常にこのジョブであり、次は初期段階で追加しない。
+**確定（運用者承認済み・未実装）**: Unix の Client 導入・更新は、Windows の `configs/jobs/installers/scripts/install-kanade-client.ps1` (`install-kanade-client` ジョブ) と同じく、**既存の Kanade ジョブ** と **app-packages 配布機構** (現行は `GET /api/app-packages/kanade-client/<version>`、名前 + version による取得、operator 指定 SHA-256、必要時の Bearer token。新 deploy は §2.13.4 の identity / manifest 検証へ段階移行) だけで行う。更新の所有者は常にこのジョブであり、次は初期段階で追加しない。
 
 - Client 専用の自動 updater、`client_releases` Object Store bucket、専用の watch / target loop、更新 journal、Agent / Client の KLP 更新状態契約。
 - ジョブと並走する第二の更新経路 (並行する更新所有者)。Tauri updater は使わない。
@@ -2007,7 +2007,7 @@ OS package manager を迂回した生ファイル上書きや rollback はしな
 
 **ジョブの契約 (既存 Windows ジョブの流儀に揃える。ただし以下の具体形は proposal)**:
 
-1. **停止前の取得と検証**: app-packages から `<version>` の package を一時 staging へ取得し、operator が manifest / script に指定した SHA-256 と照合する。未指定なら取得前に失敗する。不一致は staging を破棄して現行 install に触れない。SHA-256 の pin は取得物の完全性を示すだけで publisher の信頼にはならない。これに加え、停止前に package のメタ情報 (macOS は bundle id / version / arch、Ubuntu は `Package` / `Version` / `Architecture`)、OS / arch 下限、空き容量、依存解決の事前確認 (apt は simulate 等) を行う。確認項目の最終形は実装タスクで定める。
+1. **停止前の取得と検証**: app-packages から `<version>` の package を一時 staging へ取得し、operator が manifest / script に指定した SHA-256 と照合する。未指定なら取得前に失敗する。不一致は staging を破棄して現行 install に触れない。SHA-256 の pin は取得物の完全性を示すだけで、導入の権限にはならない。これに加え、停止前に package のメタ情報 (macOS は bundle id / version / arch、Ubuntu は `Package` / `Version` / `Architecture`)、OS / arch 下限、空き容量、依存解決の事前確認 (apt は simulate 等) を行う。確認項目の最終形は実装タスクで定める。
 2. **版と管理元の検出**: 導入済み版を OS の正本から読む (macOS は installer receipt と bundle の `Info.plist`、Ubuntu は dpkg database)。同一版なら no-op とし、結果に現行版を返す。管理元は Kanade ジョブ由来か外部管理かを判定する。判定方法は未解決 (下記)。
 3. **外部管理の非奪取**: 外部の配布系 (別の apt repository / 端末管理製品 / 手動導入) が管理していると判定または判定不能な既存 package は、**黙って引き継がず、変更せずに拒否して結果を報告する**。管理移管は operator の明示操作によるものとし、ジョブが暗黙に行わない。
 4. **制御された停止**: 管理対象の固定 install path / bundle id と OS の process identity (実行ファイル path と UID) で照合した Client instance だけを対象にする。名前一致の `pkill` は使わない。新規 launch を一時抑制し、終了要求、猶予後に残る対象のみ停止。対象を確認できなければ install せず、延期として報告する。
@@ -2625,8 +2625,7 @@ macOS arm64 の Admin CLI 向けに限り、既定無効の専用 API 経路を�
 拡張しない。既存運用は移行 gate 完了まで継続する。
 
 > **数千台規模での運用、組織の鍵、段階展開は [配備の運用設計](deploy-operations.md) を優先する。**
-> 本節のうち publisher 鍵・trust root・trust state、端末名を固定した一括配信、応答のない端末による
-> 全体拒否は、同文書の方式に置き換える予定である。
+> 本節のうち端末名を固定した一括配信、応答のない端末による全体拒否は、同文書の方式に置き換える予定である。
 
 ### 2.13.1 背景・スコープ・確定判断と技術 proposal
 
@@ -2651,7 +2650,7 @@ macOS arm64 の Admin CLI 向けに限り、既定無効の専用 API 経路を�
    - OS 固有の特権インストールロジックは、単なる `.ps1` や `.sh` スクリプトの隠蔽コピーではなく、固定・検証された引数でネイティブプラットフォームツール（Windows SCM, macOS installer, Ubuntu apt/dpkg）を直接呼び出す型付き Rust agent operations とする。
    - これにより、汎用シェルジョブや無関係なビルド/bootstrap スクリプトは削除されず存続する。
 6. **秘密情報の排除原則**: オペレータの秘密情報（JWT secret, NATS token/password, DB password, admin password 等）をジョブ本文、引数、計画、ログ、公開成果物へ載せない。ターゲットホスト上の既存設定・セキュアストレージ値の保持を既定とし、未整備の秘密配送が必要な操作は実行を拒否する。
-7. **ハッシュと署名の信頼性**: パッケージのハッシュ単体を publisher 認証の代用としない。macOS の ad-hoc 署名も配布信頼の代用としない。
+7. **ハッシュと署名の信頼性**: 配布物を導入する権限は Backend が署名した deployment command だけに由来し、その command が artifact と package manifest の SHA-256 を名指しする（§2.13.4.3）。macOS の ad-hoc 署名は配布信頼の代用としない。
 8. **Client App スコープの遵守**:
    - macOS: macOS 14 以降、Apple Silicon (aarch64) の管理/試験用 ad-hoc 署名（信頼された公証 notarized 配布ではない）。
    - Linux: Ubuntu 24.04 LTS x86_64 GNOME (Wayland / X11) を初期ターゲットとする。
@@ -2664,7 +2663,7 @@ macOS arm64 の Admin CLI 向けに限り、既定無効の専用 API 経路を�
 本設計で提案・推奨する技術仕様は以下の通りである。
 
 - **CLI 体系**: `kanade deploy plan <role>` / `apply <plan-id>` / `status <exec-id|plan-id>` の 3 段階ワークフローを推奨する。
-- **成果物 Identity とキー体系**: `(role, version, os, arch, distro_abi, package_format)` の多元タプルによる厳密な識別、および署名付きマニフェスト (`package.manifest.json`) の導入。
+- **成果物 Identity とキー体系**: `(role, version, os, arch, distro_abi, package_format)` の多元タプルによる厳密な識別、および package manifest (`package.manifest.json`) の導入。
 - **旧 Bare Key の移行**: Windows 向けレガシーキー（`<version>` や `<name>/<version>`）は、PE ヘッダ検査で Windows 成果物と確認できたもののみ明示的にエイリアス移行する。
 - **二重防御による下位互換性**: 旧 Agent に対する Capability Preflight（事前照合）と、Command wire レベルでの必須 Discriminator による安全な拒否（Fail-closed）。
 - **Backend 制御プレーン置換**: Agent 側の Outbox 耐久性と結果再投影の検証完了をもって成功とする契約。`-WipeDb` の自動バックアップと明示的確認。
@@ -2722,7 +2721,7 @@ macOS arm64 の Admin CLI 向けに限り、既定無効の専用 API 経路を�
 | `fleet-deploy.ps1` | `-Jitter <dur>` | **型付きジョブへ移行** | `--jitter <dur>` (Agent rollout およびジョブ配信の分散) |
 | `fleet-deploy.ps1` | `-Version latest` | **型付きジョブへ移行** | 不変バージョン解決 (`plan` 時に版・digest を固定) |
 | `fleet-deploy.ps1` | `-Stage` | **型付きジョブへ移行** | CLI に統合せず、ローカル成果物の指定 (`--binary <path>`) で代替 |
-| `fleet-deploy.ps1` | `-SourceUrl` | **型付きジョブへ移行** | 後掲の `--source-url` / endpoint policy に移行。署名 manifest の identity / digest と到達可能な download endpoint を別々に検証し plan に固定 |
+| `fleet-deploy.ps1` | `-SourceUrl` | **型付きジョブへ移行** | 後掲の `--source-url` / endpoint policy に移行。package manifest の identity / digest と到達可能な download endpoint を別々に検証し plan に固定 |
 | `fleet-deploy.ps1` | `-DryRun` | **型付きジョブへ移行** | `kanade deploy plan` (副作用なしの完全 Read-Only 実行) |
 | `fleet-deploy.ps1` | `-JwtSecret`, `-StaticToken`, `-BootstrapAdminPassword`, `-MailPassword` | **危険な既定値・注入として廃止** | ジョブ本文・引数への平文シークレット注入を全廃。ターゲット上の既存設定（HKLM / env）保持を既定化 |
 | `fleet-deploy.ps1` | `-AuthToken`, `-NatsToken` (平文引数) | **危険な既定値・注入として廃止** | オペレータ環境の `KANADE_AUTH_TOKEN` / NATS 資格情報を使用し、ターゲットには配送しない |
@@ -2738,8 +2737,8 @@ macOS arm64 の Admin CLI 向けに限り、既定無効の専用 API 経路を�
 
 | 現行入力 / 挙動 | 移行契約 |
 |---|---|
-| Windows `-ExePath`、Linux `--agent-bin` / `--backend-bin` | `plan --binary <path> --version <ver>`。ローカル読取のみ、identity・実版・publisher 検証必須。apply 時に app publish / agent publish で格納。PE のない成果物は版省略不可 |
-| Windows `-GitHubRepo`、Linux `--github-repo` / `--version` | `--github-repo <owner/repo>` / `--version <ver>`。別 repo も許すが信頼済み publisher は変更しない。未署名ローカル build は信頼済み署名を準備するまで拒否 |
+| Windows `-ExePath`、Linux `--agent-bin` / `--backend-bin` | `plan --binary <path> --version <ver>`。ローカル読取のみ、identity・実版の検証必須。apply 時に app publish / agent publish で格納。PE のない成果物は版省略不可 |
+| Windows `-GitHubRepo`、Linux `--github-repo` / `--version` | `--github-repo <owner/repo>` / `--version <ver>`。別 repo も許す。plan は取得した artifact と manifest の digest を固定する |
 | Linux `--out` | bootstrap bundle 出力として存続。deploy は bundle を生成しない |
 | Linux `--host` / `--identity` / `--domain`、install の `--arch` | bootstrap のみ。fleet wrapper 削除時も setup/build 手順で代替し SSH を CLI に移植しない。update の arch は inventory と照合する `--arch` assertion へ |
 | Windows `-Server` / `-BackendUrl` / `-SourceUrl` | operator 接続設定と target download endpoint を分離。`--server` / `--backend-url` / `--source-url`（許可済み HTTPS endpoint のみ）。loopback 推測を廃止、到達性検査後 plan に固定 |
@@ -2860,20 +2859,14 @@ SemVer 構文検証は `semver` クレートを使用する。`ArtifactError` �
    - 既存の `OBJECT_APP_PACKAGES` に存在する `<name>/<version>` 形式のオブジェクトは、一律に Windows 用とみなすのではなく、バイナリの `MZ` / PE header と Machine=`AMD64` (`0x8664`)、実版・role・publisher provenance を検査し、**Windows x86_64 成果物であると明示的に確認されたもののみ**、新キー体系の Windows エイリアスとして解決する。
    - PE ヘッダを持たない非 Windows 成果物がレガシーキーに存在する場合はエラーとし、推測による上書きや他 OS への配信を行わない。
 
-#### 2.13.4.3 署名付きマニフェスト (`package.manifest.json`)
+#### 2.13.4.3 package manifest (`package.manifest.json`)
 
-Stage 2b の publisher trust は Unix と Windows でローカルに永続化できる。
-Windows の管理 CLI は、保護されたローカル NTFS ストアで root の登録、trust の読込、
-state の更新を行う。Windows の Agent は、管理者が用意したこのストアに対して
-明示 opt-in の読み取り専用同期（Stage 2d）だけを行う。Windows の Backend は、明示 opt-in
-した場合に限り、管理者が用意したこのストアを配送元としてミラーする（Stage 2d）。未設定の
-Backend・Agent の既存処理は継続する。詳細と管理手順は [package-manifest.md](package-manifest.md)。
-
-成果物の配布時には、バイナリ本体と対になる署名付きメタデータマニフェストを Object Store に併せて格納する。
+package manifest は 1 つの artifact を記述する正規形 JSON 文書（v2）で、署名を持たない。
+成果物の公開時に、バイナリ本体と同じ確定レコードへ manifest 原文とその SHA-256 を格納する。
 
 ```json
 {
-  "manifest_version": "1.0",
+  "manifest_version": "2.0",
   "identity": {
     "role": "client",
     "version": "0.80.0",
@@ -2884,54 +2877,36 @@ Backend・Agent の既存処理は継続する。詳細と管理手順は [packa
   },
   "package_id": "com.kanade.client",
   "min_os_version": "14.0",
-  "required_agent_capabilities": ["typed_deploy_v1", "macos_pkg_installer_v1"],
+  "required_agent_capabilities": ["macos_pkg_installer_v1", "typed_deploy_v1"],
   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "size_bytes": 12451840,
-  "publisher": {
-    "key_id": "ed25519:kanade-rel-2026",
-    "signature": "base64-encoded-signature"
-  }
+  "size_bytes": 12451840
 }
 ```
 
-- Stage 1a は `ArtifactIntegrity { sha256, size_bytes }` と検証付き `ArtifactSha256` を実装。JSON の SHA-256 は64文字 lowercase hex、Object Store digest は `SHA-256=` + 32 bytes の padded URL-safe base64 と明示変換する。既存 CLI の read-back digest 整形のみ共通化する。署名付き manifest の **オフライン契約は Stage 2a 実装済み**（下記）。publisher registry・管理された信頼配布は未実装。
-- 使用例・鍵管理の責任・正規形・終了コード・検証記録は [署名 manifest 運用](package-manifest.md) を参照。
-- **Agent 内部での確定済み package の取得（admin CLI のみ）**: 承認済みの型付き操作が指定する identity に対して metadata、確定時の manifest 原文、本体を取得する。`manifest_sha256` は原文（末尾の改行を含む）の digest で、job manifest の digest ではない。取得完了後に初めてローカルの managed trust で admission を行い、installer のロック取得後、journal 復旧前にも再検証する。転送中の失効や期限切れを、以前の成功や未署名 artifact で代替しない。
-- #1723 のオフライン受入範囲と未保証項目は [fixture 対応表](package-manifest.md) を参照。静的署名検証と時刻依存の publisher 認可は別境界。
-- **Stage 2a 実装済み（オフライン署名契約のみ）**: `kanade_shared::package_manifest` と `kanade app sign-artifact` / `verify-artifact` / `publisher-trust`。
-  - **スキーマ v1**: 上例に加え `publisher.algorithm`（`"ed25519"` のみ）を必須とする。`manifest_version` は `"1.0"` のみ受理し、それ以外は専用エラー。`identity` は既存 `ArtifactIdentity` をそのまま検証し、`sha256` / `size_bytes`（0 不可）は `ArtifactIntegrity` と同一表現。全 field 必須、未知・重複 field、欠落、末尾データを拒否する。`min_os_version` は **非 null の必須文字列**（1–4 個のドット区切り十進数、各 1–9 桁。空文字不可）。`package_id` は `[a-z0-9._-]` 128 byte 以下、`required_agent_capabilities` は `[a-z0-9_]` 64 byte 以下・最大 32 件・厳密昇順（ソート済み・重複なし）。
-  - **署名 bytes**: `kanade/package-manifest/ed25519/v1\0` に続けて、`publisher.signature` を除いた manifest の固定 field 順 compact UTF-8 JSON（`publisher.algorithm` と `publisher.key_id` を含む）。ファイル形式は同じ compact JSON + 末尾 `\n` 1 つ（省略可）で、空白・順序・escape の別表記は署名が有効でも `NonCanonical` として拒否する。表現を変えるには `manifest_version` の更新が必要。署名は標準 padded base64 の 64 byte で、非正規 encoding・長さ違いを拒否し、検証は `verify_strict`。
-  - **鍵と権限の分離**: publisher 鍵は command 署名鍵（`signing`）と別権限。`Signer` / `KeyRing` は使わず、domain prefix で署名 bytes を分離する。ただし同一秘密鍵を両用途に使い回すこと自体は暗号的に検出できないため、用途別の鍵を運用で分けること。`key_id` は `ed25519:` + 公開鍵 32 byte に domain prefix を付けた SHA-256 全体の lowercase hex（上例の `ed25519:kanade-rel-2026` は例示で、v1 の `key_id` ではない）。
-  - **信頼入力**: 検証は manifest / package に埋め込まれた鍵を使わず、独立に取得した trust record（`purpose = kanade-package-publisher-key-v1`、`algorithm`、`key_id`、base64 公開鍵。厳密 parse で弱い公開鍵を拒否し `key_id` を再計算照合）のみを信頼する。検証者は期待する完全な `ArtifactIdentity` も別入力として渡し、正しく署名された別 role / version / platform の manifest への差替えを拒否する。
-  - **CLI**: すべてローカル完結（backend / NATS / Object Store 不使用、自動更新確認も抑止）。秘密鍵（32 byte seed の padded base64）は非表示 prompt か明示的な `--secret-stdin` のみ。argv・環境変数は不可、manifest・trust record・出力・エラーに出さない。ファイルから stdin に流す場合はその鍵ファイルを所有者のみ（mode 0600 / owner-only ACL）にし、共有・同期領域に置かない。`sign-artifact --out` は既存ファイルを上書きしない。`--min-os-version <v>` が必須。終了コード: 成功 0、操作・検証失敗 1、clap 引数不備 2。
-  - **意味の限界**: 成功出力は `OFFLINE VERIFIED (signature + integrity only)` であり、現在の publisher 認可・鮮度・失効は **未確認**。`OfflineVerified` に deploy-ready / privileged install への変換は無く、このコマンドの結果だけで配備や特権導入を許可してはならない。managed trust・rotation・失効・freshness と Agent 側 admission 検証は下の Stage 2b。
-  - **Stage 2b: 管理された publisher 信頼と admission 検証（実装済み・配送は blocked）**: 詳細は [package-manifest.md](package-manifest.md)。
-    - **信頼の起点**: 管理者が明示的に pin する専用 trust root 公開鍵（`purpose = kanade-package-trust-root-v1`、`trust-store-provision`）のみ。NATS・store・package・manifest から first-use で学習せず、`apply` は root を変更せず、異なる root での再 provision は拒否する。root 鍵は publisher 鍵・command 署名鍵と別権限で、署名 domain も別（`kanade/package-trust-state/ed25519/v1\0`）。state が root 鍵を publisher として列挙すれば拒否する。
-    - **trust state v1**: `trust_set_id`、単調増加 `sequence`、`issued_at`/`not_after`（unix 秒、有効期間は最大 90 日）、期間付き active publisher、累積 revoked key id。固定順 compact JSON を root が署名（`TrustedPublisherKey` と `verify_strict` を再利用）。未知／重複 field、重複鍵、active と revoked の衝突、不正期間は拒否。同一 sequence の同一内容のみ冪等、低 sequence は rollback、同 sequence 別内容と失効の取消しは conflict。rotation は active 期間を重ねた state の後に旧鍵を恒久失効させる。
-    - **永続化**: 署名検証と後継規則の確認後にのみ、private な一時ファイル→fsync→rename→dir fsync で `state.json`（署名済み state と時刻 high-water を 1 レコード）を置換する。毎回再読込・再検証し、破損・改ざん・権限過大・symlink は `Broken` で fail closed（初期状態へ自動復旧しない）。
-    - **Windows のローカル保存**: 既定は ProgramData の既知フォルダー配下の `Kanade\publisher-trust-delivery`。固定ローカル NTFS の保護ファイルに、Unix と同じ公開 pin、署名付き state、high-water を保存する。専用 `write.lock`、ハンドル相対 rename とボリューム flush を使う。置換後の同期失敗は未確定で、電源断耐久性は保証しない。installer と artifact API のストアとは分離する。Windows Agent の読み取り専用同期と、opt-in した Windows Backend のミラーはこのストアを使う。Backend は名前に加えてハンドルの実体（ボリュームシリアルと NTFS ファイル ID）でも分離を確認する。詳細は [配送設計](publisher-trust-delivery.md#windows-のローカル管理ストア)。
-    - **admission**: `package_admission::admit_package` は外部指定の完全な `ArtifactIdentity`・digest/size・package_id・互換性 policy（platform、数値の OS 下限、capability）と、現在有効な publisher 認可（鮮度・active・非失効・期間内・時計確実）をすべて要求する。結果 `AdmittedPackage` は identity・digest・trust sequence に束縛された証拠で、`OfflineVerified` からは作れず、install 権限ではない。trust 未設定の Agent でも既存動作は不変で、新規 package admission のみが拒否される。
-    - **時計と再起動**: wall clock が永続 high-water より 5 分超遅い、monotonic との乖離が 5 分超、high-water を保存できない場合は admission を拒否。state が `not_after` を過ぎても同様。管理者によるディスク全体の巻戻しは防げない。
-    - **管理 CLI**（すべてローカル、秘密は非表示 prompt／`--secret-stdin`）: `trust-root-record`、`trust-state-sign`、`trust-store-provision`、`trust-store-apply`、`trust-store-status`（公開識別子・時刻・健全性のみ出力）。live key は自動変更しない。
-    - **未実装**: Stage 2b はローカルの信頼状態と検証のみ。管理配送の次の境界は Stage 2d の設計を参照。
-  - **Stage 2c (#1723): 署名付き publication / readback**: 既存の backend-exclusive `POST /api/app-artifacts` は `metadata`（identity / integrity のみ）→ 任意の `manifest`（8 KiB 以下の正規 v1 JSON 原文）→ `file` を受け付ける。署名付き admission は `KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR` で明示指定したローカルの `PublisherTrustStore` を要求する。未設定、未対応 OS、破損、期限切れ、失効その他の認可不成立は未署名に降格せず拒否する。
-    - **確定境界**: ステージング前に認可・署名・完全な identity / size / SHA-256 束縛を検証し、確定前に staged bytes を読み戻して照合する。各 CAS 送信直前にも現在の trust で認可・署名を再検証する。原文・原文 digest・認可に使った公開鍵と鍵 ID を既存 `kanade.artifact.v1` に含め、ObjectInfo の `Nats-Expected-Last-Subject-Sequence: 0` で一括確定する。最初の書き込みが勝ち、同一 identity / bytes / metadata と manifest の有無・原文（末尾改行を含む）が完全一致する再送のみ、受信本文検証後の再認可を経て冪等とする。trust sequence の更新は競合にしない。既存未署名 publication は昇格しない。
-    - **失効との境界**: ローカル trust 更新と JetStream CAS は単一トランザクションではない。送信済み CAS を失効で取り消すことはできない。応答喪失後に自分の NUID と同じ公開内容の確定を確認できた場合は、確定レコードが示す試行の認可で成功・監査に復旧する。その試行の認可を特定できなければステージを保持して 503 を返す。別の書き込みとの同一内容の再送は現在の trust で再認可する。
-    - **確定拒否と回収**: 初回送信前の認可拒否ではステージを捨てる。確定メッセージがサイズ上限で確実に拒否されても、照会で別の確定レコードを確認した場合は通常どおり冪等性と競合を判定する。照会で確定レコードが見つからないか照会に失敗し、未解決の先行送信もなければ、未参照のステージと chunks をベストエフォートで回収して 413 を返す。先行送信の結果が不明なら、再試行のサイズ拒否や照会の空振り・失敗だけでは回収せず、確定を確認できなければ 503 を返す。
-    - **読み戻し**: `/metadata` は署名付きの場合のみ `signed.manifest_sha256` と `signed.publisher_key_id` を返す。`/manifest` は確定した原文を返し、未署名または不在は 404。署名付きレコードは全読み取りで確定済みの鍵・署名・digest・identity / integrity の束縛を再検証し、不整合は 503 とする。本文 GET は従来どおり実 bytes を事前・転送中に検証する。履歴の整合性確認であり、現在の publisher 認可・配備許可ではないため、読み戻しは現在の trust に依存しない。
-    - **plan との束縛**: Backend は登録・承認・実行ゲートの各判定で、同じ ObjectInfo の identity・integrity と署名付き manifest 原文（末尾改行も含む）を検証し、原文から再計算した SHA-256 と plan の `manifest_sha256` の一致を要求する。署名は公開時の履歴証拠に限られ、現在の publisher 認可は Agent 側の admission に委ねる。
-  - **Stage 2d (#1723、Unix の同期、Windows Backend ミラーと Windows Agent の読み取り同期まで実装・既定無効)**: [管理配送の設計と受入マトリクス](publisher-trust-delivery.md)。明示 opt-in の Unix / Windows Backend が、分離された保護ストアから専用 JetStream KV `publisher_trust/current` に署名済み state だけを反映する。Windows Backend は保護された固定ローカル NTFS ストアを Unix と同じワーカー・専用 backend ロール接続・CAS・読み戻し規則で使い、ストアを作成・修復しない。`publisher-trust-init` は Windows では昇格した管理者プロンプトでのみ動作する。初回投入は適合する未使用ストリームに対する管理者の明示操作のみ。Linux/macOS/Windows Agent は独立経路で用意した root pin と署名済み基準のあるストアに限り、ローカル opt-in と users ACL の完全一致二件で同期する。Windows Agent は保護された固定ローカル NTFS ストアを同じワーカー・資格情報・周期・期限規則で使い、ストアや pin を作成・修復しない。同値の再取得ではボリュームを flush せず、SCM 停止ではロック待ちと rename 前のコミットを放棄する。電源断と実配備ホストは未試験。Backend の読み戻しや Agent の GET は Agent の耐久確定ではない。[Windows Gate 4](publisher-trust-delivery.md#windows-の-gate-4) はテスト専用鍵による publisher の交代・失効と管理者による root の交代を、開き直した NTFS ストアの読み戻しで確認する。Windows Agent の常駐 admission と package 取得、Stage 2c の確定・読み戻し、trust 規則、plan 束縛、capability、typed dispatch、`deploy apply` は変更しない。
-  - **未決事項（製品判断）**: (1) `min_os_version` の identity 別の意味と互換性判定方針。(2) `package_id` の正規 registry と role / identity との対応。(3) capability 名の registry と上限。(4) 初回 publisher 鍵の生成・保管手段（本 Stage は生成コマンドを持たない）。
-- **ハッシュ単体認証の禁止**: 単なる SHA-256 ハッシュの一致は完全性（破損していないこと）を証明するに過ぎず、発行元（Publisher）の正当性を証明しない。マニフェストには信頼された発行元鍵による電子署名を付与し、Agent は実行前に署名を検証する。
+- **権限の根拠**: manifest の SHA-256 は、artifact の SHA-256・byte 数とともに Backend が署名した deployment command（`kanade.command.v2` の typed envelope）に入る。Agent はその command を現在の command 署名鍵で検証し、command が名指しする 3 つの値すべてに一致したものだけをインストールする。manifest・artifact を書き換えれば digest が変わり、command と一致しなくなる。組織が保持する鍵は Backend の command 署名鍵だけであり、別の署名鍵・信頼の起点・その配送は持たない。受け入れた帰結として、Backend を掌握した者は偽の artifact を配備できる。これは、その者がすでに全 PC で管理者としてジョブを実行できることと同じ範囲である。
+- Stage 1a は `ArtifactIntegrity { sha256, size_bytes }` と検証付き `ArtifactSha256` を実装。JSON の SHA-256 は64文字 lowercase hex、Object Store digest は `SHA-256=` + 32 bytes の padded URL-safe base64 と明示変換する。既存 CLI の read-back digest 整形のみ共通化する。
+- 使用例・正規形・終了コード・検証記録は [package manifest](package-manifest.md) を参照。
+- **Agent 内部での確定済み package の取得（admin CLI のみ）**: 承認済みの型付き操作が指定する identity に対して metadata、確定時の manifest 原文、本体を取得する。`manifest_sha256` は原文（末尾の改行を含む）の digest で、job manifest の digest ではない。取得完了後に manifest・artifact の digest と size を署名済み command の値と照合して admission を行い、installer のロック取得前と取得後、journal 復旧前にも現在の command 署名鍵で command を再検証する。転送中の期限切れや取消を、以前の成功や manifest のない artifact で代替しない。
+- **スキーマ v2**（`kanade_shared::package_manifest`、`MANIFEST_VERSION = "2.0"`）: `manifest_version` は `"2.0"` のみ受理し、それ以外は `UnsupportedVersion`。`identity` は既存 `ArtifactIdentity` をそのまま検証し、`sha256` / `size_bytes`（0 不可）は `ArtifactIntegrity` と同一表現。全 field 必須、null・未知・重複 field（入れ子を含む）、欠落、末尾データを拒否する。`min_os_version` は非 null の必須文字列（1–4 個のドット区切り十進数、各 1–9 桁。空文字不可）。`package_id` は `[a-z0-9._-]` 128 byte 以下、`required_agent_capabilities` は `[a-z0-9_]` 64 byte 以下・最大 32 件・厳密昇順（ソート済み・重複なし）。
+  - **正規形**: 固定 field 順の compact UTF-8 JSON と、省略可能な末尾 `\n` 1 つ。空白・順序・escape の別表記は `NonCanonical` として拒否する。digest は受け取った bytes そのものに対して計算する。表現を変えるには `manifest_version` の更新が必要。
+  - **検証**: `verify(bytes, expected_identity, observed_integrity)` は解析後、外部から渡した完全な `ArtifactIdentity` と観測した artifact の SHA-256・byte 数を照合し、別 role / version / platform の manifest への差替えを `IdentityMismatch` / `DigestMismatch` / `SizeMismatch` で拒否する。
+  - **CLI**: `kanade app create-manifest` / `verify-artifact` はローカル完結（backend / NATS / Object Store 不使用、自動更新確認も抑止）。`create-manifest --out` は既存ファイルを上書きしない。`--min-os-version <v>` が必須。`verify-artifact` の成功は manifest が正規形で、期待した identity と手元の artifact bytes を記述していることだけを示し、配備や特権導入の許可ではない。終了コード: 成功 0、操作・検証失敗 1、clap 引数不備 2。
+  - **admission**: `package_admission::admit_package` は外部指定の完全な `ArtifactIdentity`・digest/size・package_id・互換性 policy（platform、数値の OS 下限、capability）をすべて要求する。結果 `AdmittedPackage` は manifest SHA-256・identity・integrity に束縛された証拠で、install 権限ではない。
+- **Stage 2c (#1723): manifest 付き publication / readback**: 既存の backend-exclusive `POST /api/app-artifacts` は `metadata`（identity / integrity のみ）→ 任意の `manifest`（8 KiB 以下の正規 v2 JSON 原文）→ `file` を受け付ける。不正な manifest、別の identity・size・digest を記述した manifest は拒否する。
+  - **確定境界**: ステージング前に完全な identity / size / SHA-256 と manifest の束縛を検証し、確定前に staged bytes を読み戻して照合する。manifest 原文と原文 digest を確定レコード `kanade.artifact.v2` の `manifest: {document, sha256}` に含め、ObjectInfo の `Nats-Expected-Last-Subject-Sequence: 0` で一括確定する。最初の書き込みが勝ち、同一 identity / bytes / metadata と manifest の有無・原文（末尾改行を含む）が完全一致する再送のみ冪等とする。manifest なしの既存 publication に後から manifest を付けることはしない。
+  - **確定拒否と回収**: 確定メッセージがサイズ上限で確実に拒否されても、照会で別の確定レコードを確認した場合は通常どおり冪等性と競合を判定する。照会で確定レコードが見つからないか照会に失敗し、未解決の先行送信もなければ、未参照のステージと chunks をベストエフォートで回収して 413 を返す。先行送信の結果が不明なら、再試行のサイズ拒否や照会の空振り・失敗だけでは回収せず、確定を確認できなければ 503 を返す。
+  - **読み戻し**: `/metadata` は manifest 付きの場合 `manifest_sha256` を返す。`/manifest` は確定した原文を返し、manifest なしまたは不在は 404。manifest 付きレコードは全読み取りで原文 digest と identity / integrity の束縛を再検証し、不整合は 503 とする。本文 GET は従来どおり実 bytes を事前・転送中に検証する。
+  - **plan との束縛**: Backend は登録・承認・実行ゲートの各判定で、同じ ObjectInfo の identity・integrity と manifest 原文（末尾改行も含む）を検証し、原文から再計算した SHA-256 と plan の `manifest_sha256` の一致を要求する。manifest のない publication は配備に使えない。
+  - **未決事項（製品判断）**: (1) `min_os_version` の identity 別の意味と互換性判定方針。(2) `package_id` の正規 registry と role / identity との対応。(3) capability 名の registry と上限。
 
 #### 2.13.4.4 不変性 (Immutability) の保証と実版検出
 1. **新 identity 経路の不変性と互換移行**:
-   - **Stage 1b 実装済み**: 明示 identity / integrity を先頭 metadata とする認証 multipart publication、metadata lookup、検証後 streamed download。独立 staging chunks の read-back 検証後、ObjectInfo + identity metadata を NATS expected-last-subject-sequence=0 で一度だけ確定する。並行同一 publish は冪等、異なる integrity は409。旧 list は有効な2 segment key のみ。直接 NATS writer を backend に隔離した構成だけ明示 opt-in で publication を有効化（既定無効）、保持設定も検査する。署名付き経路は §2.13.4.3 Stage 2c を参照。alias snapshot・producer 移行・参照追跡付き GC は未完了で deploy-ready を主張しない。新 namespace の変更・delete / GC は一律無効。クラッシュ残骸は全 writer 停止後の参照照合による保守回収のみ。詳細は [API と運用境界](app-artifacts.md)。
+   - **Stage 1b 実装済み**: 明示 identity / integrity を先頭 metadata とする認証 multipart publication、metadata lookup、検証後 streamed download。独立 staging chunks の read-back 検証後、ObjectInfo + identity metadata を NATS expected-last-subject-sequence=0 で一度だけ確定する。並行同一 publish は冪等、異なる integrity は409。旧 list は有効な2 segment key のみ。直接 NATS writer を backend に隔離した構成だけ明示 opt-in で publication を有効化（既定無効）、保持設定も検査する。manifest 付き経路は §2.13.4.3 Stage 2c を参照。alias snapshot・producer 移行・参照追跡付き GC は未完了で deploy-ready を主張しない。新 namespace の変更・delete / GC は一律無効。クラッシュ残骸は全 writer 停止後の参照照合による保守回収のみ。詳細は [API と運用境界](app-artifacts.md)。
    - 新 identity API および CLI は、同一の `ArtifactIdentity` に対して、既存オブジェクトと異なるバイト列のアップロードを試みた場合、即座に `409 Conflict` を返して拒否する。
-   - 同一 identity・bytes・署名 metadata の再アップロードだけを 200 OK (Idempotent no-op) とする。metadata の不一致も衝突として拒否する。
+   - 同一 identity・bytes・metadata・manifest の再アップロードだけを 200 OK (Idempotent no-op) とする。metadata の不一致も衝突として拒否する。
    - **残る proposal**: HTTP / CLI / CI / direct Object Store principal を含む全書込経路で新 identity の上書きを防ぐ必要があり、read-back / Range / If-Match だけでは不変性を保証しない。権限制約と競合・中断・再試行を実配備構成で試験する。選択的 GC を導入する際は承認済み / 実行中 plan の参照先を delete / GC から保護する。保持期間・参照解除は実装時に確定する。
    - 現行 app-packages API は `<name>/<version>` を上書きする。Phase 1 は別の identity API / key namespace を追加し、旧 bare-key API と `release-extras.yml` の `publish-client-to-backend` は現行動作を維持する。agent publish/rollout も既存契約のまま維持する。一律 409 への変更は禁止。
-   - 旧 Windows alias は PE 検証だけで可変 object を参照せず、その時点の bytes / digest / publisher 証跡を新 identity に snapshot する。同じ版の再 build が異なる bytes なら新 identity では拒否し、新しい版を要求する（force overwrite は設けない）。旧経路の再 upload は既存 plan を変えない。
+   - 旧 Windows alias は PE 検証だけで可変 object を参照せず、その時点の bytes / digest を新 identity に snapshot する。同じ版の再 build が異なる bytes なら新 identity では拒否し、新しい版を要求する（force overwrite は設けない）。旧経路の再 upload は既存 plan を変えない。
    - CI producer と operator 手順を新 publish へ移行し、旧 consumer 不在・再 upload parity を検証後に旧 write API を廃止する。期限は Phase 7 の撤去 gate。移行中も新 CLI は bare key を直接配信しない。
 2. **実版（Installed Version）の検出契約**:
    - デプロイ前後のバージョン検出は、Windows PE に依存せず各 OS ネイティブの手法を用いる。
@@ -3006,7 +2981,7 @@ kanade deploy status cli-0-80-0
 `POST /api/deploy-plans/{plan_id}/dispatch` に `{plan_digest, revision, targets}` を
 送る。対象は plan と完全一致しなければならない。Backend は
 `KANADE_TYPED_DEPLOY_DISPATCH=enabled` と成果物配送の opt-in を必要とし、
-Agent は `[typed_deploy] enabled = true` とローカル publisher trust を必要とする。
+Agent は typed command を検証できる command 鍵を必要とし、`[typed_deploy] enabled = false` で拒否する。
 broker の権限は既存の専用ストア読取 opt-in の範囲内である。設定の形式・停止手順は
 [型付き Admin CLI 配信](deployment-artifact-delivery.md#型付き-admin-cli-配信既定無効)を参照。
 
@@ -3040,7 +3015,7 @@ heartbeat subject に届いた新しい報告だけを使う。このため侵�
 
 #### 2.13.5.3 不変バージョン解決 (`latest` の一括解決・固定)
 - `--version <ver>` に `latest` が指定された場合、または省略された場合：
-  - `plan` コマンド実行時にのみ、GitHub Release API または最新の署名付きマニフェストに問い合わせ、具体的な SemVer バージョン、Git コミット SHA、成果物 URL、および SHA-256 ダイジェストを確定する。
+  - `plan` コマンド実行時にのみ、GitHub Release API または最新の package manifest に問い合わせ、具体的な SemVer バージョン、Git コミット SHA、成果物 URL、および SHA-256 ダイジェストを確定する。
   - 確定した具体的な値は生成される `plan` オブジェクトに完全に焼き込まれ、固定される。
   - `apply` 実行時には動的なバージョン解決を一切行わず、計画に記録された不変の成果物のみを取得・デプロイする。これにより、計画から適用までの間に新しいリリースが出ても意図しないバージョンが混入しない。
 
@@ -3064,9 +3039,9 @@ heartbeat subject に届いた新しい報告だけを使う。このため侵�
 #### 2.13.5.6 認可・承認・実行ゲート契約
 - 以下は新規実装を要する技術 proposal であり、承認済み製品判断とは区別する。特に別人による二者承認の必須化・適用閾値は未解決。既存 `require_approval` は parse-only なので enforcement の実装前に承認済み実行を保証しない。
 - デプロイの実行は CLI のローカルプロンプトだけで完結させない。
-- `plan` は既定ではローカル入力だけで内容 digest 付き計画を構築する。`--register` を付けると Backend は確定済みの署名付き成果物との束縛を検証して承認待ちレコードを作る。`apply` は Admin CLI の plan に限り、`--approve` を明示した場合だけ承認してから配信する（§2.13.5.1）。
-- 承認と実行ゲートでも同じ束縛を照合し直す。未署名の成果物を参照する旧 plan は、一覧・閲覧・取消は可能だが承認も実行もできない。既存の承認でこの制約を免除しない。plan 内容の書換えや成果物の署名付きへの昇格は行わず、別 identity で署名付き公開し、新しい plan を登録する。
-- **Agent 側の承認証拠（#1724 / #1725、既定無効）**: Agent は NATS しか持たず、plan や承認を Backend から読めない。そのため Backend が署名する typed `kanade.command.v2` の bytes に、承認済み plan の内容・plan が承認した job manifest・承認者と revision（`DeployEvidence`）を入れ、Agent はそこから plan と job の digest を再計算して `deploy_authorization` と照合する（`deploy_evidence::verify_signed_evidence`）。Agent が自分で確かめるのは、署名・宛先・期限、plan の構造と digest、job の束縛、plan の有効期間、自 pc_id が plan の対象であることだけ。承認済み・未失効、operator の現在の権限、preflight、単回適用は Backend の署名が保証する事実として区別し、偽の入力で共有 gate を再評価しない。署名後に失効した plan は、Agent が既存の kill / `script_status` 失効を受け取らない限り、envelope か plan の期限まで実行できる。broker 権限・HTTP・新しい trust root は追加していない。typed envelope は署名側と Agent 側の両方で 256 KiB（`MAX_TYPED_ENVELOPE_BYTES`）を上限とし、超過は切詰め・圧縮・分割せず拒否する。
+- `plan` は既定ではローカル入力だけで内容 digest 付き計画を構築する。`--register` を付けると Backend は確定済みの manifest 付き成果物との束縛を検証して承認待ちレコードを作る。`apply` は Admin CLI の plan に限り、`--approve` を明示した場合だけ承認してから配信する（§2.13.5.1）。
+- 承認と実行ゲートでも同じ束縛を照合し直す。manifest のない成果物を参照する plan は、一覧・閲覧・取消は可能だが承認も実行もできない。既存の承認でこの制約を免除しない。plan 内容の書換えや既存 publication への manifest の後付けは行わず、別 identity で manifest 付きに公開し、新しい plan を登録する。
+- **Agent 側の承認証拠（#1724 / #1725）**: Agent は NATS しか持たず、plan や承認を Backend から読めない。そのため Backend が署名する typed `kanade.command.v2` の bytes に、承認済み plan の内容・plan が承認した job manifest・承認者と revision（`DeployEvidence`）を入れ、Agent はそこから plan と job の digest を再計算して `deploy_authorization` と照合する（`deploy_evidence::verify_signed_evidence`）。Agent が自分で確かめるのは、署名・宛先・期限、plan の構造と digest、job の束縛、plan の有効期間、自 pc_id が plan の対象であることだけ。承認済み・未失効、operator の現在の権限、preflight、単回適用は Backend の署名が保証する事実として区別し、偽の入力で共有 gate を再評価しない。署名後に失効した plan は、Agent が既存の kill / `script_status` 失効を受け取らない限り、envelope か plan の期限まで実行できる。broker 権限・HTTP・新しい鍵は追加していない。typed envelope は署名側と Agent 側の両方で 256 KiB（`MAX_TYPED_ENVELOPE_BYTES`）を上限とし、超過は切詰め・圧縮・分割せず拒否する。
 - `apply` の実行には、Backend の RBAC における `operator` 以上のロール権限が必要であり、高リスク操作（後述の `--wipe-db` やフリート規模の更新）には Backend 側の plan に束縛した承認ゲート（Approval Gate）を要求する案とする。二者承認 policy は上記の未解決事項。
 
 #### 2.13.5.7 結果検証 (受理と検証済み成功の厳格な区別)
@@ -3075,13 +3050,13 @@ heartbeat subject に届いた新しい報告だけを使う。このため侵�
 - 従来の `--no-verify` フラグは完全廃止する。
 - デプロイ実行結果は、以下の二つの状態を厳格に区別して報告する。
   1. **Accepted (受理)**: Agent がコマンドを受信し、ローカルの実行キュー・台帳に記録した状態。
-  2. **Verified Success (検証済み成功)**: 配置検証（identity・digest・publisher・OS 実版・所有権 receipt）が成功し、以下のロール別 postcondition を満たした終端状態。
+  2. **Verified Success (検証済み成功)**: 配置検証（identity・digest・OS 実版・所有権 receipt）が成功し、以下のロール別 postcondition を満たした終端状態。
      - Backend: 起動対象なら要求版の health と結果再投影まで検証し `running_verified`。`--start-policy never` または更新前停止なら起動せず `installed_verified`。
      - Client: 適格な既存 GUI session に再起動した場合のみ session と要求版の応答を検証して `running_verified`。未ログイン・lock・opt-out は起動を抑止し、登録内容と配置を検証して `installed_verified`（理由付き）。GUI health を待ち続けない。
      - Admin CLI: 常駐を要求せず、管理先 executable の安全な `--version` と配置検証で `installed_verified`。
      - Agent: 既存 rollout の版収束・新 heartbeat を検証する。
    両 verified 状態は成功。未検証・timeout・失敗・rollback は成功に含めない。
-- **実装済み（Agent の Admin CLI 受信、#1725、既定無効）**: Accepted は admission ledger の記録確定後に result outbox へ別ファイル（終了コード 120、`skipped: true`、決定的な result id）として出し、終端結果とは別に報告する。終端結果の stdout は `kanade.typed_deploy.v1` の JSON で、`installed_verified` / `unverified` / `refused` / `deferred` / `failed` / `timeout` / `cancelled` / `rolled_back` / `interrupted` / `recovery_required` と固定の理由コードを持ち、終了コード 0 は `installed_verified` だけ（既に導入済みで CLI を実行しなかった no-op は版が観測されていないので `unverified`（理由コード `no_op_not_observed`）とし、成功に数えない）。各理由コードの status は 1 つに固定する（`revoked` は常に `cancelled`）。両方とも outbox を通るので切断中も失われない。`Pending` の間に届いた kill は `cancelled` として ledger に永続化してから扱うので、再起動しても実行しない。ledger の書込みは rename 後のディレクトリ同期が成功して初めて確定とし、同期に失敗した後の再試行は同期をやり直すまで報告も開始もしない。再起動後に `Launching` だった実行は installer の journal と live の receipt・executable から結果を読み戻し、ledger だけで成功を報告しない。Backend の集計・`deploy status` はこの区別をまだ読まない。
+- **実装済み（Agent の Admin CLI 受信、#1725）**: Accepted は admission ledger の記録確定後に result outbox へ別ファイル（終了コード 120、`skipped: true`、決定的な result id）として出し、終端結果とは別に報告する。終端結果の stdout は `kanade.typed_deploy.v1` の JSON で、`installed_verified` / `unverified` / `refused` / `deferred` / `failed` / `timeout` / `cancelled` / `rolled_back` / `interrupted` / `recovery_required` と固定の理由コードを持ち、終了コード 0 は `installed_verified` だけ（既に導入済みで CLI を実行しなかった no-op は版が観測されていないので `unverified`（理由コード `no_op_not_observed`）とし、成功に数えない）。各理由コードの status は 1 つに固定する（`revoked` は常に `cancelled`）。両方とも outbox を通るので切断中も失われない。`Pending` の間に届いた kill は `cancelled` として ledger に永続化してから扱うので、再起動しても実行しない。ledger の書込みは rename 後のディレクトリ同期が成功して初めて確定とし、同期に失敗した後の再試行は同期をやり直すまで報告も開始もしない。再起動後に `Launching` だった実行は installer の journal と live の receipt・executable から結果を読み戻し、ledger だけで成功を報告しない。Backend の集計・`deploy status` はこの区別をまだ読まない。
 - **未解決 CLI proposal**: `--no-wait` を設ける場合は exec / plan ID と Accepted のみを返し、Verified Success と区別する。待機・部分失敗・延期・Accepted の終了コード、canary / wave / 同時実行数の既定は別途設計・承認し、ここでは製品判断を追加しない。
 - **現行の配信確認**: `kanade deploy status <plan-id>` は Backend が記録した実行と各対象の状態を表示する。`installed_verified` は期限内に受信し検証できた結果に限る。期限後の報告や失効は、過去に何も実行されなかったことを証明しない。
 
@@ -3129,21 +3104,21 @@ deploy_authorization:
 
 - **Stage 3 実装済み（schema・検証・変換のみ。配送・実行は無効）**: `kanade_shared::typed_operation`（`ManifestExecute` / `TypedOperation` / `DeployAuthorizationRef`）と `wire::TypedCommand`。上の例との差分を明記する。
   - **判別子**: `execute.kind` 省略は従来 shell（保存済み record・直列化 bytes は不変で、shell は `kind` を出力しない）。`kind: shell` も同じ shell。typed は `kind: typed_operation` 必須。判別子が null / 未知 / 非文字列、判別子省略で typed 専用 field（`payload_version` / `operation`）が存在、typed に shell 系 field（`shell` / `script*` / `cwd` / `bypass_local_limit`、null 値を含む）が混在、typed 内の未知 field、重複 key はすべて拒否し、shell へ fallback しない。shell 側の読込は従来どおり未知 field を許容する（write 境界の `strict` は維持）。
-  - **payload**: `execute.payload_version`（現在 `1` のみ。0・未来版・欠落・null は拒否）、`timeout`（1s〜1h）、`run_as`（`system` のみ）、`operation: {type, spec}`（`deploy_backend` / `deploy_client` / `deploy_cli`、spec は未知 field 拒否）。`spec` は上例の field に加え、`artifact_sha256` / `manifest_sha256` は小文字 hex 64 桁、`artifact_size_bytes` は正の byte 数、`package_id` は署名済み package manifest の ID である。`check_admission` は実際の `AdmittedPackage` と identity・SHA-256・サイズ・package ID・manifest bytes digest を完全照合するが、実行権限は付与しない。`package_object_key` は `artifact_identity` の canonical key と完全一致、identity の role は操作と一致が必要。backend は `preserve_config` / `require_db_backup` が true 必須、`firewall: managed_port` は非 0、client は `opt_out_policy: respect` と `restart_gui_session_only: true`、cli の `adopt_existing_cli` は macOS identity のみで、true の場合は `adoption_observation_sha256` が必須（false の場合は指定不可）。採用 observation の canonical JSON に `kanade/cli-adoption/v1\0` を前置した SHA-256 を計画の operation に含める。executable・path・argv を表す field は存在しない。job 直下は `require_approval: true` と `deploy_authorization: {plan_id, plan_digest}` が必須（shell job に付けると拒否）、typed は `inventory` / `emit` / `check` / `collect` / `finalize` / `feed` / `client` を持てない。`plan_id` は `[A-Za-z0-9._-]` 1–128 文字。
-  - **外部期待値との束縛**: `TypedOperation::verify_binding` が、呼出側が artifact store / plan から渡す期待 `ArtifactIdentity` / `ArtifactIntegrity.sha256` / 署名済み package manifest の SHA-256 と完全一致を要求する。job の値を自分自身と比較しない。署名済み package manifest の digest（`manifest_sha256`）と job manifest の digest（Command の `deploy_authorization.manifest_digest`）は別物として扱う。
-  - **Command**: `TypedCommand` は `Command` と別型で、`command_kind: typed_operation`（必須・リテラル）、`payload_version`、`deploy_authorization {plan_id, plan_digest, manifest_digest}` を持ち、`shell` / `script` / `script_object` / `cwd` を**出力しない**。そのため旧 Agent の `Command` decoder は必須 field 欠落で拒否し、新 Agent の `Command` は `command_kind` が `shell` 以外（`typed_operation`・未知・null）なら decode 自体を拒否するので、shell 実行へ既定化できない。`Command.command_kind` は `shell` の場合 serialize しないため既存 shell の署名 bytes・replay・ledger・outbox の契約は不変。`TypedCommand::from_manifest` は副作用のない検証付き変換であり、承認・capability・trust は参照しない。
+  - **payload**: `execute.payload_version`（現在 `1` のみ。0・未来版・欠落・null は拒否）、`timeout`（1s〜1h）、`run_as`（`system` のみ）、`operation: {type, spec}`（`deploy_backend` / `deploy_client` / `deploy_cli`、spec は未知 field 拒否）。`spec` は上例の field に加え、`artifact_sha256` / `manifest_sha256` は小文字 hex 64 桁、`artifact_size_bytes` は正の byte 数、`package_id` は package manifest の ID である。`check_admission` は実際の `AdmittedPackage` と identity・SHA-256・サイズ・package ID・manifest bytes digest を完全照合するが、実行権限は付与しない。`package_object_key` は `artifact_identity` の canonical key と完全一致、identity の role は操作と一致が必要。backend は `preserve_config` / `require_db_backup` が true 必須、`firewall: managed_port` は非 0、client は `opt_out_policy: respect` と `restart_gui_session_only: true`、cli の `adopt_existing_cli` は macOS identity のみで、true の場合は `adoption_observation_sha256` が必須（false の場合は指定不可）。採用 observation の canonical JSON に `kanade/cli-adoption/v1\0` を前置した SHA-256 を計画の operation に含める。executable・path・argv を表す field は存在しない。job 直下は `require_approval: true` と `deploy_authorization: {plan_id, plan_digest}` が必須（shell job に付けると拒否）、typed は `inventory` / `emit` / `check` / `collect` / `finalize` / `feed` / `client` を持てない。`plan_id` は `[A-Za-z0-9._-]` 1–128 文字。
+  - **外部期待値との束縛**: `TypedOperation::verify_binding` が、呼出側が artifact store / plan から渡す期待 `ArtifactIdentity` / `ArtifactIntegrity.sha256` / package manifest の SHA-256 と完全一致を要求する。job の値を自分自身と比較しない。package manifest の digest（`manifest_sha256`）と job manifest の digest（Command の `deploy_authorization.manifest_digest`）は別物として扱う。
+  - **Command**: `TypedCommand` は `Command` と別型で、`command_kind: typed_operation`（必須・リテラル）、`payload_version`、`deploy_authorization {plan_id, plan_digest, manifest_digest}` を持ち、`shell` / `script` / `script_object` / `cwd` を**出力しない**。そのため旧 Agent の `Command` decoder は必須 field 欠落で拒否し、新 Agent の `Command` は `command_kind` が `shell` 以外（`typed_operation`・未知・null）なら decode 自体を拒否するので、shell 実行へ既定化できない。`Command.command_kind` は `shell` の場合 serialize しないため既存 shell の署名 bytes・replay・ledger・outbox の契約は不変。`TypedCommand::from_manifest` は副作用のない検証付き変換であり、承認・capability は参照しない。
   - **署名**: typed は既存 `kanade.command.v2` envelope・command-signing keyring・domain の中だけで構成し、`sign_typed_envelope` / `verify_typed_envelope`（署名 → 宛先 → 期限 → key age の順は shell と共通実装）。未署名・legacy（bare）署名 Command は typed を運べない（`kind` 不在で拒否、`Command` としても decode 不能）。shell 用 `verify_envelope` は typed envelope を署名検証後に `UnsupportedCommandKind` で拒否し、Agent は `EnvelopeRejected` として受信拒否する。別の署名方式は作らない。
   - **入口の遮断**: schema 受理は配備認可ではない。`kanade job validate` と保存済み定義の読込は typed を受理するが、`kanade job create` / `POST /api/jobs`（作成・更新）、`POST /api/exec/{job_id}` と Scheduler が共有する `exec_manifest`、backend Scheduler の発火、Agent の local scheduler（jobs watch・resync・tick）、KLP `jobs.list` / `jobs.execute` は typed を明示的に拒否または無視する。shell script resolver と shell Command builder は `ManifestExecute::require_shell()` 経由でのみ `Execute` を得るので typed に到達しない。mock 成功 handler や `typed_deploy_v1` capability の広告は追加していない。
   - **Stage 4 実装済み（Backend の認可基盤）**:
-    - **plan record**（`kanade_shared::deploy_plan` と Backend `deploy_plans` テーブル）: 不変・version 付き（`record_version: 1`）。完全な artifact identity / integrity / 署名済み package manifest digest、job manifest digest（`deploy_authorization` だけを除いた typed job を `kanade/deploy-job-manifest/sha256/v1\0` で domain 分離して hash。plan が自分自身を参照する循環を避ける）、role と operation の全 options、**大文字小文字を保持した確定 pc_id 集合**（byte 昇順・重複は拒否・登録済み agent と完全一致）、`not_before`/`expires_at`（unix 秒、幅は最大 24h）、execution policy（`single_use_per_target` のみ）に束縛する。digest は `kanade/deploy-plan/sha256/v1\0` + 全 field の canonical JSON（key 昇順・空白なし）の SHA-256 で、固定 fixture テストで規則を固定する。digest は client が事前計算でき、server は再計算して不一致を拒否する。
+    - **plan record**（`kanade_shared::deploy_plan` と Backend `deploy_plans` テーブル）: 不変・version 付き（`record_version: 1`）。完全な artifact identity / integrity / package manifest digest、job manifest digest（`deploy_authorization` だけを除いた typed job を `kanade/deploy-job-manifest/sha256/v1\0` で domain 分離して hash。plan が自分自身を参照する循環を避ける）、role と operation の全 options、**大文字小文字を保持した確定 pc_id 集合**（byte 昇順・重複は拒否・登録済み agent と完全一致）、`not_before`/`expires_at`（unix 秒、幅は最大 24h）、execution policy（`single_use_per_target` のみ）に束縛する。digest は `kanade/deploy-plan/sha256/v1\0` + 全 field の canonical JSON（key 昇順・空白なし）の SHA-256 で、固定 fixture テストで規則を固定する。digest は client が事前計算でき、server は再計算して不一致を拒否する。
     - **API**（すべて `operator` 以上かつ既存 Exec 権限。新しい permission は設けない）: `POST /api/deploy-plans`（登録、常に `pending`）、`GET /api/deploy-plans` / `GET /api/deploy-plans/{plan_id}`、`POST …/approve`、`POST …/revoke`。内容の更新 API は無く、変更は新しい plan。承認者・登録者・失効者は認証済み context（`Caller`）からのみ決まり、request body の `approved` / actor は未知 field として拒否する。approve は「確認した digest と revision」を要求し、state・digest・revision・有効期限を含む**単一の条件付き UPDATE**で行う。CHECK 制約で矛盾した承認状態（承認者なしの approved 等）を表現不能にし、読み出しのたびに保存内容から digest を再計算して不一致は `corrupt` として拒否する（DB 喪失時に承認を推測復元しない。plan と単回適用 ledger は再生成可能な projection ではなく認可状態）。
     - **単回適用**: `deploy_plan_applications` の主キー `(plan_id, pc_id)` が replay を拒否する。専用 dispatch API は配送ストアの実データのサイズと SHA-256 を transaction 外で検証し、書込みロック下で検証済みの配送世代が変わっていないことを確認する。条件付き UPDATE、ledger 挿入、署名済み命令の保存は同じ transaction で行い、対象行を保存した後、コミット直前に plan と capability の期限を再確認する（失敗時は全 rollback）。
-    - **共有 gate**（`deploy_plan::evaluate`）: job が typed かつ有効、plan の存在・digest 再計算・job/artifact/operation 束縛、state（pending / revoked / 期限 / 未開始 / 曖昧状態）、呼出者の**現時点の**認可（operator 以上かつ Exec 権限）、target 集合の完全一致（all / group / rollout 指定は不可）、replay、各 target の preflight を順に検査する。直接 exec の `HandlerUnavailable` 障壁は維持し、Scheduler・Agent local scheduler・KLP に認可を委譲しない。専用 API の opt-in は管理 CLI だけを許可する。publisher trust・package admission・operator 承認は別判定のまま。
+    - **共有 gate**（`deploy_plan::evaluate`）: job が typed かつ有効、plan の存在・digest 再計算・job/artifact/operation 束縛、state（pending / revoked / 期限 / 未開始 / 曖昧状態）、呼出者の**現時点の**認可（operator 以上かつ Exec 権限）、target 集合の完全一致（all / group / rollout 指定は不可）、replay、各 target の preflight を順に検査する。直接 exec の `HandlerUnavailable` 障壁は維持し、Scheduler・Agent local scheduler・KLP に認可を委譲しない。専用 API の opt-in は管理 CLI だけを許可する。package admission・operator 承認は別判定のまま。
     - **DB 保護**: plan の内容・digest・job・role・有効期間・登録情報は UPDATE trigger で不変にし、状態遷移と revision の単調増加、承認履歴の保持も DB で強制する。既存 consume transaction の approved 状態での revision 更新は許容する。アドホック SQL から署名済み命令の格納先を（ビュー経由でも）読み取ることはできない。`wipe-projector` は再構築と認可・配送記録の復元を同一 transaction で行い、失敗しても元の状態を保持する。
     - **capability**: `Heartbeat.deploy_capabilities: Option<DeployCapabilities>` は `schema_version`、`handlers`、型付きコマンドに利用できる鍵の `typed_command_keys` を持つ。`None` は旧 Agent・ping（unknown）、`handlers: []` は報告済み非対応。Backend は通常の一覧とは別に、端末ごとの公開鍵で認証した同一 heartbeat 由来の capability・版・protocol・OS・arch を報告時刻と受信時刻と共に保持する。古い報告は新しい報告や撤回を覆さず、報告時刻が同じミリ秒なら到着順にかかわらず撤回を優先する。現行 agent_version と証拠の版が異なる場合は再利用しない。
     - **preflight**: target の登録（pc_id 完全一致）、証拠の有無・空・鮮度（報告時刻・受信時刻とも 300 秒以内。欠落・未来時刻は不可）・版一致、OS と `agent_arch`（heartbeat と証拠と artifact）、(operation, os, arch) の handler 一致、`command_protocols` に `kanade.command.v2`、`deploy_capabilities.typed_command_keys` に Backend の現在の signer の `kid:fingerprint`、を検査する。型付きコマンドに利用できる鍵が報告されなければ、通常の `command_keys` に同じ鍵があっても拒否する。Agent self-update（publish / rollout）はこの検査を経由せず、plan の role にも `agent` は存在しない。
-  - **Agent 受信（#1724 / #1725、既定無効）**: Linux x86_64 / aarch64 と macOS arm64 の Agent は、`agent.toml` の `[typed_deploy] enabled = true`、絶対パスの `[publisher_trust_sync] store_dir`、端末専用の署名鍵があるときだけ、本番の固定配置先を使って `deploy_evidence` を持つ署名済み `deploy_cli` を受け付ける。通常コマンドの署名強制設定に関係なく `verify_typed_envelope` を通し、自ホストの platform 以外・他 role・未知の操作・未署名・legacy / bare・期限切れ・宛先違い・改ざん・証拠欠落は ledger に何も記録せず拒否し、shell 経路には流さない。admission ledger が `(pc_id, request_id)` と同じ排他区間で plan も占有し、記録後に Accepted を出す。専用 worker が直列実行し、installer に入る直前に ledger を `Launching` にする。handoff ごとに現在の keyring で封筒を検証し、期限・信頼・取消を再確認する。opt-in が無い、または Windows では全 typed envelope を拒否する。詳細は [配送の設計](deployment-artifact-delivery.md#agent-での受信1724既定無効)。
-  - **残範囲**: Windows、Client、Backend、Agent の配信、trust 鍵配送、承認 UI、Scheduler への委譲、`deploy plan` の動的な成果物解決・inventory 照合はこの管理 CLI 配信に含めない。二者承認の要否と適用閾値も未決（同一 operator による登録・承認を許すが、両者は別々に記録する）。承認対象の一部だけを配信することはできない。
+  - **Agent 受信（#1724 / #1725）**: Linux x86_64 / aarch64 と macOS arm64 の root Agent は、typed command を検証できる command 鍵と端末専用の署名鍵があるとき、本番の固定配置先を使って `deploy_evidence` を持つ署名済み `deploy_cli` を受け付け、同じ条件でだけ capability を広告する。`agent.toml` の `[typed_deploy] enabled = false` は受付を拒否し、command 鍵の無い Agent は広告も受付もせず、何も取得・記録しない。通常コマンドの署名強制設定に関係なく `verify_typed_envelope` を通し、自ホストの platform 以外・他 role・未知の操作・未署名・legacy / bare・期限切れ・宛先違い・改ざん・証拠欠落は ledger に何も記録せず拒否し、shell 経路には流さない。admission ledger が `(pc_id, request_id)` と同じ排他区間で plan も占有し、記録後に Accepted を出す。専用 worker が直列実行し、installer に入る直前に ledger を `Launching` にする。handoff ごとに現在の keyring で封筒を検証し、期限・取消を再確認する。`enabled = false`、command 鍵が無い場合、または Windows では全 typed envelope を拒否する。詳細は [配送の設計](deployment-artifact-delivery.md#agent-での受信1724既定無効)。
+  - **残範囲**: Windows、Client、Backend、Agent の配信、承認 UI、Scheduler への委譲、`deploy plan` の動的な成果物解決・inventory 照合はこの管理 CLI 配信に含めない。二者承認の要否と適用閾値も未決（同一 operator による登録・承認を許すが、両者は別々に記録する）。承認対象の一部だけを配信することはできない。
 
 - typed branch は shell / script / script_file / script_object / cwd / 任意 install_path を禁止し、未知 field・enum、role/identity 不一致を拒否する。system 実行のみ、timeout と deadline は上限を検査。型別 spec は共通の完全な identity・artifact / manifest digest に加え、backend は上記安全設定、client は `opt_out_policy: respect` と `restart_gui_session_only: true`、cli は管理済み固定配置先を持つ。後掲 Rust は Command 内の概念スケッチであり、この必須 job validation を省略しない。Force opt-out は deploy では許可しない。
 - `kanade job validate/create`、`POST /api/jobs`、更新 API、保存済み manifest の読込で union の排他検証を共有する。typed の script source resolver は呼ばない。schema だけを受理して実行 gate 未実装の状態を release しない。
@@ -3254,16 +3229,15 @@ pub struct DeployCliSpec {
 2. **署名 envelope と fail-closed**:
    - typed Command は既存 `kanade.command.v2` envelope 内だけで受理し、既存 command-signing keyring、鍵 rotation / revocation、宛先・期限検証、admission ledger の重複排除を必須とする。enforcement が一般 command に未適用の Agent でも typed に限って署名必須。unsigned / legacy bare Command / shell stub fallback は拒否する。
    - discriminator だけでは未知 field を無視する旧 Agent の拒否を保証できない。旧 Agent への配信遮断と、旧 Command parser が required top-level field 不在で拒否する v2 envelope が防御となる。新 Agent も shell/typed 排他・未知 operation を拒否する。
-3. **Publisher と command signer の役割**:
-   - command signer は今回の実行権限、package publisher は配布物の出所を証明する。独立した無管理 trust root は作らない。提案は既存署名管理の管理者・配布・監査経路で、用途を `command` / `artifact-publisher` に分離した鍵 registry を管理すること。command 署名だけで任意のローカル package を publisher 認証済みとしない。
-   - publisher 公開鍵の fingerprint は認証済み管理経路で Agent に事前配布し、package 同梱鍵や同じ download URL から trust を追加しない。manifest 全 identity/digest/size/requirements を canonical bytes で署名（signature 自体を除外）。kid と fingerprint を検証する。
-   - rotation は新旧の有界重複期間、Agent trust 反映の確認、新鍵署名への切替、旧鍵失効の順。失効一覧を認証済み管理経路で配布し apply と install で再確認する。trust/revocation 情報の期限切れは fail-closed。失効後は保存済み plan も再承認・再署名が必要。鍵配布・失効検証が整うまで typed deploy を有効化しない。
+3. **command signer の役割**:
+   - 配布物を導入する権限は、既存 command-signing keyring の鍵で Backend が署名した deployment command だけに由来する。command は artifact の SHA-256・byte 数と package manifest の SHA-256 を名指しし、Agent はそれに一致しない bytes を導入しない（§2.13.4.3）。package に同梱された鍵や download URL から権限を追加しない。
+   - 鍵の rotation / revocation は既存 command 鍵の規則に従う。失効後は保存済み plan も再承認・再署名が必要。
 
 #### 2.13.6.4 プラットフォーム別インストーラ所有権・実行モデル
 
-**取得権限の境界 (#1725 / #1723)**: 既存の app-artifact HTTP GET は確定 metadata・manifest 原文・本体を提供するが、認証済みの `Feature::Apps` を要求する。対象 Agent が承認済みの一件だけを読める資格情報はなく、operator 資格の流用はしない。NATS の Agent role にも `OBJ_app_packages` 読取 grant はない。#1802 の publisher-trust KV 読取は package 読取権限ではない。従って内部の取得インターフェースまでとし、本番の endpoint・ACL・購読は増やさない。Windows は package の取得経路が未接続のため、取得・書込み前に `unsupported_platform` とする（publisher trust の Agent 読み取り同期だけは opt-in で有効だが、package の取得や admission には使わない）。
+**取得権限の境界 (#1725 / #1723)**: 既存の app-artifact HTTP GET は確定 metadata・manifest 原文・本体を提供するが、認証済みの `Feature::Apps` を要求する。対象 Agent が承認済みの一件だけを読める資格情報はなく、operator 資格の流用はしない。NATS の Agent role にも `OBJ_app_packages` 読取 grant はない。従って内部の取得インターフェースまでとし、本番の endpoint・ACL・購読は増やさない。Windows は package の取得経路が未接続のため、取得・書込み前に `unsupported_platform` とする。
 
-**専用配送ストア（#1725、既定無効）**: 明示 opt-in の Backend だけが、承認済み・期限前の Admin CLI plan が参照する確定成果物（署名付きレコード・manifest 原文・本体）を専用 Object Store `deployment_artifacts` に写し、参照がなくなれば削除する。公開直前に書き込みトランザクション内で plan を再確認し、ObjectInfo を一度だけ確定する。Agent role には別の明示 opt-in で、この stream に限った完全一致の direct GET 一件だけを与える。全 Agent が一つの role を共有するため、写しは全 Agent から読めるが、インストールするかどうかは plan の対象指定と #1820 の検証で決まる。写しは権限ではない。`PackageSource` の NATS 実装は、Agent の `[typed_deploy]` opt-in（既定無効）だけから使われ、Backend は typed コマンドをまだ発行しない。詳細は [配送の設計](deployment-artifact-delivery.md)。
+**専用配送ストア（#1725、既定無効）**: 明示 opt-in の Backend だけが、承認済み・期限前の Admin CLI plan が参照する確定成果物（確定レコード・manifest 原文・本体）を専用 Object Store `deployment_artifacts` に写し、参照がなくなれば削除する。公開直前に書き込みトランザクション内で plan を再確認し、ObjectInfo を一度だけ確定する。Agent role には別の明示 opt-in で、この stream に限った完全一致の direct GET 一件だけを与える。全 Agent が一つの role を共有するため、写しは全 Agent から読めるが、インストールするかどうかは plan の対象指定と #1820 の検証で決まる。写しは権限ではない。`PackageSource` の NATS 実装は、typed deployment を受け付ける Agent だけから使われる。詳細は [配送の設計](deployment-artifact-delivery.md)。
 
 取得の一時ファイルはランダムな名前で排他作成し、書き込む前に名前を外す。作成直後の異常終了で残った空ファイルは次回の取得を妨げず、次回の取得が削除することもない。署名済み開始期限は最初の検証時点から単調時計でも追跡する。インストーラのロック取得後、journal 復旧に入る前に、取消と取得全体の期限も再確認する。
 
@@ -3278,8 +3252,8 @@ pub struct DeployCliSpec {
 
 **macOS Admin CLI tar.gz handler proposal（推奨）**: macOS 14+ Apple Silicon では既存の単体 CLI release を利用し、CLI 用 .pkg を要求しない。
 
-- publisher 署名済み manifest と archive digest / size / identity を検証後、root:wheel 0700 の staging に Rust で展開する。絶対パス・`..`・symlink/hardlink・device・重複 entry・展開容量超過を拒否し、許容 entry は workflow の単一 `kanade` のみ。旧形式の target suffix 付き member は拒否する。Mach-O arm64 と最低 OS、固定パスでの `--version` を確認する。Client.app や Agent の installer を流用しない。
-- `/usr/local/bin` は root 所有・非 group/world-writable であることを検証し、不在なら root:wheel 0755 で作成する。symlink の親・配置先や外部 package 管理（Homebrew 等）の所有物を辿って上書きしない。固定配置先は `/usr/local/bin/kanade`、receipt / journal / backup は `/Library/Application Support/Kanade/deploy/`（root:wheel 0700、各ファイル 0600）。receipt に identity、digest、publisher、mode、配置先と job/exec id を記録する。ユーザー config / credentials と PATH は変更しない。
+- 署名済み command が名指しする manifest と archive digest / size / identity を検証後、root:wheel 0700 の staging に Rust で展開する。絶対パス・`..`・symlink/hardlink・device・重複 entry・展開容量超過を拒否し、許容 entry は workflow の単一 `kanade` のみ。旧形式の target suffix 付き member は拒否する。Mach-O arm64 と最低 OS、固定パスでの `--version` を確認する。Client.app や Agent の installer を流用しない。
+- `/usr/local/bin` は root 所有・非 group/world-writable であることを検証し、不在なら root:wheel 0755 で作成する。symlink の親・配置先や外部 package 管理（Homebrew 等）の所有物を辿って上書きしない。固定配置先は `/usr/local/bin/kanade`、receipt / journal / backup は `/Library/Application Support/Kanade/deploy/`（root:wheel 0700、各ファイル 0600）。receipt に identity、digest、mode、配置先と job/exec id を記録する。ユーザー config / credentials と PATH は変更しない。
 - 配置先が不在なら新規配置、正規 receipt と digest が一致すれば更新可能。既存の手動コピーを移行する場合は `--adopt-existing-cli` を明示し、既存 executable の arch・版・digest・所有権・外部管理不在を plan に記録して承認対象とする（typed `DeployCliSpec.adopt_existing_cli: bool`、既定 false、macOS の固定配置先だけで有効）。apply 時に再照合し、差分があれば拒否する。不明な所有物は移動・削除しない。他パスの CLI は対象外として plan に表示し、実機 parity では実際の operator PATH がこの固定配置を選ぶことを確認する。
 - 配置先 filesystem に root-only staging を作り、既存 binary の backup と journal を fsync してから atomic rename、mode / owner / digest と `/usr/local/bin/kanade --version` を検証する。実行中の CLI process を kill せず、既存 process は旧 inode で完了させる。常駐起動は不要で `installed_verified` が成功。検証失敗時は旧 executable と receipt を組で atomic 復元し再検証、新規配置なら今回作成したファイルだけを撤去する。復元失敗は `recovery_required`、backup を保持し有界リトライ後に停止する。
 
@@ -3320,7 +3294,7 @@ Client App (`kanade-client`) のデプロイ・更新における重要な安全
 helper の応答は鮮度と sequence を検証し、logout/lock/unknown では起動しない。
 導入検証と GUI spawn は別結果であり、GUI/KLP 接続検証済みとは扱わない。
 OS mutation 未着手が durable bit と旧状態照合で証明できる失敗は承認失効後でも抑止解除できる。
-mutation 後の trust/approval/rollback 検証と `recovery_required` freeze は維持する。
+mutation 後の approval/rollback 検証と `recovery_required` freeze は維持する。
 クラッシュ・再起動で失った helper から restart intent を再生成しない。
 
 詳細・検証範囲は [local handler](native-client-pkg-handler.md)、使い捨て clean-Mac の
@@ -3452,7 +3426,7 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
    - 適格な GUI セッション（Aqua / GNOME）が存在する場合のみ `--tray` 起動され、未ログイン・SSH セッションでは起動しないこと。
    - Quit が永続 opt-out に変換されず、更新で Quit 済み instance を復帰させず、launch gate 解放後の緊急通知 fallback は既存契約で動作すること。ユーザーの opt-out 設定が更新後も尊重されること。未ログイン・opt-out・lock 中はプロセスを作らず installed_verified で終端成功し、Windows / Mac / Ubuntu の CLI も常駐せず installed_verified となること。
 7. **認可・信頼・互換 API**:
-   - 通常 exec / scheduler / KLP の全経路で plan 未承認・期限切れ・対象拡大・manifest 改変を拒否する。署名なし / legacy typed、未知 operation、command key fingerprint 不一致、publisher 失効を Agent でも拒否する。
+   - 通常 exec / scheduler / KLP の全経路で plan 未承認・期限切れ・対象拡大・manifest 改変を拒否する。署名なし / legacy typed、未知 operation、command key fingerprint 不一致、manifest・artifact の digest 不一致を Agent でも拒否する。
    - deploy_capabilities None / 空を区別して記録し両者に typed を配信しない。一方その旧 Agent の Windows / Linux x86_64 / Linux aarch64 / macOS self-update を既存 publish/rollout で成功させ、更新後の typed 計画が通ること。
    - Phase 1 中の Windows CI bare-key 再 upload は従来通り成功し、新 identity の異なる bytes / metadata は 409、同一組は no-op、旧キー変更で既存 plan の digest が変わらないこと。並行 publish・payload / manifest の途中失敗・全書込経路・参照中 delete / GC を試験し、不完全な組や差替えが resolver に見えないこと。
 8. **OS / role の追加前提**:
@@ -3469,39 +3443,38 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
   - [x] Stage 1c: 既存 metadata watcher の受動的な棚卸し（確定済み metadata、不整合、legacy、staging、未知 key、重複 identity、共有 nuid、plan 参照の欠落・不一致）。全観測対象を保持し、実 bytes の検証済み状態や削除可能性は主張しない。
   - [x] Stage 1d (#1722、ローカル・受動的な範囲): `app_packages` 全体を非追い出し型にした（discard-new、期限なし。保存済み bytes 未満への縮小は既定値へのリセットも含め設定保存前に 409、boot 時は拒否）。pending / approved plan の参照有無を問わず canonical publication を保持する保守的な方式であり、参照追跡付き GC ではない。旧 DELETE / 上書き経路は 2 segment 限定で canonical key に到達できない（直接パスと slash の URL encode を回帰試験）。producer として `release-extras.yml` に opt-in（repo 変数 `KANADE_ARTIFACT_PUBLICATION=true`）の identity 二重公開、consumer として `kanade app fetch-artifact`（identity 一致・size / SHA-256 検証後、既存ファイルを置換せずに保存）を追加。旧公開は維持。外部 broker 管理者による削除は保証しない。
   - 残り (#1722): PE / provenance 検証済み Windows alias snapshot、選択的（参照追跡付き）GC、旧 write API 撤去、配送を要する consumer（endpoint installer / self-update / `fleet-deploy.ps1` の identity 化）、§2.13.8.3 の全経路受入。配送は無効のため Task 1 全体は未完了。
-- [ ] **Task 2: 署名付きマニフェスト生成と Publisher 検証 (Shared / CLI / Agent)**
-  - [x] Stage 2a: `package.manifest.json` のスキーマ定義、決定的署名 bytes、`kanade app sign-artifact` / `verify-artifact` / `publisher-trust` のオフライン実装（§2.13.4.3）
-  - [x] Stage 2b: 管理者 pin の trust root、署名付き trust state（active/revoked/rotation/freshness/anti-rollback）、原子的永続化、Agent 側 admission 検証（§2.13.4.3）
-  - [x] Stage 2c (#1723): backend-exclusive HTTP publication / readback に署名 manifest を原子的に結合し、未署名互換・再送・失効・競合を検証（§2.13.4.3）。既存 CLI producer、fleet scripts、typed dispatch・capability・`deploy apply` は変更しない。
-  - [ ] Stage 2d (#1723): Unix Backend ミラーと Linux/macOS Agent 同期を実装。実機カナリア・rotation 受入は未完了（[設計と受入マトリクス](publisher-trust-delivery.md)）。
-  - Linux x86_64/aarch64・macOS arm64 の admin CLI に限り、署名済み v2 操作と承認に束縛した内部取得から既存 installer への受渡しを実装。#1724 で稼働中の Agent がこれを受信する経路（既定無効の opt-in、自己完結した承認証拠、ledger・Accepted・終端結果の outbox 送出、再起動時の journal 読み戻し）を接続した。handler 広告、Backend の dispatch・plan 消費、本番配置先、`deploy apply` は含まない。
-  - 残り (#1723): Windows の配送と実 NTFS の受入、producer の署名付き API 利用、Agent の限定読取権限と typed handler 接続、実機受入。ローカル fixture の合格のみで Task 2 を完了扱いしない。
+- [ ] **Task 2: package manifest と Agent 側 admission (Shared / CLI / Agent)**
+  - [x] Stage 2a: `package.manifest.json` v2 のスキーマ定義と正規形、`kanade app create-manifest` / `verify-artifact` のローカル実装（§2.13.4.3）
+  - [x] Stage 2b: Agent 側 admission 検証（identity・digest / size・package_id・互換性 policy、§2.13.4.3）
+  - [x] Stage 2c (#1723): backend-exclusive HTTP publication / readback に manifest を原子的に結合し、再送・競合を検証（§2.13.4.3）。既存 CLI producer、fleet scripts、typed dispatch・capability・`deploy apply` は変更しない。
+  - Linux x86_64/aarch64・macOS arm64 の admin CLI に限り、署名済み v2 操作と承認に束縛した内部取得から既存 installer への受渡しを実装。#1724 で稼働中の Agent がこれを受信する経路（自己完結した承認証拠、ledger・Accepted・終端結果の outbox 送出、再起動時の journal 読み戻し）を接続した。handler 広告、Backend の dispatch・plan 消費、本番配置先、`deploy apply` は含まない。
+  - 残り (#1723): Windows の配送、producer の manifest 付き API 利用、Agent の限定読取権限と typed handler 接続、実機受入。ローカル fixture の合格のみで Task 2 を完了扱いしない。
 - [ ] **Task 3: Command Wire Protocol 拡張 & Typed Native Operations 定義 (Shared)**
-  - [x] Stage 3: typed job / command の schema・検証・変換、Manifest.execute 互換 union、v2 envelope 内の署名・旧 Agent 拒否、全 manifest 読込・CLI・backend・Agent の入口での typed 明示拒否（§2.13.6.2。配送・実行は無効のまま。plan 承認・capability・handler・trust 配送は Task 4 以降）
+  - [x] Stage 3: typed job / command の schema・検証・変換、Manifest.execute 互換 union、v2 envelope 内の署名・旧 Agent 拒否、全 manifest 読込・CLI・backend・Agent の入口での typed 明示拒否（§2.13.6.2。配送・実行は無効のまま。plan 承認・capability・handler は Task 4 以降）
   - `Command` struct への `command_kind` および `TypedOperation` フィールド追加
   - Manifest.execute の互換 union・CLI/API/read validation・typed source resolver 分岐・Command 変換を実装（Task 4 の gate 接続前に定義）。既存署名 v2 envelope 必須化と ledger/outbox 接続、旧 Agent の v2 拒否を検証
 - [ ] **Task 4: Backend 実行ゲート & Capability Preflight 実装 (Backend)**
   - [x] Stage 4: Heartbeat.deploy_capabilities（構造化 Option）と projection/API、None / 空 / 古い / 未知の拒否、既存 command_protocols / command_keys 照合、Agent self-update の適用除外、plan の登録・永続化・承認・失効 API、通常 exec / scheduler / KLP / local の共有 gate・plan digest 検証と typed 配信遮断（§2.13.6.2。承認済みでも handler 障壁で配送は常に無効）
-  - [x] plan artifact admission: 登録・承認・実行ゲートの各判定で `OBJECT_APP_PACKAGES` の単一の確定レコードを照合する（§2.13.4.3）。未署名、署名付きレコードの不整合、検証済み manifest digest と plan の不一致は理由を区別して拒否する。publication 不在・不整合・不一致は登録時 422 / 承認時 409 / ゲート 422、ストア照会障害は 503。期限は照会直前と照会後に確認し、承認は SQLite 書込ロック取得後にも再確認する。失効済み・承認済み・digest/revision 不一致は既存の 409、期限切れ pending は 410 を優先し、ストア障害で隠さない。登録時の期限違反は 400。実行ゲートは既存の認可・対象 preflight が通った場合のみ照会し、照会中の失効・期限切れ等も再評価して優先する。一致しても `HandlerUnavailable` で止まり、配送・consume は行わない。
+  - [x] plan artifact admission: 登録・承認・実行ゲートの各判定で `OBJECT_APP_PACKAGES` の単一の確定レコードを照合する（§2.13.4.3）。manifest のないレコード、manifest レコードの不整合、検証済み manifest digest と plan の不一致は理由を区別して拒否する。publication 不在・不整合・不一致は登録時 422 / 承認時 409 / ゲート 422、ストア照会障害は 503。期限は照会直前と照会後に確認し、承認は SQLite 書込ロック取得後にも再確認する。失効済み・承認済み・digest/revision 不一致は既存の 409、期限切れ pending は 410 を優先し、ストア障害で隠さない。登録時の期限違反は 400。実行ゲートは既存の認可・対象 preflight が通った場合のみ照会し、照会中の失効・期限切れ等も再評価して優先する。一致しても `HandlerUnavailable` で止まり、配送・consume は行わない。
   - 残り: Task 5 の native handler が実機検証されるまで feature 無効のまま維持する
 - [ ] **Task 5: Agent プラットフォーム別 Typed Handler 実装 (Agent)**
   - Windows: SCM 制御、原子的バイナリスワップ、レジストリ保持
-  - [x] Stage 5a（macOS Admin CLI、オフライン／ローカルの installer 基盤のみ）: `crates/kanade-agent/src/native_install/`。arm64 tar.gz の有界な検査（単一 member `kanade`、traversal / link / 余分な member / set-id / 展開量超過を拒否）、thin arm64 Mach-O と最低 OS 14 の検査、独立再ハッシュ済み bytes + 現在の package admission + 署名 manifest 束縛を満たす入力のみ受理、plan 承認（`Approval`）は admission と別の前提、`<install_dir>/kanade` と `<deploy_dir>` の journal / receipt / backup / lock、明示採用（承認時 observation を apply 時に完全再照合）、dirfd 相対 no-follow 操作と atomic swap（`renameatx_np`/`renameat2`）、有界 flock、永続 phase journal と phase ごとの再起動回復、rollback / `recovery_required`（凍結・backup 保持・再試行しない）、同一 identity + 検証済み内容の no-op。実行するのは固定 argv・空環境・時間／出力上限付きの `--version` のみで、`installed_verified`（ファイル・receipt の検証）と実行観測（`ExecutionObservation`）は別の結果として返す。Production 固定パスは定数として保持し、installer API は一時 root 内に限定する。`Approval` は既存 stage-4 `evaluate` を呼出し、操作・job・対象を照合する。採用 observation の digest は `DeployCliSpec.adoption_observation_sha256` を通して承認計画に束縛する。macOS は fd の拡張 ACL を検査して拒否する。試験は一時 root と fake `--version` adapter のみ。lock は SPEC 草案の `/var/run/kanade` ではなく root 専用 `<deploy_dir>/cli.install.lock` に置く（本スライスの仮定）。
+  - [x] Stage 5a（macOS Admin CLI、オフライン／ローカルの installer 基盤のみ）: `crates/kanade-agent/src/native_install/`。arm64 tar.gz の有界な検査（単一 member `kanade`、traversal / link / 余分な member / set-id / 展開量超過を拒否）、thin arm64 Mach-O と最低 OS 14 の検査、独立再ハッシュ済み bytes + 現在の package admission + manifest 束縛を満たす入力のみ受理、plan 承認（`Approval`）は admission と別の前提、`<install_dir>/kanade` と `<deploy_dir>` の journal / receipt / backup / lock、明示採用（承認時 observation を apply 時に完全再照合）、dirfd 相対 no-follow 操作と atomic swap（`renameatx_np`/`renameat2`）、有界 flock、永続 phase journal と phase ごとの再起動回復、rollback / `recovery_required`（凍結・backup 保持・再試行しない）、同一 identity + 検証済み内容の no-op。実行するのは固定 argv・空環境・時間／出力上限付きの `--version` のみで、`installed_verified`（ファイル・receipt の検証）と実行観測（`ExecutionObservation`）は別の結果として返す。Production 固定パスは定数として保持し、installer API は一時 root 内に限定する。`Approval` は既存 stage-4 `evaluate` を呼出し、操作・job・対象を照合する。採用 observation の digest は `DeployCliSpec.adoption_observation_sha256` を通して承認計画に束縛する。macOS は fd の拡張 ACL を検査して拒否する。試験は一時 root と fake `--version` adapter のみ。lock は SPEC 草案の `/var/run/kanade` ではなく root 専用 `<deploy_dir>/cli.install.lock` に置く（本スライスの仮定）。
     - **配信との境界**: installer の実装だけでは配信を許可しない。heartbeat は、対応環境で署名済み管理 CLI コマンドの受信経路と worker が動作中のときに限り capability を広告する。
     - **次の統合前提**: （#1724 で既定無効の Agent 受信・ledger / outbox 送出・取得を接続済み。上記 §2.13.6.2 の「Agent 受信」）Backend からの発行と capability 広告、本番配置先、frozen journal の operator 解除手順、実機（root:wheel、ACL / quarantine xattr、macOS 14+ の実 Mach-O `--version`、`/usr/local/bin` の実 PATH 優先）の受入。
-  - Stage 5b（macOS Client pkg、隔離したローカル基盤）: `native_install/client_pkg/` に承認・publisher admission・固定 pkg 構造の検査、OS receipt と bundle の照合、pkg 専用 journal・復旧状態機械を追加。実 transaction は fake adapter で試験し、native の BOM / ad-hoc signature 検査は実 package で検証する。安全な launch gate がないため native 導入は延期し、GUI 復帰は unsupported。production 配信・capability・LaunchAgent・`/var/run/kanade` lock は未実装のまま。[実装範囲と受入待ち](native-client-pkg-handler.md) を参照。
-  - Stage 5c（Windows x86_64/MSVC Admin CLI、オフライン／ローカル基盤、#1725）: `native_install/windows_cli/` は `kanade-x86_64-pc-windows-msvc.zip` の単一 `kanade.exe`（AMD64 PE32+ console）のみを受理する。Windows の既知フォルダーから `%ProgramFiles%\Kanade\kanade.exe`、`%ProgramData%\Kanade\deploy\cli\`、`%ProgramData%\Kanade\locks\deploy.lock` を解決する。承認済み plan digest は receipt と journal に記録する。署名付き publisher trust のルート固定・失効・期限・巻き戻し防止は、同じ排他下の隔離ストアに保持する。既存の receipt に一致しない CLI は採用しない。
+  - Stage 5b（macOS Client pkg、隔離したローカル基盤）: `native_install/client_pkg/` に承認・package admission・固定 pkg 構造の検査、OS receipt と bundle の照合、pkg 専用 journal・復旧状態機械を追加。実 transaction は fake adapter で試験し、native の BOM / ad-hoc signature 検査は実 package で検証する。安全な launch gate がないため native 導入は延期し、GUI 復帰は unsupported。production 配信・capability・LaunchAgent・`/var/run/kanade` lock は未実装のまま。[実装範囲と受入待ち](native-client-pkg-handler.md) を参照。
+  - Stage 5c（Windows x86_64/MSVC Admin CLI、オフライン／ローカル基盤、#1725）: `native_install/windows_cli/` は `kanade-x86_64-pc-windows-msvc.zip` の単一 `kanade.exe`（AMD64 PE32+ console）のみを受理する。Windows の既知フォルダーから `%ProgramFiles%\Kanade\kanade.exe`、`%ProgramData%\Kanade\deploy\cli\`、`%ProgramData%\Kanade\locks\deploy.lock` を解決する。承認済み plan digest は receipt と journal に記録する。既存の receipt に一致しない CLI は採用しない。
     - 旧 CLI を停止せず、退避できない場合は更新を延期する。旧バイナリと receipt の復元用コピーを先に検証・永続化してから、旧バイナリを退避し新規バイナリを上書きなしで昇格する。配置・receipt・Job Object 内の有界 `--version` が一致して初めて成功とする。未確定の中断時は承認失効後も旧ペアを復元できるが、新規適用を再開しない。不明なファイルを上書きせず、復元不能ならバックアップを保持する。
-    - **未配線**: Windows trust 配送、Agent dispatch、capability 広告、`deploy apply`、実機受入、旧スクリプトの移行は含まない。§2.13.8.3 の受入基準はこのローカル試験では充足しない。
+    - **未配線**: Agent dispatch、capability 広告、`deploy apply`、実機受入、旧スクリプトの移行は含まない。§2.13.8.3 の受入基準はこのローカル試験では充足しない。
   - Stage 5d（Linux x86_64 / aarch64 Admin CLI、オフライン基盤、#1725）: 固定配置先は `/usr/local/bin/kanade`（root:root 0755）、状態領域は `/var/lib/kanade-agent/deploy/cli/`（root 専用）。本スライスの入口は一時 root 内のみで、排他は `<deploy_dir>/cli.install.lock` を使用し、仕様上の `/run/kanade/deploy.lock` は取得しない。CLI は systemd、ユーザー設定、認証情報、PATH を変更しない。
-    - 既存の署名付き admission と不変の承認済み plan を照合し、musl release identity の tar.gz から通常ファイル `kanade` 一件のみを受理する。gzip の破損・余剰データを拒否する。Linux では mode と等価な access ACL は許容し、拡張 access ACL と継承を設定する default ACL は拒否する。対象 arch の ELF64 静的実行ファイルまたは static PIE であることを検査するが、ELF の構造だけで musl 由来・CPU 命令互換性は証明しない。
-    - 採用を要求する計画は拒否する。実体と receipt の両方がない場合のみ新規配置し、対象と一致する管理済みペアのみ更新／No-op とする。配置後に所有者、mode、digest、有界の `--version` と receipt を照合する。未確定の中断は承認・trust を再要求せず巻き戻す。旧ペアと置換意図を先に永続化し、live ペアを識別・復元できない場合は `recovery_required` として証拠を保持する。
+    - 既存の package admission と不変の承認済み plan を照合し、musl release identity の tar.gz から通常ファイル `kanade` 一件のみを受理する。gzip の破損・余剰データを拒否する。Linux では mode と等価な access ACL は許容し、拡張 access ACL と継承を設定する default ACL は拒否する。対象 arch の ELF64 静的実行ファイルまたは static PIE であることを検査するが、ELF の構造だけで musl 由来・CPU 命令互換性は証明しない。
+    - 採用を要求する計画は拒否する。実体と receipt の両方がない場合のみ新規配置し、対象と一致する管理済みペアのみ更新／No-op とする。配置後に所有者、mode、digest、有界の `--version` と receipt を照合する。未確定の中断は承認を再要求せず巻き戻す。旧ペアと置換意図を先に永続化し、live ペアを識別・復元できない場合は `recovery_required` として証拠を保持する。
     - 保護対象はクラッシュ・電源断、I/O 障害、同じ lock を使う並行実行と手作業、live パスへの外部変更、旧 CLI が実行中の更新である。root 専用の 0700 staging・状態ディレクトリに lock なしで書き込む root（試験用の一時ルートでは同じユーザー）は対象外とする。この主体は live 自体を変更でき、確認から unlink までの間に名前も差し替えられる。
     - I2: `kanade.new` と `cli.receipt.json.tmp` は両方の帰属を確認してから削除する。`linux_swap` の記録後は dev・inode・サイズ・SHA-256 を照合する（`Committed` は旧ペア、それ以外は新ペア）。ディスク上で `Prepared` の間だけ、installer 所有・単一リンク・上限以内の通常ファイルを、リンクをたどらず意図で帰属させる。同一の実行では `O_EXCL` で作成した名前に限る。帰属できない名前は残す。
     - I5/I6: staging 整理の I/O 障害や衝突で終端 journal を書き換えない。`linux_swap` のない `Abandoned` は削除と同期が済んでいることを示すため、残る名前は帰属不能とする。成功と検証済みの No-op は未完了を `staging_cleanup` で報告する。新規のトランザクションは `staging_cleanup_pending` または `staging_conflict` で停止し、障害解消・衝突の処置後に再試行できる。
     - 作業前に `flock /var/lib/kanade-agent/deploy/cli/cli.install.lock <shell>` で installer と同じ lock を取る。lock ファイルがなければ `umask 077` 下で取得する（0644 は `unsafe_root`）。journal を確認し、非終端なら予約名にファイルを置かない。特に `Prepared` では手順に反して置いたファイルも意図による帰属で削除されうる。不明な entry は lock 下で確認・移動し、lock を解放してから再試行する。将来 `/run/kanade/deploy.lock` に移行しても、混在期間は旧 lock も取得する。
     - **未配線**: production dispatch、capability 広告、`deploy apply`、スクリプト廃止、実ホストの配置・更新は含まない。合成 fixture と一時 root 上の native Linux 試験は、両 arch の公式 tarball による実機受入とは別の証跡とする。公開 Release 資産の照合・拒否証跡・未実施の正の受入状態は [オフライン Linux Admin CLI 受入記録](linux-cli-offline-acceptance.md) を参照。
-  - Stage 5e（Linux x86_64 / aarch64 と macOS arm64 の Admin CLI、Agent からの固定本番配置、既定無効、#1725 / #1726）: opt-in（`[typed_deploy] enabled = true`）の **root** Agent だけが `/usr/local/bin/kanade` へ install・update・復旧できる。配置先は OS ごとの固定値のみで、コマンド・環境変数・config・plan からは取らない。debug build だけが一時 root（`KANADE_TEST_TYPED_DEPLOY_ROOT`）を選べる。release では選べない。オフライン・試験用の入口は従来どおり本番 root を拒否し、本番 root を選べるのは typed deployment worker だけである（その worker だけが作れる型を要する）。
+  - Stage 5e（Linux x86_64 / aarch64 と macOS arm64 の Admin CLI、Agent からの固定本番配置、#1725 / #1726）: typed command を検証できる command 鍵を持つ **root** Agent だけが `/usr/local/bin/kanade` へ install・update・復旧できる。`[typed_deploy] enabled = false` は受付を拒否する。配置先は OS ごとの固定値のみで、コマンド・環境変数・config・plan からは取らない。debug build だけが一時 root（`KANADE_TEST_TYPED_DEPLOY_ROOT`）を選べる。release では選べない。オフライン・試験用の入口は従来どおり本番 root を拒否し、本番 root を選べるのは typed deployment worker だけである（その worker だけが作れる型を要する）。
     - 状態領域は Linux `/var/lib/kanade-agent/deploy/cli`、macOS `/Library/Application Support/Kanade/deploy`、lock は Linux `/run/kanade/deploy.lock`、macOS `/var/run/kanade/deploy.lock`。祖先を `/` から directory fd 相対・no-follow で開き、各 directory の所有者（root）・mode（group/other 書込みなし）・ACL・symlink を検査する。Kanade が所有するのは状態の `deploy` / `cli`（macOS は `Kanade` と `deploy`）、staging、backup、runtime の `kanade` だけで、状態は 0700 を保つ。他者所有の既存 directory は修復・緩和せず、固定理由（`unsafe_install_dir` / `unsafe_state_dir` / `unsafe_lock_dir` / `unsafe_staging_dir` / `unsafe_backup_dir`）で拒否する。`/usr/local/bin` が Linux で不在なら `install_dir_missing`、`/var/lib/kanade-agent` が不在なら `state_dir_missing` で拒否し、作らない。macOS は `/usr/local` が存在すれば `/usr/local/bin` を root:wheel 0755 で作る。macOS の `/var` は root 所有で対象がちょうど `private/var` の symlink だけを許し、`/private/var/run` の root:daemon 0775 はその 1 directory だけ許す。root 以外は `root_required`、read-only mount は `read_only_filesystem`、noexec mount は `noexec_filesystem` で、何かを書く前に拒否する。swap 直前と開始時に、開いた directory が同じ path の同じ (dev, inode) であることを再確認する。
     - lock は固定順で、まず runtime の `deploy.lock`、次に混在期間の `cli.install.lock` を取り、単一の期限（`min(lock_wait, 60 秒)`）を共有する。解放時は明示的に `flock(LOCK_UN)` し、別スレッドで fork された子が exec までコピーを持っていても lock を保持させない。既知の制限: Agent が SIGKILL された時点で exec 前の子がいると、その子が exec（O_CLOEXEC で閉じる）か終了するまで lock が残る。これが待機上限を超えるのは特権者が子を exec 前で停止させた場合だけで、出荷済みの systemd unit（既定 `KillMode=control-group`）と launchd plist（既定で process group を終了）は再起動前にそれを片付ける。超えた場合も `lock_timeout` は何も変えず journal を保持し、次の試行で復旧する（`native_install::fs::tests::a_killed_holders_lock_outlives_it_only_until_a_pre_exec_child_execs`）。runtime directory は毎回存在確認して作り直す（再起動後を含む）。journal 復旧（`Installer::resolve`）も同じ二重 lock 下で行う。
     - receipt のない既存の `/usr/local/bin/kanade`（native install script・package manager・手動コピー）は上書き・移動・削除せず `unmanaged_existing`（symlink・他者所有・多重リンクは `foreign_path`）で拒否する。Linux の adopt は未対応で、既存 CLI を Kanade 管理へ移すには operator が事前に撤去する **移行要件** がある。macOS の adopt は既存の明示・plan 束縛のままである。Agent・Backend・Client の binary、service、ユーザー設定、認証情報、PATH には触れず、実行中の旧 CLI は旧 inode で動き続ける。
@@ -3546,16 +3519,16 @@ Backend のデプロイでは以下を保持する。DB の forward migration、
 | 旧 Client updater 記述と現状調査 | **採用・修正**。§2.11.6 は履歴を残して置換済みと注記、§2.11.7 は Mac GUI と Linux shim を分離。README / book は未実装仕様への案内を加え、現行手順を維持 |
 | HTTP endpoint / SourceUrl、Agent jitter | **採用**。現行 CLI `cmd/{app,agent,exec,job}.rs` と fleet script を照合し、§2.13.1–2 / .5 と README を修正。job の15m案を Agent scope 継承へ適用しない |
 | platform family を既存 name に符号化 | **不採用（現時点）**。2 segment API を再利用できる利点はあるが family grammar / revision の恒久化を伴う。現行 identity tuple と別 API 移行を維持し、bucket / key の矛盾だけ解消。Stage 1a で必須 ABI / canonical grammar を確定。revision の業務対応・namespace / API は未解決 |
-| 全書込経路の不変性、競合 publish / 部分失敗 / GC 保護 | **採用 proposal**。Stage 1b は新経路の条件付き commit / integrity API と旧 list の2 segment 限定を実装。署名 trust / plan 参照 GC 保護は未実装、新 namespace mutation は無効。旧 CI upload 契約を維持。旧 Windows alias は AMD64 / 実版 / provenance と immutable snapshot が必要 |
+| 全書込経路の不変性、競合 publish / 部分失敗 / GC 保護 | **採用 proposal**。Stage 1b は新経路の条件付き commit / integrity API と旧 list の2 segment 限定を実装。plan 参照 GC 保護は未実装、新 namespace mutation は無効。旧 CI upload 契約を維持。旧 Windows alias は AMD64 / 実版 / provenance と immutable snapshot が必要 |
 | 通常 plan で upload / Backend 保存、dry-run だけ read-only | **不採用**。現行の全 plan read-only と apply 登録を維持。ローカル入力の publish は apply、旧案の CLI 綴り・節構成への全面置換もしない |
-| 別 wire kind / shell stub 代替、publisher trust | **既存を維持**。現行 §2.13.6 の v2 envelope 必須・preflight・鍵 fingerprint / 失効・全 dispatch 認可が具体的。旧案の別 kind や stub へ変更する必要はなく、stub fallback は採らない |
+| 別 wire kind / shell stub 代替 | **既存を維持**。現行 §2.13.6 の v2 envelope 必須・preflight・鍵 fingerprint / 失効・全 dispatch 認可が具体的。旧案の別 kind や stub へ変更する必要はなく、stub fallback は採らない |
 | Quit / opt-out / 緊急 fallback | **採用**。§2.11.7.4 の確定契約を優先し §2.13.6.7 / 受入を整合。永続 opt-out 保存方式は未解決 |
 | Backend 復旧・不可侵データ | **部分採用**。wipe の保持対象は `main.rs::wipe_projector_at` のアカウント3テーブルと永続成功台帳2テーブル。migration preflight と実行後失敗を分離。旧案の「互換保証がなければ自動復旧しない」へ後退せず、現行の maintenance・全 DB snapshot・5 consumer checkpoint・DB/binary 組復元を維持。他の非再生成データ調査は未完了 |
 | Mac lock / native package ownership | **部分採用**。既存 Mac CLI handler と `/var/run` を維持し、OS 標準リンクと管理配下 symlink を区別。安全な open 手順は未解決。pkg/deb の復旧手順・依存 transaction は adapter 実装時に検証 |
 | Agent scope の持続と将来 membership | **採用**。`cmd/agent.rs` / `agent_config` は持続 target を設定する。固定 job cohort と区別し、timeout で scope を clear しない。競合検出は追加 proposal |
 | emergency swap / NATS maintenance / Client uninstall | **採用**。現行ファイルに機能が存在し、四 role 通常更新だけでは代替できない。§2.13.8.2 のファイル単位の撤去 gate に追加 |
 | 二者承認、canary 1 / 同時5、具体的終了コード、no-wait | **未解決 proposal**。有用だが operator 承認済みの数値・policy ではない。Accepted / Verified の区別は維持し、詳細決定を保留 |
-| Release 実物・全 OS parity | **未検証を維持**。workflow の archive 内部名は target suffix 付きと訂正。公開 asset の実物・publisher 証跡・実機挙動は未確認で、列挙を配布可能性の証明にしない |
+| Release 実物・全 OS parity | **未検証を維持**。workflow の archive 内部名は target suffix 付きと訂正。公開 asset の実物・実機挙動は未確認で、列挙を配布可能性の証明にしない |
 
 検証は復元パッチ適用・変更文書の UTF-8 / LF / fence / 参照先・`git diff --check` とコードの静的照合。HTML はローカル mdBook 0.5.4 の en / ja 設定で生成できたが、gettext 不在を optional にした検査で翻訳と CI 固定版 0.4.40 の検証ではない。所定の gate / pre-PR review の成否は PR 記録に別記し、実機・公開 Release 実物の受入とは区別する。
 
