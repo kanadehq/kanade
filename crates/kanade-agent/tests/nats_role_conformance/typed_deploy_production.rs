@@ -589,11 +589,7 @@ mod api {
         let execution_path = format!("/api/executions/{exec_id}");
         let expected_binary = sha(&pkg.binary);
         wait_until(
-            Waiter::new(
-                &CATCH_UP,
-                "authenticated, on-time installation result",
-                fleet.watch(),
-            ),
+            Waiter::new(&CATCH_UP, "on-time installation result", fleet.watch()),
             || async {
                 let (status, body) = fleet.api("GET", &execution_path, None, "").await;
                 if status != 200 {

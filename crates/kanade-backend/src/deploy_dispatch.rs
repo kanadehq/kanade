@@ -710,36 +710,19 @@ mod tests {
             "deploy_capabilities": crate::deploy_gate::tests::supporting()
         }))
         .unwrap();
-        let body = serde_json::to_vec(&beat).unwrap();
-        let mut hdr = async_nats::HeaderMap::new();
-        hdr.insert(
-            deploy_identity::HEADER,
-            deploy_identity::sign(&key, Domain::Heartbeat, &body),
-        );
-        let mut msg = async_nats::Message {
-            subject: subject::heartbeat("PC-a").into(),
-            reply: None,
-            payload: body.into(),
-            headers: Some(hdr),
-            status: None,
-            description: None,
-            length: 0,
-        };
-        assert_eq!(
-            settings.capability_report_key(&beat, &msg, now.timestamp()),
-            Some(public)
-        );
-        msg.subject = subject::heartbeat("pc-A").into();
-        assert_eq!(
-            settings.capability_report_key(&beat, &msg, now.timestamp()),
-            None
-        );
-        msg.subject = subject::heartbeat("PC-a").into();
-        msg.headers = None;
-        assert_eq!(
-            settings.capability_report_key(&beat, &msg, now.timestamp()),
-            None
-        );
+        let subject = subject::heartbeat("PC-a");
+        assert!(is_capability_report(&beat, &subject, now.timestamp()));
+        assert!(!is_capability_report(
+            &beat,
+            &subject::heartbeat("pc-A"),
+            now.timestamp()
+        ));
+        assert!(!is_capability_report(
+            &beat,
+            &subject,
+            now.timestamp() + deploy_plan::MAX_CAPABILITY_EVIDENCE_AGE_SECS + 2
+        ));
+        assert!(!is_capability_report(&beat, &subject, now.timestamp() - 2));
         crate::projector::heartbeat::upsert_baseline(&mut *conn, &beat)
             .await
             .unwrap();
