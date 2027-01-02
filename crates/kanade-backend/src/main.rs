@@ -3,6 +3,7 @@ mod api;
 mod audit;
 mod auth;
 mod cleanup;
+mod command_key;
 mod command_publisher;
 mod controller;
 mod deploy_dispatch;
@@ -218,10 +219,11 @@ enum Command {
     /// an operator's shell history. The CLI deliberately holds no signing key
     /// — that is the property the whole design rests on.
     ///
-    /// Writes the private key to `HKLM\SOFTWARE\kanade\backend` (the key
-    /// `deploy-backend.ps1` already hardens to SYSTEM + Administrators) and
-    /// prints only the public half, plus the ready-to-distribute keyring
-    /// entry for agents.
+    /// Writes the private key to `HKLM\SOFTWARE\kanade\backend` on Windows
+    /// (the key `deploy-backend.ps1` already hardens to SYSTEM +
+    /// Administrators) or to `/etc/kanade/kanade.env` on Linux (the service's
+    /// mode-0600 environment file), and prints only the public half, plus the
+    /// ready-to-distribute keyring entry for agents.
     #[command(name = "command-key-generate")]
     KeyGenerate {
         /// Replace an existing signing key. Without this, an existing key is
@@ -233,6 +235,24 @@ enum Command {
         /// because a rotation needs the old and new to coexist on one ring.
         #[arg(long)]
         kid: Option<String>,
+    },
+    /// #1721: back the command-signing key up into a passphrase-encrypted
+    /// file. The passphrase is read from a hidden prompt (asked twice) or
+    /// from stdin. Records the key's fingerprint as backed up.
+    #[command(name = "command-key-export")]
+    KeyExport {
+        /// File to create. An existing file is never overwritten.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// #1721: restore the command-signing key from a `command-key-export`
+    /// file onto this backend.
+    #[command(name = "command-key-import")]
+    KeyImport {
+        file: PathBuf,
+        /// Overwrite a different key already present on this host.
+        #[arg(long)]
+        replace: bool,
     },
 }
 
@@ -261,6 +281,8 @@ fn main() -> Result<()> {
             } => arm_for_swap(new_version, installed_exe),
             Command::WipeProjector => wipe_projector(cli.config.as_deref()),
             Command::KeyGenerate { rotate, kid } => command_key_generate(*rotate, kid.as_deref()),
+            Command::KeyExport { out } => command_key_export(out),
+            Command::KeyImport { file, replace } => command_key_import(file, *replace),
         };
     }
 
@@ -427,14 +449,13 @@ fn resolve_kid(
     rotate: bool,
     requested: Option<&str>,
     today: &str,
+    location: &str,
 ) -> Result<String, String> {
     if key_exists && !rotate {
         return Err(format!(
-            "a command-signing key already exists at HKLM\\{}\\{}. Pass --rotate to replace \
+            "a command-signing key already exists at {location}. Pass --rotate to replace \
              it — and note that agents keep accepting the old key until you retire it from \
-             their keyring, which is what makes a rotation safe.",
-            kanade_shared::signing::REG_BACKEND_SUBKEY,
-            kanade_shared::signing::REG_SIGNING_KEY
+             their keyring, which is what makes a rotation safe."
         ));
     }
 
@@ -585,22 +606,14 @@ struct GeneratedSigningKey {
     entry: serde_json::Value,
 }
 
-fn generate_and_store_signing_key(kid: &str) -> Result<GeneratedSigningKey> {
+fn generate_and_store_signing_key(
+    store: &command_key::Store,
+    kid: &str,
+) -> Result<GeneratedSigningKey> {
     use kanade_shared::signing;
 
     let key = signing::generate_keypair().map_err(|e| anyhow::anyhow!(e))?;
-    kanade_shared::secrets::write_hklm_value(
-        signing::REG_BACKEND_SUBKEY,
-        signing::REG_SIGNING_KEY,
-        &signing::encode_secret(&key),
-    )
-    .map_err(|e| anyhow::anyhow!(e))?;
-    kanade_shared::secrets::write_hklm_value(
-        signing::REG_BACKEND_SUBKEY,
-        signing::REG_SIGNING_KID,
-        kid,
-    )
-    .map_err(|e| anyhow::anyhow!(e))?;
+    store.save(&signing::encode_secret(&key), kid)?;
     let entry = signing::keyring_entry(kid, &key.verifying_key(), "backend");
     Ok(GeneratedSigningKey {
         public_key: signing::encode_public(&key.verifying_key()),
@@ -672,7 +685,7 @@ fn auto_generate_signing_key_on_fresh_install() {
         }
         SigningBootstrapDecision::Generate => {
             let kid = format!("backend-{}", chrono::Utc::now().format("%Y%m%d"));
-            match generate_and_store_signing_key(&kid) {
+            match generate_and_store_signing_key(&command_key::Store::Registry, &kid) {
                 Ok(generated) => {
                     info!(
                         %kid,
@@ -710,31 +723,30 @@ fn auto_generate_signing_key_on_fresh_install() {
 /// assembling JSON by hand that `parse_keyring` may reject — a malformed entry
 /// takes the whole ring with it.
 fn command_key_generate(rotate: bool, kid: Option<&str>) -> Result<()> {
-    use kanade_shared::signing;
-
-    let existing = kanade_shared::secrets::read_hklm_value(
-        signing::REG_BACKEND_SUBKEY,
-        signing::REG_SIGNING_KEY,
-    );
-    let existing_kid = kanade_shared::secrets::read_hklm_value(
-        signing::REG_BACKEND_SUBKEY,
-        signing::REG_SIGNING_KID,
-    );
-    let kid = resolve_kid(
-        existing.is_some(),
-        existing_kid.as_deref(),
+    let store = command_key::Store::platform();
+    let (kid, generated) = generate_into(
+        &store,
         rotate,
         kid,
         &chrono::Utc::now().format("%Y%m%d").to_string(),
-    )
-    .map_err(|e| anyhow::anyhow!(e))?;
+    )?;
 
-    let generated = generate_and_store_signing_key(&kid)?;
-
+    match &store {
+        command_key::Store::Registry => println!(
+            "Wrote the private key to {} (SYSTEM + Administrators only, inherited from the existing key's ACL).",
+            store.describe()
+        ),
+        command_key::Store::EnvFile(_) => {
+            println!(
+                "Wrote the private key to {} (mode 0600, owned by the service account).",
+                store.describe()
+            );
+            println!("{}", store.restart_hint());
+        }
+    }
     println!(
-        "Wrote the private key to HKLM\\{}\\{} (SYSTEM + Administrators only, inherited from the existing key's ACL).",
-        signing::REG_BACKEND_SUBKEY,
-        signing::REG_SIGNING_KEY
+        "It is not backed up yet. Back it up now and keep the file and passphrase offline: {}",
+        command_key::EXPORT_COMMAND
     );
     println!();
     println!("kid:        {kid}");
@@ -763,6 +775,74 @@ fn command_key_generate(rotate: bool, kid: Option<&str>) -> Result<()> {
          that means a rotation went wrong. Signing first would raise one of those on every \
          machine at once and teach everyone to ignore it."
     );
+    Ok(())
+}
+
+/// The store-facing half of `command-key-generate`: refuse or pick the kid,
+/// then mint and store. Split from the printing so the refusal and the
+/// rotation are testable against a scratch store.
+fn generate_into(
+    store: &command_key::Store,
+    rotate: bool,
+    kid: Option<&str>,
+    today: &str,
+) -> Result<(String, GeneratedSigningKey)> {
+    let existing = store.load()?;
+    let kid = resolve_kid(
+        existing.secret.is_some(),
+        existing.kid.as_deref(),
+        rotate,
+        kid,
+        today,
+        &store.describe(),
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+    let generated = generate_and_store_signing_key(store, &kid)?;
+    Ok((kid, generated))
+}
+
+/// `command-key-export --out <file>` (#1721).
+fn command_key_export(out: &Path) -> Result<()> {
+    let store = command_key::Store::platform();
+    // Fail on a missing key or an existing file before asking for anything.
+    anyhow::ensure!(
+        !out.exists(),
+        "{} already exists — refusing to overwrite it",
+        out.display()
+    );
+    let passphrase = command_key::read_passphrase(true)?;
+    let exported = command_key::export(&store, out, passphrase, None)?;
+    println!(
+        "Wrote an encrypted backup of the command-signing key to {}.",
+        out.display()
+    );
+    println!("identity:   {}:{}", exported.kid, exported.fingerprint);
+    println!(
+        "Keep the file and its passphrase apart and offline. Restore on a new backend with: \
+         kanade-backend command-key-import <file>"
+    );
+    Ok(())
+}
+
+/// `command-key-import <file> [--replace]` (#1721).
+fn command_key_import(file: &Path, replace: bool) -> Result<()> {
+    let store = command_key::Store::platform();
+    let passphrase = command_key::read_passphrase(false)?;
+    let (restored, outcome) = command_key::import(&store, file, passphrase, replace)?;
+    match outcome {
+        command_key::ImportOutcome::AlreadyPresent => println!(
+            "{} already holds this key; nothing changed.",
+            store.describe()
+        ),
+        command_key::ImportOutcome::Installed | command_key::ImportOutcome::Replaced => {
+            println!(
+                "Restored the command-signing key into {}.",
+                store.describe()
+            );
+            println!("{}", store.restart_hint());
+        }
+    }
+    println!("identity:   {}:{}", restored.kid, restored.fingerprint);
     Ok(())
 }
 
@@ -2441,7 +2521,7 @@ mod key_generate_tests {
     #[test]
     fn a_fresh_host_gets_a_date_stamped_id() {
         assert_eq!(
-            resolve_kid(false, None, false, None, TODAY).unwrap(),
+            resolve_kid(false, None, false, None, TODAY, "HKLM").unwrap(),
             "backend-20260728"
         );
     }
@@ -2449,7 +2529,7 @@ mod key_generate_tests {
     #[test]
     fn an_explicit_id_wins() {
         assert_eq!(
-            resolve_kid(false, None, false, Some("prod-signer"), TODAY).unwrap(),
+            resolve_kid(false, None, false, Some("prod-signer"), TODAY, "HKLM").unwrap(),
             "prod-signer"
         );
     }
@@ -2459,14 +2539,15 @@ mod key_generate_tests {
         // The guard the PR body calls a fleet-safety property. It could not be
         // tested while it lived behind `read_hklm_value`, which returns None
         // on the CI runners.
-        let err = resolve_kid(true, Some("backend-20260101"), false, None, TODAY).unwrap_err();
+        let err =
+            resolve_kid(true, Some("backend-20260101"), false, None, TODAY, "HKLM").unwrap_err();
         assert!(err.contains("--rotate"), "{err}");
     }
 
     #[test]
     fn rotate_mints_a_new_id_alongside_the_old() {
         assert_eq!(
-            resolve_kid(true, Some("backend-20260101"), true, None, TODAY).unwrap(),
+            resolve_kid(true, Some("backend-20260101"), true, None, TODAY, "HKLM").unwrap(),
             "backend-20260728"
         );
     }
@@ -2477,7 +2558,8 @@ mod key_generate_tests {
         // here: agents hold one public key under that id and receive
         // signatures made by another, so every command reports a bad
         // signature — fleet-wide, and looking exactly like a forgery.
-        let err = resolve_kid(true, Some("backend-20260728"), true, None, TODAY).unwrap_err();
+        let err =
+            resolve_kid(true, Some("backend-20260728"), true, None, TODAY, "HKLM").unwrap_err();
         assert!(err.contains("--kid"), "{err}");
 
         // An explicit distinct id is the way through.
@@ -2487,11 +2569,68 @@ mod key_generate_tests {
                 Some("backend-20260728"),
                 true,
                 Some("backend-20260728b"),
-                TODAY
+                TODAY,
+                "HKLM"
             )
             .unwrap(),
             "backend-20260728b"
         );
+    }
+
+    fn env_store() -> (tempfile::TempDir, crate::command_key::Store) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kanade.env"), "KANADE_JWT_SECRET=j\n").unwrap();
+        let store = crate::command_key::Store::EnvFile(dir.path().to_path_buf());
+        (dir, store)
+    }
+
+    #[test]
+    fn generate_writes_a_usable_key_into_the_env_file() {
+        let (dir, store) = env_store();
+        let (kid, generated) = super::generate_into(&store, false, None, TODAY).unwrap();
+        assert_eq!(kid, "backend-20260728");
+        let stored = store.load().unwrap();
+        let signer = kanade_shared::signing::Signer::from_secret(
+            stored.secret.as_deref().unwrap(),
+            stored.kid.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            kanade_shared::signing::fingerprint(&signer.verifying_key()),
+            generated.fingerprint
+        );
+        let text = std::fs::read_to_string(dir.path().join("kanade.env")).unwrap();
+        assert!(text.starts_with("KANADE_JWT_SECRET=j\n"), "{text}");
+    }
+
+    #[test]
+    fn generate_refuses_to_overwrite_and_rotates_only_when_asked() {
+        let (_dir, store) = env_store();
+        let (_, first) = super::generate_into(&store, false, None, TODAY).unwrap();
+        let before = store.load().unwrap();
+
+        let err = super::generate_into(&store, false, None, "20260729")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("--rotate"), "{err}");
+        assert_eq!(store.load().unwrap(), before);
+
+        let (kid, second) = super::generate_into(&store, true, None, "20260729").unwrap();
+        assert_eq!(kid, "backend-20260729");
+        assert_ne!(first.fingerprint, second.fingerprint);
+        assert_eq!(
+            store.load().unwrap().kid.as_deref(),
+            Some("backend-20260729")
+        );
+    }
+
+    #[test]
+    fn generate_needs_the_env_file_setup_sh_creates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::command_key::Store::EnvFile(dir.path().to_path_buf());
+        assert!(super::generate_into(&store, false, None, TODAY).is_err());
+        assert!(!dir.path().join("kanade.env").exists());
     }
 }
 

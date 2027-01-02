@@ -693,6 +693,10 @@ pub fn router(state: AppState) -> Router {
         // the highest tier even though it only ever reads. The handler
         // runs on the read-only `query_pool`. See `api::query`.
         .route("/api/query", post(query::execute))
+        // #1721: the signing key's backup state for the Settings page.
+        // Admin-only: whether the organization's one key has a backup is
+        // not something every viewer needs to see.
+        .route("/api/command-signing/key", get(command_signing_key))
         .route_layer(axum::middleware::from_fn(crate::auth::require_admin));
 
     let deploy_dispatch = Router::new()
@@ -935,6 +939,7 @@ pub fn feature_for_path(path: &str) -> Option<Feature> {
         | "/api/server-settings/passkeys/status"
         | "/api/server-settings/defaults"
         | "/api/server-settings/support-codes/{scope}"
+        | "/api/command-signing/key"
         | "/api/server/restart" => Feature::Settings,
 
         // --- Accounts (also admin-gated; raw SQL + permission groups here) ---
@@ -1088,6 +1093,43 @@ async fn command_signing(State(st): State<AppState>) -> axum::Json<CommandSignin
         None => (None, None),
     };
     axum::Json(CommandSigningResponse { kid, fingerprint })
+}
+
+/// #1721: the signing key as the Settings page shows it. Public data only —
+/// the same `kid` / fingerprint as `GET /api/command-signing`, plus whether
+/// that key has been exported and the command that exports it.
+#[derive(serde::Serialize)]
+struct CommandSigningKeyResponse {
+    kid: Option<String>,
+    fingerprint: Option<String>,
+    backed_up: bool,
+    export_command: &'static str,
+}
+
+/// `GET /api/command-signing/key` (admin). The record is re-read per request,
+/// so an export on the host shows up without a restart.
+async fn command_signing_key(State(st): State<AppState>) -> axum::Json<CommandSigningKeyResponse> {
+    let (kid, fingerprint) = match st.commands.identity_parts() {
+        Some((kid, fp)) => (Some(kid.to_string()), Some(fp)),
+        None => (None, None),
+    };
+    axum::Json(CommandSigningKeyResponse {
+        kid,
+        fingerprint,
+        backed_up: command_key_backup_state(&st) == crate::command_key::BackupState::BackedUp,
+        export_command: crate::command_key::EXPORT_COMMAND,
+    })
+}
+
+/// The running key's backup state, for the `require_signed_commands` gate.
+pub(crate) fn command_key_backup_state(st: &AppState) -> crate::command_key::BackupState {
+    let fingerprint = st.commands.identity_parts().map(|(_, fp)| fp);
+    crate::command_key::backup_state(
+        fingerprint.as_deref(),
+        crate::command_key::Store::platform()
+            .backup_fingerprint()
+            .as_deref(),
+    )
 }
 
 /// Shared regex compiler for list-endpoint text filters (results /

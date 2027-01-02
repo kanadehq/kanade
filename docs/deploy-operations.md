@@ -57,7 +57,7 @@ kanade deploy retry <id>                       # 失敗した端末だけやり�
 | --- | --- | --- |
 | Windows の新規導入 | `-FreshInstall` を付けたときだけ自動作成（v0.48.3 以降） | 同じ |
 | Windows の既存の Backend | 手動（`command-key-generate`） | 同じコマンドを 1 回実行する |
-| Linux の Backend | 作成手段がない | `setup.sh` の新規導入で自動作成。既存環境は `command-key-generate` を使えるようにする |
+| Linux の Backend | 作成手段がない | `setup.sh` の新規導入で自動作成。既存環境は `command-key-generate`（実装済み、`/etc/kanade/kanade.env` に保存） |
 
 既存の Backend では自動で作らない。再構築で鍵を失った Backend が別の鍵を作ると、古い鍵を信じる
 端末が命令を受け付けなくなるおそれがあり、Backend からは新規導入と区別できないため。
@@ -70,6 +70,10 @@ kanade deploy retry <id>                       # 失敗した端末だけやり�
 - 鍵の書き出しと復元のコマンドを用意する。書き出しはパスフレーズで暗号化する。
 - まだ書き出していない間は、画面に警告を出す。
 - 署名の必須化は、書き出しが済むまで有効にできないようにする。
+
+実装済み: `kanade-backend command-key-export --out <file>` と `command-key-import <file>`
+（age 形式、scrypt）。書き出しに成功すると鍵の指紋を記録し、ローテーションした鍵は
+未バックアップとして扱う。手順は [deploy/linux/README.md](../deploy/linux/README.md) を参照。
 
 ### 端末への配り方
 

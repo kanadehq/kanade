@@ -231,6 +231,11 @@ jobs:
           echo "KANADE_TEST_PUBLISHER_TRUST_ACL_FIXTURES=$fixtures" >> "$GITHUB_ENV"
           echo "KANADE_TEST_DEPLOYMENT_ARTIFACT_ACL_FIXTURES=$fixtures" >> "$GITHUB_ENV"
 
+      - name: Command-signing key step of the Linux setup.sh
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        run: bash deploy/test-command-key.sh
+
       - name: Broker auth-mode deploy script (deploy-nats.ps1 users config)
         if: always()
         shell: pwsh

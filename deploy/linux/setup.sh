@@ -327,9 +327,38 @@ EOF
 	echo "    Generated. Bootstrap admin user: admin"
 	echo "    Password is in /etc/kanade/kanade.env (root-only):"
 	echo "      sudo sed -n 's/^KANADE_BOOTSTRAP_ADMIN_PASSWORD=//p' /etc/kanade/kanade.env"
+	fresh_install=1
 else
 	echo "    Keeping existing /etc/kanade/kanade.env and nats.env"
+	fresh_install=0
 fi
+
+# >>> command-key
+# The command-signing key is minted on a genuinely new installation only --
+# the branch above that created kanade.env. An existing installation never
+# gets one here: a rebuilt backend with a NEW key could no longer command the
+# PCs that trust the old one, and from this host a lost key looks exactly like
+# a key that was never made. It goes into kanade.env beside the other secrets,
+# before the service first starts, so the backend signs from its first boot.
+if [ "$fresh_install" -eq 1 ]; then
+	echo "==> Command-signing key (new installation)"
+	if ! /usr/local/bin/kanade-backend command-key-generate >/dev/null; then
+		# Leave no half-installed secrets behind: a re-run must take this
+		# branch again rather than "keep" a kanade.env without a key.
+		rm -f /etc/kanade/kanade.env /etc/kanade/nats.env
+		echo "command-key-generate failed -- removed the new kanade.env / nats.env; fix the error and re-run" >&2
+		exit 1
+	fi
+	echo "    Generated. Back it up now (the only key this deployment keeps):"
+	echo "      sudo /usr/local/bin/kanade-backend command-key-export --out <file>"
+elif ! grep -q '^KANADE_COMMAND_SIGNING_KEY=' /etc/kanade/kanade.env; then
+	echo "==> Command-signing key: none, and none is created for an existing installation"
+	echo "    A backend with a new key cannot command PCs that trust an earlier one. Either:"
+	echo "      restore the backed-up key:  sudo /usr/local/bin/kanade-backend command-key-import <file>"
+	echo "      or, if this deployment never had one:  sudo /usr/local/bin/kanade-backend command-key-generate"
+	echo "    then: sudo systemctl restart kanade-backend"
+fi
+# <<< command-key
 
 # The backend's own NATS user. Only kanade.env: nats.env is the broker's file
 # and must never carry a backend credential. Any earlier pair is dropped and

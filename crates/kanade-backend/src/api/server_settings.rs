@@ -59,6 +59,40 @@ impl std::fmt::Display for PasskeyValidation {
 }
 impl std::error::Error for PasskeyValidation {}
 
+/// `command_key::signed_commands_gate` refusing, carried out of the CAS.
+#[derive(Debug)]
+struct SignedCommandsRefused(String);
+impl std::fmt::Display for SignedCommandsRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SignedCommandsRefused {}
+
+/// The stored `agent_install.require_signed_commands`, unset = off.
+fn requires_signed_commands(obj: &Map<String, Value>) -> bool {
+    obj.get("agent_install")
+        .and_then(|ai| ai.get("require_signed_commands"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// [`merge_agent_install`], refusing to switch `require_signed_commands` on
+/// while the signing key has no backup (#1721). Only the off → on transition
+/// of the merged document is judged, so re-saving a setting that is already
+/// on never blocks an unrelated edit.
+fn merge_agent_install_gated(
+    obj: &mut Map<String, Value>,
+    incoming: &Map<String, Value>,
+    key_backup: &crate::command_key::BackupState,
+) -> Result<bool, SignedCommandsRefused> {
+    let before = requires_signed_commands(obj);
+    let changed = merge_agent_install(obj, incoming);
+    crate::command_key::signed_commands_gate(before, requires_signed_commands(obj), key_backup)
+        .map_err(SignedCommandsRefused)?;
+    Ok(changed)
+}
+
 /// Nested PATCH semantics: omitted fields survive, null clears, arrays replace.
 /// Validate inside CAS so concurrent partial edits cannot save an invalid RP.
 fn merge_passkeys(
@@ -261,6 +295,10 @@ pub async fn put(
         None => None,
     };
 
+    // #1721: read once, outside the CAS; the gate itself runs inside it so it
+    // compares against the document the write actually replaces.
+    let key_backup = crate::api::command_key_backup_state(&s);
+
     let kv = open_bucket(&s).await?;
     // The aggregate cap budget must hold for the MERGED document, not
     // just the incoming body (CodeRabbit #1248): a PUT that leaves
@@ -377,7 +415,7 @@ pub async fn put(
             // agent_install is NOT a generic merge_field: the section holds
             // a write-only secret, so it merges per-inner-key and an omitted
             // nats_token preserves the stored one (see merge_agent_install).
-            changed |= merge_agent_install(obj, &incoming);
+            changed |= merge_agent_install_gated(obj, &incoming, &key_backup)?;
             changed |= merge_passkeys(obj, &incoming)?;
             Ok(changed)
         })
@@ -385,6 +423,9 @@ pub async fn put(
         .map_err(|e| {
             if let Some(e) = e.downcast_ref::<PasskeyValidation>() {
                 return (StatusCode::UNPROCESSABLE_ENTITY, e.0.clone());
+            }
+            if let Some(e) = e.downcast_ref::<SignedCommandsRefused>() {
+                return (StatusCode::CONFLICT, e.0.clone());
             }
             warn!(error = %format!("{e:#}"), "write server_settings");
             (
@@ -1232,9 +1273,34 @@ mod tests {
 
     use super::{
         MAX_OBJECT_STORE_CAP_MIB, MIN_SUPPORT_CODE_LEN, ObjectStoreCaps, ServerSettings,
-        SupportCodeBody, hash_support_code, merge_agent_install, merge_field, merge_nats_auth_mode,
-        normalize, redact_secrets, validate, validate_support_code, validate_user_pair_update,
+        SupportCodeBody, hash_support_code, merge_agent_install, merge_agent_install_gated,
+        merge_field, merge_nats_auth_mode, normalize, redact_secrets, validate,
+        validate_support_code, validate_user_pair_update,
     };
+
+    #[test]
+    fn require_signed_commands_cannot_be_turned_on_without_a_key_backup() {
+        use crate::command_key::BackupState;
+        let on = obj(json!({"agent_install": {"require_signed_commands": true}}));
+
+        let mut doc = obj(json!({"agent_install": {"nats_url": "nats://h:4222"}}));
+        let err = merge_agent_install_gated(&mut doc, &on, &BackupState::NotBackedUp)
+            .unwrap_err()
+            .0;
+        assert!(err.contains("command-key-export"), "{err}");
+
+        let mut doc = Map::new();
+        assert!(merge_agent_install_gated(&mut doc, &on, &BackupState::BackedUp).unwrap());
+
+        // Already on (e.g. the key was rotated after): saving again, or saving
+        // another field of the section, keeps working.
+        let url = obj(
+            json!({"agent_install": {"nats_url": "nats://x:4222", "require_signed_commands": true}}),
+        );
+        assert!(merge_agent_install_gated(&mut doc, &url, &BackupState::NotBackedUp).unwrap());
+        let off = obj(json!({"agent_install": {"require_signed_commands": false}}));
+        assert!(merge_agent_install_gated(&mut doc, &off, &BackupState::NotBackedUp).unwrap());
+    }
 
     #[test]
     fn passkey_patch_validates_merged_values_and_owns_generation() {
