@@ -42,7 +42,7 @@ kanade deploy retry <id>                       # 失敗した端末だけやり�
 | --- | --- |
 | root 鍵、publisher 鍵、trust state（90 日ごとの更新） | 守れるのは「Backend を奪われても配備だけは偽れない」ことだが、Backend を奪った相手は通常のジョブで全端末に管理者の命令を出せる。運用の手間に見合わない |
 | trust state の配送（Backend ミラー、Agent 同期、専用 KV と broker の許可） | 上記とともに不要になる |
-| 端末ごとの報告鍵（`KANADE_TYPED_DEPLOY_IDENTITY` / `_AGENT_KEYS`） | 下記 |
+| 端末ごとの報告鍵 | 下記 |
 
 どれも既定で無効で、本番で使った組織はない。互換の仕組みは残さず削除する。
 

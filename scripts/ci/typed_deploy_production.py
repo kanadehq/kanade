@@ -11,8 +11,9 @@ no production host, key or broker is involved.
 
 The workflow builds the test binary and release Agent beforehand. On Linux
 x86_64 and macOS arm64 it also builds the release Backend and requires the
-API case: an untrusted target is refused without consuming its approval,
-and a signed deployment to the trusted target completes in the fixed roots.
+API case: a target without typed deployment is refused without consuming its
+approval, and a signed deployment to the capable target completes in the fixed
+roots.
 A run where nothing matched, a test stayed ignored, or a required test did
 not pass fails.
 
@@ -73,7 +74,7 @@ REQUIRED = (
 )
 API_REQUIRED = (
     "typed_deploy_production::api::"
-    "the_release_api_refuses_an_untrusted_target_and_verifies_a_real_install"
+    "the_release_api_refuses_an_incapable_target_and_verifies_a_real_install"
 )
 FIXTURE = "deployment-enabled.conf"
 # The install directory and its parent, which a managed host keeps root-owned

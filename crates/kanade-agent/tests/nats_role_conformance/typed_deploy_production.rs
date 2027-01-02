@@ -230,8 +230,8 @@ fn live() -> Vec<u8> {
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
 mod api {
     use super::super::typed_deploy::{
-        PRODUCTION_KEYRING, PRODUCTION_SCRATCH, cli_plan, production_data_parent,
-        provision_telemetry_identity, provision_trust, users_conf,
+        PRODUCTION_KEYRING, PRODUCTION_SCRATCH, cli_plan, production_data_parent, provision_trust,
+        users_conf,
     };
     use super::*;
     use kanade_shared::deployment_artifacts::{delivered, read_info};
@@ -240,7 +240,7 @@ mod api {
     use std::os::unix::fs::OpenOptionsExt;
 
     const ELIGIBLE: &str = "typed-api-eligible";
-    const UNTRUSTED: &str = "typed-api-untrusted";
+    const INCAPABLE: &str = "typed-api-incapable";
     const KID: &str = "backend-production-api";
 
     /// The release Agent reads the fixed keyring. Never overwrite an existing
@@ -347,7 +347,7 @@ mod api {
         data: &Path,
         trust: &Path,
         pc: &str,
-        require_trusted_evidence: bool,
+        typed_deploy: bool,
     ) {
         let dir = work.join(pc);
         let config = dir.join("agent.toml");
@@ -357,7 +357,7 @@ mod api {
                 "[agent]\nid = '{pc}'\nnats_url = '{}'\n\
                  [log]\npath = {:?}\nlevel = 'info'\nkeep_days = 0\n\
                  [publisher_trust_sync]\nenabled = false\nstore_dir = {trust:?}\n\
-                 [typed_deploy]\nenabled = true\n",
+                 [typed_deploy]\nenabled = {typed_deploy}\n",
                 fleet.dial_url,
                 dir.join("agent.log"),
             ),
@@ -368,7 +368,6 @@ mod api {
             .arg(config)
             .env("KANADE_AGENT_DATA_DIR", data.join(pc))
             .env("KANADE_KLP_SOCKET_PATH", dir.join("agent.sock"))
-            .env("KANADE_TYPED_DEPLOY_IDENTITY", dir.join("telemetry.key"))
             .env("RUST_LOG", "info")
             .env("NO_COLOR", "1");
         creds_env(&mut cmd, Role::Agent, false);
@@ -384,7 +383,7 @@ mod api {
                     let view: Value = serde_json::from_str(&body).unwrap();
                     if view["pc_id"] == pc
                         && view["last_heartbeat"].is_string()
-                        && (!require_trusted_evidence
+                        && (!typed_deploy
                             || view["deploy_capabilities"]["handlers"]
                                 .as_array()
                                 .is_some_and(|handlers| !handlers.is_empty()))
@@ -461,7 +460,7 @@ mod api {
 
     #[tokio::test]
     #[ignore = "changes the host: run by scripts/ci/typed_deploy_production.py on a hosted runner"]
-    async fn the_release_api_refuses_an_untrusted_target_and_verifies_a_real_install() {
+    async fn the_release_api_refuses_an_incapable_target_and_verifies_a_real_install() {
         let _host = Host::claim();
         let (release, archive) = load_release("NEW");
         let pkg = &release.pkg;
@@ -471,13 +470,9 @@ mod api {
         let trust = dir.join("trust");
         provision_trust(&trust, &pkg.publisher);
 
-        for pc in [ELIGIBLE, UNTRUSTED] {
+        for pc in [ELIGIBLE, INCAPABLE] {
             std::fs::create_dir(dir.join(pc)).unwrap();
         }
-        let public = provision_telemetry_identity(&dir.join(ELIGIBLE).join("telemetry.key"));
-        provision_telemetry_identity(&dir.join(UNTRUSTED).join("telemetry.key"));
-        let agent_keys = dir.join("agent-keys.json");
-        std::fs::write(&agent_keys, json!({(ELIGIBLE): public}).to_string()).unwrap();
 
         let command_key = generate_keypair().unwrap();
         let _keyring = CommandKeyring::provision(&command_key.verifying_key());
@@ -491,7 +486,6 @@ mod api {
             .env("KANADE_COMMAND_SIGNING_KEY", encode_secret(&command_key))
             .env("KANADE_COMMAND_SIGNING_KID", KID)
             .env("KANADE_TYPED_DEPLOY_DISPATCH", "enabled")
-            .env("KANADE_TYPED_DEPLOY_AGENT_KEYS", &agent_keys)
             .env("KANADE_APP_ARTIFACT_PUBLICATION", "backend-exclusive")
             .env("KANADE_APP_ARTIFACT_PUBLISHER_TRUST_DIR", &trust)
             .env("KANADE_DEPLOYMENT_ARTIFACT_DELIVERY", "enabled")
@@ -499,12 +493,12 @@ mod api {
         fleet.start_backend_command(backend).await;
         publish_artifact(&fleet, dir, pkg, &archive).await;
 
-        // This target has a live release Agent but its heartbeat signer was
-        // not provisioned in the Backend's exact pc_id -> public key map.
-        start_target(&mut fleet, dir, data.path(), &trust, UNTRUSTED, false).await;
+        // This target has a live release Agent with typed deployment turned
+        // off, so its heartbeat advertises no deployment handler.
+        start_target(&mut fleet, dir, data.path(), &trust, INCAPABLE, false).await;
         let refused_id = "refused-cli";
         let refused_path = format!("/api/deploy-plans/{refused_id}");
-        let refused = approve(&fleet, refused_id, UNTRUSTED, pkg).await;
+        let refused = approve(&fleet, refused_id, INCAPABLE, pkg).await;
 
         // Prove delivery is ready before testing the target refusal: a
         // missing artifact must not satisfy the expected 422. This is the
@@ -536,10 +530,10 @@ mod api {
                 "POST",
                 &format!("{refused_path}/dispatch"),
                 Some("application/json"),
-                &dispatch_request(&refused, UNTRUSTED).to_string(),
+                &dispatch_request(&refused, INCAPABLE).to_string(),
             )
             .await;
-        assert_eq!(status, 422, "an untrusted target must be refused: {body}");
+        assert_eq!(status, 422, "an incapable target must be refused: {body}");
         let after = api_json(&fleet, "GET", &refused_path, None, 200).await;
         assert_eq!(after["state"], "approved");
         assert_eq!(after["revision"], refused["revision"]);
@@ -595,11 +589,7 @@ mod api {
         let execution_path = format!("/api/executions/{exec_id}");
         let expected_binary = sha(&pkg.binary);
         wait_until(
-            Waiter::new(
-                &CATCH_UP,
-                "authenticated, on-time installation result",
-                fleet.watch(),
-            ),
+            Waiter::new(&CATCH_UP, "on-time installation result", fleet.watch()),
             || async {
                 let (status, body) = fleet.api("GET", &execution_path, None, "").await;
                 if status != 200 {

@@ -601,7 +601,7 @@ mod tests {
             "SELECT hex(body) FROM deploy_dispatch_targets",
             "SELECT headers FROM main.\"DePloY_Dispatch_Targets\"",
             "WITH t AS (SELECT headers FROM [deploy_dispatch_targets]) SELECT * FROM t",
-            "SELECT 1 UNION SELECT hex(result_key) FROM /* audit */ `deploy_dispatch_targets`",
+            "SELECT 1 UNION SELECT hex(body) FROM /* audit */ `deploy_dispatch_targets`",
             "SELECT headers FROM 'deploy_dispatch_targets'",
             "SELECT headers FROM \u{feff}deploy_dispatch_targets",
             "SELECT $p(') FROM deploy_dispatch_targets",

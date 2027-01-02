@@ -25,7 +25,6 @@
 //! the same result on agent restart is harmless.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -33,8 +32,6 @@ use kanade_shared::ExecResult;
 use kanade_shared::kv::{OBJECT_RESULT_OUTPUT, STDOUT_INLINE_THRESHOLD};
 use kanade_shared::subject;
 use tracing::{debug, info, warn};
-
-use crate::admission_ledger::{Ledger, LedgerError};
 
 /// Drain-loop poll interval. Aggressive on purpose so a result
 /// published to disk reaches the broker within ~ a second when
@@ -106,11 +103,7 @@ pub(crate) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
 /// `js.publish().await` (JetStream PubAck waited on), and deletes
 /// each that succeeds. Failures (broker down, publish error) just
 /// leave the file in place.
-pub fn spawn_drain(
-    client: async_nats::Client,
-    outbox_dir: PathBuf,
-    admissions: Arc<Ledger>,
-) -> tokio::task::JoinHandle<()> {
+pub fn spawn_drain(client: async_nats::Client, outbox_dir: PathBuf) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let js = async_nats::jetstream::new(client);
         // Mirroring events_outbox::spawn_drain (Gemini #73 high fix):
@@ -135,7 +128,7 @@ pub fn spawn_drain(
                 tokio::time::sleep(DRAIN_INTERVAL).await;
                 continue;
             }
-            drain_once(&js, &outbox_dir, &mut ledger, &admissions).await;
+            drain_once(&js, &outbox_dir, &mut ledger).await;
             tokio::time::sleep(DRAIN_INTERVAL).await;
         }
     })
@@ -145,7 +138,6 @@ async fn drain_once(
     js: &async_nats::jetstream::Context,
     outbox_dir: &Path,
     ledger: &mut crate::outbox_retry::RetryLedger,
-    admissions: &Ledger,
 ) {
     let entries = match std::fs::read_dir(outbox_dir) {
         Ok(e) => e,
@@ -188,7 +180,7 @@ async fn drain_once(
         if !ledger.is_due(&path, now) {
             continue;
         }
-        match publish_one(js, &path, admissions).await {
+        match publish_one(js, &path).await {
             Ok(()) => ledger.record_success(&path),
             Err(e) => {
                 let outcome = ledger.record_failure(&path, now);
@@ -207,7 +199,6 @@ async fn drain_once(
                     );
                 }
                 if outcome == crate::outbox_retry::AfterFailure::Quarantine
-                    && !matches!(e.downcast_ref(), Some(LedgerError::TypedIdentity(_)))
                     && crate::outbox_retry::quarantine(&path, "outbox")
                 {
                     // Only once the file has actually left the directory.
@@ -231,11 +222,7 @@ async fn drain_once(
 /// iteration tries again.
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn publish_one(
-    js: &async_nats::jetstream::Context,
-    path: &Path,
-    admissions: &Ledger,
-) -> Result<()> {
+async fn publish_one(js: &async_nats::jetstream::Context, path: &Path) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("read {path:?}"))?;
     // #499: treat parse failure as "drop the corrupted file and
     // continue" rather than propagating Err — mirroring
@@ -257,8 +244,6 @@ async fn publish_one(
         }
     };
 
-    let typed_headers = admissions.typed_report_headers(&result, &bytes)?;
-
     // #227: offload stdout / stderr > 256 KB to OBJECT_RESULT_OUTPUT
     // BEFORE the NATS publish — the inline ExecResult would otherwise
     // breach the broker's default 1 MB max_payload and lock the
@@ -266,9 +251,7 @@ async fn publish_one(
     // fresh smaller payload; the on-disk file keeps the full bytes
     // so a retry after broker outage re-runs the upload (an identical
     // object already stored is reused, never overwritten).
-    // Typed reports carry bounded structured data, not script output. Their
-    // signed bytes must go to the broker unchanged.
-    let overflowed = typed_headers.is_none() && offload_overflow(js, &mut result).await?;
+    let overflowed = offload_overflow(js, &mut result).await?;
     let publish_bytes = if overflowed {
         serde_json::to_vec(&result)
             .with_context(|| format!("re-serialise overflow ExecResult for {path:?}"))?
@@ -277,13 +260,10 @@ async fn publish_one(
     };
 
     let subj = subject::results(&result.request_id);
-    let published = if let Some(headers) = typed_headers.filter(|h| !h.is_empty()) {
-        js.publish_with_headers(subj.clone(), headers, publish_bytes.into())
-            .await
-    } else {
-        js.publish(subj.clone(), publish_bytes.into()).await
-    };
-    let ack_future = published.with_context(|| format!("publish {subj}"))?;
+    let ack_future = js
+        .publish(subj.clone(), publish_bytes.into())
+        .await
+        .with_context(|| format!("publish {subj}"))?;
     // ack_future resolves with the PubAck when the broker has the
     // message durably; awaiting blocks while the broker is
     // unreachable. That blocking IS the point — we don't want to

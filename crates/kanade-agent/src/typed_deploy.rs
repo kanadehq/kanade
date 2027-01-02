@@ -33,7 +33,6 @@
 //! envelope or the plan expires, unless this Agent receives the existing kill
 //! signal for the exec or the job's `script_status` revocation first.
 //!
-//! Production intake requires its separately provisioned telemetry identity.
 //! Only a live production worker and PC-specific receiver advertise support.
 //! The installer works in the fixed production roots of the platform
 //! (`/usr/local/bin/kanade`, SPEC §2.13.6.4) and only for a root Agent; no
@@ -48,10 +47,8 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use ed25519_dalek::SigningKey;
 use kanade_shared::artifact::ArtifactSha256;
 use kanade_shared::config::{AgentConfig, PublisherTrustDeliverySection, TypedDeploySection};
-use kanade_shared::deploy_identity::{self, Domain};
 use kanade_shared::wire::{ExecResult, TypedCommand};
 use serde_json::json;
 use tracing::{error, info, warn};
@@ -61,34 +58,6 @@ use crate::native_install::acquire::binding::check_command;
 
 /// `schema` of every typed deployment report (Accepted and terminal).
 pub const RESULT_SCHEMA: &str = "kanade.typed_deploy.v1";
-
-pub(crate) fn load_identity() -> Option<SigningKey> {
-    let path = std::env::var_os("KANADE_TYPED_DEPLOY_IDENTITY")?;
-    match deploy_identity::load_signer(PathBuf::from(path).as_path()) {
-        Ok(signer) => Some(signer),
-        Err(_) => {
-            warn!("deployment telemetry identity could not be loaded");
-            None
-        }
-    }
-}
-
-pub(crate) fn identity_headers(
-    signer: &SigningKey,
-    domain: Domain,
-    payload: &[u8],
-) -> async_nats::HeaderMap {
-    let mut headers = async_nats::HeaderMap::new();
-    headers.insert(
-        deploy_identity::HEADER,
-        deploy_identity::sign(signer, domain, payload),
-    );
-    headers
-}
-
-pub(crate) fn allows_unsigned_test_reports() -> bool {
-    test_root().is_some_and(|path| path.is_absolute())
-}
 
 /// Debug builds only: run the installer against this disposable root
 /// (`<root>/bin` and `<root>/deploy`), which must be a temporary directory.
@@ -634,16 +603,11 @@ mod worker {
         verifier: Arc<Verifier>,
         data_dir: &Path,
         recovered: Vec<RecoveredTyped>,
-        readiness: Option<Readiness>,
+        readiness: Readiness,
     ) {
         let readiness = match &settings.root {
             Root::Disposable(_) => None,
-            Root::Production if readiness.is_none() => {
-                warn!(reason = "identity_required", "typed deployment disabled");
-                settle_disabled(recovered);
-                return;
-            }
-            Root::Production => readiness,
+            Root::Production => Some(readiness),
         };
         let stage_dir = match prepare_stage_dir(data_dir) {
             Ok(dir) => dir,

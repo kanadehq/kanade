@@ -61,10 +61,10 @@ pub async fn run(
                 Some(msg) => {
                     match serde_json::from_slice::<Heartbeat>(&msg.payload) {
                         Ok(hb) => {
-                            if let Some(settings) = &settings {
+                            if settings.is_some() {
                                 let seen_at = chrono::Utc::now().timestamp();
-                                if let Some(key) = settings.capability_report_key(&hb, &msg, seen_at) {
-                                    reports.push((hb.clone(), key, seen_at));
+                                if crate::deploy_dispatch::is_capability_report(&hb, msg.subject.as_str(), seen_at) {
+                                    reports.push((hb.clone(), seen_at));
                                 }
                             }
                             buf.insert(hb.pc_id.clone(), hb);
@@ -97,7 +97,7 @@ pub async fn run(
     }
 }
 
-type CapabilityReport = (Heartbeat, [u8; 32], i64);
+type CapabilityReport = (Heartbeat, i64);
 
 /// Write every buffered heartbeat in one transaction. Heartbeats are
 /// lossy by design (core NATS, no JetStream durability), so a failed
@@ -118,8 +118,8 @@ async fn flush(
             upsert_baseline(&mut *tx, hb).await?;
         }
         // Preserve receipt order: the Agent's clock can go backwards.
-        for (hb, key, seen_at) in reports.iter() {
-            crate::deploy_dispatch::record_capability(&mut tx, hb, key, *seen_at).await?;
+        for (hb, seen_at) in reports.iter() {
+            crate::deploy_dispatch::record_capability(&mut tx, hb, *seen_at).await?;
         }
         tx.commit().await.context("commit heartbeat flush tx")
     }
@@ -152,7 +152,7 @@ async fn a_withdrawal_wins_the_same_millisecond_in_either_batch_order() {
         };
         let mut reports = order
             .into_iter()
-            .map(|report| (report.clone(), [1; 32], 1))
+            .map(|report| (report.clone(), 1))
             .collect();
         flush(&pool, &mut baseline, &mut reports).await;
         let stored: String =
@@ -184,9 +184,9 @@ async fn a_rollback_withdrawal_keeps_the_advertisement_replay_watermark() {
         Some(kanade_shared::wire::DeployCapabilities::from_handlers(&[]));
     let mut baseline = HashMap::from([(advertised.pc_id.clone(), advertised.clone())]);
     let mut reports = vec![
-        (advertised.clone(), [1; 32], 10),
-        (withdrawn, [1; 32], 11),
-        (advertised.clone(), [1; 32], 12),
+        (advertised.clone(), 10),
+        (withdrawn, 11),
+        (advertised.clone(), 12),
     ];
     flush(&pool, &mut baseline, &mut reports).await;
     let (watermark, seen, raw): (i64, i64, String) = sqlx::query_as(

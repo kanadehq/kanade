@@ -210,15 +210,7 @@ async fn is_shell_result(pool: &SqlitePool, msg: &jetstream::Message, result: &E
         let published = msg.info().ok()?.published.unix_timestamp_nanos();
         i64::try_from(published.div_euclid(1_000_000)).ok()
     };
-    match crate::deploy_results::intercept(
-        pool,
-        msg.subject.as_str(),
-        msg.headers.as_ref(),
-        &msg.payload,
-        result,
-        recorded_at_ms,
-    )
-    .await
+    match crate::deploy_results::intercept(pool, msg.subject.as_str(), result, recorded_at_ms).await
     {
         Ok(false) => true,
         Ok(true) => {

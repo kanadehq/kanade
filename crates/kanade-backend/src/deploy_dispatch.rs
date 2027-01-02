@@ -1,10 +1,6 @@
 //! Dedicated admin CLI deployment boundary and durable JetStream outbox.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail};
 use axum::{
@@ -16,7 +12,6 @@ use chrono::{DateTime, Utc};
 use kanade_shared::{
     artifact::ArtifactSha256,
     deploy_evidence::{ApprovalFacts, DeployEvidence, ExistingObservation},
-    deploy_identity::{self, Domain},
     deploy_plan::{
         self, CapabilityEvidence, DeployRefusal, DispatchActor, GateInput, PlanRecord,
         RequestedScope, TargetFacts,
@@ -43,30 +38,18 @@ use crate::{
 };
 
 const ENABLE: &str = "KANADE_TYPED_DEPLOY_DISPATCH";
-const AGENT_KEYS: &str = "KANADE_TYPED_DEPLOY_AGENT_KEYS";
 static WAKE: Notify = Notify::const_new();
 
 type ApiError = (StatusCode, String);
-type PublicKey = [u8; 32];
-
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct Pins(BTreeMap<String, String>);
-
-impl kanade_shared::strict::StrictSchema for Pins {}
 
 pub(crate) struct Settings {
-    keys: BTreeMap<String, PublicKey>,
     signer: String,
 }
 
 impl Settings {
     #[cfg(test)]
-    pub(crate) fn for_test(pc: &str, key: PublicKey, signer: String) -> Self {
-        Self {
-            keys: BTreeMap::from([(pc.into(), key)]),
-            signer,
-        }
+    pub(crate) fn for_test(signer: String) -> Self {
+        Self { signer }
     }
 
     pub(crate) fn from_env(
@@ -89,82 +72,34 @@ impl Settings {
         if !delivery {
             bail!("{ENABLE}=enabled requires configured deployment artifact delivery");
         }
-        let path = std::env::var_os(AGENT_KEYS)
-            .ok_or_else(|| anyhow!("{ENABLE}=enabled requires {AGENT_KEYS}"))?;
-        let bytes = std::fs::read(path).map_err(|_| anyhow!("cannot read {AGENT_KEYS}"))?;
-        let Pins(raw) = kanade_shared::strict::from_json_slice(&bytes)
-            .map_err(|_| anyhow!("{AGENT_KEYS} must be a JSON object of PC IDs to public keys"))?;
-        let mut keys = BTreeMap::new();
-        let mut distinct = BTreeSet::new();
-        for (pc, value) in raw {
-            let key = deploy_identity::decode_public_key(&value)
-                .ok_or_else(|| anyhow!("{AGENT_KEYS} contains an invalid public key"))?;
-            if subject::validate_pc_id(&pc).is_err() || !distinct.insert(key) {
-                bail!("{AGENT_KEYS} requires valid PC IDs and distinct public keys");
-            }
-            keys.insert(pc, key);
-        }
-        if keys.is_empty() {
-            bail!("{AGENT_KEYS} contains no PC public keys");
-        }
-        Ok(Some(Arc::new(Self { keys, signer })))
+        Ok(Some(Arc::new(Self { signer })))
     }
+}
 
-    pub(crate) fn capability_report_key(
-        &self,
-        hb: &Heartbeat,
-        msg: &async_nats::Message,
-        now: i64,
-    ) -> Option<PublicKey> {
-        let key = self.keys.get(&hb.pc_id)?;
-        let at = hb.at.timestamp();
-        if msg.subject.as_str() != subject::heartbeat(&hb.pc_id)
-            || at > now
-            || now.saturating_sub(at) > deploy_plan::MAX_CAPABILITY_EVIDENCE_AGE_SECS
-        {
-            return None;
-        }
-        if let Some(signature) = msg
-            .headers
-            .as_ref()
-            .and_then(|h| h.get(deploy_identity::HEADER))
-        {
-            return deploy_identity::verify(
-                key,
-                Domain::Heartbeat,
-                &msg.payload,
-                signature.as_str(),
-            )
-            .then_some(*key);
-        }
-        // An Agent that lost its identity can explicitly withdraw, but cannot
-        // advertise (or refresh) a handler. Missing fields in pings aren't vetoes.
-        hb.deploy_capabilities
-            .as_ref()
-            .filter(|c| c.handlers.is_empty())?;
-        Some(*key)
-    }
+/// Whether `hb`, received on `subject` at `now`, is deployment capability
+/// evidence: published on its own PC's heartbeat subject and fresh.
+pub(crate) fn is_capability_report(hb: &Heartbeat, subject: &str, now: i64) -> bool {
+    let at = hb.at.timestamp();
+    subject == subject::heartbeat(&hb.pc_id)
+        && at <= now
+        && now.saturating_sub(at) <= deploy_plan::MAX_CAPABILITY_EVIDENCE_AGE_SECS
 }
 
 pub(crate) async fn record_capability(
     conn: &mut SqliteConnection,
     hb: &Heartbeat,
-    key: &PublicKey,
     seen_at: i64,
 ) -> anyhow::Result<()> {
     // A withdrawal can arrive after a clock rollback. Accept the veto without
     // lowering the watermark, so replaying the prior advertisement cannot undo it.
     let withdrawn = capability_withdrawn(hb);
-    sqlx::query("INSERT INTO deploy_capability_reports (pc_id, report_at, seen_at, public_key, heartbeat) VALUES (?, ?, ?, ?, ?) \
-                 ON CONFLICT(pc_id) DO UPDATE SET report_at = CASE \
-                     WHEN excluded.public_key = deploy_capability_reports.public_key \
-                     THEN MAX(excluded.report_at, deploy_capability_reports.report_at) \
-                     ELSE excluded.report_at END, \
-                 seen_at = excluded.seen_at, public_key = excluded.public_key, heartbeat = excluded.heartbeat \
-                 WHERE excluded.public_key <> deploy_capability_reports.public_key \
-                 OR excluded.report_at > deploy_capability_reports.report_at \
+    sqlx::query("INSERT INTO deploy_capability_reports (pc_id, report_at, seen_at, heartbeat) VALUES (?, ?, ?, ?) \
+                 ON CONFLICT(pc_id) DO UPDATE SET \
+                 report_at = MAX(excluded.report_at, deploy_capability_reports.report_at), \
+                 seen_at = excluded.seen_at, heartbeat = excluded.heartbeat \
+                 WHERE excluded.report_at > deploy_capability_reports.report_at \
                  OR (? AND json_array_length(deploy_capability_reports.heartbeat, '$.deploy_capabilities.handlers') > 0)")
-        .bind(&hb.pc_id).bind(hb.at.timestamp_millis()).bind(seen_at).bind(key.as_slice())
+        .bind(&hb.pc_id).bind(hb.at.timestamp_millis()).bind(seen_at)
         .bind(serde_json::to_string(hb)?).bind(withdrawn).execute(conn).await?;
     Ok(())
 }
@@ -175,25 +110,19 @@ pub(crate) fn capability_withdrawn(hb: &Heartbeat) -> bool {
         .is_none_or(|c| c.handlers.is_empty())
 }
 
-async fn facts(
-    conn: &mut SqliteConnection,
-    settings: &Settings,
-    pcs: &[String],
-) -> Result<Vec<TargetFacts>, ApiError> {
+async fn facts(conn: &mut SqliteConnection, pcs: &[String]) -> Result<Vec<TargetFacts>, ApiError> {
     let mut targets = Vec::with_capacity(pcs.len());
     for pc in pcs {
-        let row = sqlx::query("SELECT a.agent_version, a.os_family, a.agent_arch, c.heartbeat, c.report_at, c.seen_at, c.public_key \
+        let row = sqlx::query("SELECT a.agent_version, a.os_family, a.agent_arch, c.heartbeat, c.report_at, c.seen_at \
                    FROM agents a LEFT JOIN deploy_capability_reports c USING(pc_id) WHERE a.pc_id = ?")
             .bind(pc).fetch_optional(&mut *conn).await.map_err(deploy_plans::db_error)?;
         let Some(row) = row else { continue };
         let mut evidence = CapabilityEvidence::default();
-        if let Some(key) = settings.keys.get(pc)
-            && row.get::<Option<Vec<u8>>, _>("public_key").as_deref() == Some(key.as_slice())
-            && let Some(raw) = row.get::<Option<String>, _>("heartbeat")
+        if let Some(raw) = row.get::<Option<String>, _>("heartbeat")
             && let Ok(mut hb) = serde_json::from_str::<Heartbeat>(&raw)
         {
-            // Only the typed-key list from this authenticated heartbeat is
-            // evidence for dispatch. Older agents reported shell trust only.
+            // Only the typed-key list from this capability report is evidence
+            // for dispatch. Older agents reported shell trust only.
             let keys = hb
                 .deploy_capabilities
                 .as_mut()
@@ -366,7 +295,7 @@ pub(crate) async fn dispatch_with(
         return Err(conflict());
     }
     let now = clock().timestamp();
-    let current = facts(&mut conn, settings, &scope.pcs).await?;
+    let current = facts(&mut conn, &scope.pcs).await?;
     let input = GateInput {
         manifest: &job,
         plan: Some(&plan),
@@ -477,15 +406,9 @@ pub(crate) async fn dispatch_with(
                     revision: approval_revision,
                 },
                 adoption: req.adoption.clone(),
-                result_key: None,
             };
             let mut rows = Vec::with_capacity(scope.pcs.len());
             for pc in &scope.pcs {
-                let result_key = settings.keys[pc];
-                let evidence = DeployEvidence {
-                    result_key: Some(result_key),
-                    ..evidence.clone()
-                };
                 let request_id = uuid::Uuid::new_v4().to_string();
                 let command = TypedCommand::from_manifest(
                     &job,
@@ -501,7 +424,7 @@ pub(crate) async fn dispatch_with(
                         },
                     },
                 )
-                .and_then(|cmd| cmd.with_evidence(evidence))
+                .and_then(|cmd| cmd.with_evidence(evidence.clone()))
                 .map_err(|_| {
                     refused(DeployRefusal::JobMismatch(
                         "cannot build the approved typed job".into(),
@@ -522,7 +445,7 @@ pub(crate) async fn dispatch_with(
                     headers.at_ms,
                 ])
                 .map_err(|_| conflict())?;
-                rows.push((pc, request_id, body, headers, result_key));
+                rows.push((pc, request_id, body, headers));
             }
             Ok::<_, ApiError>(rows)
         })
@@ -543,7 +466,7 @@ pub(crate) async fn dispatch_with(
         drop(writer);
         return view(&state.pool, &plan_id).await;
     }
-    let current = facts(&mut tx, settings, &scope.pcs).await?;
+    let current = facts(&mut tx, &scope.pcs).await?;
     let now = clock().timestamp();
     let latest_input = GateInput {
         plan: Some(&latest),
@@ -551,7 +474,7 @@ pub(crate) async fn dispatch_with(
         now,
         ..input
     };
-    // Run the shared gate on current approval and authenticated evidence before propagating a store failure.
+    // Run the shared gate on current approval and capability evidence before propagating a store failure.
     deploy_plan::dispatch_admin_cli(&latest_input, Ok(()), true).map_err(refused)?;
     if row.revision != req.revision {
         return Err(conflict());
@@ -580,10 +503,10 @@ pub(crate) async fn dispatch_with(
     sqlx::query("INSERT INTO deploy_dispatches (plan_id, exec_id, approval_revision, signer, initiated_by, created_at, deadline) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(&plan_id).bind(&exec_id).bind(req.revision).bind(&settings.signer).bind(&who).bind(now).bind(expiry.timestamp())
         .execute(&mut *tx).await.map_err(deploy_plans::db_error)?;
-    for (pc, request_id, body, headers, result_key) in prepared {
-        sqlx::query("INSERT INTO deploy_dispatch_targets (plan_id, pc_id, request_id, subject, body, headers, result_key) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    for (pc, request_id, body, headers) in prepared {
+        sqlx::query("INSERT INTO deploy_dispatch_targets (plan_id, pc_id, request_id, subject, body, headers) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(&plan_id).bind(pc).bind(request_id).bind(subject::commands_pc(pc)).bind(body).bind(headers)
-            .bind(result_key.as_slice()).execute(&mut *tx).await.map_err(deploy_plans::db_error)?;
+            .execute(&mut *tx).await.map_err(deploy_plans::db_error)?;
     }
     // The writer lock stabilizes the facts, but inserting the outbox can
     // take the plan or capability reports past their validity windows.
@@ -782,79 +705,51 @@ mod tests {
         let pool = plans::pool().await;
         let mut conn = pool.acquire().await.unwrap();
         let now = Utc::now();
-        let key = kanade_shared::signing::generate_keypair().unwrap();
-        let public = key.verifying_key().to_bytes();
-        let settings = Settings {
-            keys: BTreeMap::from([("PC-a".into(), public)]),
-            signer: "backend:signer".into(),
-        };
         let beat: Heartbeat = serde_json::from_value(serde_json::json!({
             "pc_id": "PC-a", "at": now - chrono::Duration::seconds(1), "agent_version": "1.0.0",
             "deploy_capabilities": crate::deploy_gate::tests::supporting()
         }))
         .unwrap();
-        let body = serde_json::to_vec(&beat).unwrap();
-        let mut hdr = async_nats::HeaderMap::new();
-        hdr.insert(
-            deploy_identity::HEADER,
-            deploy_identity::sign(&key, Domain::Heartbeat, &body),
-        );
-        let mut msg = async_nats::Message {
-            subject: subject::heartbeat("PC-a").into(),
-            reply: None,
-            payload: body.into(),
-            headers: Some(hdr),
-            status: None,
-            description: None,
-            length: 0,
-        };
-        assert_eq!(
-            settings.capability_report_key(&beat, &msg, now.timestamp()),
-            Some(public)
-        );
-        msg.subject = subject::heartbeat("pc-A").into();
-        assert_eq!(
-            settings.capability_report_key(&beat, &msg, now.timestamp()),
-            None
-        );
-        msg.subject = subject::heartbeat("PC-a").into();
-        msg.headers = None;
-        assert_eq!(
-            settings.capability_report_key(&beat, &msg, now.timestamp()),
-            None
-        );
+        let subject = subject::heartbeat("PC-a");
+        assert!(is_capability_report(&beat, &subject, now.timestamp()));
+        assert!(!is_capability_report(
+            &beat,
+            &subject::heartbeat("pc-A"),
+            now.timestamp()
+        ));
+        assert!(!is_capability_report(
+            &beat,
+            &subject,
+            now.timestamp() + deploy_plan::MAX_CAPABILITY_EVIDENCE_AGE_SECS + 2
+        ));
+        assert!(!is_capability_report(&beat, &subject, now.timestamp() - 2));
         crate::projector::heartbeat::upsert_baseline(&mut *conn, &beat)
             .await
             .unwrap();
-        record_capability(&mut conn, &beat, &public, now.timestamp() - 1)
+        record_capability(&mut conn, &beat, now.timestamp() - 1)
             .await
             .unwrap();
         let mut advertised = beat.clone();
         advertised.at = now;
-        record_capability(&mut conn, &advertised, &public, now.timestamp())
+        record_capability(&mut conn, &advertised, now.timestamp())
             .await
             .unwrap();
         let mut withdrew = advertised.clone();
         withdrew.deploy_capabilities = None;
-        msg.payload = serde_json::to_vec(&withdrew).unwrap().into();
-        assert_eq!(
-            settings.capability_report_key(&withdrew, &msg, now.timestamp()),
-            None
-        );
-        record_capability(&mut conn, &withdrew, &public, now.timestamp())
+        record_capability(&mut conn, &withdrew, now.timestamp())
             .await
             .unwrap();
-        record_capability(&mut conn, &beat, &public, now.timestamp() + 1)
+        record_capability(&mut conn, &beat, now.timestamp() + 1)
             .await
             .unwrap();
-        record_capability(&mut conn, &withdrew, &public, now.timestamp() + 2)
+        record_capability(&mut conn, &withdrew, now.timestamp() + 2)
             .await
             .unwrap();
-        record_capability(&mut conn, &advertised, &public, now.timestamp() + 3)
+        record_capability(&mut conn, &advertised, now.timestamp() + 3)
             .await
             .unwrap();
         let target = ["PC-a".into()];
-        let after = facts(&mut conn, &settings, &target).await.unwrap();
+        let after = facts(&mut conn, &target).await.unwrap();
         assert!(after[0].evidence.capabilities.is_none());
         assert_eq!(after[0].evidence.received_at, Some(now.timestamp()));
 
@@ -863,13 +758,13 @@ mod tests {
         advertised.at = withdrew.at;
         withdrew.deploy_capabilities =
             Some(kanade_shared::wire::DeployCapabilities::from_handlers(&[]));
-        record_capability(&mut conn, &withdrew, &public, now.timestamp())
+        record_capability(&mut conn, &withdrew, now.timestamp())
             .await
             .unwrap();
-        record_capability(&mut conn, &advertised, &public, now.timestamp())
+        record_capability(&mut conn, &advertised, now.timestamp())
             .await
             .unwrap();
-        let after = facts(&mut conn, &settings, &target).await.unwrap();
+        let after = facts(&mut conn, &target).await.unwrap();
         assert!(
             after[0]
                 .evidence
@@ -955,7 +850,7 @@ mod tests {
                 .bind(id).bind(id).bind(if id == "rotate" { "previous-signer" } else { "signer" })
                 .bind(now).bind(if id == "expire" { now } else { now + 60 })
                 .execute(&mut *tx).await.unwrap();
-            sqlx::query("INSERT INTO deploy_dispatch_targets (plan_id,pc_id,request_id,subject,body,headers,result_key) VALUES (?,'PC-a',?,?,?,?,zeroblob(32))")
+            sqlx::query("INSERT INTO deploy_dispatch_targets (plan_id,pc_id,request_id,subject,body,headers) VALUES (?,'PC-a',?,?,?,?)")
                 .bind(id).bind(format!("{id}-request")).bind(&command_subject)
                 .bind(if id == "retry" { BODY } else { id.as_bytes() })
                 .bind(&headers).execute(&mut *tx).await.unwrap();

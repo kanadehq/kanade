@@ -30,7 +30,7 @@ use kanade_shared::package_manifest::{ManifestClaims, PublisherSigningKey, sign_
 use kanade_shared::publisher_trust::{
     PublisherEntry, PublisherTrustStore, TrustRoot, TrustStateClaims, sign_trust_state,
 };
-use kanade_shared::signing::{Signer, encode_public, encode_secret, generate_keypair};
+use kanade_shared::signing::{Signer, encode_public, generate_keypair};
 use kanade_shared::typed_operation::{DeployCliSpec, TypedOperation};
 #[cfg(target_os = "linux")]
 use kanade_shared::wire::EXIT_TYPED_ACCEPTED;
@@ -286,7 +286,6 @@ pub(super) fn signed_command_for(
             revision: 2,
         },
         adoption: None,
-        result_key: None,
         plan,
     };
     let command = TypedCommand::from_manifest(
@@ -394,22 +393,6 @@ pub(super) fn production_data_parent() -> TempDir {
     dir
 }
 
-/// Write a disposable Agent's telemetry seed and return the corresponding
-/// public key for provisioning on the Backend.
-pub(super) fn provision_telemetry_identity(path: &Path) -> String {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let key = generate_keypair().unwrap();
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .unwrap();
-    std::io::Write::write_all(&mut file, encode_secret(&key).as_bytes()).unwrap();
-    encode_public(&key.verifying_key())
-}
-
 /// Store `pkg` in the delivery store exactly as the opt-in Backend worker lays
 /// it out.
 async fn put_package(store: &object_store::ObjectStore, pkg: &Package) {
@@ -483,9 +466,6 @@ impl Rig {
         .unwrap();
         let trust_dir = dir.path().join("trust");
         provision_trust(&trust_dir, &pkg.publisher);
-        if placement == Placement::Production {
-            provision_telemetry_identity(&dir.path().join("telemetry.key"));
-        }
         let signer = Signer::new(generate_keypair().unwrap(), "backend-e2e");
         let keyring = match placement {
             Placement::Disposable => dir.path().join("command-keys.json"),
@@ -569,11 +549,6 @@ impl Rig {
         if self.placement == Placement::Disposable {
             cmd.env("KANADE_TEST_TYPED_DEPLOY_ROOT", &self.root)
                 .env("KANADE_TEST_COMMAND_KEYRING", &self.keyring);
-        } else {
-            cmd.env(
-                "KANADE_TYPED_DEPLOY_IDENTITY",
-                self.dir.path().join("telemetry.key"),
-            );
         }
         cmd.env("RUST_LOG", "info").env("NO_COLOR", "1");
         creds_env(&mut cmd, Role::Agent, false);

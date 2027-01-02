@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
 use async_nats::connection::State;
-use ed25519_dalek::SigningKey;
-use kanade_shared::deploy_identity::Domain;
 use kanade_shared::subject;
 use kanade_shared::wire::{EffectiveConfig, Heartbeat};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -105,11 +103,6 @@ fn refresh_self_perf(sys: &mut System, is_first_tick: bool) -> SelfPerf {
     }
 }
 
-pub(crate) struct DeployHeartbeat {
-    pub(crate) identity: Option<Arc<SigningKey>>,
-    pub(crate) readiness: watch::Receiver<crate::deploy_handlers::State>,
-}
-
 /// Heartbeat publisher loop. Cadence is taken from
 /// [`EffectiveConfig::heartbeat_duration`] and updates live the
 /// moment the config_supervisor pushes a new value on the watch
@@ -123,14 +116,11 @@ pub(crate) async fn heartbeat_loop(
     // command paths so the heartbeat describes the ring those paths actually
     // use, including any reload they triggered.
     verifier: Arc<crate::command_verify::Verifier>,
-    DeployHeartbeat {
-        identity,
-        mut readiness,
-    }: DeployHeartbeat,
+    mut readiness: watch::Receiver<crate::deploy_handlers::State>,
     mut stop: oneshot::Receiver<()>,
 ) {
     let mut cfg_open = true;
-    let mut readiness_open = identity.is_some();
+    let mut readiness_open = true;
     let mut current_dur = cfg_rx.borrow().heartbeat_duration();
     let mut ticker = tokio::time::interval(current_dur);
     // Read once at startup — neither hostname nor OS family changes
@@ -184,7 +174,7 @@ pub(crate) async fn heartbeat_loop(
         };
         tokio::select! {
             stopping = next_report => {
-                if stopping && (identity.is_none() || client.connection_state() != State::Connected) {
+                if stopping && client.connection_state() != State::Connected {
                     return;
                 }
                 let perf = refresh_self_perf(&mut sys, is_first_tick);
@@ -192,7 +182,6 @@ pub(crate) async fn heartbeat_loop(
                 let (last_logon_user, last_logon_display_name) = last_logon();
                 let keys = verifier.refresh_and_report();
                 let deploy_ready = !stopping
-                    && identity.is_some()
                     && client.connection_state() == State::Connected
                     && readiness.borrow_and_update().ready();
                 let mut capabilities = crate::deploy_handlers::capabilities(
@@ -242,14 +231,10 @@ pub(crate) async fn heartbeat_loop(
                         continue;
                     }
                 };
-                let subject = subject::heartbeat(&pc_id);
-                let published = if let Some(signer) = &identity {
-                    let headers = crate::typed_deploy::identity_headers(signer, Domain::Heartbeat, &payload);
-                    client.publish_with_headers(subject, headers, payload.into()).await
-                } else {
-                    client.publish(subject, payload.into()).await
-                };
-                if let Err(e) = published {
+                if let Err(e) = client
+                    .publish(subject::heartbeat(&pc_id), payload.into())
+                    .await
+                {
                     warn!(error = %e, "publish heartbeat");
                 }
                 if stopping {
